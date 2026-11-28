@@ -2868,8 +2868,10 @@ void SV_Begin_Core(client_t *split)
 				PR_ExecuteProgram (svprogfuncs, f);
 			}
 
-			SV_SendFixAngle(split, NULL, FIXANGLE_FIXED, false);
+			//Ironwail: a loaded game looks where the player was looking (v_angle). A fixangle still set in the save
+			//would have sent .angles, the model's (its pitch inverted and divided by 3).
 			split->edict->v->fixangle = FIXANGLE_NO;	//no point doing it again
+			SV_SendFixAngle(split, NULL, FIXANGLE_FIXED, false);
 		}
 		return;
 	}

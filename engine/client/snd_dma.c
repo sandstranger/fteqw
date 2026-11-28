@@ -39,11 +39,13 @@ static void S_Play_f(void);
 static void S_SoundList_f(void);
 #ifdef HAVE_MIXER
 static void S_Update_(soundcardinfo_t *sc);
-//yquake2's underwater muffling of Quake II's effects (snd_mix.c's S_PaintUnderwater), latched by S_Update
+//underwater muffling of the effects (snd_mix.c's S_PaintUnderwater), latched by S_Update: Quake II's as yquake2,
+//Quake's as Ironwail
 static cvar_t snd_underwater			= CVARFD("s_underwater", "1", CVAR_ARCHIVE, "Quake II: muffle the sound effects (not the music) while the view is under water, as yquake2.");
 static cvar_t snd_underwater_gain_hf	= CVARFD("s_underwater_gain_hf", "0.25", CVAR_ARCHIVE, "Quake II: what s_underwater leaves of the sound at 5 kHz (0.01 to 1).");
-extern qboolean snd_underwater_active;
-extern float snd_underwater_gain;
+static cvar_t snd_waterfx				= CVARFD("snd_waterfx", "1", CVAR_ARCHIVE, "Quake: muffle the sound effects (not the music) while the view is in water, slime or lava, as Ironwail. 0 is off, 2 is twice as strong.");
+extern int snd_underwater_mode;
+extern float snd_underwater_gain, snd_underwater_alpha;
 #endif
 void S_StopAllSounds(qboolean clear);
 static void S_StopAllSounds_f (void);
@@ -2377,6 +2379,7 @@ void S_Init (void)
 #ifdef HAVE_MIXER
 	Cvar_Register(&snd_underwater, "Sound controls");
 	Cvar_Register(&snd_underwater_gain_hf, "Sound controls");
+	Cvar_Register(&snd_waterfx, "Sound controls");
 #endif
 	SNDVIS_Init();
 
@@ -3678,7 +3681,7 @@ void S_UpdateAmbientSounds (soundcardinfo_t *sc)
 			if (sc->ambientlevels[i] > vol)
 				sc->ambientlevels[i] = vol;
 		}
-		else if (chan->master_vol > vol)
+		else if (sc->ambientlevels[i] > vol)	//not master_vol: an int, it stopped the fade-out up to a unit short (Ironwail)
 		{
 			sc->ambientlevels[i] -= host_frametime * ambient_fade.value;
 			if (sc->ambientlevels[i] < vol)
@@ -4066,6 +4069,55 @@ int S_GetMixerTime(soundcardinfo_t *sc)
 }
 #endif
 
+#ifdef HAVE_MIXER
+/*
+What snd_mix.c's S_PaintUnderwater muffles the effects with (main thread, mixer locked):
+1: Quake as Ironwail (snd_waterfx): the view in water, slime or lava, faded in and out at 4 a second, one pole at
+   exp(-intensity*ln 12);
+2: Quake II as yquake2 (s_underwater): the view under water by its predicted move.
+*/
+static void S_LatchUnderwater(void)
+{
+	extern unsigned int r_viewcontents;	//what the view is in, as the screen's tint and warp go by
+	static float intensity;	//Ironwail's, 0 to 2
+	float target = 0;
+
+	snd_underwater_mode = 0;
+	snd_underwater_gain = snd_underwater_gain_hf.value;
+#ifdef Q2CLIENT
+	if (cls.protocol == CP_QUAKE2)
+	{
+		intensity = 0;
+		if (snd_underwater.ival && CLQ2_SoundUnderwater())
+			snd_underwater_mode = 2;
+		return;
+	}
+#endif
+#ifdef HEXEN2
+	{
+		extern qboolean sbar_hexen2;
+		if (sbar_hexen2)
+		{	//not Hexen II's
+			intensity = 0;
+			return;
+		}
+	}
+#endif
+	if (cls.state == ca_active && cl.worldmodel && cl.worldmodel->fromgame == fg_quake &&
+		(r_viewcontents & (FTECONTENTS_WATER|FTECONTENTS_SLIME|FTECONTENTS_LAVA)))
+		target = bound(0, snd_waterfx.value, 2);
+	if (intensity < target)
+		intensity = min(intensity + host_frametime * 4, target);
+	else if (intensity > target)
+		intensity = max(intensity - host_frametime * 4, target);
+	if (intensity > 0)
+	{
+		snd_underwater_mode = 1;
+		snd_underwater_alpha = exp(-intensity * log(12));
+	}
+}
+#endif
+
 void S_Update (void)
 {
 	soundcardinfo_t *sc;
@@ -4073,12 +4125,7 @@ void S_Update (void)
 	S_LockMixer();
 	SNDVIS_Latch();
 #ifdef HAVE_MIXER
-#ifdef Q2CLIENT
-	snd_underwater_active = snd_underwater.ival && CLQ2_SoundUnderwater();
-#else
-	snd_underwater_active = false;
-#endif
-	snd_underwater_gain = snd_underwater_gain_hf.value;
+	S_LatchUnderwater();
 #endif
 	for (sc = sndcardinfo; sc; sc = sc->next)
 		S_UpdateCard(sc);

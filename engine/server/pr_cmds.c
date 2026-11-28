@@ -1887,6 +1887,7 @@ static void PR_FallbackSpawn_Func_Detail(pubprogfuncs_t *progfuncs, edict_t *sel
 struct spawnents_s
 {
 	int killonspawnflags;
+	qboolean nomonsters;	//Ironwail: a map started with nomonsters 1 spawns no monster_*
 	eval_t *fulldata;
 	qboolean foundfuncs;
 	func_t CheckSpawn;	//fte's alternative to spawn functions.
@@ -1935,6 +1936,8 @@ static void PDECL PR_DoSpawnInitialEntity(pubprogfuncs_t *progfuncs, struct edic
 		Con_Printf("No classname\n");
 		ED_Free(progfuncs, ed);
 	}
+	else if (ctx->nomonsters && !strncmp(eclassname, "monster_", 8))
+		ED_Free(progfuncs, ed);
 	else
 	{
 		//added by request of Mercury.
@@ -2037,7 +2040,7 @@ static void PDECL PR_DoSpawnInitialEntity(pubprogfuncs_t *progfuncs, struct edic
 		if (ed->ereftype == ER_FREE)
 			return;
 		*sv.world.g.self = EDICT_TO_PROG(progfuncs, ed);
-		PR_ExecuteProgram(progfuncs, ctx->SV_OnEntityPreSpawnFunction);
+		PR_ExecuteProgram(progfuncs, ctx->SV_OnEntityPostSpawnFunction);	//was calling the pre-spawn one a second time
 	}
 }
 void PR_SpawnInitialEntities(const char *file)
@@ -2045,6 +2048,7 @@ void PR_SpawnInitialEntities(const char *file)
 	extern cvar_t skill;
 	struct spawnents_s ctx;
 	memset(&ctx, 0, sizeof(ctx));
+	ctx.nomonsters = nomonsters.value != 0;
 
 #ifdef HEXEN2
 	if (progstype == PROG_H2)

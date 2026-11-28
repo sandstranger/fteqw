@@ -210,16 +210,19 @@ static void SND_PaintChannel32F_O2I2(channel_t *ch, sfxcache_t *sc, int starttim
 #endif
 
 /*
-yquake2's underwater muffling (its SDL backend's lpf_initialize and lpf_update_samples): while Quake II's view is
-under water, two cascaded one-pole low-pass stages over the effects, s_underwater_gain_hf being what is left at 5 kHz.
-The music is painted after it, unfiltered, as yquake2's raw samples are.
+Underwater muffling of the effects; the music is painted after it, unfiltered, as both engines' raw samples are.
+Mode 1, Ironwail's (S_UnderwaterFilter): one pole of alpha snd_underwater_alpha, which follows the mix while off so
+that it starts without a click.
+Mode 2, yquake2's (its SDL backend's lpf_initialize and lpf_update_samples): two cascaded one-pole stages,
+s_underwater_gain_hf being what is left at 5 kHz.
 */
-qboolean snd_underwater_active;	//S_Update latches these for the mixer (main thread, mixer locked): s_underwater
-float snd_underwater_gain;		//and the view under water, and s_underwater_gain_hf
+int snd_underwater_mode;		//S_Update latches these for the mixer (main thread, mixer locked, S_LatchUnderwater)
+float snd_underwater_gain;		//mode 2's s_underwater_gain_hf
+float snd_underwater_alpha;		//mode 1's
 #ifdef MIXER_PAINT_F32
 typedef float lpfsample_t;
 #else
-typedef int lpfsample_t;	//yquake2 rounds each stage to an int too
+typedef int lpfsample_t;	//both round each stage to an int too
 #endif
 static struct
 {
@@ -229,13 +232,33 @@ static struct
 	float a;
 	lpfsample_t history[MAXSOUNDCHANNELS][2];
 } snd_lpf;
+static float snd_uwaccum[MAXSOUNDCHANNELS];	//mode 1's
 static void S_PaintUnderwater(soundcardinfo_t *sc, int frames)
 {
 	int i, c, numc = bound(1, sc->sn.numchannels, MAXSOUNDCHANNELS);
 	float a, g, cw;
 	lpfsample_t y;
 
-	if (!snd_underwater_active)
+	if (snd_underwater_mode != 1)
+	{	//Ironwail's follows the mix while it is off
+		if (frames > 0)
+			for (c = 0; c < numc; c++)
+				snd_uwaccum[c] = paintbuffer[frames-1].s[c];
+	}
+	else
+	{
+		a = snd_underwater_alpha;
+		for (i = 0; i < frames; i++)
+		{
+			for (c = 0; c < numc; c++)
+			{
+				snd_uwaccum[c] += a * (paintbuffer[i].s[c] - snd_uwaccum[c]);
+				paintbuffer[i].s[c] = (lpfsample_t)snd_uwaccum[c];
+			}
+		}
+	}
+
+	if (snd_underwater_mode != 2)
 	{
 		snd_lpf.primed = false;
 		return;

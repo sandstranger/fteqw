@@ -2842,6 +2842,11 @@ static void Q1BSP_RFindTouchedLeafs (model_t *wm, struct pvscache_s *ent, mnode_
 	int			sides;
 	int			leafnum;
 
+	//Ironwail: once marked as too many, the rest of a huge entity's nodes need no walking (replicon.bsp's
+	//map-sized brush entities walked the whole tree on every link)
+	if (ent->num_leafs < 0)
+		return;
+
 // add an efrag if the node is a leaf
 
 	if (node->contents < 0)
