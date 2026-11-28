@@ -209,19 +209,258 @@ static void SND_PaintChannel32F_O8I1(channel_t *ch, sfxcache_t *sc, int count, i
 static void SND_PaintChannel32F_O2I2(channel_t *ch, sfxcache_t *sc, int starttime, int count, int rate);
 #endif
 
-//NOTE: MAY NOT CALL SYS_ERROR
-void S_PaintChannels(soundcardinfo_t *sc, int endtime)
+/*
+yquake2's underwater muffling (its SDL backend's lpf_initialize and lpf_update_samples): while Quake II's view is
+under water, two cascaded one-pole low-pass stages over the effects, s_underwater_gain_hf being what is left at 5 kHz.
+The music is painted after it, unfiltered, as yquake2's raw samples are.
+*/
+qboolean snd_underwater_active;	//S_Update latches these for the mixer (main thread, mixer locked): s_underwater
+float snd_underwater_gain;		//and the view under water, and s_underwater_gain_hf
+#ifdef MIXER_PAINT_F32
+typedef float lpfsample_t;
+#else
+typedef int lpfsample_t;	//yquake2 rounds each stage to an int too
+#endif
+static struct
 {
-	int 	i;
-	int 	end;
-	channel_t *ch;
+	qboolean primed;	//history is from the last block
+	float gain_hf;		//what a is for
+	int speed;
+	float a;
+	lpfsample_t history[MAXSOUNDCHANNELS][2];
+} snd_lpf;
+static void S_PaintUnderwater(soundcardinfo_t *sc, int frames)
+{
+	int i, c, numc = bound(1, sc->sn.numchannels, MAXSOUNDCHANNELS);
+	float a, g, cw;
+	lpfsample_t y;
+
+	if (!snd_underwater_active)
+	{
+		snd_lpf.primed = false;
+		return;
+	}
+
+	if (snd_lpf.gain_hf != snd_underwater_gain || snd_lpf.speed != sc->sn.speed)
+	{	//lpf_initialize
+		snd_lpf.gain_hf = snd_underwater_gain;
+		snd_lpf.speed = sc->sn.speed;
+		g = bound(0.01f, snd_lpf.gain_hf, 1.0f);
+		cw = cos((2 * M_PI * 5000) / snd_lpf.speed);
+		a = 0;
+		if (g < 0.9999f)
+			a = (1.0f - (g * cw) - sqrt((2.0f * g * (1.0f - cw)) - (g * g * (1.0f - (cw * cw))))) / (1.0f - g);
+		snd_lpf.a = a;
+		snd_lpf.primed = false;
+	}
+	if (!snd_lpf.primed)
+	{
+		snd_lpf.primed = true;
+		memset(snd_lpf.history, 0, sizeof(snd_lpf.history));
+	}
+
+	a = snd_lpf.a;
+	for (i = 0; i < frames; i++)
+	{
+		for (c = 0; c < numc; c++)
+		{
+			y = paintbuffer[i].s[c];
+			y = (lpfsample_t)(y + a * (snd_lpf.history[c][0] - y));
+			snd_lpf.history[c][0] = y;
+			y = (lpfsample_t)(y + a * (snd_lpf.history[c][1] - y));
+			snd_lpf.history[c][1] = y;
+			paintbuffer[i].s[c] = y;
+		}
+	}
+}
+
+//paints one channel into paintbuffer from sc->paintedtime to end (or moves it along if it cannot be heard)
+static void S_PaintChannel(soundcardinfo_t *sc, channel_t *ch, int end, unsigned int maxlen)
+{
 	sfxcache_t	scachebuf;
 	sfxcache_t	*scache;
 	sfx_t *s;
 	int		ltime, count;
 	int avail;
-	unsigned int maxlen = ruleset_allow_overlongsounds.ival?0xffffffffu>>PITCHSHIFT:snd_speed*20;
 	int rate;
+
+	s = ch->sfx;
+	if (!s || s->loadstate == SLS_LOADING)
+		return;
+	if (!ch->vol[0] && !ch->vol[1] && !ch->vol[2] && !ch->vol[3] && !ch->vol[4] && !ch->vol[5])
+	{
+		//does it still make a sound if it cannot be heard?...
+		//technically no...
+		//this code is hacky.
+		if (s->decoder.querydata)
+			s->decoder.querydata(s, scache=&scachebuf, NULL, 0);
+		else if (s->decoder.decodedata)
+			scache = s->decoder.decodedata(s, &scachebuf, ch->pos>>PITCHSHIFT, 0);	/*1 for luck - balances audio termination below*/
+		else
+			scache = s->decoder.buf;
+		ch->pos += (end-sc->paintedtime)*ch->rate;
+		if (!scache || (ch->pos>>PITCHSHIFT) > scache->soundoffset+scache->length)
+		{
+			ch->pos = 0;
+			if (s->loopstart != -1)
+				ch->pos = s->loopstart<<PITCHSHIFT;
+			else if (!(ch->flags & CF_FORCELOOP))
+			{
+				ch->sfx = NULL;
+				if (s->decoder.ended)
+				{
+					if (!S_IsPlayingSomewhere(s))
+						s->decoder.ended(s);
+				}
+			}
+		}
+		return;
+	}
+
+	ltime = sc->paintedtime;
+	while (ltime < end)
+	{
+		ssamplepos_t spos = ch->pos>>PITCHSHIFT;
+		if (s->decoder.decodedata)
+			scache = s->decoder.decodedata(s, &scachebuf, spos, 1 + (((end - ltime) * ch->rate)>>PITCHSHIFT));	/*1 for luck - balances audio termination below*/
+		else if (s->decoder.buf)
+		{
+			scache = s->decoder.buf;
+			if (spos >= scache->length)
+				scache = NULL;	//EOF
+		}
+		else
+			scache = NULL;
+
+		if (!scache)
+		{	//hit eof, loop it or stop it
+			if (s->loopstart != -1)	/*some wavs contain a loop offset directly in the sound file, such samples loop even if a non-looping builtin was used*/
+			{
+				ch->pos &= ~((~0u)<<PITCHSHIFT);	/*clear out all but the subsample offset*/
+				ch->pos += s->loopstart<<PITCHSHIFT;	//ignore the offset if its off the end of the file
+			}
+			else if (ch->flags & CF_FORCELOOP)	/*(static)channels which are explicitly looping always loop from the start*/
+			{
+				/*restart it*/
+				ch->pos = 0;
+			}
+			else
+			{	// channel just stopped
+				ch->sfx = NULL;
+				if (s->decoder.ended)
+				{
+					if (!S_IsPlayingSomewhere(s))
+						s->decoder.ended(s);
+				}
+				break;
+			}
+
+			//retry at that new offset (continue here could give an infinite loop)
+			spos = ch->pos>>PITCHSHIFT;
+			if (s->decoder.decodedata)
+				scache = s->decoder.decodedata(s, &scachebuf, spos, 1 + (((end - ltime) * ch->rate)>>PITCHSHIFT));	/*1 for luck - balances audio termination below*/
+			else if (s->decoder.buf)
+			{
+				scache = s->decoder.buf;
+				if (spos >= scache->length)
+					scache = NULL;	//EOF
+			}
+			else
+				scache = NULL;
+
+			if (!scache)
+				break;
+		}
+
+		if (sc->sn.speed != scache->speed)
+			rate = (ch->rate * scache->speed) / sc->sn.speed;	//sound was loaded at the wrong speed. just play it back at a different speed and hope that all is well. this is nearest sampling, so expect it to be a little poo.
+		else
+			rate = ch->rate;
+
+		if (spos < scache->soundoffset || spos > scache->soundoffset+scache->length)
+			avail = 0;	//urm, we would be trying to read outside of the buffer. let mixing slip when there's no data available yet.
+		else
+		{
+			// find how many samples till the sample ends (clamp max length)
+			avail = scache->length;
+			if (avail > maxlen)
+				avail = snd_speed*10;
+			avail = (((int)(scache->soundoffset + avail)<<PITCHSHIFT) - ch->pos + (rate-1)) / rate;
+		}
+		// mix the smaller of how much is available or the time left
+		count = min(avail, end - ltime);
+
+		if (count > 0)
+		{
+			if (ch->pos < 0)	//sounds with a pos of 0 are delay-start sounds
+			{
+				//don't progress past 0, so it actually starts properly at the right time with no clicks or anything
+				if (count > (-ch->pos+255)>>PITCHSHIFT)
+					count = ((-ch->pos+255)>>PITCHSHIFT);
+				ltime += count;
+				ch->pos += count*rate;
+				continue;
+			}
+
+			switch(scache->format)
+			{
+			case QAF_S8:
+				if (scache->numchannels==2)
+					SND_PaintChannel8_O2I2(ch, scache, ltime-sc->paintedtime, count, rate);
+				else if (sc->sn.numchannels <= 2)
+					SND_PaintChannel8_O2I1(ch, scache, ltime-sc->paintedtime, count, rate);
+				else if (sc->sn.numchannels <= 4)
+					SND_PaintChannel8_O4I1(ch, scache, count, rate);
+				else if (sc->sn.numchannels <= 6)
+					SND_PaintChannel8_O6I1(ch, scache, count, rate);
+				else
+					SND_PaintChannel8_O8I1(ch, scache, count, rate);
+				break;
+			case QAF_S16:
+				if (scache->numchannels==2)
+					SND_PaintChannel16_O2I2(ch, scache, ltime-sc->paintedtime, count, rate);
+				else if (sc->sn.numchannels <= 2)
+					SND_PaintChannel16_O2I1(ch, scache, ltime-sc->paintedtime, count, rate);
+				else if (sc->sn.numchannels <= 4)
+					SND_PaintChannel16_O4I1(ch, scache, count, rate);
+				else if (sc->sn.numchannels <= 6)
+					SND_PaintChannel16_O6I1(ch, scache, count, rate);
+				else
+					SND_PaintChannel16_O8I1(ch, scache, count, rate);
+				break;
+#ifdef MIXER_F32
+			case QAF_F32:
+				if (scache->numchannels==2)
+					SND_PaintChannel32F_O2I2(ch, scache, ltime-sc->paintedtime, count, rate);
+				else if (sc->sn.numchannels <= 2)
+					SND_PaintChannel32F_O2I1(ch, scache, ltime-sc->paintedtime, count, rate);
+				else if (sc->sn.numchannels <= 4)
+					SND_PaintChannel32F_O4I1(ch, scache, count, rate);
+				else if (sc->sn.numchannels <= 6)
+					SND_PaintChannel32F_O6I1(ch, scache, count, rate);
+				else
+					SND_PaintChannel32F_O8I1(ch, scache, count, rate);
+				break;
+#endif
+#ifdef FTE_TARGET_WEB
+			case QAF_BLOB:
+				break;
+#endif
+			}
+			ltime += count;
+			ch->pos += rate * count;
+		}
+		else
+			break;
+	}
+}
+
+//NOTE: MAY NOT CALL SYS_ERROR
+void S_PaintChannels(soundcardinfo_t *sc, int endtime)
+{
+	int 	i;
+	int 	end;
+	unsigned int maxlen = ruleset_allow_overlongsounds.ival?0xffffffffu>>PITCHSHIFT:snd_speed*20;
 
 	while (sc->paintedtime < endtime)
 	{
@@ -233,180 +472,15 @@ void S_PaintChannels(soundcardinfo_t *sc, int endtime)
 	// clear the paint buffer
 		Q_memset(paintbuffer, 0, (end - sc->paintedtime) * sizeof(portable_samplegroup_t));
 
-	// paint in the channels.
-		ch = sc->channel;
-		for (i=0; i<sc->total_chans ; i++, ch++)
+	// paint in the channels: the effects, then (Quake II under water) a low-pass over them, then the music
+		for (i=0; i<sc->total_chans ; i++)
 		{
-			s = ch->sfx;
-			if (!s || s->loadstate == SLS_LOADING)
-				continue;
-			if (!ch->vol[0] && !ch->vol[1] && !ch->vol[2] && !ch->vol[3] && !ch->vol[4] && !ch->vol[5])
-			{
-				//does it still make a sound if it cannot be heard?...
-				//technically no...
-				//this code is hacky.
-				if (s->decoder.querydata)
-					s->decoder.querydata(s, scache=&scachebuf, NULL, 0);
-				else if (s->decoder.decodedata)
-					scache = s->decoder.decodedata(s, &scachebuf, ch->pos>>PITCHSHIFT, 0);	/*1 for luck - balances audio termination below*/
-				else
-					scache = s->decoder.buf;
-				ch->pos += (end-sc->paintedtime)*ch->rate;
-				if (!scache || (ch->pos>>PITCHSHIFT) > scache->soundoffset+scache->length)
-				{
-					ch->pos = 0;
-					if (s->loopstart != -1)
-						ch->pos = s->loopstart<<PITCHSHIFT;
-					else if (!(ch->flags & CF_FORCELOOP))
-					{
-						ch->sfx = NULL;
-						if (s->decoder.ended)
-						{
-							if (!S_IsPlayingSomewhere(s))
-								s->decoder.ended(s);
-						}
-					}
-				}
-				continue;
-			}
-
-			ltime = sc->paintedtime;
-			while (ltime < end)
-			{
-				ssamplepos_t spos = ch->pos>>PITCHSHIFT;
-				if (s->decoder.decodedata)
-					scache = s->decoder.decodedata(s, &scachebuf, spos, 1 + (((end - ltime) * ch->rate)>>PITCHSHIFT));	/*1 for luck - balances audio termination below*/
-				else if (s->decoder.buf)
-				{
-					scache = s->decoder.buf;
-					if (spos >= scache->length)
-						scache = NULL;	//EOF
-				}
-				else
-					scache = NULL;
-
-				if (!scache)
-				{	//hit eof, loop it or stop it
-					if (s->loopstart != -1)	/*some wavs contain a loop offset directly in the sound file, such samples loop even if a non-looping builtin was used*/
-					{
-						ch->pos &= ~((~0u)<<PITCHSHIFT);	/*clear out all but the subsample offset*/
-						ch->pos += s->loopstart<<PITCHSHIFT;	//ignore the offset if its off the end of the file
-					}
-					else if (ch->flags & CF_FORCELOOP)	/*(static)channels which are explicitly looping always loop from the start*/
-					{
-						/*restart it*/
-						ch->pos = 0;
-					}
-					else
-					{	// channel just stopped
-						ch->sfx = NULL;
-						if (s->decoder.ended)
-						{
-							if (!S_IsPlayingSomewhere(s))
-								s->decoder.ended(s);
-						}
-						break;
-					}
-
-					//retry at that new offset (continue here could give an infinite loop)
-					spos = ch->pos>>PITCHSHIFT;
-					if (s->decoder.decodedata)
-						scache = s->decoder.decodedata(s, &scachebuf, spos, 1 + (((end - ltime) * ch->rate)>>PITCHSHIFT));	/*1 for luck - balances audio termination below*/
-					else if (s->decoder.buf)
-					{
-						scache = s->decoder.buf;
-						if (spos >= scache->length)
-							scache = NULL;	//EOF
-					}
-					else
-						scache = NULL;
-
-					if (!scache)
-						break;
-				}
-
-				if (sc->sn.speed != scache->speed)
-					rate = (ch->rate * scache->speed) / sc->sn.speed;	//sound was loaded at the wrong speed. just play it back at a different speed and hope that all is well. this is nearest sampling, so expect it to be a little poo.
-				else
-					rate = ch->rate;
-
-				if (spos < scache->soundoffset || spos > scache->soundoffset+scache->length)
-					avail = 0;	//urm, we would be trying to read outside of the buffer. let mixing slip when there's no data available yet.
-				else
-				{
-					// find how many samples till the sample ends (clamp max length)
-					avail = scache->length;
-					if (avail > maxlen)
-						avail = snd_speed*10;
-					avail = (((int)(scache->soundoffset + avail)<<PITCHSHIFT) - ch->pos + (rate-1)) / rate;
-				}
-				// mix the smaller of how much is available or the time left
-				count = min(avail, end - ltime);
-
-				if (count > 0)
-				{
-					if (ch->pos < 0)	//sounds with a pos of 0 are delay-start sounds
-					{
-						//don't progress past 0, so it actually starts properly at the right time with no clicks or anything
-						if (count > (-ch->pos+255)>>PITCHSHIFT)
-							count = ((-ch->pos+255)>>PITCHSHIFT);
-						ltime += count;
-						ch->pos += count*rate;
-						continue;
-					}
-
-					switch(scache->format)
-					{
-					case QAF_S8:
-						if (scache->numchannels==2)
-							SND_PaintChannel8_O2I2(ch, scache, ltime-sc->paintedtime, count, rate);
-						else if (sc->sn.numchannels <= 2)
-							SND_PaintChannel8_O2I1(ch, scache, ltime-sc->paintedtime, count, rate);
-						else if (sc->sn.numchannels <= 4)
-							SND_PaintChannel8_O4I1(ch, scache, count, rate);
-						else if (sc->sn.numchannels <= 6)
-							SND_PaintChannel8_O6I1(ch, scache, count, rate);
-						else
-							SND_PaintChannel8_O8I1(ch, scache, count, rate);
-						break;
-					case QAF_S16:
-						if (scache->numchannels==2)
-							SND_PaintChannel16_O2I2(ch, scache, ltime-sc->paintedtime, count, rate);
-						else if (sc->sn.numchannels <= 2)
-							SND_PaintChannel16_O2I1(ch, scache, ltime-sc->paintedtime, count, rate);
-						else if (sc->sn.numchannels <= 4)
-							SND_PaintChannel16_O4I1(ch, scache, count, rate);
-						else if (sc->sn.numchannels <= 6)
-							SND_PaintChannel16_O6I1(ch, scache, count, rate);
-						else
-							SND_PaintChannel16_O8I1(ch, scache, count, rate);
-						break;
-#ifdef MIXER_F32
-					case QAF_F32:
-						if (scache->numchannels==2)
-							SND_PaintChannel32F_O2I2(ch, scache, ltime-sc->paintedtime, count, rate);
-						else if (sc->sn.numchannels <= 2)
-							SND_PaintChannel32F_O2I1(ch, scache, ltime-sc->paintedtime, count, rate);
-						else if (sc->sn.numchannels <= 4)
-							SND_PaintChannel32F_O4I1(ch, scache, count, rate);
-						else if (sc->sn.numchannels <= 6)
-							SND_PaintChannel32F_O6I1(ch, scache, count, rate);
-						else
-							SND_PaintChannel32F_O8I1(ch, scache, count, rate);
-						break;
-#endif
-#ifdef FTE_TARGET_WEB
-					case QAF_BLOB:
-						break;
-#endif
-					}
-					ltime += count;
-					ch->pos += rate * count;
-				}
-				else
-					break;
-			}
+			if (i < MUSIC_FIRST || i >= MUSIC_STOP)
+				S_PaintChannel(sc, &sc->channel[i], end, maxlen);
 		}
+		S_PaintUnderwater(sc, end - sc->paintedtime);
+		for (i=MUSIC_FIRST; i<MUSIC_STOP && i<sc->total_chans ; i++)
+			S_PaintChannel(sc, &sc->channel[i], end, maxlen);
 
 	// transfer out according to DMA format
 #ifndef MIXER_PAINT_F32

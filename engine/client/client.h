@@ -836,6 +836,7 @@ struct playerview_s
 	double predicted_step_time;	//realtime: a float loses the milliseconds after a few hours
 	float predicted_step;
 	int q2rdflags;				//the player state's rdflags (underwater, ir goggles)
+	qboolean q2underwater;		//yquake2's snd_is_underwater: the predicted move's waterlevel is 3 (else RDF_UNDERWATER)
 #endif
 
 	//temporary view kick from weapon firing, angles+origins
@@ -1872,6 +1873,8 @@ extern	qboolean care_f_modified;
 #ifdef Q2CLIENT
 unsigned int CLQ2_GatherSounds(vec3_t *positions, unsigned int *entnums, sfx_t **sounds, float *volumes, float *attenuations, float *distmins, unsigned int max);
 qboolean CLQ2_BSPSoundOrigin(int entnum, vec3_t org);	//s_bsp_soundpos: a brush model's sounds come from the model
+qboolean CLQ2_EntitySoundOrigin(int entnum, vec3_t org);	//where a CF_FOLLOW sound's entity is now (false: not in the frame)
+qboolean CLQ2_SoundUnderwater(void);	//s_underwater's muffling is on (cl_pred.c)
 void CLQ2_ParseTEnt (void);
 void CLQ2_AddEntities (void);
 void CLQ2_ParseBaseline (void);

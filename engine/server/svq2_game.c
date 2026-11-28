@@ -277,16 +277,13 @@ static void VARGS PFQ2_cprintf (q2edict_t *ent, int level, const char *fmt, ...)
 	{
 		n = Q2NUM_FOR_EDICT(ent);
 		if (n < 1 || n > svs.allocated_client_slots)
-		{
-			Sys_Error ("cprintf to a non-client");
+		{	//yquake2: ERR_DROP, the server goes down but not the whole program
+			SV_Error ("cprintf to a non-client");
 			return;
 		}
-		
+
 		if (svs.clients[n-1].state < cs_connected)
-		{
-			Sys_Error ("cprintf to a disconnected client");
-			return;
-		}
+			return;	//yquake2 just writes it into a buffer nobody reads
 	}
 
 	va_start (argptr,fmt);
@@ -740,17 +737,27 @@ static void VARGS SVQ2_StartSound (vec3_t origin, q2edict_t *entity, int channel
 	unsigned int needext = 0;
 	qboolean q2e;
 
+	//as yquake2: bad values from the game are fixed up rather than taking the program down
 	if (volume < 0 || volume > 1.0)
-		Sys_Error ("SV_StartSound: volume = %f", volume);
+	{
+		Con_DPrintf ("SV_StartSound: volume out of bounds [0-1]: %f\n", volume);
+		volume = 1;
+	}
 
 	if (attenuation < 0 || attenuation > 4)
-		Sys_Error ("SV_StartSound: attenuation = %f", attenuation);
+	{
+		Con_DPrintf ("SV_StartSound: attenuation out of bounds [0-4]: %f\n", attenuation);
+		attenuation = 0;
+	}
 
 //	if (channel < 0 || channel > 15)
 //		Sys_Error ("SV_StartSound: channel = %i", channel);
 
 	if (timeofs < 0 || timeofs > 0.255)
-		Sys_Error ("SV_StartSound: timeofs = %f", timeofs);
+	{
+		Con_DPrintf ("SV_StartSound: timeofs out of bounds [0-0.255]: %f\n", timeofs);
+		timeofs = 0;
+	}
 
 	ent = Q2NUM_FOR_EDICT(entity);
 
@@ -836,8 +843,8 @@ static void VARGS SVQ2_StartSound (vec3_t origin, q2edict_t *entity, int channel
 		else
 		{
 			flags &= ~(Q2SNDFTE_LARGEIDX|Q2SNDEX_LARGEENT);
-			if (origin)
-				flags |= Q2SNDEX_EXPLICITPOS;
+			if (flags & Q2SND_POS)	//where vanilla sends a position (origin is always set by now): it stays there.
+				flags |= Q2SNDEX_EXPLICITPOS;	//otherwise it moves with its entity, as yquake2's
 			flags |= Q2SND_POS;		//always sends a pos to avoid issues when the ent is not in the client's phs
 
 			if (sendchan > 0xffff)
@@ -886,11 +893,58 @@ static q2trace_t VARGS SVQ2_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_
 	return ret;
 }
 
+/*
+As yquake2's SV_PointContents: the world's contents at the point, or'd with those of every solid entity there
+(a box counts as a monster). A zero-length trace instead only reported the one brush or entity it stuck in first.
+*/
 static int VARGS SVQ2_PointContents (vec3_t p)
 {
-	q2trace_t tr = SVQ2_Trace(p, vec3_origin, vec3_origin, p, NULL, ~0);
-	return tr.contents;
-//	return CM_PointContents(p, 0);
+	q2edict_t	*touch[MAX_Q2EDICTS], *hit;
+	int			i, num;
+	int			contents;
+	model_t		*model;
+	vec3_t		rel, temp, forward, right, up;
+
+	if (!sv.world.worldmodel || sv.world.worldmodel->loadstate != MLS_LOADED)
+		return 0;
+	contents = sv.world.worldmodel->funcs.PointContents(sv.world.worldmodel, NULL, p);
+
+	num = WorldQ2_AreaEdicts(&sv.world, p, p, touch, MAX_Q2EDICTS, AREA_SOLID);
+	for (i = 0; i < num; i++)
+	{
+		hit = touch[i];
+		VectorSubtract(p, hit->s.origin, rel);
+
+		model = NULL;
+		if (hit->solid == Q2SOLID_BSP)
+		{
+			model = sv.world.Get_CModel(&sv.world, hit->s.modelindex);
+			if (model && (model->loadstate != MLS_LOADED || !model->funcs.PointContents))
+				model = NULL;
+		}
+
+		if (model)
+		{	//q2 bsps ignore the axis passed to PointContents, so rotate into the model's frame here
+			if (hit->s.angles[0] || hit->s.angles[1] || hit->s.angles[2])
+			{
+				AngleVectors(hit->s.angles, forward, right, up);
+				VectorCopy(rel, temp);
+				rel[0] = DotProduct(temp, forward);
+				rel[1] = -DotProduct(temp, right);
+				rel[2] = DotProduct(temp, up);
+			}
+			contents |= model->funcs.PointContents(model, NULL, rel);
+		}
+		else
+		{	//boxes don't rotate. CM_HeadnodeForBox's hull holds [mins, maxs)
+			if (rel[0] >= hit->mins[0] && rel[0] < hit->maxs[0] &&
+				rel[1] >= hit->mins[1] && rel[1] < hit->maxs[1] &&
+				rel[2] >= hit->mins[2] && rel[2] < hit->maxs[2])
+				contents |= Q2CONTENTS_MONSTER;
+		}
+	}
+
+	return contents;
 }
 
 static cvar_t *VARGS Q2Cvar_Get (const char *var_name, const char *value, int flags)

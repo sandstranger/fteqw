@@ -39,6 +39,11 @@ static void S_Play_f(void);
 static void S_SoundList_f(void);
 #ifdef HAVE_MIXER
 static void S_Update_(soundcardinfo_t *sc);
+//yquake2's underwater muffling of Quake II's effects (snd_mix.c's S_PaintUnderwater), latched by S_Update
+static cvar_t snd_underwater			= CVARFD("s_underwater", "1", CVAR_ARCHIVE, "Quake II: muffle the sound effects (not the music) while the view is under water, as yquake2.");
+static cvar_t snd_underwater_gain_hf	= CVARFD("s_underwater_gain_hf", "0.25", CVAR_ARCHIVE, "Quake II: what s_underwater leaves of the sound at 5 kHz (0.01 to 1).");
+extern qboolean snd_underwater_active;
+extern float snd_underwater_gain;
 #endif
 void S_StopAllSounds(qboolean clear);
 static void S_StopAllSounds_f (void);
@@ -2369,6 +2374,10 @@ void S_Init (void)
 	Cvar_Register(&snd_ignorecueloops, "Sound controls");
 	Cvar_Register(&snd_linearresample, "Sound controls");
 	Cvar_Register(&snd_linearresample_stream, "Sound controls");
+#ifdef HAVE_MIXER
+	Cvar_Register(&snd_underwater, "Sound controls");
+	Cvar_Register(&snd_underwater_gain_hf, "Sound controls");
+#endif
 	SNDVIS_Init();
 
 #ifdef VOICECHAT
@@ -2665,6 +2674,28 @@ channel_t *SND_PickChannel(soundcardinfo_t *sc, int entnum, int entchannel)
 	return &sc->channel[oldest];
 }
 
+/*
+Quake II's own distances and panning (yquake2's SDL backend: S_IssuePlaysound, SDL_SpatializeOrigin): full volume to
+80 units, then started sounds fade by attenuation*0.0005 a unit (ATTN_STATIC's *0.001, loops' 0.003), and each speaker
+gets 0.5*(1+dot) where Quake's get 1+dot, so what's in front is half as loud as one's own sounds rather than as loud.
+Not Daikatana's: its own distances (CLDK_LoopSoundParams).
+*/
+static qboolean S_Q2Spatialization(void)
+{
+#ifdef Q2CLIENT
+	if (cls.protocol == CP_QUAKE2)
+	{
+#ifdef DAIKATANA
+		if (CLDK_IsDaikatana())
+			return false;
+#endif
+		return true;
+	}
+#endif
+	return false;
+}
+#define S_Q2FULLVOLUME 80
+
 static void SND_AccumulateSpacialization(soundcardinfo_t *sc, channel_t *ch, vec3_t origin)
 {
 	vec3_t listener_vec;
@@ -2674,6 +2705,7 @@ static void SND_AccumulateSpacialization(soundcardinfo_t *sc, channel_t *ch, vec
 	int i, v;
 	float volscale;
 	int seat;
+	float pan = (sc->sn.numchannels > 1 && S_Q2Spatialization())?0.5:1;
 
 	if (ch->flags & CF_CL_ABSVOLUME)
 		volscale = mastervolume.value;
@@ -2738,7 +2770,7 @@ static void SND_AccumulateSpacialization(soundcardinfo_t *sc, channel_t *ch, vec
 	for (i = 0; i < sc->sn.numchannels; i++)
 	{
 		scale = 1 + DotProduct(listener_vec, sc->speakerdir[i]);
-		scale = (1.0 - dist) * scale * sc->dist[i];
+		scale = (1.0 - dist) * scale * sc->dist[i] * pan;
 		v = ch->master_vol * scale * volscale;
 		ch->vol[i] += bound(0, v, 255);
 	}
@@ -2757,6 +2789,7 @@ static void SND_Spatialize(soundcardinfo_t *sc, channel_t *ch)
 	int i, v;
 	float volscale;
 	int seat;
+	float pan = (sc->sn.numchannels > 1 && S_Q2Spatialization())?0.5:1;
 
 	if (ch->flags & CF_FOLLOW)
 	{
@@ -2778,6 +2811,11 @@ static void SND_Spatialize(soundcardinfo_t *sc, channel_t *ch)
 				}
 			}
 		}
+		else
+#endif
+#ifdef Q2CLIENT
+		if (cls.protocol == CP_QUAKE2)
+			CLQ2_EntitySoundOrigin(ch->entnum, ch->origin);	//q2 keeps its entities elsewhere (yquake2's GetEntitySoundOrigin)
 		else
 #endif
 		if (ch->entnum > 0 && ch->entnum < cl.maxlerpents && cl.lerpents[ch->entnum].sequence == cl.lerpentssequence)
@@ -2888,7 +2926,7 @@ static void SND_Spatialize(soundcardinfo_t *sc, channel_t *ch)
 	for (i = 0; i < sc->sn.numchannels; i++)
 	{
 		scale = 1 + DotProduct(listener_vec, sc->speakerdir[i]);
-		scale = (1.0 - dist) * scale * sc->dist[i];
+		scale = (1.0 - dist) * scale * sc->dist[i] * pan;
 		v = ch->master_vol * scale * volscale;
 		v = bound(0, v, 255);
 		ch->vol[i] = v;
@@ -2955,8 +2993,16 @@ static void S_UpdateSoundCard(soundcardinfo_t *sc, qboolean updateonly, channel_
 	else
 		VectorClear(target_chan->velocity);
 	target_chan->flags = flags;
-	target_chan->dist_mult = attenuation / snd_nominaldistance.value;
-	target_chan->dist_min = 0;
+	if (S_Q2Spatialization())
+	{	//yquake2's S_IssuePlaysound
+		target_chan->dist_mult = attenuation * ((attenuation == 3/*ATTN_STATIC*/)?0.001:0.0005);
+		target_chan->dist_min = S_Q2FULLVOLUME;
+	}
+	else
+	{
+		target_chan->dist_mult = attenuation / snd_nominaldistance.value;
+		target_chan->dist_min = 0;
+	}
 	target_chan->master_vol = vol;
 	target_chan->entnum = entnum;
 	target_chan->entchannel = entchannel;
@@ -4026,6 +4072,14 @@ void S_Update (void)
 	RSpeedMark();
 	S_LockMixer();
 	SNDVIS_Latch();
+#ifdef HAVE_MIXER
+#ifdef Q2CLIENT
+	snd_underwater_active = snd_underwater.ival && CLQ2_SoundUnderwater();
+#else
+	snd_underwater_active = false;
+#endif
+	snd_underwater_gain = snd_underwater_gain_hf.value;
+#endif
 	for (sc = sndcardinfo; sc; sc = sc->next)
 		S_UpdateCard(sc);
 	S_UnlockMixer();

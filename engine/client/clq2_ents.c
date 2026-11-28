@@ -2439,6 +2439,25 @@ qboolean CLQ2_BSPSoundOrigin(int entnum, vec3_t org)
 	return true;
 }
 
+//yquake2's GetEntitySoundOrigin: where the sounds an entity started without a position (CF_FOLLOW) are now, its
+//brush model's or its lerped origin. Out of the frame they stay where it was last (yquake2's lerp_origin goes stale).
+qboolean CLQ2_EntitySoundOrigin(int entnum, vec3_t org)
+{
+	q2centity_t *cent;
+	int i;
+
+	if (entnum <= 0 || entnum >= MAX_Q2EDICTS)
+		return false;
+	cent = &cl_entities[entnum];
+	if (cent->serverframe != cl.q2frame.serverframe)
+		return false;
+	if (CLQ2_BSPSoundOrigin(entnum, org))
+		return true;
+	for (i = 0; i < 3; i++)	//as CLQ2_LerpOrigins: lerp_origin itself is not kept for the invisible ones
+		org[i] = cent->prev.origin[i] + cl.lerpfrac * (cent->current.origin[i] - cent->prev.origin[i]);
+	return true;
+}
+
 //returns a list of all the ents currently trying to play a sound (volumes: 0-1, attenuations: inaudible at 1000/it,
 //from distmins: full volume to there).
 unsigned int CLQ2_GatherSounds(vec3_t *positions, unsigned int *entnums, sfx_t **sounds, float *volumes, float *attenuations, float *distmins, unsigned int max)
@@ -2467,8 +2486,8 @@ unsigned int CLQ2_GatherSounds(vec3_t *positions, unsigned int *entnums, sfx_t *
 					VectorCopy(s1->origin, positions[count]);
 				sounds[count] = sfx;
 				volumes[count] = 1;
-				attenuations[count] = 3;	//ATTN_STATIC
-				distmins[count] = 0;
+				attenuations[count] = 3;	//ATTN_STATIC: yquake2's SDL_LOOPATTENUATE, 0.003
+				distmins[count] = 80;		//yquake2's SDL_FULLVOLUME: full volume to 80 units
 #ifdef DAIKATANA
 				if (CLDK_IsDaikatana())	//its loops have their own volume and distances
 					CLDK_LoopSoundParams(s1->number, &volumes[count], &attenuations[count], &distmins[count]);

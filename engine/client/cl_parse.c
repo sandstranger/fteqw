@@ -6272,6 +6272,7 @@ static void CLQ2_ParseStartSoundPacket(void)
 	float	ofs;
 	sfx_t	*sfx;
 	qboolean bad = false;
+	unsigned int sflags = 0;
 
 	flags = MSG_ReadByte ();
 	if (flags & Q2SND_EXTRABITS)
@@ -6323,13 +6324,15 @@ static void CLQ2_ParseStartSoundPacket(void)
 	{	// positioned in space
 		MSG_ReadPos (pos);
 
-//FIXME
-//		if (!(flags & Q2SNDEX_EXPLICITPOS))
-//			CL_GetNumberedEntityInfo(ent, pos, NULL);
+		//q2e always sends where it was (the entity may not be in our frame), and says when that is all there is
+		if (cls.protocol_q2 == PROTOCOL_VERSION_Q2EX && !(flags & Q2SNDEX_EXPLICITPOS) && ent > 0)
+			sflags |= CF_FOLLOW;
 	}
 	else	// use entity number
 	{
 		CL_GetNumberedEntityInfo(ent, pos, NULL);
+		if (ent > 0)	//yquake2: a sound without a position moves with its entity (pos is just where it starts)
+			sflags |= CF_FOLLOW;
 	}
 
 	if (bad)
@@ -6372,7 +6375,11 @@ static void CLQ2_ParseStartSoundPacket(void)
 		return;
 	}
 #endif
-	S_StartSound (ent, channel, sfx, pos, NULL, volume, attenuation, ofs, 0, 0);
+#ifdef DAIKATANA
+	if (CLDK_IsDaikatana())
+		sflags = 0;	//its sounds stay where they started, as they always did here
+#endif
+	S_StartSound (ent, channel, sfx, pos, NULL, volume, attenuation, ofs, 0, sflags);
 }
 #endif
 

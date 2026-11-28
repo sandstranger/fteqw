@@ -366,7 +366,7 @@ int		VARGS CLQ2_PMpointcontents (vec3_t point)
 	int			num;
 	model_t		*cmodel;
 	int			contents;
-	vec3_t		axis[3], relpos;
+	vec3_t		axis[3], relpos, temp;
 
 	contents = cl.worldmodel->funcs.PointContents(cl.worldmodel, NULL, point);
 
@@ -382,10 +382,17 @@ int		VARGS CLQ2_PMpointcontents (vec3_t point)
 		if (!cmodel)
 			continue;
 
-		AngleVectors (ent->angles, axis[0], axis[1], axis[2]);
-		VectorNegate(axis[1], axis[1]);
+		//as yquake2's CM_TransformedPointContents: q2 bsps ignore the axis passed to PointContents, so rotate here
 		VectorSubtract(point, ent->origin, relpos);
-		contents |= cmodel->funcs.PointContents(cmodel, axis, relpos);
+		if (ent->angles[0] || ent->angles[1] || ent->angles[2])
+		{
+			AngleVectors (ent->angles, axis[0], axis[1], axis[2]);
+			VectorCopy(relpos, temp);
+			relpos[0] = DotProduct(temp, axis[0]);
+			relpos[1] = -DotProduct(temp, axis[1]);
+			relpos[2] = DotProduct(temp, axis[2]);
+		}
+		contents |= cmodel->funcs.PointContents(cmodel, NULL, relpos);
 	}
 
 	return contents;
@@ -803,13 +810,19 @@ static void CLQ2_PredictMovement (int seat)	//q2 doesn't support split clients.
 	int			i;
 	q2player_state_t *ps = &cl.q2frame.seat[seat].playerstate;
 	playerview_t *pv = &cl.playerview[seat];
+	qboolean	underwater;
 
 	if (cls.state != ca_active)
 		return;
 
 //	if (cl_paused->value)
 //		return;
-	
+
+	//yquake2's snd_is_underwater comes from each Pmove (PM_UpdateUnderwaterSfx): ours below. Where we don't run
+	//q2's pmove, from what the server saw (it sets RDF_UNDERWATER for the same contents at the view).
+	underwater = pv->q2underwater;
+	pv->q2underwater = !!(ps->rdflags & RDF_UNDERWATER);
+
 	if (cl_nopred.value || cls.demoplayback || (ps->pmove.pm_flags & Q2PMF_NO_PREDICTION))
 	{	// just set angles
 		for (i=0 ; i<3 ; i++)
@@ -827,6 +840,7 @@ static void CLQ2_PredictMovement (int seat)	//q2 doesn't support split clients.
 		return;
 	}
 #endif
+	pv->q2underwater = underwater;	//kept until a move is predicted, as yquake2's
 	ack = cl.ackedmovesequence;	//index was received
 	current = cl.movesequence;	//count generated, [current] is thus invalid.
 
@@ -861,6 +875,7 @@ static void CLQ2_PredictMovement (int seat)	//q2 doesn't support split clients.
 			continue;	//null entries move nothing (yquake2 skips them too)
 		CLQ2_UserCmdToQ2(&pm.cmd, &cl.outframes[frame].cmd[seat]);
 		Q2_Pmove (&pm);
+		pv->q2underwater = (pm.waterlevel == 3);
 
 		// save for debug checking
 		VectorCopy (pm.s.origin, cl_predictions[seat][frame].origin);
@@ -871,6 +886,7 @@ static void CLQ2_PredictMovement (int seat)	//q2 doesn't support split clients.
 	{
 		CLQ2_UserCmdToQ2(&pm.cmd, &cl_pendingcmd[seat]);
 		Q2_Pmove (&pm);
+		pv->q2underwater = (pm.waterlevel == 3);
 	}
 
 	/*
@@ -898,6 +914,19 @@ static void CLQ2_PredictMovement (int seat)	//q2 doesn't support split clients.
 
 	VectorScale (pm.s.velocity, 0.125, pv->simvel);
 	VectorCopy (pm.viewangles, pv->predicted_angles);
+}
+
+//yquake2's snd_is_underwater with s_underwater: its sound mixer then low-passes the effects (S_PaintUnderwater).
+//Not Daikatana's, whose engine never did.
+qboolean CLQ2_SoundUnderwater(void)
+{
+	if (cls.protocol != CP_QUAKE2 || cls.state != ca_active)
+		return false;	//yquake2 clears it on a disconnect
+#ifdef DAIKATANA
+	if (CLDK_IsDaikatana())
+		return false;
+#endif
+	return cl.playerview[0].q2underwater;
 }
 
 /*
