@@ -46,11 +46,15 @@ static int be_instancebase;		//its first texel in inst_buf
 static qboolean be_instancefailed;	//something in it drew for the first prop alone: the caller draws the rest
 static qboolean be_instdraw;		//the program BE_RenderMeshProgram just bound is the INSTANCED one
 //FTESurf Patch 1732: r_exposure on model light (R_UpdateHDR puts it on the lightmap)
-static float BE_ModelExposure(void)
+static float BE_ModelExposureLinear(void)
 {
 	extern cvar_t r_exposure;
 	extern float r_autoexposure_value;	//FTESurf Patch 1764
-	float e = ((r_exposure.value > 0) ? r_exposure.value : 1) * ((r_refdef.flags & RDF_NOWORLDMODEL) ? 1 : r_autoexposure_value);	//a model preview keeps the fixed one
+	return ((r_exposure.value > 0) ? r_exposure.value : 1) * ((r_refdef.flags & RDF_NOWORLDMODEL) ? 1 : r_autoexposure_value);	//a model preview keeps the fixed one
+}
+static float BE_ModelExposure(void)
+{
+	float e = BE_ModelExposureLinear();
 	return (e != 1) ? pow(e, 1/2.2) : 1;
 }
 //1 = this entity must not receive the r_shadows 2 shadow map: RF_NOSHADOWRECV, the viewmodel, and (Patch 1732) a Source
@@ -71,7 +75,7 @@ static float BE_NoShadowRecv(const entity_t *e)
 		extern cvar_t r_shadows_sunfloor, r_shadows_propselfshadow;
 		if (r_shadows_propselfshadow.ival && r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0 &&
 			BE_CascadesLive())	//live cascades: the single map's texels are too coarse to meet itself
-			return 0;
+			return (e->flags & RF_LIGHTNOSUN) ? -1 : 0;	//FTESurf Patch 1917: -1 = and its light has no sun to take out (vertexlit.glsl)
 		return 1;
 	}
 	return 0;
@@ -134,7 +138,7 @@ int r_cubelight_used;
 int r_cubelight_gated;
 
 #ifdef GLQUAKE
-static texid_t shadowmap[3];
+static texid_t shadowmap[4+4];	//FTESurf Patch 1880: [3] = the 3D sky room's sun cascades, kept between frames; Patch 1885: [4..7] = each cascade's kept world depth
 static int shadow_fbo_id;
 static int shadow_fbo_depth_num;
 #endif
@@ -205,6 +209,8 @@ static struct {
 		texid_t tex_gbuf[GBUFFER_COUNT];
 		int fbo_current;	//the one currently being rendered to
 		int coverage;	//FTESurf Patch 871: the blend last sent split its alpha factors (r2d_coverage)
+		int fbo_window;	//FTESurf Patch 1914: the FBO standing in for the window (0: the window itself); GLBE_FBO_SetWindow
+		qboolean fbo_windowcoverage;	//and it takes Patch 871's coverage blends (r_latewarp's HUD layer)
 		texid_t tex_sourcecol; /*this is used by $sourcecolour tgen*/
 		texid_t tex_sourcedepth;
 		texid_t tex_reflectcube;/*used where $reflectcube was invalid or failed*/
@@ -1328,6 +1334,18 @@ void GLBE_RenderShadowBuffer(unsigned int numverts, int vbo, vecV_t *verts, unsi
 	shaderstate.sourcevbo = NULL;
 }
 
+/*FTESurf Patch 1912: the fog colour takes the auto-exposure, as Source's HDR fog does (its fog colour is scaled by the
+  tonemap scale like every lit pixel).  The sky and unlit surfaces already follow it (r_autoexposure_sky: the exposure's
+  1/2.2 power, a display-value factor like the fog colour); the fog did not, so on an exposed-down outdoor view
+  (bhop_canals 0.67) it drew ~20% brighter than the scene it hazes -- lifted darks and a white distance. 1 off any
+  auto-exposed view.  r_fog_exposure 0 = the unscaled colour, as before.*/
+cvar_t r_fog_exposure = CVARD("r_fog_exposure", "1", "FTESurf Patch 1912: the fog colour follows the auto-exposure (r_autoexposure), as Source scales its HDR fog by the tonemap scale. 0 = the map's fog colour unscaled.");
+static void GLBE_FogColour(vec3_t out)
+{
+	extern cvar_t r_autoexposure_sky;
+	float k = (r_fog_exposure.ival && r_autoexposure_sky.value > 0) ? r_autoexposure_sky.value : 1;
+	VectorScale(r_refdef.globalfog.colour, k, out);
+}
 static void GLBE_FogRadial(float *out);	//FTESurf Patch 1213
 static void GLBE_HeightFog(float *out);
 void GL_CullFace(unsigned int sflags)
@@ -1479,6 +1497,7 @@ texid_t GLBE_GetFakeShadowAtlasTexture(void)
 	return shadowmap[2];
 }
 
+
 //An unused slot must not keep LAST frame's matrix, or receivers would project into a cell that now holds
 //a different direction's depth.  Identity with a huge z translation puts every fragment past the far
 //plane, so the shader's `fd < 1.0` box test rejects the slot outright and it costs no taps.
@@ -1504,9 +1523,77 @@ void GLBE_SetFakeShadowSlotInfo(int slot, const vec4_t info)
 	Vector4Copy(info, shaderstate.fakeshadowinfo[slot]);
 }
 //---------------------------------------------------------------------------------------------------
+//FTESurf Patch 1880: the 3D sky room keeps its sun cascades between frames in an atlas of its own (shadowmap[3]); these
+//copy the receivers' slot state out and back with it.  GLBE_SelectEntity/BE_SelectDLight clear lastuniform, and so does a
+//restore, so no program keeps the other atlas's matrices.
+void GLBE_SaveFakeShadowState(fakeshadowstate_t *st)
+{
+	memcpy(st->matrix, shaderstate.fakeshadowmatrix, sizeof(st->matrix));
+	memcpy(st->cell, shaderstate.fakeshadowcell, sizeof(st->cell));
+	memcpy(st->info, shaderstate.fakeshadowinfo, sizeof(st->info));
+	st->count = shaderstate.fakeshadowcount;
+}
+void GLBE_RestoreFakeShadowState(const fakeshadowstate_t *st, int atlas)
+{
+	memcpy(shaderstate.fakeshadowmatrix, st->matrix, sizeof(st->matrix));
+	memcpy(shaderstate.fakeshadowcell, st->cell, sizeof(st->cell));
+	memcpy(shaderstate.fakeshadowinfo, st->info, sizeof(st->info));
+	shaderstate.fakeshadowcount = st->count;
+	GLBE_UseShadowAtlas(atlas);
+	shaderstate.lastuniform = 0;
+}
+//whether that atlas still exists as it was made (a renderer restart or a resize destroys it)
+qboolean GLBE_ShadowAtlasKept(int id, int w, int h, uploadfmt_t encoding)
+{
+	if ((unsigned)id >= countof(shadowmap) || !TEXVALID(shadowmap[id]))
+		return false;
+	return shadowmap[id]->width == w && shadowmap[id]->height == h && shadowmap[id]->format == encoding && shadowmap[id]->status == TEX_LOADED;
+}
+//FTESurf Patch 1885: copy a rectangle of one shadow map into another (GL bottom-origin pixels), as stored -- the sun
+//cascades' kept world depth into this frame's cell. Same format both sides (both made by GLBE_BeginShadowMap).
+qboolean GLBE_CanCopyShadow(void)
+{
+	extern void (APIENTRY *qglCopyImageSubData)(GLuint, GLenum, GLint, GLint, GLint, GLint, GLuint, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei);
+	return qglCopyImageSubData != NULL;
+}
+qboolean GLBE_CopyShadowRect(int srcid, int sx, int sy, int dstid, int dx, int dy, int w, int h)
+{
+	extern void (APIENTRY *qglCopyImageSubData)(GLuint, GLenum, GLint, GLint, GLint, GLint, GLuint, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei);
+	texid_t s, d;
+	if (!qglCopyImageSubData || (unsigned)srcid >= countof(shadowmap) || (unsigned)dstid >= countof(shadowmap))
+		return false;
+	s = shadowmap[srcid];
+	d = shadowmap[dstid];
+	if (!TEXVALID(s) || !TEXVALID(d) || s->format != d->format || sx < 0 || sy < 0 || dx < 0 || dy < 0 ||
+		sx + w > s->width || sy + h > s->height || dx + w > d->width || dy + h > d->height)
+		return false;
+	qglCopyImageSubData(s->num, GL_TEXTURE_2D, 0, sx, sy, 0, d->num, GL_TEXTURE_2D, 0, dx, dy, 0, w, h, 1);
+	return true;
+}
+void GLBE_UseShadowAtlas(int id)
+{
+	if ((unsigned)id < countof(shadowmap) && TEXVALID(shadowmap[id]) && shadowmap[id]->status == TEX_LOADED)
+		shaderstate.curshadowmap = shadowmap[id];
+}
 
 int GLBE_BeginRenderBuffer_DepthOnly(texid_t depthtexture);
+qboolean GLBE_BeginShadowMapEx(int id, int w, int h, uploadfmt_t encoding, int *restorefbo, qboolean clear);
 qboolean GLBE_BeginShadowMap(int id, int w, int h, uploadfmt_t encoding, int *restorefbo)
+{
+	return GLBE_BeginShadowMapEx(id, w, h, encoding, restorefbo, true);
+}
+//FTESurf Patch 1883: clear one cell of the bound shadow map (GL's bottom-origin pixels), the rest kept
+void GLBE_ClearShadowCell(int x, int y, int w, int h)
+{
+	qglEnable(GL_SCISSOR_TEST);
+	qglScissor(x, y, w, h);
+	GL_ForceDepthWritable();
+	qglClear(GL_DEPTH_BUFFER_BIT);
+	qglDisable(GL_SCISSOR_TEST);
+	BE_Scissor(NULL);	//the backend's own idea of the scissor again
+}
+//FTESurf Patch 1883: clear = false keeps what the map holds (the caller clears the cells it draws again)
+qboolean GLBE_BeginShadowMapEx(int id, int w, int h, uploadfmt_t encoding, int *restorefbo, qboolean clear)
 {
 	if (!gl_config.ext_framebuffer_objects)
 		return false;
@@ -1607,7 +1694,8 @@ qboolean GLBE_BeginShadowMap(int id, int w, int h, uploadfmt_t encoding, int *re
 	BE_Scissor(NULL);
 	qglViewport(0, 0, w, h);
 	GL_ForceDepthWritable();
-	qglClear (GL_DEPTH_BUFFER_BIT);
+	if (clear)
+		qglClear (GL_DEPTH_BUFFER_BIT);
 #ifdef SHADOWDBG_COLOURNOTDEPTH
 	qglColorMask(TRUE,TRUE,TRUE,TRUE);
 	qglClearColor(1,1,1,1);
@@ -4797,6 +4885,7 @@ qboolean GLBE_CoverageSupported(void)
 static void BE_SendPassBlendDepthMask(unsigned int sbits)
 {
 	unsigned int delta;
+	int coverage;
 
 	/*2d mode doesn't depth test or depth write*/
 	if (shaderstate.force2d)
@@ -4838,14 +4927,17 @@ static void BE_SendPassBlendDepthMask(unsigned int sbits)
 		sbits &= ~SBITS_MISC_DEPTHWRITE;
 	sbits |= r_refdef.colourmask;
 	//FTESurf Patch 871: a coverage target's alpha is written whatever the pass masks (fill_trans masks it)
-	if (r2d_coverage && shaderstate.force2d)
+	//Patch 1914: r_latewarp's HUD layer is one too, for 2D and for any 3D view drawn straight to the "window"
+	coverage = (r2d_coverage && shaderstate.force2d) ||
+		(shaderstate.fbo_windowcoverage && shaderstate.fbo_current == shaderstate.fbo_window);
+	if (coverage)
 		sbits &= ~SBITS_MASK_ALPHA;
 
 
 	delta = sbits^shaderstate.shaderbits;
-	if ((r2d_coverage && shaderstate.force2d) != shaderstate.coverage)
+	if (coverage != shaderstate.coverage)
 	{
-		shaderstate.coverage = r2d_coverage && shaderstate.force2d;
+		shaderstate.coverage = coverage;
 		delta |= SBITS_BLEND_BITS;
 	}
 
@@ -5501,7 +5593,7 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 			Vector4Copy(shaderstate.curentity->shaderRGBAf, u_entityinfo.colormod);
 			R_FetchPlayerColour(shaderstate.curentity->topcolour, u_entityinfo.uppercolour);
 			R_FetchPlayerColour(shaderstate.curentity->bottomcolour, u_entityinfo.lowercolour);
-			Vector3Copy(r_refdef.globalfog.colour, u_entityinfo.fogcolours);
+			GLBE_FogColour(u_entityinfo.fogcolours);	//FTESurf Patch 1912
 			u_entityinfo.fogalpha = r_refdef.globalfog.alpha;
 			u_entityinfo.fogdensity = r_refdef.globalfog.density;
 			u_entityinfo.fogdepthbias = r_refdef.globalfog.depthbias;
@@ -5922,6 +6014,7 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 			{	//FTESurf Patch 1213: w_fog[0..1] as before, w_fog[2] the radial terms
 				float fog[12];
 				memcpy(fog, r_refdef.globalfog.colour, sizeof(float) * 8);
+				GLBE_FogColour(fog);	//FTESurf Patch 1912
 				GLBE_FogRadial(fog + 8);
 				qglUniform4fvARB(ph, 3, fog);
 			}
@@ -6034,6 +6127,25 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 			break;
 		case SP_E_L_AMBIENTCUBE:	//see BE_EntityAmbientCube
 			qglUniform3fvARB(ph, 6, BE_EntityAmbientCube(shaderstate.curentity, true));
+			break;
+		case SP_E_SRCLIGHT:	//FTESurf Patch 1919: the cube and light colours take the exposure linear, as Source's tonemap scale
+			{
+				vec4_t v[SRCLIGHT_VEC4S];
+				const entity_t *e = shaderstate.curentity;
+				float x = (shaderstate.mode == BEM_DEPTHDARK) ? 0 : BE_ModelExposureLinear();
+				int k;
+				if (e->srclight[0][3] > 0.5)
+				{
+					memcpy(v, e->srclight, sizeof(v));
+					for (k = 0; k < 6; k++)
+						VectorScale(v[k], x, v[k]);
+					for (k = 6; k < SRCLIGHT_VEC4S; k += 4)
+						VectorScale(v[k], x, v[k]);
+				}
+				else
+					memset(v, 0, sizeof(v));
+				qglUniform4fvARB(ph, SRCLIGHT_VEC4S, (const GLfloat*)v);
+			}
 			break;
 
 		case SP_E_TIME:
@@ -7175,7 +7287,7 @@ static qboolean BE_ProglessFogBegin(void)
 		return false;
 	}
 
-	VectorCopy(r_refdef.globalfog.colour, col);
+	GLBE_FogColour(col);	//FTESurf Patch 1912
 	col[3] = 1;
 	qglFogfv(GL_FOG_COLOR, col);
 
@@ -7935,6 +8047,32 @@ void GLBE_DrawMesh_List(shader_t *shader, int nummeshes, mesh_t **meshlist, vbo_
 		DrawMeshes();
 	}
 }
+// Only use this equivalence for static VBOs and the actual renderer-owned
+// depth-only program. Masked, remapped or biased materials stay on their
+// original path. A run requires the same VBO and cull state as its first draw.
+qboolean GLBE_CascadeDepthRun(const shader_t *first, const shader_t *next, const vbo_t *vbo, unsigned int flags)
+{
+	const shader_t *sh = shaderstate.depthonlyshader;
+	const unsigned int cull = SHADER_CULL_FRONT | SHADER_CULL_BACK;
+	if (shaderstate.mode != BEM_DEPTHONLY || !qglMultiDrawElements || !r_multidraw.ival || !sh || !sh->prog ||
+		!sh->prog->stockglsldepth || sh->prog->defaulttextures || sh->prog->calcgens ||
+		sh->prog->numsamplers || sh->prog->geom || sh->prog->tess || sh->passes[0].numMergedPasses > 1 ||
+		!sh->prog->permu[0] || sh->prog->permu[0]->h.glsl.usetesselation ||
+		!vbo || !vbo->coord.gl.vbo || !vbo->indicies.gl.vbo || vbo->numbones || vbo->coord2.gl.addr ||
+		!first || !next || first->remapto != first || next->remapto != next ||
+		first->bemoverrides[bemoverride_depthonly] || next->bemoverrides[bemoverride_depthonly] ||
+		first->numdeforms || next->numdeforms || first->wireframe != next->wireframe ||
+		first->polyoffset.factor || first->polyoffset.unit || first->depthpush ||
+		next->polyoffset.factor || next->polyoffset.unit || next->depthpush ||
+		((first->flags | next->flags) & SHADER_NODRAW) ||
+		(!(flags & BEF_FORCETWOSIDED) && ((first->flags ^ next->flags) & cull)))
+		return false;
+	// Match the stock program's exact draw-time selection for this static run.
+	if (sh->prog->permu[0]->factorsuniform != -1 || sh->prog->permu[0]->lmsizeuniform != -1)
+		return false;
+	return !(sh->prog->supportedpermutations & ~(PERMUTATION_SKELETAL | PERMUTATION_FRAMEBLEND));
+}
+
 void GLBE_DrawMesh_Single(shader_t *shader, mesh_t *mesh, vbo_t *vbo, unsigned int beflags)
 {
 	shader->next = NULL;
@@ -8223,10 +8361,64 @@ static qboolean GLBE_WaterSameBatch(const batch_t *a, const batch_t *b)
 //a world water batch whose meshes are already this view's (entity batches build theirs at submit, and
 //their PVS is their own); ripple shaders render their own target after the captures
 static qboolean GLBE_WaterCandidate(batch_t *b)
+{	//FTESurf Patch 1887: the batch's own fields first -- the world's lists hold every world batch (unseen ones with no
+	//meshes this view), and reading each one's shader for its flags was 2.5% of a bhop_canals frame
+	shader_t *s;
+	if (!b->mesh || b->meshes <= b->firstmesh || b->buildmeshes || b->ent != &r_worldentity)
+		return false;
+	s = b->shader;
+	return s && !(s->flags & (SHADER_NODRAW|SHADER_HASPORTAL|SHADER_HASRIPPLEMAP)) && (s->flags & (SHADER_HASREFLECT|SHADER_HASREFRACT));
+}
+//FTESurf Patch 1905: the world batches GLBE_WaterCandidate's static half accepts (a world batch whose shader reflects
+//or refracts), kept per world batch lists and shader generation. GLBE_WaterViewsBegin walked every world batch in every
+//view to find them (3.3-4% of a bhop_canals main thread at Lex's settings); the per-view checks still run on these.
+extern unsigned int r_shadergeneration, r_batchgeneration;
+extern cvar_t r_watercandcache;
+static struct
 {
-	shader_t *s = b->shader;
-	return s && !(s->flags & (SHADER_NODRAW|SHADER_HASPORTAL|SHADER_HASRIPPLEMAP)) && (s->flags & (SHADER_HASREFLECT|SHADER_HASREFRACT)) &&
-		b->ent == &r_worldentity && !b->buildmeshes && b->mesh && b->meshes > b->firstmesh;
+	model_t *mod;
+	batch_t *head[SHADER_SORT_COUNT];
+	unsigned int shadergen, batchgen;
+	qboolean valid;
+	batch_t **list;
+	unsigned int n, max;
+} be_watercands;
+static void GLBE_WaterCandsUpdate(batch_t **worldbatches)
+{
+	int i;
+	batch_t *b;
+	shader_t *s;
+	//only the world model's own lists are kept: the scene cache (webostate->rbatches) relinks its lists in recycled
+	//memory, so its heads say nothing about its contents (review)
+	qboolean same = r_watercandcache.ival && be_watercands.valid && be_watercands.mod == cl.worldmodel &&
+		cl.worldmodel && worldbatches == cl.worldmodel->batches &&
+		be_watercands.shadergen == r_shadergeneration && be_watercands.batchgen == r_batchgeneration;
+	for (i = 0; same && i < SHADER_SORT_COUNT; i++)
+		same = (be_watercands.head[i] == worldbatches[i]);
+	if (same)
+		return;
+	be_watercands.valid = true;
+	be_watercands.mod = cl.worldmodel;
+	be_watercands.shadergen = r_shadergeneration;
+	be_watercands.batchgen = r_batchgeneration;
+	be_watercands.n = 0;
+	for (i = 0; i < SHADER_SORT_COUNT; i++)
+	{
+		be_watercands.head[i] = worldbatches[i];
+		for (b = worldbatches[i]; b; b = b->next)
+		{
+			s = b->shader;
+			if (b->ent != &r_worldentity || !s || (s->flags & (SHADER_NODRAW|SHADER_HASPORTAL|SHADER_HASRIPPLEMAP)) ||
+				!(s->flags & (SHADER_HASREFLECT|SHADER_HASREFRACT)))
+				continue;
+			if (be_watercands.n == be_watercands.max)
+			{
+				be_watercands.max = be_watercands.max * 2 + 16;
+				be_watercands.list = BZ_Realloc(be_watercands.list, be_watercands.max * sizeof(*be_watercands.list));
+			}
+			be_watercands.list[be_watercands.n++] = b;
+		}
+	}
 }
 //level water seen from the eye's side: above, a top below the eye; in water, an underside above it.
 //Mod_VBSP's walk emits a water's underside whenever the eye is below its plane, in water or not. Source's
@@ -8589,15 +8781,16 @@ static qboolean GLBE_WaterPlaneSeen(bewaterplane_t *slot)
 static void GLBE_WaterGather(bewaterview_t *wv, batch_t *first, const plane_t *pl, qboolean all,
 	batch_t *out, mesh_t ***arr, unsigned int *max, unsigned int *need)
 {
-	unsigned int n = 0, k;
-	int i, pass;
+	unsigned int n = 0, k, c;
+	int pass;
 	batch_t *b;
 	plane_t p;
 	qboolean same;
+	GLBE_WaterCandsUpdate(wv->worldbatches);
 	for (pass = 0; pass < 3; pass++)
-		for (i = 0; i < SHADER_SORT_COUNT; i++)
-			for (b = wv->worldbatches[i]; b; b = b->next)
+		for (c = 0; c < be_watercands.n; c++)
 			{
+				b = be_watercands.list[c];
 				if ((pass == 0) != GLBE_WaterSameBatch(b, first) || !GLBE_WaterCandidate(b) || !GLR_BatchPlane(b, &p))
 					continue;
 				same = GLBE_WaterSamePlane(&p, pl);
@@ -8626,7 +8819,8 @@ extern qboolean r_voidcleared;	//FTESurf Patch 1627: gl_rmain.c R_Clear, the pri
 static qboolean be_voidoverview;	//FTESurf Patch 1627: the primary view is the void overview; no water captures
 static void GLBE_WaterViewsBegin(batch_t **worldbatches)
 {
-	int level = r_refdef.recurse, i, n = 0, s, t, best, hidden = -1, kept = 0, seat = 0, pass;
+	int level = r_refdef.recurse, n = 0, s, t, best, hidden = -1, kept = 0, seat = 0, pass;
+	unsigned int c;
 	bewaterview_t *wv;
 	batch_t *b;
 	plane_t p;
@@ -8659,6 +8853,7 @@ static void GLBE_WaterViewsBegin(batch_t **worldbatches)
 	}
 	VectorCopy(r_refdef.vieworg, wv->eye);
 	wv->worldbatches = worldbatches;
+	GLBE_WaterCandsUpdate(worldbatches);	//Patch 1905
 	//each view's own eye (r_viewcontents is the top-level one's): a portal's far camera, a sky room's
 	wv->under = cl.worldmodel && cl.worldmodel->funcs.PointContents &&
 		(cl.worldmodel->funcs.PointContents(cl.worldmodel, NULL, r_refdef.vieworg) & (FTECONTENTS_WATER|FTECONTENTS_SLIME|FTECONTENTS_LAVA));
@@ -8669,10 +8864,10 @@ static void GLBE_WaterViewsBegin(batch_t **worldbatches)
 		int first = n, pbest = -1, phidden = -1;
 		if (pass && (!r_waterwalls.ival || r_waterviews.ival != 1 || (best >= 0 && GLBE_WaterPlaneSeen(&planes[best]))))
 			break;
-		for (i = 0; i < SHADER_SORT_COUNT; i++)
-			for (b = worldbatches[i]; b; b = b->next)
+		for (c = 0; c < be_watercands.n; c++)
 			{
 				qboolean facing;
+				b = be_watercands.list[c];
 				if (!GLBE_WaterCandidate(b) || GLBE_WaterLodCheap(b) || !GLR_BatchPlane(b, &p))
 					continue;
 				facing = GLBE_WaterFacesEye(&p, wv->under);
@@ -9663,7 +9858,8 @@ static qboolean GLBE_InstanceShader(const shader_t *s)
 static qboolean GLBE_InstanceCandidate(const batch_t *b)
 {
 	return b->buildmeshes == R_GAlias_DrawBatch && b->ent && b->shader && !b->fog && GLBE_InstanceShader(b->shader) &&
-		!(b->ent->flags & (RF_DEPTHHACK|RF_XFLIP));
+		!(b->ent->flags & (RF_DEPTHHACK|RF_XFLIP)) &&
+		!(b->ent->srclight[0][3] > 0.5);	//FTESurf Patch 1919: the instance texels carry no Source lighting state
 }
 //FTESurf Patch 1237: r_instancing 2 names why each alias batch is refused (eternity save 4: 167 of 353 in its largest list)
 static const char *GLBE_InstanceRefusal(const batch_t *b, const char **progname)
@@ -9677,6 +9873,8 @@ static const char *GLBE_InstanceRefusal(const batch_t *b, const char **progname)
 		return "fog volume";
 	if (b->ent->flags & (RF_DEPTHHACK|RF_XFLIP))
 		return "depthhack or xflip";
+	if (b->ent->srclight[0][3] > 0.5)
+		return "Source lighting state (r_srclight)";
 	if (s->remapto)
 		s = s->remapto;
 	if (s->flags & (SHADER_NODRAW|SHADER_SKY|SHADER_HASREFLECT|SHADER_HASREFRACT|SHADER_HASRIPPLEMAP|SHADER_HASPORTAL))
@@ -9702,7 +9900,8 @@ static qboolean GLBE_InstanceSame(const batch_t *a, const batch_t *b)
 		b->ent->shaderTime == a->ent->shaderTime && !(b->ent->flags & (RF_DEPTHHACK|RF_XFLIP)) &&
 		//uniforms the run takes from its first member (defaultskin's FULLBRIGHT and UPPERLOWER)
 		VectorCompare(b->ent->glowmod, a->ent->glowmod) &&
-		b->ent->topcolour == a->ent->topcolour && b->ent->bottomcolour == a->ent->bottomcolour;
+		b->ent->topcolour == a->ent->topcolour && b->ent->bottomcolour == a->ent->bottomcolour &&
+		!(b->ent->srclight[0][3] > 0.5);	//FTESurf Patch 1919: as GLBE_InstanceCandidate
 }
 //the program has just been selected for a run's batch: hand it the two buffers and its base
 static void GLBE_BindInstanceData(const struct programpermu_s *permu)
@@ -12568,7 +12767,7 @@ int GLBE_FBO_Push(fbostate_t *state)
 	if (state)
 		newfbo = state->fbo;
 	else
-		newfbo = 0;
+		newfbo = shaderstate.fbo_window;	//FTESurf Patch 1914: "the window" may be r_latewarp's HUD layer or scene target
 	if (shaderstate.fbo_current == newfbo)	//don't bother if its not changed (also avoids crashes when fbos are not supported)
 		return oldfbo;
 	BE_BindFBO(newfbo);
@@ -12578,9 +12777,26 @@ void GLBE_FBO_Pop(int oldfbo)
 {
 	BE_BindFBO(oldfbo);
 }
+/*FTESurf Patch 1914: point "the window" at an FBO (NULL: the real window again). Everything that returns to the
+  window -- GLBE_FBO_Push(NULL), and so GLBE_RenderToTextureUpdate2d and the post-process chain -- lands there; code
+  that pops to a saved FBO already returns to whatever was bound. If the old window was bound, the new one is bound now.
+  coverage: 2D blends into it write coverage alpha (Patch 871), so it composites premultiplied.*/
+void GLBE_FBO_SetWindow(fbostate_t *state, qboolean coverage)
+{
+	qboolean bound = shaderstate.fbo_current == shaderstate.fbo_window;
+	shaderstate.fbo_window = state ? state->fbo : 0;
+	shaderstate.fbo_windowcoverage = coverage && shaderstate.fbo_window;
+	if (bound)
+		GLBE_FBO_Push(NULL);
+}
 
 void GLBE_FBO_Destroy(fbostate_t *state)
 {
+	if (state->fbo && state->fbo == shaderstate.fbo_window)
+	{	//FTESurf Patch 1914: destroying the window's stand-in hands the window back
+		shaderstate.fbo_window = 0;
+		shaderstate.fbo_windowcoverage = false;
+	}
 	if (state->fbo == shaderstate.fbo_current)
 		GLBE_FBO_Push(NULL);
 

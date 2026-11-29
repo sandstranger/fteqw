@@ -30,6 +30,10 @@ extern qboolean gammaworks;
 #include <time.h>
 
 qboolean GLSCR_UpdateScreen (void);
+void GL_LateWarp_FrameBegin(void);	//FTESurf Patch 1914: gl_rmain.c
+void GL_LateWarp_FrameReset(void);
+void GL_LateWarp_Composite(void);
+void LateWarp_FrameEnd(void);	//client/r_latewarp.c
 
 
 extern qboolean	scr_drawdialog;
@@ -79,6 +83,7 @@ qboolean GLSCR_UpdateScreen (void)
 
 	if (!scr_loadingpumping)	//FTESurf Patch 1244: a pump runs mid-load; r_2d.c's font reload wants a frame boundary
 	{
+		GL_LateWarp_FrameReset();	//FTESurf Patch 1914 review: nor an error out of a capturing frame the window redirected
 		scr_loadingdraw = false;	//a host_abort out of the loading branch must not leave pumps off
 		R2D_Font_Changed();
 	}
@@ -192,6 +197,7 @@ qboolean GLSCR_UpdateScreen (void)
 		}
 
 		RSpeedEnd(RSPEED_SCR_SETUP);
+		GL_LateWarp_FrameBegin();	//FTESurf Patch 1914: r_latewarp redirects "the window" to its HUD layer from here
 
 		if (topmenu && topmenu->isopaque)
 			nohud = true;
@@ -350,7 +356,11 @@ qboolean GLSCR_UpdateScreen (void)
 		Sys_FramePacePresent();	//sys_framepacing 4/5: hold the now-complete flip to the present grid (no-op in other modes)
 		RSpeedEnd(RSPEED_SCR_PACING);
 #endif
-		//tile gpus: the window's depth/stencil are never read after the frame, so they need not be stored
+		//FTESurf Patch 1914: after the paced hold, so the mouse is read as close to the flip as the frame allows
+		GL_LateWarp_Composite();
+		LateWarp_FrameEnd();
+		//tile gpus: the window's depth/stencil are never read after the frame, so they need not be stored.
+		//After the late warp composite: that is the frame's last drawing into the window.
 		GLBE_InvalidateAttachments(BEPASS_DEPTH|BEPASS_STENCIL);
 		GLBE_PassStats_FrameEnd();
 		GLRT_FrameEnd();

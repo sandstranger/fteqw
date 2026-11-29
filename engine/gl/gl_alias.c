@@ -38,7 +38,7 @@ typedef struct
 
 
 extern cvar_t gl_part_flame, r_fullbrightSkins, r_fb_models, ruleset_allow_fbmodels, gl_overbright_models, r_viewmodel_maxlight, r_modellight_fallback, r_modellight_cache;
-extern cvar_t r_viewmodel_lightrate, r_modellight_moverate;
+extern cvar_t r_viewmodel_lightrate, r_modellight_moverate, r_srclight;
 extern cvar_t r_propvertexlight, r_propvertexlight_minlight, r_prop_minlight;	//nettest: baked static-prop per-vertex lighting + world-model minlight floor
 extern cvar_t r_showhitboxes;	//nettest: per-bone hitbox overlay for GoldSrc studio models
 extern cvar_t r_noaliasshadows;
@@ -1422,10 +1422,13 @@ typedef struct
 	int keynum;				//FTESurf Patch 1398: the entity and model that wrote it (the moved rule's owner check)
 	model_t *model;
 	qboolean fold;			//FTESurf Patch 1717: sampled by LightPointFold (R_ModelLightFold); part of the key
+	qboolean nosun;			//FTESurf Patch 1917: folded without the sun (R_ModelFoldNoSun); part of the key
+	int src;				//FTESurf Patch 1919: modelsrclight[] of this bucket is this sample's: 1, or 2 without the sun; 0 none
 	vec3_t shade0, ambient0, dir0;	//FTESurf Patch 1398: what was shown when the sample above landed,
 	float blend;					//blended to it over this many seconds (0: shown as sampled)
 } modellightcache_t;
 static modellightcache_t modellightcache[MODELLIGHTCACHE_BUCKETS];
+static vec4_t (*modelsrclight)[SRCLIGHT_VEC4S];	//FTESurf Patch 1919: per bucket, allocated on first use
 //FTESurf Patch 1398: an entry's light as shown now
 static void R_ModelLightShown(const modellightcache_t *c, vec3_t s, vec3_t a, vec3_t d)
 {
@@ -1469,6 +1472,7 @@ static struct
 	vec3_t origin, shadelight, ambientlight, lightdir;
 	double time;
 	qboolean fold;	//FTESurf Patch 1717: sampled by LightPointFold (R_ModelLightFold); part of the key
+	qboolean nosun;	//FTESurf Patch 1917
 } vmlightcache;
 
 //FTESurf Patch 1717: a Source MDL draws through the hl2 plugin's VMT shaders, whose ramp needs the world's other split
@@ -1476,11 +1480,23 @@ static qboolean R_ModelLightFold(const model_t *clmodel)
 {
 	return clmodel && cl.worldmodel && (clmodel->engineflags & MDLF_SOURCEPITCH) && cl.worldmodel->LightPointFold;
 }
+//FTESurf Patch 1917: will vertexlit.glsl light this model with the live cascade sun (gl_shadow.c Sh_LiveSunExpected, and
+//gl_backend.c BE_NoShadowRecv's rule for which models take the cascades)?  Then its light is folded without the sun.
+static qboolean R_ModelFoldNoSun(const entity_t *e, const model_t *clmodel)
+{
+	extern qboolean Sh_LiveSunExpected(void);
+	extern cvar_t r_shadows_viewmodel;
+	if (!R_ModelLightFold(clmodel) || (e->flags & (RF_NOSHADOW|RF_NOSHADOWRECV)))
+		return false;
+	if ((e->flags & RF_WEAPONMODEL) && !r_shadows_viewmodel.ival)
+		return false;
+	return Sh_LiveSunExpected();
+}
 
 /*The world-lightmap sample, factored out so the cache-fill path and the r_modellight_cache 2
   self-check can run byte-identical code. Pure function of the optional point or e->origin (+ the world/styles/cvars
   tracked by r_modellight_seq) -- that purity is the whole basis of the cache being exact.*/
-static void R_SampleModelLight(entity_t *e, model_t *clmodel, const float *samplepoint, vec3_t shadelight, vec3_t ambientlight, vec3_t lightdir)
+static void R_SampleModelLightEx(entity_t *e, model_t *clmodel, const float *samplepoint, vec3_t shadelight, vec3_t ambientlight, vec3_t lightdir, qboolean nosun)
 {
 	vec3_t center;
 	float fallbackz = e->origin[2];
@@ -1495,6 +1511,7 @@ static void R_SampleModelLight(entity_t *e, model_t *clmodel, const float *sampl
 			fallbackz = samplepoint[2] - 24;
 		VectorCopy(samplepoint, center);
 	}
+	cl.worldmodel->lightfoldnosun = nosun;	//FTESurf Patch 1917: the plugin leaves the sun out of the fold
 	lightpoint(cl.worldmodel, center, shadelight, ambientlight, lightdir);
 	if (r_modellight_fallback.ival)
 	{	/*the +24 sample point lands inside the ceiling for roof-mounted
@@ -1511,6 +1528,74 @@ static void R_SampleModelLight(entity_t *e, model_t *clmodel, const float *sampl
 			center[2] = fallbackz + drop[attempt];
 			lightpoint(cl.worldmodel, center, shadelight, ambientlight, lightdir);
 		}
+	}
+	cl.worldmodel->lightfoldnosun = false;
+}
+
+//FTESurf Patch 1919: Source's lighting state for a model (model_t.LightPointSource), taken where Source lights it: the
+//model's $illumposition through the entity (as the hl2 plugin's static props, VBSP_PropSamplePoint), else the fold's
+//point stepped down as R_SampleModelLightEx steps a black sample; false = none (the fold draws).  nosun: vertexlit.glsl
+//adds the live cascade sun to this model (R_ModelSrcLight).
+static qboolean R_SampleModelSrcLight(entity_t *e, model_t *clmodel, const float *samplepoint, qboolean nosun, vec4_t *out)
+{
+	static const float drop[] = {-24, -48};
+	const galiasinfo_t *g = (!samplepoint && clmodel->type == mod_alias && clmodel->loadstate == MLS_LOADED) ? (const galiasinfo_t*)clmodel->meshinfo : NULL;
+	vec3_t center;
+	float fallbackz = e->origin[2];
+	int attempt;
+	if (g && g->hasillum && fabs(g->illumposition[0]) < 65536 && fabs(g->illumposition[1]) < 65536 && fabs(g->illumposition[2]) < 65536)
+	{
+		float s = e->scale ? e->scale : 1;
+		VectorMA(e->origin, g->illumposition[0]*s, e->axis[0], center);
+		VectorMA(center, g->illumposition[1]*s, e->axis[1], center);
+		VectorMA(center, g->illumposition[2]*s, e->axis[2], center);
+		if (cl.worldmodel->LightPointSource(cl.worldmodel, center, nosun, (float*)out))
+			return true;
+	}
+	VectorCopy(e->origin, center);
+	center[2] += 24;
+	if (samplepoint)
+	{
+		if (!VectorEquals(samplepoint, center))
+			fallbackz = samplepoint[2] - 24;
+		VectorCopy(samplepoint, center);
+	}
+	if (cl.worldmodel->LightPointSource(cl.worldmodel, center, nosun, (float*)out))
+		return true;
+	for (attempt = 0; r_modellight_fallback.ival && attempt <= countof(drop); attempt++)
+	{
+		center[2] = fallbackz + (attempt ? drop[attempt-1] : 0);
+		if (cl.worldmodel->LightPointSource(cl.worldmodel, center, nosun, (float*)out))
+			return true;
+	}
+	return false;
+}
+//the sample is taken when the fold's is (cache, its bucket: the fold resampled unless cachehit) and kept beside it
+//nosun: whether vertexlit.glsl adds the live cascade sun to this model, by gl_backend.c BE_NoShadowRecv's rule for who takes
+//the cascades (this runs for world models only, never RF_WEAPONMODEL); then the state leaves the sun out
+static void R_ModelSrcLight(entity_t *e, model_t *clmodel, const float *samplepoint, modellightcache_t *cache, qboolean cachehit)
+{
+	extern qboolean Sh_LiveSunCascades(void);
+	vec4_t *slot = NULL;
+	qboolean nosun = !(e->flags & RF_NOSHADOWRECV) && Sh_LiveSunCascades();
+	int want = nosun ? 2 : 1;
+	if (cache)
+	{
+		if (!modelsrclight)
+			modelsrclight = BZ_Malloc(sizeof(*modelsrclight) * MODELLIGHTCACHE_BUCKETS);
+		slot = modelsrclight[cache - modellightcache];
+		if (cachehit && cache->src == want)
+		{
+			memcpy(e->srclight, slot, sizeof(e->srclight));
+			return;
+		}
+	}
+	if (!R_SampleModelSrcLight(e, clmodel, samplepoint, nosun, e->srclight))
+		e->srclight[0][3] = 0;
+	if (slot && cache->seq == r_modellight_seq)
+	{
+		memcpy(slot, e->srclight, sizeof(e->srclight));
+		cache->src = want;
 	}
 }
 
@@ -1543,6 +1628,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 	//hl2 plugin's static props fill it, inside their own light_known cache; a copy of one
 	//arrives here with light_known already set and has returned above with its cube intact.
 	memset(e->light_cube, 0, sizeof(e->light_cube));
+	e->srclight[0][3] = 0;	//FTESurf Patch 1919: no Source lighting state unless R_ModelSrcLight gives one
 	if (r_propvertexlight.ival && clmodel && clmodel->type == mod_alias && cl.worldmodel && cl.worldmodel->proplights)
 		e->vertlightcolors = (vec4_t*)PropLight_Find(cl.worldmodel, clmodel->name, e->origin, e->angles, &e->vertlightverts, bakedmean);
 
@@ -1577,6 +1663,9 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 
 	if (!(r_refdef.flags & RDF_NOWORLDMODEL) && cl.worldmodel)
 	{
+		qboolean nosun = R_ModelFoldNoSun(e, clmodel);	//FTESurf Patch 1917: both caches key on it too
+		if (nosun)
+			e->flags |= RF_LIGHTNOSUN;
 		foldlit = R_ModelLightFold(clmodel);	//both caches key on it, so a hit is the same split
 		if (e->flags & RF_WEAPONMODEL)
 		{
@@ -1584,7 +1673,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 			vec3_t moved;
 			VectorSubtract(r_refdef.vieworg, vmlightcache.origin, moved);
 			if (r_modellight_cache.ival && vmlightcache.valid && vmlightcache.seq == r_modellight_seq &&
-				vmlightcache.fold == R_ModelLightFold(clmodel) &&
+				vmlightcache.fold == R_ModelLightFold(clmodel) && vmlightcache.nosun == nosun &&
 				((VectorEquals(vmlightcache.origin, r_refdef.vieworg) && (!R_ModelLightSettles() ||
 				  (realtime >= vmlightcache.time && realtime - vmlightcache.time < 0.25))) ||	//Patch 1283
 				 (rate > 0 && realtime >= vmlightcache.time && realtime - vmlightcache.time < 1.0 / rate &&
@@ -1597,11 +1686,16 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 			else
 			{
 				if (R_ModelLightFold(clmodel))	//FTESurf Patch 1717: a Source viewmodel draws through the VMT shaders too
+				{
+					cl.worldmodel->lightfoldnosun = nosun;	//FTESurf Patch 1917
 					cl.worldmodel->LightPointFold(cl.worldmodel, r_refdef.vieworg, shadelight, ambientlight, lightdir);
+					cl.worldmodel->lightfoldnosun = false;
+				}
 				else
 					cl.worldmodel->funcs.LightPointValues(cl.worldmodel, r_refdef.vieworg, shadelight, ambientlight, lightdir);
 				vmlightcache.valid = true;
 				vmlightcache.fold = R_ModelLightFold(clmodel);
+				vmlightcache.nosun = nosun;
 				vmlightcache.seq = r_modellight_seq;
 				vmlightcache.time = realtime;
 				VectorCopy(r_refdef.vieworg, vmlightcache.origin);
@@ -1650,6 +1744,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 				exact = cache->alternate == (samplepoint != NULL) &&
 					VectorEquals(cache->origin, e->origin) &&
 					(!samplepoint || VectorEquals(cache->samplepoint, samplepoint)) && cache->fold == R_ModelLightFold(clmodel) &&
+					cache->nosun == nosun &&	//FTESurf Patch 1917
 					(!R_ModelLightSettles() || (realtime >= cache->time &&
 					 realtime - cache->time < 1 + (e->keynum & 63) * (1/64.0)));	//Patch 1283; spread, not all in one frame
 				//FTESurf Patch 1398: on a Source map (where a sample traces world lights) a model that moved keeps the
@@ -1659,7 +1754,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 				//borrows it (two still ones would swap samples); keynum 0 temp entities never use it. Entities sharing
 				//keynum and model (same-model tag children of one parent; FTESurf's QC attaches none) still can.
 				own = !samplepoint && !cache->alternate && rate > 0 && e->keynum && cache->seq == r_modellight_seq && cache->keynum == e->keynum &&
-					cache->model == clmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) && realtime >= cache->time;
+					cache->model == clmodel && cache->nosun == nosun && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) && realtime >= cache->time;
 				if (cache->seq == r_modellight_seq && (exact ||
 					(own && DotProduct(moved, moved) < 64*64 &&
 					 realtime - cache->time < (0.75 + (e->keynum & 15) * (1/32.0)) / rate)))
@@ -1674,7 +1769,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 						  rounding difference -- both sides run the same code on the same
 						  inputs, so the only correct outcome is bit-identical.*/
 						vec3_t s2, a2, d2;
-						R_SampleModelLight(e, clmodel, samplepoint, s2, a2, d2);
+						R_SampleModelLightEx(e, clmodel, samplepoint, s2, a2, d2, nosun);
 						if (!VectorEquals(s2, shadelight) || !VectorEquals(a2, ambientlight) || !VectorEquals(d2, lightdir))
 							Con_Printf(CON_ERROR "r_modellight_cache: STALE for %s at %.1f %.1f %.1f\n",
 										clmodel?clmodel->name:"?", e->origin[0], e->origin[1], e->origin[2]);
@@ -1684,7 +1779,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 
 			if (!cachehit)
 			{
-				R_SampleModelLight(e, clmodel, samplepoint, shadelight, ambientlight, lightdir);
+				R_SampleModelLightEx(e, clmodel, samplepoint, shadelight, ambientlight, lightdir, nosun);
 				/*r_speeds "ModelLight Samples": props that actually re-walked the world
 				  lightmap this frame. ~0 in the good steady state; ~= visible-prop count
 				  with the cache off or when a flickering style defeats it globally; ticks
@@ -1721,12 +1816,16 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 					cache->keynum = e->keynum;
 					cache->model = clmodel;
 					cache->fold = R_ModelLightFold(clmodel);
+					cache->nosun = nosun;
+					cache->src = 0;	//FTESurf Patch 1919: R_ModelSrcLight fills it for this sample
 					cache->time = realtime;
 					cache->seq = r_modellight_seq;	//publish last: the entry is only valid once filled
 					if (cache->blend > 0)
 						R_ModelLightShown(cache, shadelight, ambientlight, lightdir);	//this frame shows the blend's start
 				}
 			}
+			if (r_srclight.ival && foldlit && !e->vertlightcolors && cl.worldmodel->LightPointSource)
+				R_ModelSrcLight(e, clmodel, samplepoint, cache, cachehit);	//FTESurf Patch 1919
 		}
 	}
 	else
@@ -2560,6 +2659,7 @@ static float R_SourceLODMetric(float z)
 	float px = (z > 0) ? w * 0.5f / (t * z) : 0;
 	return (px > 0) ? 100 / px : 0;
 }
+static qboolean r_galias_depthpass;	//FTESurf Patch 1911: BE_GenModelBatches is making a depth (or stencil) pass's batches
 void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
 {
 	galiasinfo_t *inf;
@@ -2570,6 +2670,8 @@ void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
 	shadersort_t sort;
 	float lod;
 	qboolean sizecullable;	//nettest Patch 100
+	image_t *envmap = NULL;	//FTESurf Patch 1884: one nearest-cubemap search per entity, not one per surface
+	qboolean envmapknown = false;
 
 	texnums_t *skin;
 
@@ -2756,7 +2858,14 @@ void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
 			b->buildmeshes = R_GAlias_DrawBatch;
 			b->ent = e;
 			// Viewmodel origin is camera-local (usually zero), not a map position.
-			b->envmap = Mod_CubemapForOrigin(cl.worldmodel, (e->flags & RF_WEAPONMODEL)?r_refdef.vieworg:e->origin);
+			//FTESurf Patch 1884: Mod_CubemapForOrigin walks every env_cubemap in the map, and it ran for each surface of
+			//each entity in every pass (the views, the 3D sky, each sun cascade); its answer depends on the origin alone
+			if (!envmapknown)
+			{	//FTESurf Patch 1911: a depth pass's programs take no reflection cube (and identical props then sort together)
+				envmap = r_galias_depthpass ? NULL : Mod_CubemapForOrigin(cl.worldmodel, (e->flags & RF_WEAPONMODEL)?r_refdef.vieworg:e->origin);
+				envmapknown = true;
+			}
+			b->envmap = envmap;
 #if defined(Q3BSPS) || defined(RFBSPS)
 			b->fog = Mod_FogForOrigin(cl.worldmodel, (e->flags & RF_WEAPONMODEL)?r_refdef.vieworg:e->origin);
 #endif
@@ -4056,12 +4165,107 @@ static void R_SortModelBatches(batch_t **list, const char *what)
 //by its headnode: drawn when ANY leaf under the smallest node holding the box was visible -- for a big ramp, half the map
 //(surf_thesteve: func_brush *130 through the sky from 10,000 units). Source's client leaf system draws a renderable from
 //the visible leaves it touches only, so split the record's box (renderer.c R_FindEntLeafs) until each half fits.
+/*
+FTESurf Patch 1891: the parts a box splits into, remembered by the box's exact bits and the world. The world does
+not change, so a box always splits into the same parts with the same leaf records; only the view's PVS differs
+between tests, and the answer is still "any part's record in the PVS" (the order the parts are asked in cannot
+change an or). Every view of every frame re-split each overflowed entity box: up to 511 tree walks for one that
+is out of sight (bhop_canals, standing still: VBSP_BoxLeafnums_r + FindTouchedLeafs ~5% of the main thread).
+*/
+extern cvar_t r_entpvs_splitcache;
+typedef struct
+{
+	model_t *wm;
+	vec3_t mins, maxs;
+	pvscache_t *parts;
+	unsigned int nparts, maxparts;
+	unsigned int used;		//r_entpvssplit_seq when last asked, to pick which of a pair to replace
+} entpvssplit_t;
+#define R_ENTPVSSPLIT_SLOTS 128		//a power of two; probed in pairs
+static entpvssplit_t r_entpvssplit[R_ENTPVSSPLIT_SLOTS];
+static unsigned int r_entpvssplit_seq;
+void R_EntPVSSplitFlush(void)
+{	//Surf_NewMap: another world's boxes
+	int i;
+	for (i = 0; i < R_ENTPVSSPLIT_SLOTS; i++)
+		r_entpvssplit[i].wm = NULL;
+}
+static void R_EntPVSSplitParts(entpvssplit_t *e, const vec3_t mins, const vec3_t maxs, int depth)
+{	//R_EntPVSSplit's recursion, keeping the parts it would test instead of testing them
+	pvscache_t pc;
+	vec3_t lo, hi;
+	int a = 0, i;
+	e->wm->funcs.FindTouchedLeafs(e->wm, &pc, mins, maxs);
+	if (pc.num_leafs >= 0 || depth >= 8)
+	{
+		if (e->nparts == e->maxparts)
+		{
+			e->maxparts = e->maxparts ? e->maxparts * 2 : 8;
+			e->parts = BZ_Realloc(e->parts, sizeof(*e->parts) * e->maxparts);
+		}
+		e->parts[e->nparts++] = pc;
+		return;
+	}
+	for (i = 1; i < 3; i++)
+		if (maxs[i] - mins[i] > maxs[a] - mins[a])
+			a = i;
+	VectorCopy(maxs, hi);
+	VectorCopy(mins, lo);
+	hi[a] = lo[a] = (mins[a] + maxs[a]) * 0.5f;
+	R_EntPVSSplitParts(e, mins, hi, depth + 1);
+	R_EntPVSSplitParts(e, lo, maxs, depth + 1);
+}
+static entpvssplit_t *R_EntPVSSplitFind(model_t *wm, const vec3_t mins, const vec3_t maxs)
+{
+	unsigned int h = 2166136261u, k, b[6];
+	entpvssplit_t *e, *x;
+	memcpy(b, mins, sizeof(vec3_t));
+	memcpy(b+3, maxs, sizeof(vec3_t));
+	for (k = 0; k < 6; k++)
+		h = (h ^ b[k]) * 16777619u;
+	h ^= (unsigned int)(size_t)wm;
+	h = (h ^ (h >> 15)) & (R_ENTPVSSPLIT_SLOTS - 2);
+	r_entpvssplit_seq++;
+	for (k = 0; k < 2; k++)
+	{
+		e = &r_entpvssplit[h + k];
+		if (e->wm == wm && !memcmp(e->mins, mins, sizeof(vec3_t)) && !memcmp(e->maxs, maxs, sizeof(vec3_t)))
+		{
+			e->used = r_entpvssplit_seq;
+			return e;
+		}
+	}
+	e = &r_entpvssplit[h];
+	x = &r_entpvssplit[h + 1];
+	if (e->wm && (!x->wm || x->used < e->used))
+		e = x;	//the empty one, else the one asked for least recently
+	e->wm = wm;
+	VectorCopy(mins, e->mins);
+	VectorCopy(maxs, e->maxs);
+	e->nparts = 0;
+	e->used = r_entpvssplit_seq;
+	R_EntPVSSplitParts(e, mins, maxs, 0);
+	return e;
+}
+
 qboolean R_EntPVSSplit(model_t *wm, const vec3_t mins, const vec3_t maxs, const qbyte *pvs, int depth)
 {
 	pvscache_t pc;
 	vec3_t lo, hi;
 	int a = 0, i;
 	extern int r_entpvs_splitq;
+	if (!depth && r_entpvs_splitcache.ival)
+	{	//Patch 1891
+		entpvssplit_t *e = R_EntPVSSplitFind(wm, mins, maxs);
+		unsigned int p;
+		for (p = 0; p < e->nparts; p++)
+		{
+			r_entpvs_splitq++;
+			if (wm->funcs.EdictInFatPVS(wm, &e->parts[p], pvs, NULL))
+				return true;
+		}
+		return false;
+	}
 	r_entpvs_splitq++;
 	wm->funcs.FindTouchedLeafs(wm, &pc, mins, maxs);
 	if (pc.num_leafs >= 0 || depth >= 8)	//511 queries at most (an unseen entity walks them all); past depth 8 a part keeps the headnode answer
@@ -4186,6 +4390,7 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 		if (bemode == BEM_STANDARD)
 			r_vs_entskipped += skipto - skipfrom;
 	}
+	r_galias_depthpass = (bemode == BEM_DEPTHONLY || bemode == BEM_STENCIL);	//FTESurf Patch 1911
 	// draw sprites seperately, because of alpha blending
 	for (i=r_refdef.firstvisedict ; i<cl_numvisedicts ; i++)
 	{
@@ -4361,6 +4566,7 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 		}
 	}
 
+	r_galias_depthpass = false;	//FTESurf Patch 1911
 	if (cl_numstris && !(r_refdef.flags & (RDF_DISABLEPARTICLES|RDF_WORLDONLY)))
 		BE_GenPolyBatches(batches);
 

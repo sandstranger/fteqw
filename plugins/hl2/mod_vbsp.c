@@ -96,6 +96,7 @@ static cvar_t *hl2_clipflags;	//FTESurf Patch 831
 static cvar_t *hl2_visdebug;	//Opt-in area/leaf-walk statistics, not visibility behavior.
 static cvar_t *hl2_pvscache;	//FTESurf Patch 273: memoise the headnode descent
 static cvar_t *hl2_pvsmemo;		//FTESurf Patch 1261: keep each level's prop and displacement PVS verdicts
+static cvar_t *hl2_propcand;	//FTESurf Patch 1889: the eye's slack for a view's static-prop candidate list (0 = walk all)
 static cvar_t *hl2_displacement_scale;
 static cvar_t *hl2_favour_ldr;
 static cvar_t *hl2_lumpretire;	//FTESurf Patch 298
@@ -495,6 +496,7 @@ typedef struct vbspinfo_s
 		qbyte *memo;
 		const qbyte *memovis;
 		int memocluster[2], memoarea, memoflood, memonoareas;
+		unsigned int memogen;	//FTESurf Patch 1889: counts the memo's resets, so a prop candidate list knows its answers stand
 	} vcache[R_MAX_RECURSE];
 
 	/*
@@ -716,10 +718,9 @@ typedef struct vbspinfo_s
 		qbyte	*vc;
 		unsigned int vcverts;
 		float	vcgain;
-		//FTESurf Patch 257: why this prop did or did not reach the scene on the
-		//last frame that drew props.  One of PROPV_*, for `prop_census`.
-		qbyte	lastverdict;
-		//...and, when that was PROPV_PVS, which half of the test said no.
+		//FTESurf Patch 257: why this prop did or did not reach the scene on the last frame that drew props is
+		//prv->propverdict[] (Patch 1889: out of this record, so a frame does not touch every prop to reset it);
+		//when that was PROPV_PVS, which half of the test said no.
 		qbyte	lastpvswhy;
 		//Distinct real areas its query box spanned, when it went through
 		//VBSP_FindTouchedLeafs.  >2 means pvscache's two slots could not hold them.
@@ -762,6 +763,20 @@ typedef struct vbspinfo_s
 	qboolean	lightwarm_done;		//FTESurf Patch 1364: this load's prop-lighting warm is over
 	qbyte		**vpsolid;			//FTESurf Patch 1713: per submodel, a copy of the vcollide solid Source sweeps boxes
 	size_t		*vplen;				//against (VBSP_VPhysSolids), for the submodel loop; freed after it
+
+	//FTESurf Patch 1889: per view level, the static props its view can still draw while its PVS memo stands and its
+	//eye stays within hl2_propcand of where the list was made (VBSP_PropCandidate); the others are not read at all.
+	struct vbsp_propcand_s
+	{
+		unsigned int	*idx, n;
+		qbyte			*verdict;		//per prop: the verdict a prop off the list is reported with; on it, PROPV_UNVISITED
+		unsigned int	nverdict[8];	//those verdicts counted (PROPV_MAX)
+		vec3_t			org;
+		float			margin, reach, propdist;
+		unsigned int	memogen;
+		qboolean		cascademap, valid;
+	} propcand[R_MAX_RECURSE];
+	qbyte			*propverdict;	//FTESurf Patch 1889: each prop's PROPV_* on the last frame that drew props (was staticprop_s.lastverdict)
 } vbspinfo_t;
 
 /*
@@ -1150,6 +1165,7 @@ static qboolean vbsp_tail1717;	//FTESurf Patch 1717: the exe answers plugmodelta
 static qboolean vbsp_tail1748;	//FTESurf Patch 1748: ...plugmodeltail1748_name: farfixbrushes/farfixknown, BIH_BRUSHPAIR
 static qboolean vbsp_tail1713;	//the exe answers plugmodeltail1713_name: its model_t has vphysalt (com_mesh.h)
 static qboolean vbsp_tail1812;	//FTESurf Patch 1812: ...plugmodeltail1812_name: it sweeps a model's vphysalt only from mover 17
+static qboolean vbsp_tail1919;	//FTESurf Patch 1919: ...plugmodeltail1919_name: model_t has LightPointSource, entity_t srclight
 static unsigned int vbsp_stat_vphysmodels, vbsp_stat_vphysrefused, vbsp_stat_vphyspieces;
 
 typedef struct
@@ -8557,7 +8573,7 @@ visbits); a hit is returned only when the model matches, the node matches, and
 the visbits compare equal byte for byte.
 */
 #define HNV_CACHE 256		//power of two; direct-mapped on nodenum, per set
-#define HNV_SETS  4			//one per distinct pvs buffer in flight
+#define HNV_SETS  64			//one per distinct pvs buffer in flight (FTESurf Patch 1910: was 4; CSQC's checkpvs rows -- main eye, sky camera, up to 32 door eyes -- joined the views)
 static model_t     *vbsp_hnv_mod;
 static unsigned int vbsp_hnv_next;	//round-robin victim
 static struct
@@ -9280,6 +9296,20 @@ static qboolean VBSP_TraceVisual(struct model_s *model, int hulloverride, const 
 		VBSP_BuildVisualBIH(model);
 	if (!prv->vis_trace_model)
 		return hit;
+	//FTESurf Patch 1907: only the stretch before the movement hit can hold a nearer occluder, so the occluder tree traces
+	//just that, its fractions scaled back to the whole ray: the same nearest hit for less of the tree.
+	if (hit && !trace->startsolid && trace->truefraction > 0 && trace->truefraction < 1)
+	{
+		vec3_t end;
+		float s = trace->truefraction;
+		VectorInterpolate(p1, s, p2, end);
+		prv->vis_trace_model->funcs.NativeTrace(prv->vis_trace_model, hulloverride, framestate, axis, p1, end, mins, maxs, capsule, against & ~VBSP_CONTENTS_VISUAL, &vt);
+		vt.fraction *= s;
+		vt.truefraction *= s;	//a miss scales to s, which does not beat the movement hit
+		if (vt.truefraction < trace->truefraction)
+			*trace = vt;
+		return hit;
+	}
 	prv->vis_trace_model->funcs.NativeTrace(prv->vis_trace_model, hulloverride, framestate, axis, p1, p2, mins, maxs, capsule, against & ~VBSP_CONTENTS_VISUAL, &vt);
 	if (vt.truefraction < trace->truefraction)
 	{
@@ -10392,12 +10422,9 @@ static qboolean VBSP_CascadeMap (void)
 {
 	return vbsp_r_shadows_sunfloor && vbsp_r_shadows_sunfloor->vec4[0] + vbsp_r_shadows_sunfloor->vec4[1] + vbsp_r_shadows_sunfloor->vec4[2] > 0;
 }
-static qboolean VBSP_ShadowCasterInReach (const entity_t *e, float radius)
+//FTESurf Patch 1889: the reach before a caster's own radius is added; false when no caster is in reach at all
+static qboolean VBSP_ShadowReachBase (float *base)
 {
-	vec3_t d;
-	float reach;
-	if (e->flags & RF_NOSHADOW)
-		return false;
 	if (!vbsp_r_shadows)
 	{	//the engine's own (renderer.c, gl_shadow.c): a NULL default only finds
 		vbsp_r_shadows = cvarfuncs->GetNVFDG("r_shadows", NULL, 0, NULL, NULL);
@@ -10410,9 +10437,20 @@ static qboolean VBSP_ShadowCasterInReach (const entity_t *e, float radius)
 	if (!vbsp_r_shadows || vbsp_r_shadows->ival != 2 || !vbsp_r_shadows_distance)
 		return false;
 	if (vbsp_r_shadows_cascades && vbsp_r_shadows_cascades->ival > 1 && vbsp_r_shadows_cascade_dist && !(vbsp_r_shadows_slots && vbsp_r_shadows_slots->ival > 1))
-		reach = vbsp_r_shadows_cascade_dist->value + radius;
+		*base = vbsp_r_shadows_cascade_dist->value;
 	else
-		reach = vbsp_r_shadows_distance->value * (4.0f/3) + radius;
+		*base = vbsp_r_shadows_distance->value * (4.0f/3);
+	return true;
+}
+static qboolean VBSP_ShadowCasterInReach (const entity_t *e, float radius)
+{
+	vec3_t d;
+	float reach;
+	if (e->flags & RF_NOSHADOW)
+		return false;
+	if (!VBSP_ShadowReachBase(&reach))
+		return false;
+	reach += radius;
 	VectorSubtract(e->origin, refdef->vieworg, d);
 	return DotProduct(d, d) < reach * reach;
 }
@@ -10428,9 +10466,14 @@ static qboolean VBSP_ShadowCasterInReach (const entity_t *e, float radius)
 // Guard the write: drop the surface instead of corrupting the heap. Warns a few times at
 // developer 1 so the path can be confirmed/quantified.
 static int vbsp_emit_dropped = 0;
+//FTESurf Patch 1911: the world being walked when the engine keeps its batch list (Surf_ChainNote), else NULL. A batch's
+//first mesh of a view (meshes == firstmesh) lists it, so the engine's push/pop reset only those.
+static model_t *vbsp_chainmod;
 #define VBSP_EMIT_SURF(s) do { \
-		if ((s)->sbatch && (s)->sbatch->meshes < (s)->sbatch->maxmeshes*R_MAX_RECURSE) \
-			(s)->sbatch->mesh[(s)->sbatch->meshes++] = (s)->mesh; \
+		if ((s)->sbatch && (s)->sbatch->meshes < (s)->sbatch->maxmeshes*R_MAX_RECURSE) { \
+			if (vbsp_chainmod && (s)->sbatch->meshes == (s)->sbatch->firstmesh) \
+				Surf_ChainNote(vbsp_chainmod, (s)->sbatch); \
+			(s)->sbatch->mesh[(s)->sbatch->meshes++] = (s)->mesh; } \
 		else if (vbsp_emit_dropped++ < 8) \
 			Con_DPrintf("[vbsp] surf-emit guard tripped: sbatch=%p meshes=%i cap=%i — surface dropped (heap overrun averted)\n", \
 				(void*)(s)->sbatch, (s)->sbatch?(int)(s)->sbatch->meshes:-1, (s)->sbatch?(int)((s)->sbatch->maxmeshes*R_MAX_RECURSE):0); \
@@ -11410,6 +11453,7 @@ static qbyte *VBSP_PVSMemo(model_t *mod, int area, const int clusters[2], const 
 		prv->vcache[lvl].memoflood != prv->floodvalid || prv->vcache[lvl].memonoareas != !!map_noareas->value)
 	{
 		memset(prv->vcache[lvl].memo, 0, n);
+		prv->vcache[lvl].memogen++;	//FTESurf Patch 1889
 		prv->vcache[lvl].memovis = surfvis;
 		prv->vcache[lvl].memocluster[0] = clusters[0];
 		prv->vcache[lvl].memocluster[1] = clusters[1];
@@ -11447,6 +11491,39 @@ static qboolean VBSP_PVSMemoTest(qbyte *memo, size_t idx, model_t *mod, const un
 	if (memo)
 		memo[idx] = 1 + vbsp_pvs_why;
 	return vis;
+}
+
+/*
+FTESurf Patch 1889: may prop i be drawn (or cast) from some eye within `margin` of `org`, under this view's PVS memo?
+False only when the prop loop would reject it for every such eye -- past its fade distance (or hl2_propdist), or loaded,
+out of the view's PVS and out of the sun shadow's reach -- so a list of the trues, kept while the memo and the cvars
+behind these tests stand, draws exactly what the whole walk draws. Asks the memo, as the loop does after it (same
+answer). A prop whose model is not up, or whose leaves are not yet derived, stays on the list: the loop requests its
+model and derives them. Distances get a unit of slack against float rounding.
+*/
+static qboolean VBSP_PropCandidate(model_t *mod, struct staticprop_s *sent, size_t i, qbyte *memo, const qbyte *surfvis,
+	const int *areas, const vec3_t org, float margin, qboolean reachon, float reachbase, float propdist)
+{
+	entity_t *src = &sent->ent;
+	vec3_t disp;
+	float dist, r;
+	VectorSubtract(org, src->origin, disp);
+	dist = VectorLength(disp);
+	if (sent->fademaxdist > 0)
+	{
+		if (dist > sent->fademaxdist + margin + 1)
+			return false;
+	}
+	else if (propdist > 0 && dist > propdist + margin + 1)
+		return false;
+	if (!src->model || src->model->loadstate != MLS_LOADED || src->pvscache.num_leafs == -2)
+		return true;
+	if (VBSP_PVSMemoTest(memo, i, mod, sent->numpvsclusters ? sent->pvsclusters : NULL, sent->numpvsclusters, &src->pvscache, surfvis, areas))
+		return true;
+	if (!reachon || (src->flags & RF_NOSHADOW))
+		return false;	//out of its PVS, and no shadow pass would take it
+	r = reachbase + src->model->radius * (src->scale > 0 ? src->scale : 1);
+	return !(dist > fabs(r) + margin + 1);
 }
 
 //FTESurf Patch 1364: one static prop's exact lighting solve (was inline in VBSP_PrepareFrame's prop loop).
@@ -11862,6 +11939,10 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 	memo = VBSP_PVSMemo(mod, area, clusters, surfvis);
 	VectorCopy (r_refdef->vieworg, modelorg);
 	unvisedareas = !surfvis && !mod->vis && !hl2_novis->ival && !r_refdef->forcevis;
+	//FTESurf Patch 1911: every batch this view fills goes through VBSP_EMIT_SURF below, which lists it for the engine
+	vbsp_chainmod = mod->chainbatches ? mod : NULL;
+	if (vbsp_chainmod)
+		mod->chainnoted = true;
 	if (unvisedareas)
 	{	//Patch 1271: an unvised map is still culled by area in Source (R_CullNode: a node whose area > 0 draws
 		//only if R_IsAreaVisible; area 0 never), so surf_voyager's stations, alone in area 3, are hidden from
@@ -11936,6 +12017,7 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 			}
 		}
 	}
+	vbsp_chainmod = NULL;	//FTESurf Patch 1911
 
 	*surfvis_out = frustumvis;
 	*entvis_out = entvis;
@@ -11951,6 +12033,10 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 		qboolean shadowonly;	//FTESurf Patch 1766
 		size_t i;
 		vec3_t disp;
+		struct vbsp_propcand_s *cand;	//FTESurf Patch 1889
+		qboolean candbuild, reachon;
+		size_t candn, ci;
+		float reachbase, propdist;
 
 		/*
 		FTESurf Patch 152 -- the prop-lighting census, and WHY IT IS HERE.
@@ -12178,6 +12264,52 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 		if (!prv->lightwarm_done && hl2_lt_prewarm && hl2_lt_prewarm->value > 0)
 			VBSP_PropLightWarm(mod, prv, r_refdef);
 
+		/*
+		FTESurf Patch 1889: walk this level's candidate list instead of every prop while the list stands -- the
+		same PVS memo (its reset count), the eye within hl2_propcand of where it was made, and the same fade and
+		shadow-reach settings. Otherwise walk them all, and when the memo is usable make the list on the way.
+		bhop_canals: 3126 props; its 3D sky view draws <= 15 and the main view <= 257.
+		*/
+		cand = NULL;
+		candbuild = false;
+		candn = prv->numstaticprops;
+		{
+			int lvl = (refdef->recurse < 0) ? 0 : (refdef->recurse >= R_MAX_RECURSE ? R_MAX_RECURSE-1 : refdef->recurse);
+			float margin = hl2_propcand ? hl2_propcand->value : 0;
+			if (!prv->propverdict)
+				prv->propverdict = plugfuncs->GMalloc(&mod->memgroup, prv->numstaticprops);
+			reachon = VBSP_ShadowReachBase(&reachbase) && VBSP_CascadeMap();
+			if (!reachon)
+				reachbase = 0;
+			propdist = (hl2_propdist && hl2_propdist->value > 0) ? hl2_propdist->value : 0;
+			if (margin > 0 && memo && surfvis && !unvisedareas)
+			{
+				cand = &prv->propcand[lvl];
+				VectorSubtract(refdef->vieworg, cand->org, disp);
+				if (cand->valid && cand->memogen == prv->vcache[lvl].memogen && cand->margin == margin &&
+					cand->cascademap == reachon && cand->reach == reachbase && cand->propdist == propdist &&
+					DotProduct(disp, disp) < margin*margin)
+					candn = cand->n;
+				else
+				{
+					if (!cand->idx)
+					{
+						cand->idx = plugfuncs->GMalloc(&mod->memgroup, sizeof(*cand->idx) * prv->numstaticprops);
+						cand->verdict = plugfuncs->GMalloc(&mod->memgroup, prv->numstaticprops);
+					}
+					candbuild = true;
+					cand->valid = false;
+					cand->n = 0;
+					cand->memogen = prv->vcache[lvl].memogen;
+					cand->margin = margin;
+					cand->cascademap = reachon;
+					cand->reach = reachbase;
+					cand->propdist = propdist;
+					VectorCopy(refdef->vieworg, cand->org);
+				}
+			}
+		}
+
 		//FTESurf Patch 257: reset the per-frame accounting.  Every prop starts
 		//"not visited" so that an early return out of this loop is visible as
 		//itself rather than silently reading as culled.
@@ -12191,23 +12323,35 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 			}
 			vbsp_propstat.mod = mod;
 			vbsp_propstat.total = prv->numstaticprops;
-			for (v = 0; v < PROPV_MAX; v++)
-				vbsp_propstat.n[v] = 0;
-			vbsp_propstat.n[PROPV_UNVISITED] = prv->numstaticprops;
 			vbsp_propstat.vcdrawn = vbsp_propstat.vcdeclined = 0;	//FTESurf Patch 259
-			for (i = 0; i < prv->numstaticprops; i++)
-				prv->staticprops[i].lastverdict = PROPV_UNVISITED;
+			if (cand && !candbuild)
+			{	//Patch 1889: the props off the list keep the verdict they had when it was made
+				for (v = 0; v < PROPV_MAX; v++)
+					vbsp_propstat.n[v] = cand->nverdict[v];
+				vbsp_propstat.n[PROPV_UNVISITED] = cand->n;
+				memcpy(prv->propverdict, cand->verdict, prv->numstaticprops);
+			}
+			else
+			{
+				for (v = 0; v < PROPV_MAX; v++)
+					vbsp_propstat.n[v] = 0;
+				vbsp_propstat.n[PROPV_UNVISITED] = prv->numstaticprops;
+				memset(prv->propverdict, PROPV_UNVISITED, prv->numstaticprops);
+			}
 		}
 #define PROP_VERDICT(v) do { \
 			vbsp_propstat.n[PROPV_UNVISITED]--; \
 			vbsp_propstat.n[v]++; \
-			sent->lastverdict = (v); \
+			prv->propverdict[i] = (v); \
 		} while(0)
 
-		for (i = 0; i < prv->numstaticprops; i++)
+		for (ci = 0; ci < candn; ci++)
 		{
+			i = (cand && !candbuild) ? cand->idx[ci] : ci;
 			sent = &prv->staticprops[i];
 			src = &sent->ent;
+			if (candbuild && VBSP_PropCandidate(mod, sent, i, memo, surfvis, areas, cand->org, cand->margin, reachon, reachbase, propdist))
+				cand->idx[cand->n++] = i;
 
 			//Patch 990: only a positive FadeMaxDist fades (vbsp staticprop.cpp:650 m_FadesOut); VBSP++ writes
 			//-1 for "never", and bhop_ceaseless's 27 gates were culled at every distance.
@@ -12391,6 +12535,19 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 			PROP_VERDICT(PROPV_DRAWN);
 		}
 #undef PROP_VERDICT
+		if (candbuild)
+		{	//Patch 1889: the whole walk finished (an early return leaves the list unmade), so it stands
+			unsigned int v;
+			memcpy(cand->verdict, prv->propverdict, prv->numstaticprops);
+			for (ci = 0; ci < cand->n; ci++)
+				cand->verdict[cand->idx[ci]] = PROPV_UNVISITED;
+			for (v = 0; v < PROPV_MAX; v++)
+				cand->nverdict[v] = 0;
+			for (i = 0; i < prv->numstaticprops; i++)
+				if (cand->verdict[i] < PROPV_MAX && cand->verdict[i] != PROPV_UNVISITED)
+					cand->nverdict[cand->verdict[i]]++;
+			cand->valid = true;
+		}
 	}
 
 	//FTESurf Patch 1038: detail props, under the props' RDF_NOENTS rule.
@@ -13227,6 +13384,8 @@ static void VBSP_AddSunCube(model_t *mod, const vec3_t point, vec3_t cube[6], qb
 		return;
 	if (prv->wl_suppress && !ignoresuppress)
 		return;
+	if (mod->lightfoldnosun)
+		return;	//FTESurf Patch 1917: the engine's model takes the live cascade sun per pixel instead (gl_alias.c)
 	if (!VBSP_SunVisible(mod, point))
 		return;
 	memset(&sun, 0, sizeof(sun));
@@ -13810,10 +13969,12 @@ static void VBSP_AddWorldLightCube (model_t *mod, const vec3_t point, vec3_t cub
 		{
 			qboolean visible = VBSP_WorldLightVisible(mod, point, wl);
 			if (report)
-				Con_Printf("[lightprobe] light %u %s incident %.6f %.6f %.6f dir %.6f %.6f %.6f\n",
+				Con_Printf("[lightprobe] light %u %s incident %.6f %.6f %.6f dir %.6f %.6f %.6f (type %i at %.0f %.0f %.0f, cluster %i, normal %.3f %.3f %.3f, stopdot %.3f %.3f, exp %g, attn %g %g %g)\n",
 					(unsigned)i, visible ? "visible" : "blocked",
 					wl->intensity[0]*ratio, wl->intensity[1]*ratio, wl->intensity[2]*ratio,
-					dir[0], dir[1], dir[2]);
+					dir[0], dir[1], dir[2], wl->type, wl->origin[0], wl->origin[1], wl->origin[2], wl->cluster,
+					wl->normal[0], wl->normal[1], wl->normal[2], wl->stopdot, wl->stopdot2, wl->exponent,
+					wl->constant_attn, wl->linear_attn, wl->quadratic_attn);
 			if (!visible)
 				continue;
 		}
@@ -13848,6 +14009,7 @@ static void VBSP_CubeAlongDir (vec3_t cube[6], const vec3_t dir, vec3_t out)
 			VectorMA(out, w, cube[i*2 + ((dir[i] >= 0)?0:1)], out);
 	}
 }
+static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t point, qboolean nosun, float *out, qboolean report);
 static void VBSP_LightProbe_f(void)
 {
 	model_t *mod = vbsp_propstat.mod;
@@ -13869,6 +14031,11 @@ static void VBSP_LightProbe_f(void)
 	VBSP_AddWorldLightCube(mod, point, cube, true, true);
 	for (i = 0; i < 6; i++)
 		Con_Printf("[lightprobe] face %i %.6f %.6f %.6f\n", i, cube[i][0], cube[i][1], cube[i][2]);
+	{	//FTESurf Patch 1919: and Source's lighting state there (r_srclight), with the sun
+		float st[4*SRCLIGHT_VEC4S];
+		if (!VBSP_LightPointSourceEx(mod, point, false, st, true))
+			Con_Printf("[srclight] no leaf cube here\n");
+	}
 }
 
 //The former scale + desaturate of the base simplifies to a neutral additive lift.
@@ -14246,6 +14413,200 @@ static void VBSP_LightPointValues(struct model_s *model, const vec3_t point, vec
 static void VBSP_LightPointFold(struct model_s *model, const vec3_t point, vec3_t res_diffuse, vec3_t res_ambient, vec3_t res_dir)
 {
 	VBSP_LightPointCubeEx(model, point, res_diffuse, res_ambient, res_dir, NULL, true);
+}
+
+/*FTESurf Patch 1919: one light as VertexLitGeneric's shader takes it (SDK 2013 common_vs_fxc.h), its parameters in
+  vertexlit.glsl's e_srclight layout: type 0 point, 1 spot, 2 directional; spot = (exponent, stopdot2, 1/(stopdot-stopdot2))
+  as LightDesc_t::RecalculateDerivedValues derives them.  An emit_surface light is the spot VRAD's own surface falloff
+  is (cosine from its face, 1/d^2): stopdot 1, stopdot2 0, exponent 1, quadratic 1.  Exponent 0 is 1, as VRAD
+  (lightmap.cpp: pow only when not 0 or 1) and LightDesc_t::ComputeLightAtPoints apply it.*/
+struct vsrclight_s
+{
+	vec3_t	colour, origin, dir;	//dir: the way it shines
+	int		type;
+	float	exponent, stopdot2, oospan, attn[3];
+	float	atten, w;				//at the sample point; w = atten * brightest channel, the rank
+	vec3_t	todir;					//unit, toward the light from the sample point
+};
+static void VBSP_SrcLightFromWorld(const struct vworldlight_s *wl, struct vsrclight_s *l)
+{
+	float span;
+	memset(l, 0, sizeof(*l));
+	VectorCopy(wl->intensity, l->colour);
+	VectorCopy(wl->origin, l->origin);
+	VectorCopy(wl->normal, l->dir);
+	if (wl->type == VWL_SURFACE)
+	{
+		l->type = 1;
+		l->exponent = 1;
+		l->stopdot2 = 0;
+		l->oospan = 1;
+		l->attn[2] = 1;
+		return;
+	}
+	l->attn[0] = wl->constant_attn;
+	l->attn[1] = wl->linear_attn;
+	l->attn[2] = wl->quadratic_attn;
+	if (wl->type != VWL_SPOTLIGHT)
+		return;
+	l->type = 1;
+	l->exponent = (wl->exponent == 0) ? 1 : wl->exponent;
+	l->stopdot2 = wl->stopdot2;
+	span = wl->stopdot - wl->stopdot2;
+	l->oospan = (span > 1e-10f) ? 1.0f/span : 1.0f;
+}
+//VertexAttenInternal (common_vs_fxc.h), the same arithmetic vertexlit.glsl's SrcAtten does; sets todir
+static float VBSP_SrcLightAtten(struct vsrclight_s *l, const vec3_t point)
+{
+	vec3_t d;
+	float d2, dist, den, att;
+	if (l->type == 2)
+	{
+		VectorNegate(l->dir, l->todir);
+		return 1;
+	}
+	VectorSubtract(l->origin, point, d);
+	d2 = DotProduct(d, d);
+	if (d2 < 1e-8f)
+		return 0;
+	dist = sqrt(d2);
+	VectorScale(d, 1.0f/dist, l->todir);
+	den = l->attn[0] + l->attn[1]*dist + l->attn[2]*d2;
+	att = 1.0f / ((den > 1e-6f) ? den : 1e-6f);	//the floor VBSP_WorldLightRatio keeps
+	if (l->type == 1)
+	{
+		float spot = (-DotProduct(l->dir, l->todir) - l->stopdot2) * l->oospan;
+		spot = pow((spot > 0.0001f) ? spot : 0.0001f, l->exponent);
+		att *= (spot < 1) ? spot : 1;
+	}
+	return att;
+}
+//keep the brightest SRCLIGHT_MAX in keep[] (by w, brightest first); a light that does not make it, or is pushed out,
+//goes into the cube as Source folds the lights past its local ones (Patch 302's VBSP_AddLightToCube)
+static void VBSP_SrcLightRank(struct vsrclight_s *keep, int *numkeep, struct vsrclight_s *l, vec3_t cube[6])
+{
+	struct vworldlight_s fold;
+	int i;
+	if (*numkeep == SRCLIGHT_MAX && l->w <= keep[SRCLIGHT_MAX-1].w)
+		;	//fold l
+	else
+	{
+		struct vsrclight_s out;
+		qboolean evict = (*numkeep == SRCLIGHT_MAX);
+		if (evict)
+			out = keep[SRCLIGHT_MAX-1];
+		else
+			(*numkeep)++;
+		for (i = *numkeep-1; i > 0 && keep[i-1].w < l->w; i--)
+			keep[i] = keep[i-1];
+		keep[i] = *l;
+		if (!evict)
+			return;
+		*l = out;
+	}
+	memset(&fold, 0, sizeof(fold));
+	VectorCopy(l->colour, fold.intensity);
+	VBSP_AddLightToCube(cube, &fold, l->todir, l->atten);
+}
+/*FTESurf Patch 1919: model_t.LightPointSource -- Source's lighting state for a model at a point, as VertexLitGeneric
+  lights it (SDK 2013 common_vs_fxc.h DoLighting, common_vertexlitgeneric_dx9.h PixelShaderDoLightingLinear): the leaf
+  ambient cube, plus the SRCLIGHT_MAX brightest lights reaching the point, which vertexlit.glsl evaluates per vertex (per
+  pixel through a bumpmap); the rest go into the cube.  The candidates are the fold's (VBSP_AddWorldLightCube: the
+  cluster's PVS, VBSP_WorldLightRatio's radius and cone, a clear trace; the sun by VBSP_SunVisible), every one traced.
+  Ranked by attenuation x brightest channel: Source's engine-side choice is not in the SDK, so the rank is ours.*/
+static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t point, qboolean nosun, float *out, qboolean report)
+{
+	vbspinfo_t *prv = (vbspinfo_t*)model->meshinfo;
+	int leafnum = VBSP_PointLeafnum(model, point);
+	struct mleaflight_s *leaflight;
+	struct vsrclight_s keep[SRCLIGHT_MAX], l;
+	int numkeep = 0, i, j;
+	vec3_t cube[6], dir;
+
+	if (!prv || !prv->leaflight || leafnum < 0 || leafnum >= model->numleafs)
+		return false;
+	leaflight = prv->leaflight + leafnum;
+	if (!leaflight->count)
+		return false;
+	VBSP_LeafAmbientCube(model->leafs + leafnum, leaflight, point, cube);
+	if (report)
+	{
+		const float *mm = model->leafs[leafnum].minmaxs;
+		Con_Printf("[srclight] leaf %i cluster %i bounds %.0f %.0f %.0f .. %.0f %.0f %.0f ambient samples %i\n", leafnum,
+			model->leafs[leafnum].cluster, mm[0], mm[1], mm[2], mm[3], mm[4], mm[5], (int)leaflight->count);
+	}
+
+	if (prv->numworldlights && hl2_lt_worldlight && hl2_lt_worldlight->ival && !prv->wl_suppress)
+	{
+		int cluster = model->leafs[leafnum].cluster;
+		qbyte *visbits = NULL;
+		if (cluster >= 0 && cluster < model->numclusters)
+		{
+			if (prv->wl_pvscluster != cluster)
+			{
+				VBSP_ClusterPVS(model, cluster, &prv->wl_pvs, PVM_REPLACE);
+				prv->wl_pvscluster = cluster;
+			}
+			visbits = prv->wl_pvs.buffer;
+		}
+		for (i = 0; visbits && i < (int)prv->numworldlights; i++)
+		{
+			const struct vworldlight_s *wl = &prv->worldlights[i];
+			int c = wl->cluster;
+			if (c >= model->numclusters || !(visbits[c>>3] & (1<<(c&7))))
+				continue;
+			if (VBSP_WorldLightRatio(wl, point, dir) <= 0 || !VBSP_WorldLightVisible(model, point, wl))
+				continue;
+			VBSP_SrcLightFromWorld(wl, &l);
+			l.atten = VBSP_SrcLightAtten(&l, point);
+			l.w = l.atten * max(l.colour[0], max(l.colour[1], l.colour[2]));
+			if (report)
+				Con_Printf("[srclight] candidate light %i type %i at %.0f %.0f %.0f atten %g rank %g\n", i, l.type,
+					l.origin[0], l.origin[1], l.origin[2], l.atten, l.w);
+			if (l.w > 0)
+				VBSP_SrcLightRank(keep, &numkeep, &l, cube);
+		}
+	}
+	if (!nosun && prv->sun_have && hl2_lt_sun && hl2_lt_sun->ival && hl2_lt_worldlight && hl2_lt_worldlight->ival &&
+		!prv->wl_suppress && VBSP_SunVisible(model, point))
+	{
+		memset(&l, 0, sizeof(l));
+		l.type = 2;
+		VectorCopy(prv->sun_intensity, l.colour);
+		VectorCopy(prv->sun_normal, l.dir);
+		l.attn[0] = 1;
+		l.atten = VBSP_SrcLightAtten(&l, point);
+		l.w = max(l.colour[0], max(l.colour[1], l.colour[2]));
+		if (l.w > 0)
+			VBSP_SrcLightRank(keep, &numkeep, &l, cube);
+	}
+
+	memset(out, 0, sizeof(float)*4*SRCLIGHT_VEC4S);
+	for (i = 0; i < 6; i++)
+		for (j = 0; j < 3; j++)
+			out[i*4+j] = cube[i][j];
+	out[3] = 1 + numkeep;
+	out[7] = nosun;	//[1][3]: the live cascade sun adds on (vertexlit.glsl srcsun)
+	for (i = 0; i < numkeep; i++)
+	{
+		float *o = out + (6 + 4*i)*4;
+		VectorCopy(keep[i].colour, o);		o[3] = keep[i].type;
+		VectorCopy(keep[i].origin, o+4);	o[7] = keep[i].exponent;
+		VectorCopy(keep[i].dir, o+8);		o[11] = keep[i].stopdot2;
+		VectorCopy(keep[i].attn, o+12);		o[15] = keep[i].oospan;
+		if (report)
+			Con_Printf("[srclight] local %i type %i rgb %g %g %g at %.0f %.0f %.0f atten %g toward %.3f %.3f %.3f\n", i, keep[i].type,
+				keep[i].colour[0], keep[i].colour[1], keep[i].colour[2], keep[i].origin[0], keep[i].origin[1], keep[i].origin[2],
+				keep[i].atten, keep[i].todir[0], keep[i].todir[1], keep[i].todir[2]);
+	}
+	if (report)
+		for (i = 0; i < 6; i++)
+			Con_Printf("[srclight] cube %i %g %g %g\n", i, out[i*4], out[i*4+1], out[i*4+2]);
+	return true;
+}
+static qboolean VBSP_LightPointSource(struct model_s *model, const vec3_t point, qboolean nosun, float *out)
+{
+	return VBSP_LightPointSourceEx(model, point, nosun, out, false);
 }
 #else
 static void VBSP_LightPointValues	(struct model_s *model, const vec3_t point, vec3_t res_diffuse, vec3_t res_ambient, vec3_t res_dir)
@@ -14993,6 +15354,8 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 	mod->funcs.LightPointValues		= VBSP_LightPointValues;
 	if (vbsp_tail1717)
 		mod->LightPointFold			= VBSP_LightPointFold;	//FTESurf Patch 1717
+	if (vbsp_tail1919)
+		mod->LightPointSource		= VBSP_LightPointSource;	//FTESurf Patch 1919
 //	mod->funcs.StainNode			= VBSP_StainNode;
 //	mod->funcs.MarkLights			= VBSP_MarkLights;
 	mod->funcs.GenerateShadowMesh	= VBSP_GenerateShadowMesh;
@@ -15185,7 +15548,8 @@ static qboolean VBSP_LoadMap (model_t *mod, void *filein, size_t filelen)
 		mod = modfuncs->BeginSubmodelLoad(name);
 		//FTESurf Patch 1717: only as much of model_t as the exe has (its tails, com_mesh.h); a whole-struct copy
 		//on an older exe ran past this slot into the next model's name
-		memcpy(mod, wmod, vbsp_tail1748 ? sizeof(*mod) : vbsp_tail1717 ? offsetof(model_t, farfixbrushes) :
+		memcpy(mod, wmod, vbsp_tail1919 ? sizeof(*mod) : vbsp_tail1748 ? offsetof(model_t, LightPointSource) :
+			vbsp_tail1717 ? offsetof(model_t, farfixbrushes) :
 			vbsp_tail1713 ? offsetof(model_t, LightPointFold) :
 			hl2_bodyparts ? offsetof(model_t, vphysalt) : offsetof(model_t, geombase));
 		mod->archive = NULL;
@@ -15331,6 +15695,11 @@ static void VBSP_PropCensus_f(void)
 					   "         from a bounding box at first draw; %u of those ended up on the weaker\n"
 					   "         headnode test there.  Their PVS cull uses the lump's own clusters (P1235).\n",
 					   vbsp_propstat.leafoverflow, vbsp_propstat.headnodetested);
+		for (v = 0; v < R_MAX_RECURSE; v++)	//FTESurf Patch 1889
+			if (prv->propcand[v].valid)
+				Con_Printf("  %6u on view level %u's candidate list (hl2_propcand %g; made at %.0f %.0f %.0f; props off it keep the verdict they had then)\n",
+					prv->propcand[v].n, v, prv->propcand[v].margin,
+					prv->propcand[v].org[0], prv->propcand[v].org[1], prv->propcand[v].org[2]);
 		if (prv->lit_foreign)	//FTESurf Patch 1096
 			Con_Printf("  %6u bake(s) dropped at first light: made for another model (checksum)\n",
 					   (unsigned)prv->lit_foreign);
@@ -15383,6 +15752,7 @@ static void VBSP_PropCensus_f(void)
 		entity_t *src = &sent->ent;
 		const char *nm = src->model ? src->model->name : "(no model)";
 		qboolean hit;
+		qbyte verdict = prv->propverdict ? prv->propverdict[i] : PROPV_UNVISITED;	//FTESurf Patch 1889
 
 		if (byindex)
 			hit = (i == (unsigned int)atoi(arg));
@@ -15399,9 +15769,9 @@ static void VBSP_PropCensus_f(void)
 		shown++;
 		Con_Printf("prop %u: %s\n", i, nm);
 		Con_Printf("    verdict last frame : %s%s%s\n",
-			(sent->lastverdict < PROPV_MAX) ? vbsp_propverdict[sent->lastverdict] : "?",
-			(sent->lastverdict == PROPV_PVS) ? " -- rejected by the " : "",
-			(sent->lastverdict == PROPV_PVS && sent->lastpvswhy < VBSP_PVSWHY_MAX)
+			(verdict < PROPV_MAX) ? vbsp_propverdict[verdict] : "?",
+			(verdict == PROPV_PVS) ? " -- rejected by the " : "",
+			(verdict == PROPV_PVS && sent->lastpvswhy < VBSP_PVSWHY_MAX)
 				? vbsp_pvswhy_name[sent->lastpvswhy] : "");
 		Con_Printf("    origin             : %.1f %.1f %.1f\n",
 			src->origin[0], src->origin[1], src->origin[2]);
@@ -15576,6 +15946,7 @@ qboolean VBSP_Init(void)
 	vbsp_tail1717 = plugfuncs->GetEngineInterface(plugmodeltail1717_name, sizeof(int)) != NULL;	//FTESurf Patch 1717
 	vbsp_tail1748 = plugfuncs->GetEngineInterface(plugmodeltail1748_name, sizeof(int)) != NULL;	//FTESurf Patch 1748
 	vbsp_tail1812 = plugfuncs->GetEngineInterface(plugmodeltail1812_name, sizeof(int)) != NULL;	//FTESurf Patch 1812
+	vbsp_tail1919 = plugfuncs->GetEngineInterface(plugmodeltail1919_name, sizeof(int)) != NULL;	//FTESurf Patch 1919
 
 	//nettest: a dedicated/headless server has no client Image/renderer interface (the same condition the
 	//"hl2: VTF/VMT/TTH support unavailable" banners report).  Mark qrenderer QR_NONE so the renderer-only
@@ -15623,6 +15994,7 @@ qboolean VBSP_Init(void)
 		hl2_visdebug = cvarfuncs->GetNVFDG("hl2_visdebug", "0", 0, "Print Source area visibility and 300-frame leaf-walk statistics (also requires developer). Does not change visibility.", MAPOPTIONS);
 		hl2_novis = cvarfuncs->GetNVFDG("r_novis", "0", 0, "Draw every leaf, ignoring the PVS. Diagnostic: makes a vis problem visible by removing vis.", MAPOPTIONS);
 		hl2_clipflags = cvarfuncs->GetNVFDG("hl2_clipflags", "1", 0, "FTESurf Patch 831: the world walk stops testing a frustum plane below a node wholly in front of it. 0 tests every plane at every node (the A/B).", MAPOPTIONS);
+		hl2_propcand = cvarfuncs->GetNVFDG("hl2_propcand", "256", 0, "FTESurf Patch 1889: each view level keeps the list of static props it could draw while its PVS memo (hl2_pvsmemo) stands and its eye stays within this many units of where the list was made; the frames between walk only that list. Exact: a prop is left off only when its fade distance, the PVS and the sun shadow's reach rule it out for any eye in that ball. 0 walks every prop every frame (the A/B).", MAPOPTIONS);
 		hl2_pvsmemo = cvarfuncs->GetNVFDG("hl2_pvsmemo", "1", 0, "FTESurf Patch 1261: keep each view level's static-prop and displacement PVS verdicts while its clusters, area and area connections are unchanged, instead of testing every one each frame. 0 tests every frame (the A/B).", MAPOPTIONS);
 		hl2_pvscache = cvarfuncs->GetNVFDG("hl2_pvscache", "1", 0, "FTESurf (P273): reuse the answer to the whole-tree entity-visibility descent when the same node is asked about the same PVS. Exact, not approximate -- the test is a pure function of those two. Measured on surf_tensor2 it was 98% of the listen server's per-frame cost. 0 restores the old recompute-every-time behaviour, so a suspected culling bug is a one-command A/B.", MAPOPTIONS);
 		hl2_lumpretire = cvarfuncs->GetNVFDG("hl2_lumpretire", "1", CVAR_MAPLATCH, "FTESurf (P298): skip LZMA-decompressing the BSP lumps nothing in this configuration will read -- both lightmaps on a dedicated server, and the unused half of the LDR/HDR pair when drawing. Map load on this engine is single-threaded LZMA and almost nothing else, so this is most of it: 334 MB of the 350 MB surf_affliction expands is lightmap. 0 restores the old decompress-everything behaviour, which makes the whole patch a one-command A/B.", MAPOPTIONS);

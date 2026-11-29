@@ -1546,14 +1546,15 @@ void SV_FindModelNumbers (void)
 
 
 // The callback writes through the existing recorder; no authority row means no marker.
-static void SV_AngleCause(client_t *client, sizebuf_t *msg, const pvec_t *ang, qboolean roll)
+// P1865: the operation's exact wire bytes and format are supplied by the caller (ABS or setangledelta).
+// `context` ("" for ABS) is the REC-only tail of a delta row; a 5-argument (pre-P1865) callback takes ABS only.
+static void SV_AngleCauseWire(client_t *client, sizebuf_t *msg, const unsigned char *bytes, size_t size, const char *fmt,
+	const char *context, unsigned int seq)
 {
-	unsigned char bytes[AC_WIRE_MAX];
-	sizebuf_t wire;
 	char hex[AC_WIRE_MAX*2+1], op[21], basis[21], marker[AC_MARKER_MAX];
-	const char *nonce, *fmt = AC_Format(msg->prim.anglesize);
+	const char *nonce;
 	func_t callback;
-	int i, argc, builtin;
+	int i, argc, builtin, delta;
 	string_t arg;
 	unsigned char *argsizes;
 	globalvars_t *pr_globals;
@@ -1564,23 +1565,35 @@ static void SV_AngleCause(client_t *client, sizebuf_t *msg, const pvec_t *ang, q
 		svprogfuncs->IsRunning(svprogfuncs) || msg->overflowed ||
 		msg->maxsize-msg->cursize < AC_MARKER_MAX+AC_WIRE_MAX+2)
 		return;
-	callback = PR_FindFunction(svprogfuncs, "SV_RecAngleOperation", PR_ANY);
-	if (!callback || !svprogfuncs->GetFunctionInfo(svprogfuncs, callback, &argc, &argsizes, &builtin, NULL, 0) ||
-		argc != 5 || builtin >= 0) return;
-	for (i = 0; i < 5; i++) if (argsizes[i] != 1) return;
-	memset(&wire, 0, sizeof(wire));
-	wire.data = bytes; wire.maxsize = sizeof(bytes); wire.prim = msg->prim;
-	MSG_WriteByte(&wire, svc_setangle);
-	for (i = 0; i < 3; i++) MSG_WriteAngle(&wire, (i == 2 && !roll)?0:ang[i]);
-	AC_Encode(hex, bytes, wire.cursize);
-	if (!AC_WireHex(hex, msg->prim.anglesize)) return;
+	// P1865: SV_RecAngleOperationCtx (6 args) takes ABS and delta; without it the P1565 5-argument
+	// SV_RecAngleOperation still takes ABS, so engine and progs may be swapped in either order.
+	callback = PR_FindFunction(svprogfuncs, "SV_RecAngleOperationCtx", PR_ANY);
+	if (callback && svprogfuncs->GetFunctionInfo(svprogfuncs, callback, &argc, &argsizes, &builtin, NULL, 0) &&
+		argc == 6 && builtin < 0)
+		;
+	else
+	{
+		callback = PR_FindFunction(svprogfuncs, "SV_RecAngleOperation", PR_ANY);
+		if (AC_IsDelta(fmt) || *context || !callback ||
+			!svprogfuncs->GetFunctionInfo(svprogfuncs, callback, &argc, &argsizes, &builtin, NULL, 0) ||
+			argc != 5 || builtin >= 0) return;
+	}
+	for (i = 0; i < argc; i++) if (argsizes[i] != 1) return;
+	if (!size || size > AC_WIRE_MAX) return;
+	AC_Encode(hex, bytes, size);
+	if (AC_IsDelta(fmt) ? (size != 7 || bytes[0] != svcfte_setangledelta) : !AC_WireHex(hex, msg->prim.anglesize)) return;
 	if (client->anglecause_map != svs.spawncount)
 	{
 		client->anglecause_map = svs.spawncount;
 		client->anglecause_op = 0;
+		memset(client->anglecause_pend, 0, sizeof(client->anglecause_pend));
 	}
 	if (client->anglecause_op == ~(quint64_t)0) return; // exhausted identities stay unavailable
-	Q_snprintfz(op, sizeof(op), "%"PRIu64, (uint64_t)++client->anglecause_op);
+	// P1865: an ABS operation spends its identity before the callback, exactly as P1565 does; a delta takes the next
+	// identity only once the recorder returns a nonce (it wrote the row). With the delta switch off no delta row is
+	// ever written, so the REC's identities -- and every byte -- are main's.
+	delta = AC_IsDelta(fmt);
+	Q_snprintfz(op, sizeof(op), "%"PRIu64, (uint64_t)(delta ? client->anglecause_op + 1 : ++client->anglecause_op));
 	Q_snprintfz(basis, sizeof(basis), "%u", client->netchan.incoming_acknowledged);
 	if (!svprogfuncs->SaveReserved(svprogfuncs)) return;
 	pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
@@ -1597,18 +1610,99 @@ static void SV_AngleCause(client_t *client, sizebuf_t *msg, const pvec_t *ang, q
 	arg = svprogfuncs->TempString(svprogfuncs, hex);
 	pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
 	G_INT(OFS_PARM4) = arg;
-	svprogfuncs->callargc = 5;
+	if (argc == 6)
+	{
+		arg = svprogfuncs->TempString(svprogfuncs, context);
+		pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+		G_INT(OFS_PARM5) = arg;
+	}
+	svprogfuncs->callargc = argc;
 	PR_ExecuteProgram(svprogfuncs, callback);
 	pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
 	nonce = PR_GetString(svprogfuncs, G_INT(OFS_RETURN));
+	if (delta && AC_Hex(nonce, 32))
+		client->anglecause_op++;	// the row is written under this identity, sent or not
 	if (AC_Hex(nonce, 32) && !msg->overflowed &&
 		msg->maxsize-msg->cursize >= AC_MARKER_MAX+AC_WIRE_MAX+2)
 	{
 		Q_snprintfz(marker, sizeof(marker), "//ac1 %s %s %s %s %s\n", nonce, op, basis, fmt, hex);
 		MSG_WriteByte(msg, svc_stufftext);
 		MSG_WriteString(msg, marker);
+		if (delta)
+		{	// P1865: the first command acknowledging this packet is recorded (SV_AngleCauseAck) under the nonce and
+			// identity the row was written with; oldest slot replaced
+			int slot = 0;
+			for (i = 1; i < countof(client->anglecause_pend); i++)
+				if (!client->anglecause_pend[i].op || (client->anglecause_pend[slot].op && client->anglecause_pend[i].op < client->anglecause_pend[slot].op))
+					slot = i;
+			client->anglecause_pend[slot].op = client->anglecause_op;
+			client->anglecause_pend[slot].seq = seq;
+			Q_strncpyz(client->anglecause_pend[slot].nonce, nonce, sizeof(client->anglecause_pend[slot].nonce));
+		}
 	}
 	svprogfuncs->RestoreReserved(svprogfuncs);
+}
+
+static void SV_AngleCause(client_t *client, sizebuf_t *msg, const pvec_t *ang, qboolean roll)
+{
+	unsigned char bytes[AC_WIRE_MAX];
+	sizebuf_t wire;
+	int i;
+	if (!*AC_Format(msg->prim.anglesize)) return;
+	memset(&wire, 0, sizeof(wire));
+	wire.data = bytes; wire.maxsize = sizeof(bytes); wire.prim = msg->prim;
+	MSG_WriteByte(&wire, svc_setangle);
+	for (i = 0; i < 3; i++) MSG_WriteAngle(&wire, (i == 2 && !roll)?0:ang[i]);
+	SV_AngleCauseWire(client, msg, bytes, wire.cursize, AC_Format(msg->prim.anglesize), "", 0);
+}
+
+// P1865: called from an idle VM with the newest command of each received packet. A pending delta whose
+// carrying packet this packet acknowledges gets its ack row (that command's sequence and angles), named by the
+// identity and nonce its operation row was written with; no row if the game code refuses (recorder off, paused,
+// switch off, or a different nonce now -- a resumed run), and the operation then stays unbound.
+void SV_AngleCauseAck(client_t *client, const usercmd_t *cmd)
+{
+	func_t callback;
+	int i, j, argc, builtin;
+	unsigned char *argsizes;
+	globalvars_t *pr_globals;
+	char op[21], nonce[33], tail[40];
+	string_t arg;
+	if (client->protocol != SCP_QUAKEWORLD || client->seat || client->controller || client->controlled ||
+		!svprogfuncs || svprogfuncs->progsversion != PROGSTRUCT_VERSION || !svprogfuncs->IsRunning ||
+		!svprogfuncs->SaveReserved || !svprogfuncs->RestoreReserved || svprogfuncs->IsRunning(svprogfuncs) ||
+		client->anglecause_map != svs.spawncount)
+		return;
+	for (i = 0; i < countof(client->anglecause_pend); i++)
+	{
+		if (!client->anglecause_pend[i].op || (int)(client->netchan.incoming_acknowledged - client->anglecause_pend[i].seq) < 0)
+			continue;
+		Q_snprintfz(op, sizeof(op), "%"PRIu64, (uint64_t)client->anglecause_pend[i].op);
+		Q_strncpyz(nonce, client->anglecause_pend[i].nonce, sizeof(nonce));
+		client->anglecause_pend[i].op = 0;
+		if (!AC_Hex(nonce, 32)) continue;
+		callback = PR_FindFunction(svprogfuncs, "SV_RecAngleAck", PR_ANY);
+		if (!callback || !svprogfuncs->GetFunctionInfo(svprogfuncs, callback, &argc, &argsizes, &builtin, NULL, 0) ||
+			argc != 4 || builtin >= 0) continue;
+		for (j = 0; j < 4; j++) if (argsizes[j] != 1) break;
+		if (j < 4) continue;
+		AC_AckContext(tail, sizeof(tail), cmd->sequence, cmd->angles);
+		if (!svprogfuncs->SaveReserved(svprogfuncs)) return;
+		pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+		G_INT(OFS_PARM0) = EDICT_TO_PROG(svprogfuncs, client->edict);
+		arg = svprogfuncs->TempString(svprogfuncs, op);
+		pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+		G_INT(OFS_PARM1) = arg;
+		arg = svprogfuncs->TempString(svprogfuncs, nonce);
+		pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+		G_INT(OFS_PARM2) = arg;
+		arg = svprogfuncs->TempString(svprogfuncs, tail);
+		pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+		G_INT(OFS_PARM3) = arg;
+		svprogfuncs->callargc = 4;
+		PR_ExecuteProgram(svprogfuncs, callback);
+		svprogfuncs->RestoreReserved(svprogfuncs);
+	}
 }
 
 void SV_SendFixAngle(client_t *client, sizebuf_t *msg, int fixtype, qboolean roll)
@@ -1669,13 +1763,37 @@ void SV_SendFixAngle(client_t *client, sizebuf_t *msg, int fixtype, qboolean rol
 		}
 		if (fixtype == FIXANGLE_DELTA && (controller->fteprotocolextensions2 & PEXT2_SETANGLEDELTA))
 		{
-			MSG_WriteByte (msg, svcfte_setangledelta);
+			// P1865: the delta wire (AC_DeltaWire: newa = target - SHORT2ANGLE(lastcmd), MSG_WriteAngle16's rounding)
+			// is built before the recorder callback, which may relocate QC storage behind `ang`, and these
+			// exact bytes are sent. The REC row also gets the target, lastcmd and outgoing packet sequence.
+			float target[3];
+			short lastcmd[3];
+			unsigned char bytes[7];
+			char context[64];
 			for (i=0 ; i < 3 ; i++)
 			{
-				float newa = ang[i] - SHORT2ANGLE(client->lastcmd.angles[i]);	//FTESurf Patch 396: was int, so every delta landed up to 1 deg short
-				MSG_WriteAngle16 (msg, newa);
-				client->lastcmd.angles[i] = ANGLE2SHORT(ang[i]);
+				target[i] = ang[i];
+				lastcmd[i] = client->lastcmd.angles[i];
 			}
+			if (!AC_DeltaInRange(target))
+			{	// the pre-P1865 path, byte for byte, and no context
+				MSG_WriteByte (msg, svcfte_setangledelta);
+				for (i=0 ; i < 3 ; i++)
+				{
+					MSG_WriteAngle16 (msg, target[i] - SHORT2ANGLE(lastcmd[i]));
+					client->lastcmd.angles[i] = ANGLE2SHORT(target[i]);
+				}
+				goto delta_done;
+			}
+			AC_DeltaWire(bytes, svcfte_setangledelta, target, lastcmd);
+			AC_DeltaContext(context, sizeof(context), target, lastcmd, client->lastcmd.sequence,
+				controller->netchan.outgoing_sequence);
+			SV_AngleCauseWire(client, msg, bytes, sizeof(bytes), AC_DELTA_FORMAT, context, controller->netchan.outgoing_sequence);
+			for (i=0 ; i < 7 ; i++)
+				MSG_WriteByte (msg, bytes[i]);
+			for (i=0 ; i < 3 ; i++)
+				client->lastcmd.angles[i] = ANGLE2SHORT(target[i]);
+delta_done:;
 		}
 		else
 		{

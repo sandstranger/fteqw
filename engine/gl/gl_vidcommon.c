@@ -96,6 +96,7 @@ void (APIENTRY *qglDeleteRenderbuffersEXT)(GLsizei n, const GLuint* ids);
 void (APIENTRY *qglFramebufferTexture2DEXT)(GLenum target, GLenum attachmentPoint, GLenum textureTarget, GLuint textureId, GLint  level);
 void (APIENTRY *qglBlitFramebufferEXT)(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter);	//FTESurf Patch 1237: gl3 / EXT_framebuffer_blit, may be NULL
 void (APIENTRY *qglRenderbufferStorageMultisampleEXT)(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height);	//FTESurf Patch 1260: may be NULL
+void (APIENTRY *qglCopyImageSubData)(GLuint srcName, GLenum srcTarget, GLint srcLevel, GLint srcX, GLint srcY, GLint srcZ, GLuint dstName, GLenum dstTarget, GLint dstLevel, GLint dstX, GLint dstY, GLint dstZ, GLsizei w, GLsizei h, GLsizei d);	//FTESurf Patch 1885: gl4.3 / ARB_copy_image, may be NULL
 FTEPFNGLVERTEXATTRIBPOINTERPROC			qglVertexAttribPointer;
 FTEPFNGLVERTEXATTRIB4FPROC				qglVertexAttrib4f;
 FTEPFNGLGETVERTEXATTRIBIVPROC			qglGetVertexAttribiv;
@@ -730,6 +731,7 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 	qglFramebufferTexture2DEXT	= NULL;
 	qglBlitFramebufferEXT		= NULL;
 	qglRenderbufferStorageMultisampleEXT = NULL;
+	qglCopyImageSubData			= NULL;	//FTESurf Patch 1885
 
 #endif
 
@@ -1417,6 +1419,8 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 				gl_config.blit_noscale = false;
 			}
 		}
+		if (!gl_config_gles && (gl_config.glversion >= 4.3 || GL_CheckExtension("GL_ARB_copy_image")))
+			qglCopyImageSubData		= (void *)getglext("glCopyImageSubData");	//FTESurf Patch 1885: the sun cascades' kept world depth
 
 		gl_config.arb_framebuffer_srgb = GL_CheckExtension("GL_ARB_framebuffer_sRGB");
 	}
@@ -2513,6 +2517,13 @@ static const char *glsl_hdrs[] =
 						"#define cascsamp(x,y) float(texture2D(smap, sc.xy + vec2(x,y)*l_shadowmapscale.xy).r >= sc.z)\n"
 						"#define cascnear(z) float(texture2D(smap, sc.xy).r >= z)\n"
 					"#endif\n"
+					//FTESurf Patch 1918: a world receiver (lightmapped/transition/defaultwall) defines CASCADE_ZUNBIAS as
+					//r_shadows_bias - r_shadows_worldbias and gets that much of the cascade matrix's bias back (info.w is
+					//each cascade's 1/(2 x depth range)): the world casts its faces turned away from the sun, so it never
+					//meets itself, and the model bias let sun through concave seams
+					"#ifndef CASCADE_ZUNBIAS\n"
+						"#define CASCADE_ZUNBIAS 0.0\n"
+					"#endif\n"
 					"float CascadeShadowFilter(sampler2DShadow smap, vec4 cubeproj, vec3 wpos)\n"
 					"{\n"
 						"float sprev = -1.0, wprev = 0.0;\n"	//FTESurf Patch 1766: the cascade before, while blending into this one
@@ -2523,6 +2534,7 @@ static const char *glsl_hdrs[] =
 							"vec4 cp = l_fakeshadowworld[i] * vec4(wpos, 1.0);\n"
 							"vec3 c = (cp.xyz/cp.w + vec3(1.0)) * 0.5;\n"
 							"float e = max(max(abs(c.x-0.5), abs(c.y-0.5)), abs(c.z-0.5));\n"
+							"c.z += CASCADE_ZUNBIAS * l_fakeshadowinfo[i].w;\n"
 							"if (e < 0.47 || (i == FAKESHADOWS_SUNCELLS-1 && e < 0.5))\n"
 							"{\n"
 								"vec3 sc = vec3(l_fakeshadowcell[i].xy + c.xy*l_fakeshadowcell[i].zw, c.z);\n"
@@ -3933,6 +3945,7 @@ void GL_ForgetPointers(void)
 	qglBlitFramebufferEXT		= NULL;
 	qglRenderbufferStorageMultisampleEXT = NULL;
 	qglGetInternalformativ		= NULL;
+	qglCopyImageSubData			= NULL;	//FTESurf Patch 1885
 #endif
 
 	//no GL_EXT_stencil_two_side

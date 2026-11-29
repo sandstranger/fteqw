@@ -13,6 +13,9 @@ model meshes are interpolated multiple times per frame
 #include "../vk/vkrenderer.h"
 #endif
 #include "glquake.h"
+#ifdef GLQUAKE
+static void Sh_FakeAtlasSpoiled(void);	//FTESurf Patch 1882/1883 (review)
+#endif
 #include "shader.h"
 
 #ifdef D3D9QUAKE
@@ -120,7 +123,16 @@ static cvar_t r_shadows_res					= CVARAFD("r_shadows_res", "2048", "r_shadows_fa
 //ortho branch).  Replaces pcf.h's old radius-SCALED 0.015 NDC bias (~15qu at distance 1024),
 //which cut shadows off well before their caster touched the ground.  Raise if shadow acne
 //appears on steep surfaces; lower for even tighter contact.
-cvar_t r_shadows_bias						= CVARD("r_shadows_bias", "2", "r_shadows 2 shadow depth bias in world units. Lower = shadows hug contact points tighter; higher = kills acne on steep surfaces.");
+/*FTESurf Patch 1912: 2 -> 0.5. The world casts its faces turned away from the sun (Patch 1765), so a sunlit world face
+  is never compared against itself and needs little bias, while 2 units lifted a receiver within 2 units of a concave
+  corner clear of the corner's own depth: Lex's bhop_canals save 48, a bright line of sun along the dark tunnel's seam
+  (gone at 0.5, thinner at 1). At 0.5 only a few thin bush branches change (self-shadowed like Momentum's).*/
+/*FTESurf Patch 1918: the world's own receivers (the vmt lightmapped and transition shaders, defaultwall) take this bias
+  instead: the world casts its faces turned away from the sun (Patch 1765), so a world face is never compared against
+  itself, and P1912's 0.5 still let a thin line of sun through bhop_canals save 48's concave seam (0 shows none, as
+  Momentum). Models keep r_shadows_bias: thin ones (a bush's branches) do meet themselves.*/
+cvar_t r_shadows_worldbias					= CVARD("r_shadows_worldbias", "0", "FTESurf Patch 1918: the sun cascades' depth bias, in world units, for world surfaces (models use r_shadows_bias). The world casts its faces turned away from the sun, so 0 shows no acne, and any bias lets sun through concave seams.");
+cvar_t r_shadows_bias						= CVARD("r_shadows_bias", "0.5", "r_shadows 2 shadow depth bias in world units. Lower = shadows hug contact points and corners tighter (2 let sun through concave seams); higher = kills acne on steep surfaces and thin models.");
 //nettest: contact-shadow gap fade (consumed in glsl sys/pcf.h FAKESHADOWS path).  The single
 //global ortho shadow map has no world occluder, so a caster on an upper floor leaks its shadow
 //onto the floor below.  This keeps a receiver shadowed only where its occluder is within this
@@ -2559,7 +2571,10 @@ static qboolean sh_fakecell_active;
 static int sh_fakecell_x, sh_fakecell_y;
 
 static void Sh_DrawSunWorldChunks(dlight_t *l);	//FTESurf Patch 1765
+extern int r_skyroomlevel;	//gl_warp.c, FTESurf Patch 1018: the recursion level the 3D sky room draws at, else -1
 static qboolean sh_drawsunworld;
+static qboolean sh_cascade_batch;
+static qboolean sh_noents;	//FTESurf Patch 1885: a kept world-depth render draws the world alone
 static void Sh_GenShadowFace(dlight_t *l, vec3_t axis[3], int lighttype, shadowmesh_t *smesh, int face, int smsize, int txsize, float proj[16], const qbyte *lightpvs)
 {
 	vec3_t t1,t2,t3;
@@ -2730,7 +2745,8 @@ static void Sh_GenShadowFace(dlight_t *l, vec3_t axis[3], int lighttype, shadowm
 		//Bracketed so we know whether the 429us Shadow generation bucket is dominated by these
 		//repeated walks or by the classification loop, instead of assuming.
 		RSpeedMark();
-		GLBE_BaseEntTextures(lightpvs, NULL);
+		if (!sh_noents)
+			GLBE_BaseEntTextures(lightpvs, NULL);
 		RSpeedEnd(RSPEED_SHADOW_ENTDRAW);
 		}
 
@@ -2815,7 +2831,13 @@ qboolean Sh_GenShadowMap (dlight_t *l, int lighttype, vec3_t axis[3], qbyte *lvi
 		twidth = theight = txsize;
 
 		if (lighttype & LSHADER_FAKESHADOWS)
+		{
 			smapidx = 2;
+#ifdef GLQUAKE
+			if (qrenderer == QR_OPENGL)
+				Sh_FakeAtlasSpoiled();	//review: the cascade passes' kept cells and saved slot state are gone
+#endif
+		}
 		else
 			smapidx = 1;
 	}
@@ -3732,10 +3754,33 @@ static void Sh_CascadeCellRect(int idx, int n, int txsize, int *ox, int *oy, int
 static cvar_t r_shadows_cascade_res = CVARD("r_shadows_cascade_res", "4096", "FTESurf Patch 1766: the sun cascade atlas size on a Source map (the larger of this and r_shadows_res); each of its four cascades gets a quarter.");
 cvar_t r_shadows_propselfshadow = CVARD("r_shadows_propselfshadow", "1", "FTESurf Patch 1765: on a Strata cascade map (r_shadows_sunfloor set) a Source prop that casts the sun's shadow also receives the cascades, its own shadow included, as Strata's do. 0 = it does not (Patch 1732's rule, kept off cascade maps).");
 cvar_t r_shadows_worldcull = CVARD("r_shadows_worldcull", "1", "FTESurf Patch 1765: which faces of the world the sun cascades draw (r_shadows_worldcast). 1 = those turned away from the sun (default: a sunlit face never meets itself in the map), 0 = those facing it, 2 = both.");
+/*FTESurf Patch 1917: the settings under which vertexlit.glsl's live sun (Patch 1783) lights a Source model that takes the
+  cascades: r_shadows 2 with cascades (not direction slots) on a cascade map, the world cast, a baked sun level to light
+  with, props receiving the cascades, and r_shadows_livefold on.  gl_alias.c then folds such a model's light without the
+  sun (the shader adds it per pixel under the cascades) and the shader keeps the fold's directional term -- the map's own
+  lights -- where Patch 1783 took all of it out: bhop_canals' indoor barrels and cans lost the spot lights over them and
+  drew flat.  The per-frame cascade state is not used: a model can be lit inside the cascade pass itself.*/
+static cvar_t r_shadows_livefold = CVARD("r_shadows_livefold", "1", "FTESurf Patch 1917: a Source model lit by the live cascade sun folds its light without the sun and keeps its other directional light (the map's lamps). 0 = the fold carries the sun and the live sun replaces its whole directional term (Patch 1783).");
+static cvar_t r_shadows_worldcast;
+//FTESurf Patch 1919: the same, whatever r_shadows_livefold says -- vertexlit.glsl adds the live sun to a model that takes the
+//cascades either way, so a Source lighting state (gl_alias.c R_ModelSrcLight) must leave the sun out then
+qboolean Sh_LiveSunCascades(void)
+{
+	extern cvar_t r_shadows, r_shadows_sunlm, r_shadows_sunfloor, r_shadows_propselfshadow;
+	return r_shadows.ival == 2 && r_shadows_cascades.ival > 1 && r_shadows_slots.ival <= 1 &&
+		r_shadows_worldcast.ival && r_shadows_propselfshadow.ival &&
+		r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0 &&
+		r_shadows_sunlm.vec4[0] + r_shadows_sunlm.vec4[1] + r_shadows_sunlm.vec4[2] > 0;
+}
+qboolean Sh_LiveSunExpected(void)
+{
+	return r_shadows_livefold.ival && Sh_LiveSunCascades();
+}
 static cvar_t r_shadows_worldcast = CVARD("r_shadows_worldcast", "1", "FTESurf Patch 1765: on a Source map the r_shadows 2 sun cascades draw the world's opaque faces as well as models, as Strata's do (the lightmap holds only a coarse blur of the world's sun shadows). 0 = models only (cheaper).");
 static const model_t *sh_sunworldmodel;
 static const msurface_t *sh_sunworldsurfaces;	//the model's surface array it was built from (a reload reallocates it)
 static int sh_sunworldnumsurfaces;
+static qboolean sh_sunworldskyless;
 static qboolean sh_sunworldbuilt;
 typedef struct
 {
@@ -3744,7 +3789,14 @@ typedef struct
 } sunchunk_t;
 static sunchunk_t *sh_sunchunks;
 static unsigned int sh_numsunchunks;
-static msurface_t **sh_sunsurfs;	//the casting faces, Morton-sorted; a chunk is a run of them
+typedef struct
+{	//FTESurf Patch 1911: what the cascade loop reads of a casting face, kept in Morton order: the surface -> batch ->
+	//shadowbatch chase was two cache misses a face (~60% of Sh_GenShadowFace on bhop_canals).  Both belong to the world's
+	//memgroup and its shadow batches, which free this list with them (Sh_PurgeShadowMeshes, Sh_Shutdown).
+	mesh_t *mesh;
+	unsigned int batch;	//its shadowbatch
+} sunsurf_t;
+static sunsurf_t *sh_sunsurfs;	//the casting faces, Morton-sorted; a chunk is a run of them
 typedef struct
 {
 	unsigned int count, max;
@@ -3752,6 +3804,9 @@ typedef struct
 } sunbatch_t;
 static sunbatch_t *sh_sunbatches;	//per cl.worldmodel shadowbatch, refilled for each cascade
 static unsigned int sh_numsunbatches;
+static mesh_t **sh_sunrun;
+static unsigned int sh_sunrunmax;
+static unsigned int sh_skycascadesworld;	//FTESurf Patch 1880: bumped whenever the world's shadow data is freed
 static void Sh_SunWorldMeshFree(void)
 {
 	unsigned int i;
@@ -3760,6 +3815,9 @@ static void Sh_SunWorldMeshFree(void)
 	Z_Free(sh_sunbatches);
 	sh_sunbatches = NULL;
 	sh_numsunbatches = 0;
+	BZ_Free(sh_sunrun);
+	sh_sunrun = NULL;
+	sh_sunrunmax = 0;
 	BZ_Free(sh_sunchunks);
 	sh_sunchunks = NULL;
 	sh_numsunchunks = 0;
@@ -3768,6 +3826,8 @@ static void Sh_SunWorldMeshFree(void)
 	sh_sunworldmodel = NULL;
 	sh_sunworldsurfaces = NULL;
 	sh_sunworldbuilt = false;
+	sh_sunworldskyless = false;
+	sh_skycascadesworld++;	//FTESurf Patch 1880: the sky room's kept cascades were drawn from the world being freed (Patch 1885: and the kept world depth)
 }
 typedef struct
 {
@@ -3796,10 +3856,29 @@ static qboolean Sh_SunWorldMesh(void)
 	vec3_t ext;
 	if (!r_shadows_worldcast.ival || !wm || wm->loadstate != MLS_LOADED || !(wm->engineflags & MDLF_SOURCEBSP) || !wm->surfaces)
 		return false;
-	if (sh_sunworldmodel == wm && sh_sunworldbuilt && sh_sunworldsurfaces == wm->surfaces && sh_sunworldnumsurfaces == wm->numsurfaces &&
-		wm->numshadowbatches == (int)sh_numsunbatches)
-		return sh_numsunchunks > 0;
+	if (sh_sunworldmodel == wm && sh_sunworldsurfaces == wm->surfaces && sh_sunworldnumsurfaces == wm->numsurfaces)
+	{
+		if (sh_sunworldskyless)
+			return false;
+		if (sh_sunworldbuilt && wm->numshadowbatches == (int)sh_numsunbatches)
+			return sh_numsunchunks > 0;
+	}
 	Sh_SunWorldMeshFree();
+	sh_sunworldmodel = wm;
+	sh_sunworldsurfaces = wm->surfaces;
+	sh_sunworldnumsurfaces = wm->numsurfaces;
+
+	// A skyname or an env_cascade_light can survive a port with no sky faces. Do not let
+	// sealed world geometry cast sun shadows over baked local lights. Model casters still run.
+	for (i = 0; i < wm->numsurfaces; i++)
+		if (wm->surfaces[i].flags & (SURF_DRAWSKY | SURF_DRAWSKYBOX))
+			break;
+	if (i == wm->numsurfaces)
+	{
+		sh_sunworldskyless = true;
+		return false;
+	}
+
 	if (!wm->numshadowbatches)
 		SH_CalcShadowBatches(wm);
 	VectorSubtract(wm->maxs, wm->mins, ext);
@@ -3843,7 +3922,8 @@ static qboolean Sh_SunWorldMesh(void)
 		msurface_t *surf = list[i].surf;
 		sunchunk_t *ch;
 		int v;
-		sh_sunsurfs[i] = surf;
+		sh_sunsurfs[i].mesh = surf->mesh;	//FTESurf Patch 1911 (both checked above)
+		sh_sunsurfs[i].batch = surf->sbatch->user.bmodel.shadowbatch;
 		if (!sh_numsunchunks || tris >= 1024)
 		{
 			c = sh_numsunchunks++;
@@ -3862,9 +3942,6 @@ static qboolean Sh_SunWorldMesh(void)
 	BZ_Free(list);
 	sh_numsunbatches = wm->numshadowbatches;
 	sh_sunbatches = Z_Malloc(sizeof(*sh_sunbatches) * max(1, sh_numsunbatches));	//zeroed: count/max/meshes start empty
-	sh_sunworldmodel = wm;
-	sh_sunworldsurfaces = wm->surfaces;
-	sh_sunworldnumsurfaces = wm->numsurfaces;
 	sh_sunworldbuilt = true;
 	return sh_numsunchunks > 0;
 }
@@ -3879,6 +3956,7 @@ static void Sh_DrawSunWorldChunks(dlight_t *l)
 	unsigned int i, j, b, ofl = r_refdef.flipcull, dbgsurfs = 0, dbgbatches = 0;
 	float d1 = DotProduct(l->origin, l->axis[1]), d2 = DotProduct(l->origin, l->axis[2]), d0 = DotProduct(l->origin, l->axis[0]);
 	float far0 = d0 + r_shadow_orthodepth, r = l->radius;
+
 	if (!sh_sunworldbuilt || wm != sh_sunworldmodel || sh_numsunbatches != (unsigned int)wm->numshadowbatches || !wm->shadowbatches)
 		return;
 	for (b = 0; b < sh_numsunbatches; b++)
@@ -3904,32 +3982,68 @@ static void Sh_DrawSunWorldChunks(dlight_t *l)
 			continue;
 		for (j = ch->firstsurf; j < ch->firstsurf + ch->numsurfs; j++)
 		{
-			msurface_t *surf = sh_sunsurfs[j];
+			const sunsurf_t *ss = &sh_sunsurfs[j];
 			sunbatch_t *sb;
-			int bi = surf->sbatch ? surf->sbatch->user.bmodel.shadowbatch : -1;
-			if (bi < 0 || (unsigned int)bi >= sh_numsunbatches || !surf->mesh)
+			if (ss->batch >= sh_numsunbatches)
 				continue;
-			sb = &sh_sunbatches[bi];
+			sb = &sh_sunbatches[ss->batch];
 			if (sb->count == sb->max)
 			{
 				sb->max = sb->max ? sb->max * 2 : 64;
 				sb->meshes = BZ_Realloc(sb->meshes, sizeof(*sb->meshes) * sb->max);
 			}
-			sb->meshes[sb->count++] = surf->mesh;
+			sb->meshes[sb->count++] = ss->mesh;
 			dbgsurfs++;
 		}
 	}
 	if (r_shadows_worldcull.ival == 1)
 		r_refdef.flipcull ^= SHADER_CULL_FLIP;
-	for (b = 0; b < sh_numsunbatches; b++)	//(worldcull 2: both faces, BEF_FORCETWOSIDED below)
+	for (b = 0; b < sh_numsunbatches; b++)
 	{
-		texture_t *tex;
-		if (!sh_sunbatches[b].count)
+		texture_t *tex = wm->shadowbatches[b].tex;
+		vbo_t *vbo = wm->shadowbatches[b].vbo;
+		const unsigned int flags = r_shadows_worldcull.ival == 2 ? BEF_FORCETWOSIDED : 0;
+		sunbatch_t *sb = &sh_sunbatches[b];
+		unsigned int k, total, head = b;
+		if (!sb->count || !tex || !tex->shader || !vbo)
 			continue;
-		tex = wm->shadowbatches[b].tex;
-		if (!tex || !tex->shader || !wm->shadowbatches[b].vbo)
-			continue;
-		BE_DrawMesh_List(tex->shader, sh_sunbatches[b].count, sh_sunbatches[b].meshes, wm->shadowbatches[b].vbo, NULL, r_shadows_worldcull.ival == 2 ? BEF_FORCETWOSIDED : 0);
+		total = sb->count;
+		if (sh_cascade_batch)
+		{
+			for (k = b+1; k < sh_numsunbatches; k++)
+			{
+				texture_t *other = wm->shadowbatches[k].tex;
+				sunbatch_t *tail = &sh_sunbatches[k];
+				if (!tail->count || !other || !other->shader || !wm->shadowbatches[k].vbo)
+					continue; // no draw, can't interrupt a compatible run
+				if (wm->shadowbatches[k].vbo != vbo || !GLBE_CascadeDepthRun(tex->shader, other->shader, vbo, flags))
+					break;
+				total += tail->count;
+			}
+			b = k - 1;
+		}
+		if (total == sb->count)
+			BE_DrawMesh_List(tex->shader, sb->count, sb->meshes, vbo, NULL, flags);
+		else
+		{
+			// One reusable buffer, not one retained allocation per possible run head.
+			unsigned int offset = 0;
+			if (total > sh_sunrunmax)
+			{
+				sh_sunrunmax = total;
+				sh_sunrun = BZ_Realloc(sh_sunrun, sizeof(*sh_sunrun) * sh_sunrunmax);
+			}
+			for (k = head; k <= b; k++)
+			{
+				sunbatch_t *tail = &sh_sunbatches[k];
+				texture_t *other = wm->shadowbatches[k].tex;
+				if (!tail->count || !other || !other->shader || !wm->shadowbatches[k].vbo)
+					continue;
+				memcpy(sh_sunrun + offset, tail->meshes, sizeof(*sh_sunrun) * tail->count);
+				offset += tail->count;
+			}
+			BE_DrawMesh_List(tex->shader, total, sh_sunrun, vbo, NULL, flags);
+		}
 		dbgbatches++;
 	}
 	r_refdef.flipcull = ofl;
@@ -3940,7 +4054,98 @@ static void Sh_DrawSunWorldChunks(dlight_t *l)
 	}
 }
 
-static void Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize)
+static uploadfmt_t Sh_ShadowDepthFormat(void)
+{
+	if (r_shadow_shadowmapping_depthbits.ival >= 32 && sh_config.texfmt[PTI_DEPTH32])
+		return PTI_DEPTH32;
+	if (r_shadow_shadowmapping_depthbits.ival >= 24 && sh_config.texfmt[PTI_DEPTH24])
+		return PTI_DEPTH24;
+	if (r_shadow_shadowmapping_depthbits.ival >= 24 && sh_config.texfmt[PTI_DEPTH24_8])
+		return PTI_DEPTH24_8;
+	return PTI_DEPTH16;
+}
+//leave a sane sun slot selected for the forward pass (matches the direction atlas epilogue).
+static void Sh_CascadeEpilogue(dlight_t *l, const vec3_t sundir, int txsize)
+{
+	l->radius = r_shadows_distance.value;
+	VectorCopy(sundir, l->axis[0]);
+	VectorNormalize(l->axis[0]);
+	VectorVectors(l->axis[0], l->axis[1], l->axis[2]);
+	VectorNegate(l->axis[1], l->axis[1]);
+	Sh_OrthoAlignToFrustum(l, txsize);
+	BE_SelectDLight(l, vec3_origin, l->axis, LSHADER_SMAP|LSHADER_ORTHO);
+}
+/*FTESurf Patch 1883: the main view's far sun cascades take turns.
+  All four cascades were drawn every frame, the outer ones holding nearly all of the world they cast (bhop_canals: radii
+  148/444/1333/4000).  Now the inner half is drawn every frame and the outer half one a frame in turn, each keeping the
+  depth and the slot matrix it was drawn with until its next turn -- a matched pair, so the static world shadows exactly
+  as it did; only a caster that moves more than the second cascade's radius from the eye updates every other frame
+  (85 times a second at 170 fps).  A setting they use changing, anything else drawn into the atlas (a portal's
+  cascades, r_shadows_capturecascades 0), or the eye moving r_shadows_cascadestagger_move of a cascade's radius since
+  it was drawn draws it (or all) again at once.*/
+static cvar_t r_shadows_cascadestagger = CVARD("r_shadows_cascadestagger", "1", "FTESurf Patch 1883: 1 = the outer half of the main view's sun cascades are drawn one a frame in turn (each every other frame at 4 cascades), keeping their depth and matrix between; the inner half every frame. 0 = every cascade every frame, as before Patch 1883.");
+static cvar_t r_shadows_cascadestagger_move = CVARD("r_shadows_cascadestagger_move", "0.25", "FTESurf Patch 1883: the share of a kept sun cascade's radius the eye may move before it is drawn again out of turn.");
+static struct
+{
+	qboolean valid;
+	model_t *model;
+	unsigned int world;
+	int cascades, txsize;
+	uploadfmt_t fmt;
+	float outer, ratio, distance, bias;
+	vec3_t sundir;
+	qboolean worldcast, nothrowfade;
+	vec3_t eye[SH_MAX_CASCADES];
+	unsigned int turn;
+	fakeshadowstate_t st;
+} sh_maincascades;
+
+/*FTESurf Patch 1885: the main view's sun cascades keep the world's depth.
+  The world (Sh_DrawSunWorldChunks) is static, and a cascade's box only ever moves by whole texels (Sh_OrthoAlignToPoint
+  snaps its centre to the cascade's texel lattice), so the world's depth in this frame's cell is last frame's shifted by
+  whole texels.  Each cascade past r_shadows_staticworld_first draws the world once into a kept map r_shadows_staticworld
+  texels larger on every side (shadowmap 4+s), from an anchor centre; each frame its cell is cleared, the window under this
+  frame's box is copied in (glCopyImageSubData), and only the entities -- props, players, movers -- are drawn over it.
+  The box keeps the anchor's depth centre (its component along the sun), so the depth values are the kept map's exactly;
+  the slot matrix is built from that same centre.  Drawn again when the window would leave the kept map, the eye has moved
+  r_shadows_staticworld_drift of the depth range along the sun, a setting it uses changes, the world reloads, or r_shadows_staticworld_age
+  seconds pass; at most one cascade a frame (the others draw their world into the cell as before that frame).*/
+static cvar_t r_shadows_staticworld = CVARD("r_shadows_staticworld", "192", "FTESurf Patch 1885: on a Source map with sun cascades, each cascade past r_shadows_staticworld_first keeps the world's shadow depth in a map this many texels larger on every side, and per frame copies the part under its box and draws only entities over it (the world is redrawn only when the box nears the kept map's edge). 0 = the world is drawn into every cascade every frame, as before Patch 1885. Needs GL 4.3 / ARB_copy_image.");
+static cvar_t r_shadows_staticworld_first = CVARD("r_shadows_staticworld_first", "1", "FTESurf Patch 1885: the first sun cascade (0 = the nearest) that keeps its world depth; nearer ones move too many texels a frame to gain.");
+static cvar_t r_shadows_staticworld_drift = CVARD("r_shadows_staticworld_drift", "0.0625", "FTESurf Patch 1885 (review): how far, as a fraction of a cascade's depth range, the eye may move along the sun before its kept world depth is drawn again. The kept map keeps its own depth centre and receivers pick their cascade partly by depth, so this bounds how far that choice can shift (0.0625: 1/32 of the cascade test's range).");
+static cvar_t r_shadows_staticworld_age = CVARD("r_shadows_staticworld_age", "5", "FTESurf Patch 1885: seconds a cascade's kept world depth may be used before it is drawn again regardless (0 = no limit).");
+typedef struct
+{
+	qboolean valid;
+	model_t *model;
+	unsigned int world;
+	int smsize, size, cull;
+	uploadfmt_t fmt;
+	float radius, odepth, bias;
+	vec3_t sundir;
+	vec3_t anchor;	//the box centre the kept map was drawn from
+	double time;
+} shstaticworld_t;
+static shstaticworld_t sh_staticworld[SH_MAX_CASCADES];
+//clip x/y of a world point for a cascade box (Sh_GenShadowFace's face 4 view, the cascades' ortho projection)
+static void Sh_CascadeClip(dlight_t *l, const vec3_t org, float radius, float odepth, const vec3_t x, float out[2])
+{
+	float view[16], proj[16], mvp[16], v[4], o[4];
+	vec3_t t3;
+	VectorNegate(l->axis[0], t3);
+	Matrix4x4_CM_LightMatrixFromAxis(view, l->axis[2], l->axis[1], t3, org);
+	Matrix4x4_CM_Orthographic(proj, -radius, radius, radius, -radius, -odepth, odepth);
+	Matrix4_Multiply(proj, view, mvp);
+	VectorCopy(x, v);
+	v[3] = 1;
+	Matrix4x4_CM_Transform4(mvp, v, o);
+	out[0] = o[0] / o[3];
+	out[1] = o[1] / o[3];
+}
+
+//FTESurf Patch 1880: atlas = the shadowmap the cascades are drawn into (2 the views', 3 the 3D sky room's kept one); false
+//when none were drawn (the caller's slot state is then the single map's)
+static qboolean Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize, int atlas)
 {
 	qboolean nothrowfade = (r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0);
 	//FTESurf Patch 1765: the world casts only on a cascade map (r_shadows_sunfloor: Strata's env_cascade_light), whose
@@ -3960,23 +4165,50 @@ static void Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize)
 	float outer, ratio;
 	static int dbgframe;
 	qboolean dbg = r_shadows_cascade_debug.ival && ((dbgframe++ % 60) == 0);
+	unsigned int due, all;	//FTESurf Patch 1883
+	qboolean keep;
+	qboolean staticok[SH_MAX_CASCADES];	//FTESurf Patch 1885: this cell takes the kept world depth
+	int staticsrc[SH_MAX_CASCADES][2];
+	vec3_t staticorg[SH_MAX_CASCADES];
 
 	Sh_CascadeCellRect(0, cascades, txsize, &cx, &cy, &csize);
 	if (csize - 2*inset < 64)
-		{ GLBE_SetFakeShadowCount(1); return; }	/*r_shadows_res too small to subdivide*/
+		{ GLBE_SetFakeShadowCount(1); return false; }	/*r_shadows_res too small to subdivide*/
 
-	if (r_shadow_shadowmapping_depthbits.ival >= 32 && sh_config.texfmt[PTI_DEPTH32])
-		fmt = PTI_DEPTH32;
-	else if (r_shadow_shadowmapping_depthbits.ival >= 24 && sh_config.texfmt[PTI_DEPTH24])
-		fmt = PTI_DEPTH24;
-	else if (r_shadow_shadowmapping_depthbits.ival >= 24 && sh_config.texfmt[PTI_DEPTH24_8])
-		fmt = PTI_DEPTH24_8;
-	else
-		fmt = PTI_DEPTH16;
+	fmt = Sh_ShadowDepthFormat();
 
 	VectorCopy(l->axis[0], sundir);	/*the throw direction the caller set up; every cascade uses it*/
 	outer = max(64.0f, r_shadows_cascade_dist.value);	/*radius of the OUTERMOST (last) cascade*/
 	ratio = bound(1.5f, r_shadows_cascade_ratio.value, 8.0f);	/*each inner cascade is 1/ratio the next one out*/
+
+	//FTESurf Patch 1883: which cascades this frame draws (bit s); the main view may keep its outer half's
+	all = (1u<<cascades)-1;
+	due = all;
+	keep = atlas == 2 && !r_refdef.recurse && r_shadows_cascadestagger.ival && cascades > 2;
+	if (atlas == 2 && !keep)
+		Sh_FakeAtlasSpoiled();	//whatever else draws into the views' atlas spoils the cells the main view kept
+	if (keep && sh_maincascades.valid && sh_maincascades.model == cl.worldmodel && sh_maincascades.world == sh_skycascadesworld &&
+		sh_maincascades.cascades == cascades && sh_maincascades.txsize == txsize && sh_maincascades.fmt == fmt &&
+		sh_maincascades.outer == outer && sh_maincascades.ratio == ratio && sh_maincascades.distance == r_shadows_distance.value &&
+		sh_maincascades.bias == r_shadows_bias.value && VectorCompare(sh_maincascades.sundir, sundir) &&
+		sh_maincascades.worldcast == worldcast && sh_maincascades.nothrowfade == nothrowfade &&
+		GLBE_ShadowAtlasKept(atlas, txsize, txsize, fmt))
+	{
+		int nfar = cascades/2, turn = sh_maincascades.turn++ % (cascades - nfar);	//(not `far`: <windows.h> defines it away)
+		float mv = max(0, r_shadows_cascadestagger_move.value);
+		due = 0;
+		for (s = 0; s < cascades; s++)
+		{
+			float radius = max(16.0f, outer / (float)pow(ratio, (double)(cascades-1-s)));
+			vec3_t d;
+			VectorSubtract(r_origin, sh_maincascades.eye[s], d);
+			if (s < nfar || s - nfar == turn || DotProduct(d, d) > radius*radius*mv*mv)
+				due |= 1u<<s;
+		}
+		GLBE_RestoreFakeShadowState(&sh_maincascades.st, atlas);	//the kept cells' matrices
+	}
+	if (keep)
+		sh_maincascades.valid = false;	//until this draw completes
 
 	memcpy(oprojs, r_refdef.m_projection_std,  sizeof(oprojs));
 	memcpy(oprojv, r_refdef.m_projection_view, sizeof(oprojv));
@@ -3986,9 +4218,133 @@ static void Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize)
 	oldcolourmask   = r_refdef.colourmask;
 	oldexternalview = r_refdef.externalview;
 
-	if (!GLBE_BeginShadowMap(2, txsize, txsize, fmt, &restorefbo))
-		{ GLBE_SetFakeShadowCount(1); return; }
+	sh_cascade_batch = !COM_CheckParm("-nosuncascadebatch");
 
+	//FTESurf Patch 1885: which drawn cells take the kept world depth, drawing (at most) one kept map again first
+	memset(staticok, 0, sizeof(staticok));
+	if (keep && worldcast && r_shadows_staticworld.ival > 0 && GLBE_CanCopyShadow())
+	{
+		qboolean redrawn = false;
+		int margin = bound(16, r_shadows_staticworld.ival, 1024) & ~3;
+		VectorCopy(sundir, l->axis[0]);
+		if (!VectorNormalize(l->axis[0]))
+			VectorNegate(r_sun_dir.vec4, l->axis[0]);
+		VectorVectors(l->axis[0], l->axis[1], l->axis[2]);
+		VectorNegate(l->axis[1], l->axis[1]);
+		r_refdef.externalview = true;
+		for (s = max(0, r_shadows_staticworld_first.ival); s < cascades; s++)
+		{
+			shstaticworld_t *w = &sh_staticworld[s];
+			float radius = max(16.0f, outer / (float)pow(ratio, (double)(cascades-1-s)));
+			float odepth = max(radius, r_shadows_distance.value), clip[2], f[2];
+			int sm, size, k;
+			qboolean fits = false;
+			vec3_t org, d;
+			if (!(due & (1u<<s)))
+				continue;
+			Sh_CascadeCellRect(s, cascades, txsize, &cx, &cy, &csize);
+			sm = csize - 2*inset;
+			if (sm < 64)
+				continue;
+			size = sm + 2*margin;
+			if (sh_config.texture2d_maxsize && size > (int)sh_config.texture2d_maxsize)
+				continue;
+			l->radius = radius;
+			Sh_OrthoAlignToPoint(l, r_origin, sm);
+			VectorCopy(l->origin, org);
+			if (w->valid && w->model == cl.worldmodel && w->world == sh_skycascadesworld && w->smsize == sm && w->size == size &&
+				w->fmt == fmt && w->radius == radius && w->odepth == odepth && w->bias == r_shadows_bias.value &&
+				w->cull == r_shadows_worldcull.ival && VectorCompare(w->sundir, l->axis[0]) &&
+				(r_shadows_staticworld_age.value <= 0 || (realtime >= w->time && realtime - w->time < r_shadows_staticworld_age.value)) &&
+				GLBE_ShadowAtlasKept(4+s, size, size, fmt))
+			{	//this frame's box at the anchor's depth centre; is its window inside the kept map, on whole texels?
+				VectorSubtract(w->anchor, org, d);
+				if (fabs(DotProduct(d, l->axis[0])) <= odepth * bound(0, r_shadows_staticworld_drift.value, 0.25f))
+				{
+					VectorMA(org, DotProduct(d, l->axis[0]), l->axis[0], org);
+					Sh_CascadeClip(l, w->anchor, radius * size / (float)sm, odepth, org, clip);
+					fits = true;
+					for (k = 0; k < 2; k++)
+					{
+						f[k] = (clip[k] + 1) * 0.5f * size - sm * 0.5f;
+						staticsrc[s][k] = (int)floor(f[k] + 0.5f);
+						if (fabs(f[k] - staticsrc[s][k]) > 0.05f || staticsrc[s][k] < 0 || staticsrc[s][k] + sm > size)
+							fits = false;
+					}
+				}
+			}
+			if (!fits)
+			{
+				int rfbo = 0;
+				float cproj[16];
+				if (redrawn)
+					continue;	//one kept map a frame: this cell draws its world itself this time
+				redrawn = true;
+				w->valid = false;
+				l->radius = radius * size / (float)sm;
+				VectorCopy(org, l->origin);	//the new anchor (Sh_OrthoAlignToPoint's centre)
+				r_shadow_orthodepth = odepth;
+				Matrix4x4_CM_Orthographic(cproj, -l->radius, l->radius, l->radius, -l->radius, -odepth, odepth);
+				memcpy(r_refdef.m_projection_std, cproj, sizeof(cproj));
+				memcpy(r_refdef.m_projection_view, cproj, sizeof(cproj));
+				if (!GLBE_BeginShadowMap(4+s, size, size, fmt, &rfbo))
+				{
+					r_shadow_orthodepth = 0;	//review: as after a drawn one
+					continue;
+				}
+				if (BE_SelectDLight(l, vec3_origin, l->axis, LSHADER_SMAP|LSHADER_ORTHO))
+				{
+					GLBE_FlushProjection();
+					sh_fakecell_active = true;
+					sh_fakecell_x = sh_fakecell_y = 0;
+					sh_drawsunworld = true;
+					sh_noents = true;
+					RQuantAdd(RQUANT_SHADOWSIDES, 1);
+					Sh_GenShadowFace(l, l->axis, LSHADER_SMAP|LSHADER_ORTHO|LSHADER_FAKESHADOWS, NULL, 4, size, size, cproj, NULL);
+					sh_noents = false;
+					sh_drawsunworld = false;
+					sh_fakecell_active = false;
+					w->valid = true;
+				}
+				GLBE_EndShadowMap(rfbo);
+				r_shadow_orthodepth = 0;
+				if (!w->valid)
+					continue;
+				w->model = cl.worldmodel;
+				w->world = sh_skycascadesworld;
+				w->smsize = sm;
+				w->size = size;
+				w->fmt = fmt;
+				w->radius = radius;
+				w->odepth = odepth;
+				w->bias = r_shadows_bias.value;
+				w->cull = r_shadows_worldcull.ival;
+				VectorCopy(l->axis[0], w->sundir);
+				VectorCopy(org, w->anchor);
+				w->time = realtime;
+				staticsrc[s][0] = staticsrc[s][1] = margin;
+				if (dbg)
+					Con_Printf("^5cascade %i: kept world depth drawn again (%ix%i)\n", s, size, size);
+			}
+			staticok[s] = true;
+			VectorCopy(org, staticorg[s]);
+		}
+	}
+
+	if (!GLBE_BeginShadowMapEx(atlas, txsize, txsize, fmt, &restorefbo, due == all))
+	{	//review: Patch 1885's pre-pass may have drawn a kept map (view, projection, viewport, cull flip, colour mask, frustum)
+		memcpy(r_refdef.m_view,            oview,  sizeof(r_refdef.m_view));
+		memcpy(r_refdef.m_projection_std,  oprojs, sizeof(r_refdef.m_projection_std));
+		memcpy(r_refdef.m_projection_view, oprojv, sizeof(r_refdef.m_projection_view));
+		r_refdef.pxrect       = oprect;
+		r_refdef.flipcull     = oldflip;
+		r_refdef.colourmask   = oldcolourmask;
+		r_refdef.externalview = oldexternalview;
+		R_SetFrustum(r_refdef.m_projection_std, r_refdef.m_view);
+		GL_ViewportUpdate();
+		GLBE_SetFakeShadowCount(1);
+		return false;
+	}
 	r_refdef.externalview = true;	//never any viewmodels
 	GLBE_SetupForShadowMap(l, txsize, txsize, (csize-2*inset)/(float)txsize);
 
@@ -4003,10 +4359,18 @@ static void Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize)
 	{
 		float radius;
 
+		if (!(due & (1u<<s)))
+			continue;	//FTESurf Patch 1883: kept, with its matrix
 		Sh_CascadeCellRect(s, cascades, txsize, &cx, &cy, &csize);
 		smsize = csize - 2*inset;
 		if (smsize < 16)
 			continue;
+		if (due != all || staticok[s])
+			GLBE_ClearShadowCell(cx, txsize - (cy + csize), csize, csize);	//this cell only, its border included
+		if (staticok[s] && !GLBE_CopyShadowRect(4+s, staticsrc[s][0], staticsrc[s][1], atlas, cx + inset, txsize - (cy + inset + smsize), smsize, smsize))
+			staticok[s] = false;	//FTESurf Patch 1885: the kept world depth under this frame's box (else drawn below)
+		if (keep)
+			VectorCopy(r_origin, sh_maincascades.eye[s]);
 
 		//concentric radius: the last cascade is `outer`, each inner one 1/ratio of the next.  So cascade
 		//s has radius outer / ratio^(cascades-1-s) -- geometric from a tight near box to the full reach.
@@ -4018,7 +4382,10 @@ static void Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize)
 		//it translates), which is what kills the "shadows swing when I look around" the frustum fit caused.
 		//Whole-texel snap on r_origin -- same crawl-killer as the fitted lamp cells.  The lattice pitch is
 		//2*radius/smsize (this CELL's extent), so it MUST use smsize not txsize.
-		Sh_OrthoAlignToPoint(l, r_origin, smsize);
+		if (staticok[s])
+			VectorCopy(staticorg[s], l->origin);	//FTESurf Patch 1885: the same lattice point, at the kept map's depth centre
+		else
+			Sh_OrthoAlignToPoint(l, r_origin, smsize);
 
 		//FTESurf Patch 1762: the depth range is at least the single map's (r_shadows_distance), so an occluder far above a
 		//receiver is not pancaked onto it in the tight cascades and r_shadows_throwfade can fade its long throw there too;
@@ -4043,7 +4410,8 @@ static void Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize)
 			//units of the single map's depth range, to this cascade's (2*r_shadow_orthodepth).
 			//Patch 1765: none on a map whose lightmap holds the sun's shadows (r_shadows_sunfloor): a shadow there only
 			//brings a sunlit texel down to the floor, so it cannot darken twice, and Strata fades no long throw.
-			vec4_t info = {0, nothrowfade ? 0 : r_shadows_distance.value / r_shadow_orthodepth, 1, 0};
+			//FTESurf Patch 1918: w = 1/(2 x the depth range), r_shadows_bias's step in this cascade's depth (sys/pcf.h CASCADE_ZUNBIAS)
+			vec4_t info = {0, nothrowfade ? 0 : r_shadows_distance.value / r_shadow_orthodepth, 1, 0.5f / max(1, r_shadow_orthodepth)};
 			GLBE_SetFakeShadowSlotInfo(s, info);
 		}
 
@@ -4053,7 +4421,7 @@ static void Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize)
 		//1+ render caster depth with cascade 0's projection while sampling with their own -> a single caster
 		//casts 3 shadows magnified by radius(s)/radius(0) (the "3 copies at 3 sizes" bug).
 		GLBE_FlushProjection();
-		sh_drawsunworld = worldcast;
+		sh_drawsunworld = worldcast && !staticok[s];	//FTESurf Patch 1885: copied in already
 		Sh_GenShadowFace(l, l->axis, LSHADER_SMAP|LSHADER_ORTHO|LSHADER_FAKESHADOWS, NULL, 4, smsize, txsize, r_refdef.m_projection_std, NULL);
 		sh_drawsunworld = false;
 
@@ -4071,6 +4439,23 @@ static void Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize)
 		GLBE_ClearFakeShadowSlot(s, cell);
 	}
 	GLBE_SetFakeShadowCount(cascades);
+	if (keep)
+	{	//FTESurf Patch 1883
+		sh_maincascades.model = cl.worldmodel;
+		sh_maincascades.world = sh_skycascadesworld;
+		sh_maincascades.cascades = cascades;
+		sh_maincascades.txsize = txsize;
+		sh_maincascades.fmt = fmt;
+		sh_maincascades.outer = outer;
+		sh_maincascades.ratio = ratio;
+		sh_maincascades.distance = r_shadows_distance.value;
+		sh_maincascades.bias = r_shadows_bias.value;
+		VectorCopy(sundir, sh_maincascades.sundir);
+		sh_maincascades.worldcast = worldcast;
+		sh_maincascades.nothrowfade = nothrowfade;
+		GLBE_SaveFakeShadowState(&sh_maincascades.st);
+		sh_maincascades.valid = true;
+	}
 
 	memcpy(r_refdef.m_view,            oview,  sizeof(r_refdef.m_view));
 	memcpy(r_refdef.m_projection_std,  oprojs, sizeof(r_refdef.m_projection_std));
@@ -4084,14 +4469,127 @@ static void Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize)
 	GLBE_EndShadowMap(restorefbo);
 	GL_ViewportUpdate();
 
-	//leave a sane sun slot selected for the forward pass (matches the direction atlas epilogue).
-	l->radius = r_shadows_distance.value;
-	VectorCopy(sundir, l->axis[0]);
-	VectorNormalize(l->axis[0]);
-	VectorVectors(l->axis[0], l->axis[1], l->axis[2]);
-	VectorNegate(l->axis[1], l->axis[1]);
-	Sh_OrthoAlignToFrustum(l, txsize);
-	BE_SelectDLight(l, vec3_origin, l->axis, LSHADER_SMAP|LSHADER_ORTHO);
+	Sh_CascadeEpilogue(l, sundir, txsize);
+	return true;
+}
+
+/*FTESurf Patch 1880: the 3D sky room's sun cascades, kept between frames.
+  GLBE_DrawWorld runs Sh_GenerateFakeShadows for every view it draws, and the sky room's view is drawn first, from inside
+  the main view's sky batches: it drew four cascades around the sky camera every frame, then the main view drew its own
+  four over them (r_speeds: 8 shadow-map sides a frame at r_shadows_cascades 4 on bhop_canals).  The sky room is static
+  geometry and its camera moves at 1/scale of the eye's speed, so it now keeps its cascades in an atlas of its own
+  (shadowmap 3) together with the slot matrices they were drawn with, and draws them again only when they could differ:
+  a setting they depend on changed, its camera moved r_shadows_skyroommove of the nearest cascade's radius, or
+  1/r_shadows_skyroomrate seconds passed (for anything that moves in a sky room).  Depth and matrices stay a matched pair,
+  so a kept cascade shadows exactly as it did the frame it was drawn; between redraws only the nested boxes' centre lags
+  the sky camera by at most that fraction of the nearest one.*/
+static cvar_t r_shadows_skyroomrate = CVARD("r_shadows_skyroomrate", "10", "FTESurf Patch 1880: on a Source map with sun cascades, how many times a second at most the 3D sky room's own cascades are drawn again (they are kept, with their matrices, in an atlas of their own between); they are also drawn again when a setting they use changes or the sky camera moves r_shadows_skyroommove of the nearest cascade's radius. 0: every frame, as before Patch 1880 (the sky room then draws into the views' atlas).");
+static cvar_t r_shadows_skyroommove = CVARD("r_shadows_skyroommove", "0.125", "FTESurf Patch 1880: the share of the 3D sky room's nearest sun cascade radius its camera may move before its kept cascades are drawn again.");
+static struct
+{
+	qboolean valid;
+	model_t *model;
+	unsigned int world;
+	int cascades, txsize;
+	uploadfmt_t fmt;
+	float outer, ratio, distance, bias;
+	vec3_t sundir;
+	qboolean worldcast, nothrowfade;
+	vec3_t eye;
+	double time;
+	unsigned int draws, kept;	//r_shadows_cascade_debug
+	fakeshadowstate_t st;
+} sh_skycascades;
+static void Sh_SkyroomCascades(dlight_t *l, int cascades, int txsize)
+{
+	qboolean nothrowfade = (r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0);
+	qboolean worldcast = nothrowfade && Sh_SunWorldMesh();
+	float outer = max(64.0f, r_shadows_cascade_dist.value);
+	float ratio = bound(1.5f, r_shadows_cascade_ratio.value, 8.0f);
+	float nearest = max(16.0f, outer / (float)pow(ratio, (double)(cascades-1)));
+	uploadfmt_t fmt = Sh_ShadowDepthFormat();
+	vec3_t sundir, d;
+	int cx, cy, csize;
+	VectorCopy(l->axis[0], sundir);
+	VectorSubtract(r_origin, sh_skycascades.eye, d);
+	if (sh_skycascades.valid && sh_skycascades.model == cl.worldmodel && sh_skycascades.world == sh_skycascadesworld && sh_skycascades.cascades == cascades &&
+		sh_skycascades.txsize == txsize && sh_skycascades.fmt == fmt && sh_skycascades.outer == outer &&
+		sh_skycascades.ratio == ratio && sh_skycascades.distance == r_shadows_distance.value &&
+		sh_skycascades.bias == r_shadows_bias.value && VectorCompare(sh_skycascades.sundir, sundir) &&
+		sh_skycascades.worldcast == worldcast && sh_skycascades.nothrowfade == nothrowfade &&
+		realtime >= sh_skycascades.time && realtime - sh_skycascades.time < 1.0 / r_shadows_skyroomrate.value &&
+		DotProduct(d, d) <= nearest*nearest * r_shadows_skyroommove.value*r_shadows_skyroommove.value &&
+		GLBE_ShadowAtlasKept(3, txsize, txsize, fmt))
+	{	//as the draw below leaves it: the receivers' slots and atlas, the shadow-map scale, and the sun selected
+		Sh_CascadeCellRect(0, cascades, txsize, &cx, &cy, &csize);
+		GLBE_RestoreFakeShadowState(&sh_skycascades.st, 3);
+		GLBE_SetupForShadowMap(l, txsize, txsize, (csize-2*16)/(float)txsize);
+		Sh_CascadeEpilogue(l, sundir, txsize);
+		sh_skycascades.kept++;
+		return;
+	}
+	sh_skycascades.valid = false;
+	if (!Sh_GenerateCascadeAtlas(l, cascades, txsize, 3))
+		return;
+	sh_skycascades.model = cl.worldmodel;
+	sh_skycascades.world = sh_skycascadesworld;
+	sh_skycascades.cascades = cascades;
+	sh_skycascades.txsize = txsize;
+	sh_skycascades.fmt = fmt;
+	sh_skycascades.outer = outer;
+	sh_skycascades.ratio = ratio;
+	sh_skycascades.distance = r_shadows_distance.value;
+	sh_skycascades.bias = r_shadows_bias.value;
+	VectorCopy(sundir, sh_skycascades.sundir);
+	sh_skycascades.worldcast = worldcast;
+	sh_skycascades.nothrowfade = nothrowfade;
+	VectorCopy(r_origin, sh_skycascades.eye);
+	sh_skycascades.time = realtime;
+	GLBE_SaveFakeShadowState(&sh_skycascades.st);
+	sh_skycascades.valid = true;
+	if (r_shadows_cascade_debug.ival)
+		Con_Printf("^5sky room cascades drawn (%u draws, %u kept since the last)\n", ++sh_skycascades.draws, sh_skycascades.kept);
+	sh_skycascades.kept = 0;
+}
+
+/*FTESurf Patch 1882: a water capture shades with the cascades its view has just drawn.
+  A reflection or refraction capture is a whole R_RenderScene, so it reached Sh_GenerateFakeShadows too and drew all
+  the cascades again around its own eye -- two more sets on every frame with both captures (r_capturerate 60 at 170 fps:
+  one frame in three), into the atlas the main view had already drawn, so the main view's batches after the water
+  sampled the capture's cascades.  A refraction's eye is the view's own: its cascades were the view's, drawn again.  A
+  reflection's eye is the view's mirrored under the plane, but what it shows is the world above the water around the
+  real eye, which the view's concentric cascades are centred on; its own were centred under the water.  The view's
+  slots and atlas are restored instead, so both shade from the cascades the view drew this frame.*/
+static cvar_t r_shadows_capturecascades = CVARD("r_shadows_capturecascades", "1", "FTESurf Patch 1882: 1 = a water reflection or refraction capture of the main view shades with the sun cascades that view drew this frame (its eye or its mirror image; the cascades cover the same world). 0 = each capture draws all the cascades again around its own eye, into the view's atlas, as before Patch 1882.");
+static struct
+{
+	qboolean valid;		//drawn by this frame's main view: cleared when the next one starts
+	int cascades, txsize;
+	uploadfmt_t fmt;
+	fakeshadowstate_t st;
+} sh_viewcascades;
+//review: something other than the main view's own cascade pass drew into the views' atlas (shadowmap 2): a portal's or
+//capture's cascades, the single-map sun. The main view's kept outer cells (P1883) are gone, and so is the slot state its
+//captures would restore (P1882) when the drawer is a recursed view -- the main view's own pass sets that state again.
+static void Sh_FakeAtlasSpoiled(void)
+{
+	sh_maincascades.valid = false;
+	if (r_refdef.recurse)
+		sh_viewcascades.valid = false;
+}
+static qboolean Sh_ViewCascadesReuse(dlight_t *l, int cascades, int txsize)
+{
+	int cx, cy, csize;
+	vec3_t sundir;
+	if (!sh_viewcascades.valid || r_refdef.recurse != 1 || sh_viewcascades.cascades != cascades || sh_viewcascades.txsize != txsize ||
+		!GLBE_ShadowAtlasKept(2, txsize, txsize, sh_viewcascades.fmt))
+		return false;
+	VectorCopy(l->axis[0], sundir);
+	Sh_CascadeCellRect(0, cascades, txsize, &cx, &cy, &csize);
+	GLBE_RestoreFakeShadowState(&sh_viewcascades.st, 2);
+	GLBE_SetupForShadowMap(l, txsize, txsize, (csize-2*16)/(float)txsize);
+	Sh_CascadeEpilogue(l, sundir, txsize);
+	return true;
 }
 #endif
 
@@ -5418,6 +5916,10 @@ void Sh_GenerateFakeShadows(void)	//generates shadowmaps and selects the dlight,
 	qboolean srccascades = false;	//FTESurf Patch 1762
 
 	GLBE_ClearFakeShadowLive();	//Patch 1762: no cascades until the cascade pass below draws them this frame
+	if (!r_refdef.recurse)
+		sh_viewcascades.valid = false;	//FTESurf Patch 1882: a new frame's view; its captures wait for its cascades
+	if (!(r_skyroomlevel >= 0 && r_refdef.recurse == r_skyroomlevel))
+		GLBE_UseShadowAtlas(2);	//FTESurf Patch 1880: not the sky room's kept atlas, whatever drew last
 	if (*r_shadows_throwdirection.string)
 		VectorCopy(r_shadows_throwdirection.vec4, l->axis[0]);
 	else
@@ -5535,7 +6037,18 @@ void Sh_GenerateFakeShadows(void)	//generates shadowmaps and selects the dlight,
 			int csize = max(smsize, bound(256, r_shadows_cascade_res.ival, 8192));
 			if (sh_config.texture2d_maxsize && csize > (int)sh_config.texture2d_maxsize)
 				csize = sh_config.texture2d_maxsize;	//the GPU's limit (a 2048-only card keeps working)
-			Sh_GenerateCascadeAtlas(l, cascades, csize);
+			if (r_skyroomlevel >= 0 && r_refdef.recurse == r_skyroomlevel && r_shadows_skyroomrate.value > 0)
+				Sh_SkyroomCascades(l, cascades, csize);	//FTESurf Patch 1880: kept between frames
+			else if (r_refdef.recurse && r_refdef.capturekind >= 1 && r_shadows_capturecascades.ival && Sh_ViewCascadesReuse(l, cascades, csize))
+				;	//FTESurf Patch 1882: a water capture, shaded with its view's
+			else if (Sh_GenerateCascadeAtlas(l, cascades, csize, 2) && !r_refdef.recurse)
+			{	//FTESurf Patch 1882: the main view's, for its captures
+				sh_viewcascades.cascades = cascades;
+				sh_viewcascades.txsize = csize;
+				sh_viewcascades.fmt = Sh_ShadowDepthFormat();
+				GLBE_SaveFakeShadowState(&sh_viewcascades.st);
+				sh_viewcascades.valid = true;
+			}
 			fs_sunpass = false;
 			return;
 		}
@@ -7063,6 +7576,7 @@ void Sh_RegisterCvars(void)
 	Cvar_Register (&r_sun_occludedepth,					REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_distance,					REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_bias,						REALTIMELIGHTING);
+	Cvar_Register (&r_shadows_worldbias,			REALTIMELIGHTING);	//FTESurf Patch 1918
 	Cvar_Register (&r_shadows_throwfade,				REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_color,					REALTIMELIGHTING);	//FTESurf Patch 1732
 	Cvar_Register (&r_shadows_sunfloor,					REALTIMELIGHTING);	//FTESurf Patch 1732
@@ -7072,6 +7586,16 @@ void Sh_RegisterCvars(void)
 	Cvar_Register (&r_shadows_worldcast,				REALTIMELIGHTING);	//FTESurf Patch 1765
 	Cvar_Register (&r_shadows_propselfshadow,			REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_cascade_res,				REALTIMELIGHTING);
+	Cvar_Register (&r_shadows_skyroomrate,				REALTIMELIGHTING);	//FTESurf Patch 1880
+	Cvar_Register (&r_shadows_skyroommove,				REALTIMELIGHTING);	//FTESurf Patch 1880
+	Cvar_Register (&r_shadows_capturecascades,			REALTIMELIGHTING);	//FTESurf Patch 1882
+	Cvar_Register (&r_shadows_cascadestagger,			REALTIMELIGHTING);	//FTESurf Patch 1883
+	Cvar_Register (&r_shadows_cascadestagger_move,		REALTIMELIGHTING);	//FTESurf Patch 1883
+	Cvar_Register (&r_shadows_staticworld,				REALTIMELIGHTING);	//FTESurf Patch 1885
+	Cvar_Register (&r_shadows_staticworld_first,		REALTIMELIGHTING);	//FTESurf Patch 1885
+	Cvar_Register (&r_shadows_staticworld_age,			REALTIMELIGHTING);	//FTESurf Patch 1885
+	Cvar_Register (&r_shadows_staticworld_drift,		REALTIMELIGHTING);	//FTESurf Patch 1885 (review)
+	Cvar_Register (&r_shadows_livefold,					REALTIMELIGHTING);	//FTESurf Patch 1917
 	Cvar_Register (&r_shadows_worldcull,				REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_caster_sunvis,			REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_throwdirection,			REALTIMELIGHTING);

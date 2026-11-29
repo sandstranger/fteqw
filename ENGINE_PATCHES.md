@@ -1,5 +1,1187 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1924 - The Maps screen's Library switch picks the stop under the cursor, and choosing goldsrc no longer reflows the filters (client menu QC only, game f02a7412)
+
+**Problem.** Lex, 29 Nov: "the menu map selection library switch is really hard to click, clicking on momentum mod is
+really hard, and clicking goldsrc moves the filter up, making it impossible to switch it off".
+
+**Cause.** Traced per frame in the rig. (1) UK_Stops (sh_uikit.qc, P1908) worked out the stop as (screen cursor - pos) /
+step, but pos is relative to the sui frame; on the Maps screen that put every press about 1.3 stops to the right (a press
+on momentum's dot picked cs:s). (2) Under goldsrc the Mode group draws GoldSrc's narrower kind chips, so the filter rows
+reflowed and the Library switch jumped from (90,88) to (781,48). The press was still held, so the switch re-picked
+against its new place, and it flipped between goldsrc and both every frame until release.
+
+**Change.** UK_Stops subtracts sui_current_frame_pos(). The Mode group keeps one width under every library, the wider of
+its two forms (ui_mode_group_w), so nothing moves under the mouse. ui_goldsrc's print adds srcf.
+
+**Verified.** Rig at 1920x1170: seven held presses (0.6 s) on both, momentum, cs:s and goldsrc in turn, including goldsrc
+to momentum. Each lands where pressed (srcf 2 4 16 0 16 2 0), the switch stays at the same place, build 0 warnings.
+
+## Patch 1921 - Ramp marks on by default, ramp dirt stays off (client QC and cfg only, game 52c4dd39)
+
+Lex, 29 Nov: "shipp r_rampwear 1 as default on please, but r_rampwear_dirt 0". cfg/default.cfg and the CSQC registercvar
+default r_rampwear to 1, and the settings text says On by default. A player's saved setting (the settings page's seta,
+in ftesurf.cfg, run after default.cfg) still wins. Rig fresh start: r_rampwear "1" (default), r_rampwear_dirt "0" (default).
+
+## Patch 1923 - A 198.18/15 receipt address tied to a known install key is noted, not faulted (backend only, game df222d72..edf94af3)
+
+**Problem.** A receipt signs the server address the client's own netchan talks to (cl_receipt.c rec_sign). Behind
+fake-IP DNS in proxy tools and proxy-mode VPNs that is a 198.18.0.0/15 stand-in, so surfd's address check
+(P1580, SURFD_RCPT_HOSTS) faulted an honest lobby run as "none of this host's server addresses". One live receipt.
+
+**Change.** tools/rcptcheck.py, surfd/sweep.py, two admin templates; no format, schema or QC change. `stand_in()`
+classifies the signed address (pure). The sweep (`standin_install`) notes a stand-in, instead of faulting it, only
+when it passes the port rules (svport, SURFD_RCPT_PORTS), runpins names the run's install, and `installs` paired
+that install with the receipt key before the receipt was signed (`first_at` < its mtime). Anything else faults as
+before; a database read error is read again; rcptcheck without a database faults. The note (and the LAN note) is
+stored as the VALID row's reason, and admin_run/admin_top10 show such a receipt as amber "address unmeasured".
+
+**Verified.** rcptcheck 901, test_sweep and test_admin_receipt_address (node) pass; on main's code the new checks fail
+22 / 6 / 6. Pi shadow through sweep.read_receipt over all 3,095 live receipts, main vs this: one FAULT -> VALID (the
+stand-in) and one reason-only change (a LAN receipt); main reproduces every stored verdict. Three review rounds
+(correctness, adversarial). Limits: a stand-in stays an address the client cannot prove (the note says so); NAT64
+and IPv6/custom fake-IP ranges are not recognised (BACKLOG). Ships with the next surfd generation, whose receipt
+re-read is expected to clear the one address FAULT.
+
+## Patch 1922 - The .view run clock follows the recording's resets (readers only, game 86702e5c..19f34500)
+
+**Problem.** reccheck faulted every step back in a .view's run clock (STAT_FS_TIMERTICKS), so five live receipts
+(bhop runs of 21 Sep - 14 Oct) read FAULT for "run clock goes backwards". Those sidecars span an earlier attempt:
+clients before mid-October kept one sidecar across a pass back through the start box, so the client clock and command
+numbers run on while the run clock drops to 0/1, and the .rec opens at that restart with no reset record. The same
+fault hits a current rewind go or buffered `tas back` the client did not trim (rig: `resume 1 341`, .view 475 -> 343).
+
+**Change.** tools/reccheck.py only; no format change. `view_run_clock` walks the frames from the end, under the
+recording's reset-history guard. A step back is explained by (a) the latest unused valid `resume`/`retry` at tick t,
+landing in [t, t + 7]: frames before it at tick >= t are dropped; or (b) a restart at tick <= 7 whose frames reach
+the recording's end within 16 ticks: all before is dropped, and where the .rec numbers its moves every dropped
+frame's command must precede its first move past tick 57 (a round trip of old-clock frames is honest). Dropped
+frames never reach the angle join, the journal anchor or the past-the-end check. Any other step faults, naming the
+first; a standalone .view explains none. `view_restarts` counts (b) hits.
+
+**Verified.** reccheck 1409 / rcptcheck 870; the new cases: 33, of which main fails 20; ten mutants (earliest restore, no
+`retry`, `>` for `>=`, no landing bound, no command gate, gate at tick 8 or 70, no history guard, vmax or join over
+all frames) each fail their arms. Pi shadow through sweep.read_receipt over all 3,095 live receipts, main vs this:
+exactly the five change, FAULT -> VALID with angles BLIND; no new FAULT. Two review rounds (correctness,
+adversarial). Limits: unnumbered recordings (the five) accept a restart anywhere it reaches the end; any declared
+restore still leaves the angle join unavailable (BACKLOG gap). Ships with the next surfd generation, whose receipt
+re-read is expected to clear the five FAULTs.
+
+## Patch 1919 - Source models without a VRAD bake lit by Source's own VertexLitGeneric function (engine gl/gl_alias.c gl_backend.c gl_shadow.c gl_shader.c shader.h gl_model.h, client/render.h renderer.c, common/com_mesh.h plugin.c; plugin hl2/mod_vbsp.c, glsl/vmt/vertexlit.glsl)
+
+**Problem.** Lex, 29 Nov, after P1917: the canals cans and barrels still drew flatter than Momentum, "I want the proper
+fix ... I don't want you tweaking the values and messing up everything else that is correct, I just want the actual
+function that makes that visuals work".
+
+**Cause.** The light fold (Patch 304/1717) squeezes the leaf cube and every lamp into one direction and two levels, so two
+lamps from different sides blur into one soft light and a barrel's sides came out lit (save 47: right barrel flat
+48-65 against Momentum's 23-113).
+
+**Change.** Valve's SDK 2013 shaders are public (github.com/ValveSoftware/source-sdk-2013, materialsystem/stdshaders), and
+the lighting is ported from them: common_vs_fxc.h DoLighting / AmbientLight / VertexAttenInternal (1/(c + l d + q d^2),
+spot pow(saturate((cos - stopdot2)/(stopdot - stopdot2)), exponent), directional 1) / CosineTermInternal, and
+common_vertexlitgeneric_dx9.h PixelShaderDoLightingLinear / DiffuseTerm (lambert; half-lambert squared on $halflambert),
+in linear light, encoded after. Unbumped: per vertex. Bumped: attenuation per vertex, the rest per pixel from the bumped
+world normal. The plugin's VBSP_LightPointSource (model_t.LightPointSource, ABI tail plugmodeltail1919) builds the state
+at the model's $illumposition: the leaf ambient cube, the four brightest lights reaching it (r_worldlights 4, Momentum's
+value), the rest added to the cube as Patch 302 adds them. The candidates are the fold's: PVS, VBSP_WorldLightRatio's
+radius and cone, a clear world trace; the sun by VBSP_SunVisible, or left to the live cascades
+(Sh_LiveSunCascades). LightDesc_t gives the spot terms; emit_surface becomes the spot VRAD's surface falloff is;
+exponent 0 means 1, as in VRAD. The state is cached beside the fold's sample (modelsrclight[]), uploaded as
+e_srclight (entity_t.srclight) with the exposure applied linearly, and kept out of instanced runs. r_srclight 0 = the
+fold. hl2_lightprobe prints the state ([srclight]).
+
+**Not from the SDK.** Source picks a model's lights in closed engine code, so the rank (attenuation x brightest channel)
+is ours. Momentum leaves the warm constant-falloff light_spot (40884 14732 242) off save 47's left barrel. Nothing blocks
+it: world trace, static-prop boxes, brush-entity boxes, the leaf's ambient samples, r_lightcache_zbuffercache 0,
+r_shadows 0 and ent_remove of the other barrel were all checked. So that barrel draws brighter than Momentum (55 vs 18).
+Momentum's r_drawlightcache 2 is the next probe.
+
+**Verified.** Rig, save 47 brightness across the right barrel: 28 28 28 28 43 73 92 114 123 66 against Momentum's 28 23 23 24
+40 70 84 99 113 61 (fold: flat 48-65). Cans and barrels show lit and dark sides as Momentum's do. Lex's canals rec, 4 reps
+ABBA: +0.03 / +0.08 / +0.02 ms at seeks 25/60/140 (0.6-2.7%, about noise). ahop_coast and surf_hallow: no shader errors, 1%
+of pixels changed (HUD graph). A first build broke the INSTANCED variants (e_srclight undeclared there) and suppressed the live
+sun on models that take the cascades without Patch 1917's rule; both were fixed before landing.
+
+## Patch 1920 - No prederror report for a Multi-Session resume or another requested move (client QC only, game dc21ab74)
+
+**Problem.** The reporter (cl_prederr.qc) excuses a snap the client asked for but does not predict only when the
+caller registers P1238's expectation (`PE_Expect`). The Multi-Session resume never did: key 1 sends `cmd ms_resume`,
+chat sends `!resume`, and `SV_MsAccept` puts the body on the park point at once, or seconds later when the Yes waited
+on the account check (`*resume` "W"). The owner's resume on Open Lobby #4 (29 Nov, bhop_eazy) filed and sent a
+2894-unit report and earned a report point. Loads sent as a stringcmd had the same gap (his surf_tensor2 reports of
+5768 and 11146 units, "load not on a command"), as did tp_player, zone_goto, zone_edit_goto and stage/bonus warps
+sent as chat: each set P1547's `wop_strat` and nothing else.
+
+**Change.** `WarpOp_StrMove(why)` (cl_saveloc.qc) sets `wop_strat` and calls `PE_Expect`, at every body-moving
+stringcmd site that lacked one; `WarpOp_StringLoad` expects its load. `PE_ResumeFrame`, run at the top of `PE_Frame`,
+expects the accept from the server's side: `STAT_FS_MOVETYPE` turning MOVETYPE_NONE while `*resume` reads W, R or C
+(`PE_ExpectAt(cltime, servercommandframe - 2)`, as `PE_ServerPrint` does for noclip). The stat rides the snapshot that
+moves the body; the key is reliable and can trail it. Existing windows (time 1 + 2 x ping, commands -2 to
+ping x netfps + 8) are unchanged; a snap no expectation covers is reported as before.
+
+**Verified.** Three VMs, 0 warnings counted case-insensitively, qcframes clean; qwprogs and menu identical to the base.
+Dedicated server + client in a private headless sway, loopback-only namespace, one pinned client (rig1920; Multi-Session
+on, `rec_stream 1`, parked by a disconnect, the client walks away and resumes). Control 9f346a67 / 8675a07b: report at
+`say !resume` (160 units, twice), raw `cmd ms_resume` (163) and a `cl_warpop 0` `sl_load` (116), "expected 0 of 16".
+Subject: no report in any of them; its context prints the expectation and "not reported: a Multi-Session resume parked
+the body at its pause" (the raw arm: the stat path alone) or "...a load sent as a stringcmd". In every subject session
+the bhop_eazy end-zone teleport (trigger 87 -> 97), which the trigger mirror misses, is still reported (150 units).
+
+**Limits.** The count-in's release (`SV_MsApply`) was parked at ~200 u/s and printed no prederr line at
+`cl_prederror 1` in the subject or a mutant without the release half, so it is not handled. Key 1 itself was not
+driven (wtype key events never reached the client in the headless sway), and the W accept needs a lobby account check,
+so that path is covered by the stat rule but was not run. A server net_fakeloss blackout did not drop the client's
+packets on this rig (the server ran every command).
+
+## Patch 1879 - Evidence tags on every platform, an "upload lost" notice, a Linux tag (backend + QC, game a8a4f4b0..8675a07b)
+
+**Problem.** Lex, 29 Nov: "I would prefer if the runs stay up, but just are tagged no evidence, everyone should have
+their journals on if they are connected to a lobby. Linux users ... tagged with their inherent problem so it's obvious
+when viewing on the leaderboard"; then "leave their runs, with place a notice for the reason. as long as we have the
+history." P1699's mark skipped the journal on Linux, had no band for the 21-28 Nov Windows upload bug (P1854), and
+the boards showed Linux only as a colour. Measured (Pi, read-only): Linux lobby runs already upload journals (12 of 12
+receipts after 0.1.72), so no client capture change.
+
+**Change.** `surfd/surfd.py`: a WOS top-10 main/bonus row missing evidence is tagged by submission time, read from
+the stored runs/receipts rows on each request (nothing hidden, removed or reordered): before SURFD_NOEV_SINCE (21 Nov)
+nothing; up to SURFD_NOEV_BUGFIX_UNTIL (0.1.72, 28 Nov 05:48Z) `noevbug`; after it `noev`. The reason is receipt,
+finish, view or journal; finish is always `noev`, never a loss. The journal counts on every platform from
+SURFD_NOEV_JOURNAL_SINCE (0.1.55). SURFD_NOEV=1 is the one switch; all three dates default inside (an inverted band
+warns and keeps the defaults). `plat` marks Linux rows whatever the switch.
+Boards (site board.js, lobby csprogs cl_online/cl_scores, menu.dat m_board; words in sh_boardstyle.qc):
+- every Linux row: a "Linux" tag, "Linux can't prove key presses and mouse clicks came from a real keyboard and
+  mouse. Mouse aim is still checked. A limit of Linux, not a fault in this run.";
+- `noev`: "no evidence", with "No evidence: <the game's signed record of this run / the recording of where the
+  player looked / the recording of keyboard and mouse timing> never arrived." or "... the signed record we got is for
+  a different attempt, so it can't confirm this time.", each ending "The run stays on the board.";
+- `noevbug`: a softer "upload lost", "Some of this run's files were lost by a game bug from 21 to 28 Nov (now
+  fixed). Not the player's fault. The run stays on the board. Missing: <piece>.".
+The lobby board puts the evidence word in its WHY column so long names keep their width; the menu board fits the
+name around both tags. Older boards show "no evidence" for `noev` and nothing for `noevbug`.
+
+**Verified.** surfd/test_noev.py (50 checks: three bands at their boundaries, each reason on Windows and Linux,
+ranked/combined/site boards, the Linux tag with the switch off, rows unchanged beside a switch-off control, the
+settings, board.js/QC words): 0 failed, 22 failed against 149b5a35. QC 0 warnings. 1920x1080 rig (real surfd test app,
+listen game, headless sway): lobby and menu boards draw the tags and tooltips with 24-character names; control
+progs draw none. Two review rounds x two lenses (player-facing, logic).
+
+**Deploy.** The backend half rides the next surfd generation; the in-game half ships with 0.1.74 (lobby
+qwprogs/csprogs and menu.dat). Then the owner sets SURFD_NOEV=1.
+
+## Patch 1918 - No sun through world seams (world shadow bias 0); the env_sun drawn behind the scene, not over it (engine gl/gl_shadow.c gl_vidcommon.c r_bishaders.h, shaders/glsl/defaultwall.glsl; plugin hl2/glsl/vmt/lightmapped.glsl transition.glsl; game cl_sun.qc)
+
+**Problem.** Lex, 29 Nov: "the sun still leaks though the wall onto the displacement, it doesn't at all on momentum mod"
+(P1912's bias 0.5 left a faint line along save 48's seam); and the env_sun "appears though the edges of
+objects/mesh/prop/bsp wayyy to much. you can see it shining though the side of the mountin" (save 51).
+
+**Cause.** (1) One cascade bias for every receiver: a world face never meets itself (the world casts its faces turned
+away from the sun) but the bias still lifted receivers by a concave corner clear of it; thin models do need it.
+(2) Sun_Quad drew the disc and its overlay (six times the overlay size) 100 units from the eye with DRAWFLAG_NODEPTHTEST,
+faded only by the nine rays' fraction -- part of the disc reaching sky drew the whole glow over hills and trees.
+
+**Change.** r_shadows_worldbias (0): the cascade slots carry 1/(2 x depth range) in l_fakeshadowinfo.w, and the world
+receivers (vmt lightmapped, transition, defaultwall) define CASCADE_ZUNBIAS = r_shadows_bias - r_shadows_worldbias so
+sys/pcf.h's CascadeShadowFilter takes that much of the bias back; models keep r_shadows_bias (0.5). Game: with
+vbsp_sun_depth 1 (default) the sun's quads go 60000 units out (the far plane is at infinity), sized to match, and
+depth-test, so the scene covers them per pixel; the rays still fade them behind the 3D skybox.
+
+**Verified.** Rig at Lex's saves: save 48's seam line gone with world bias 0 (1955 px change, all on the seam); saves
+46/50 within noise (188/8 px), save 49 only drifting cloud. Save 51: the glow blob on the cliff gone, the disc cut by
+the trees, the sky unchanged.
+
+## Patch 1916 - Wayland reads the mouse when a frame starts, not only after the swap (engine client; and P1914's review fixes)
+
+**Problem.** Found while building P1914: on Wayland with vsync off the window system was read in one place only,
+WL_SwapBuffers' WL_PumpEvents just after the swap (WL_MayRefresh reads only while it waits on a frame callback, and
+Sys_SendKeyEvents read X11 only). Under sys_framepacing's wait between that swap and the next frame's start, motion sat
+unread in the socket, so each frame drained input up to a refresh old. X11 and Windows read at the frame's start.
+
+**Change.** gl_vidlinuxglx.c's Sys_SendKeyEvents calls WL_SendKeyEvents (gl_vidwayland.c), WL_PumpEvents(0) whenever
+Wayland is the live backend (false otherwise; WL_DeInit clears w). A lost connection is left for the swap's own pump to
+find and restart, as before. The other callers (host init, the QC debugger's wait loops) are main-thread, and the
+debugger loops now see Wayland input without waiting for a redraw.
+P1914 review fixes (worldofsurf-62's independent review: nothing blocking for anti-cheat; these were mine):
+(1) a resize the late read dispatches is deferred (wl_deferapply) and applied after the swap's pump or at the frame-start
+read, so the composite never draws for another window size (r_latewarp.h's "must not resize"); (2) GL_LateWarp_FrameReset
+at the top of every non-pump GLSCR_UpdateScreen aborts a capture an error left half done and hands the window back
+(SetWindow(NULL) rebinds only the stand-in, so a video capture's FBO stays); (3) with a menu or console up, or the cursor
+free, the warp answers before reading the window system; (4) r_latewarp.c pins why the late read never feeds a journalled
+drain (the journal opens and closes by localcmd, a frame after the stat).
+
+**Verified.** Headless labwc on surf_mesa, a virtual pointer (wlr-virtual-pointer, 1 ms motion, CLOCK_MONOTONIC stamps)
+and a measurement-only build timing each pointer event from its stamp to the IN_Commands drain (never committed).
+Interleaved before/after, rounds with matching frame times: cl_maxfps 250 + sys_framepacing 5, mean age 3.88-4.64 ->
+2.50-2.56 ms (p95 under 7 -> under 5 ms); uncapped (~750 fps) 1.36-1.43 -> 1.37-1.47 ms, unchanged as expected (a frame
+starts right after the swap's read). For worldofsurf-62, the same timed run (listen server, rec_hid 1, a test track that
+finishes in 2.9 s, the virtual pointer moving) on P1915 and on this build: hidcheck ok with 0 faults and identical notes
+on both, the counters differing only by the run's length (350/354 frames, 1300/1319 events, 249.3 fps on both); reccheck
+.rec and .view ok with angle_anchor held on both; rcptcheck signature VALID on both. r_latewarp with the review fixes: a
+6 degree warp against a real turn 1.24/1.28 as before; journal, menu and recorded run still stand aside (600, 475, 725
+frames); six compositor resizes (a maximize keybind) mid-warp, every frame warped and the picture right at each size.
+linux64 m-rel: no new warnings.
+
+**Limits.** Wayland only; vsync on was never late (WL_MayRefresh reads while it waits). Windows' P1914 late read takes
+WM_INPUT ahead of key messages still queued, so within a non-journalled frame raw mouse can drain before an earlier
+key-down (journalled frames never take the late read).
+
+## Patch 1917 - On a cascade-sun map a Source model keeps its lamps' light under the live sun (engine gl/gl_alias.c gl_shadow.c gl_backend.c gl_model.h, common/protocol.h; plugin hl2/mod_vbsp.c, glsl/vmt/vertexlit.glsl)
+
+**Problem.** Lex, bhop_canals saves 46/47 beside Momentum: the start's jerry cans and barrels (prop_dynamic_override
+metalgascan, oildrum001) drew flat and evenly lit where Momentum's have dark sides with lit lids, rib edges and caps.
+
+**Cause.** Patch 1783's live sun (a non-VC vertexlit model taking the cascades) took the light fold's WHOLE directional
+term out to put the cascade-shadowed sun in its place. Indoors the fold has no sun (VBSP_SunVisible fails) -- its
+direction is the map's lamps (here a cyan light_spot over the props, nearly unattenuated, and a warm one by the opening)
+-- so the lamps were thrown away and only the flat away-side level was left. With the term kept, the half-lambert ramp
+then lit the sides at half strength.
+
+**Change.** gl_shadow.c Sh_LiveSunExpected: the settings under which the live sun applies (r_shadows 2 with cascades on a
+cascade map, world cast, r_shadows_sunlm set, props receiving, r_shadows_livefold). For such a model (gl_alias.c
+R_ModelFoldNoSun: also not RF_NOSHADOW / RF_NOSHADOWRECV / a viewmodel without r_shadows_viewmodel) the engine sets
+model_t.lightfoldnosun around LightPointFold, the plugin's VBSP_AddSunCube then leaves the sun out of the fold, both
+model-light caches key on it, and the entity gets RF_LIGHTNOSUN; BE_NoShadowRecv answers -1 for it. vertexlit.glsl:
+with e_noshadowrecv -1 the fold's directional term is kept under the live sun and ramped by lambert (unless the material
+is $halflambert), as Source lights a model by its local lights. Settings, not the per-frame cascade state: a model can be
+lit inside the cascade pass itself. Static props (lit by the plugin) are unchanged. r_shadows_livefold 0 = before.
+
+**Verified.** Rig at Lex's saves (his cfg): barrels' lids and rib edges and the cans' tops and caps lit as in Momentum;
+right barrel median 51 (Momentum 64), left 37 (14) -- 35/50 before; save 46 changes only on the props (20756 px), save 49
+only drifting cloud, save 50 nothing. Maps without a cascade sun take the old path.
+
+**Left.** Sides stay brighter than Momentum's (the away-side level and hl2_lt_min); the lamp term is per vertex (no
+normal-map relief under the live sun); unbaked static props keep Patch 1783's rule.
+
+## Patch 1915 - With bloom on, the auto-exposure measures the scene before its bloom (engine gl/gl_rmain.c, client/renderer.c)
+
+**Problem.** P1912 follow-up (Lex: "Either, both"): with r_bloom 1 the exposure readback (GLR_AutoExposureFrame, after
+the whole post-process chain) measured the scene plus its bloom, so turning bloom on dimmed the frame: bhop_canals 0.65 ->
+0.50 at save 49 and 0.67 -> 0.50 at save 50, walls and ground well under Momentum's. Source's histogram reads the scene.
+
+**Change.** When bloom is on and a read is due this frame (GLR_AutoExposureReadDue: the same guards, every 0.1 s), the
+post-processed scene is blitted once (fte_rescaler over $sourcecolour) and read before R_BloomBlend, whose bloom_final
+pass replaces every pixel of the view. r_autoexposure_prebloom 0 = read the bloomed view as before.
+
+**Verified.** Rig at Lex's saves, r_bloom 1: exposure 0.650 / 0.664 against 0.650 / 0.667 with bloom off (0.50 before).
+Save 50 walls/ground medians within a level of bloom off; highlights now clip as Momentum's (save 49 sky near the sun
+p95 255, Momentum 253; save 50 far p95 255, Momentum 239). A first build passed the texture as R2D_Image's shader and
+faulted on the first read; the shipped one draws through the rescaler shader.
+
+## Patch 1914 - r_latewarp: the finished picture turned to the newest mouse angle just before the swap (engine; off by default)
+
+**Problem.** Lex asked whether NVIDIA's Reflex 2 Frame Warp (RHI's "FrameWarp", xPoiler's ReShade add-on XPAR) could
+come to World of Surf on OpenGL. A frame is drawn from the mouse as it was when the frame began: under sys_framepacing 5
+that is its render time plus 0.5 ms before its present slot. On Wayland with vsync off the input it drains was dispatched
+at the previous swap (WL_SwapBuffers is the only reader), so what is on screen is older again. Neither XPAR (D3D/Vulkan,
+GPLv3, mostly heuristics for games it cannot see into) nor NVIDIA's Latewarp (proprietary, D3D12) can be used.
+
+**Change.**
+- client/r_latewarp.{c,h}, renderer-neutral: r_latewarp 0/1 (default 0, archived, not from servers), r_latewarp_max 6
+  (degrees per warp), r_latewarp_viewmodel 1, r_latewarp_debugturn (tests), r_latewarp_stats. A frame captures only when
+  it may warp. At the composite the window system is read once more (latewarp_pumpinput), IN_LateWarp_PendingLook gives
+  the yaw/pitch IN_MoveMouse will apply next frame, CL_ClampPitch's clamp applies, and H = (P V0)(P V1)^-1 on directions
+  turns the picture exactly (a pure rotation moves every depth alike). A 32x18 mesh carries the warped and the pixel's own
+  texcoords; the builtin "latewarp" program keeps the viewmodel (depth < 1/3) where it was drawn. The header documents the
+  four redirects a backend provides; shaders/vulkan/latewarp.glsl is already compiled into r_bishaders.h for a Vulkan port.
+- It stands aside, drawing exactly the old path with no capture: while STAT 57 (STAT_FS_TIMERFLAGS) has TF_RECORDING --
+  the edge the .view opens on, for every recorded path -- or the input journal is open (worldofsurf-62's conditions; no
+  frame of a recorded run is ever warped, so .view, journal and receipts are untouched); in menus, with the cursor free,
+  under the TAS lock or +strafe; in demos, intermission, spectating, a QC angle override or 6DOF; during video capture, VR,
+  stereo, splitscreen, gl_screenangle or a software brighten pass; for a view whose matrices are not the plain camera of
+  its angles, smaller than the screen, or with r_projection.
+- in_generic.c: IN_LateWarp_PendingLook, a read-only mirror of IN_MoveMouse's plain-mouse path over ptr[].delta and the
+  ring's undrained IEV_MOUSEDELTA entries (it writes no pointer, ring, filter, journal or count state), and IN_JournalRecording.
+- gl_backend.c: GLBE_FBO_SetWindow -- "the window" (GLBE_FBO_Push(NULL)) may be an FBO; Patch 871's coverage blend applies
+  inside it. gl_rmain.c: the HUD layer (rt/$latewarphud, with depth/stencil) stands in for the window from the frame's
+  first view; the main view goes through the FBO with a depth texture, and its post-process chain, auto-exposure and
+  motion blur write rt/$latewarpscene; GL_LateWarp_Composite draws both on the real window after the paced hold, just
+  before VID_SwapBuffers (gl_screen.c). r_2d.c: R2D_BrightenScreenActive.
+- Pumps: Wayland reuses WL_PumpEvents(0), as after the swap; Windows dispatches WM_INPUT only; X11/GLX has none yet.
+
+**Verified.** Headless labwc rigs on surf_mesa with a local fteqw-sv64 (root FTESurf-worktrees/latewarp-20261129-c9),
+rebased on P1912. r_latewarp_debugturn "6 0" and "0 6" against a real setpos turn of 6 degrees, auto-exposure off: mean
+absolute pixel difference 1.24 and 1.28 (unwarped: 11.55 and 18.78), the same 69 px shift, the HUD pixel-identical;
+identity against r_latewarp 0 differs only where notify text and the fps counter changed. Paced (cl_maxfps 250,
+sys_framepacing 5): every frame through the warp, the mouse read 27-46 us before the swap call, at least 2.06-2.16 ms
+newer than the frame's own read and 3.95-4.21 ms after the previous swap. Standing aside: journal open (in_journal_begin)
+600 of 600 frames; menu 463 of 463; a timed run without a journal (rec_hid 0) 1169-1172 frames "run recording", none
+warped once the timer ran. Cost uncapped at 1080p, interleaved off/on/off/on: average 1.62 / 1.91 / 1.70 / 1.84 ms.
+linux64 m-rel and hl2 plugin, win64 m-rel: no new warnings; GCC 16 TLS check 0 plain-address uses.
+
+**Limits.** The headless compositor has no relative pointer, so no rig moved a real mouse: whether the late read finds
+input is counted live by r_latewarp_stats ("late input found"). Windows is built, not run. X11 has no pump. Where a turn
+uncovers what was never drawn the screen edge stretches (no overscan yet). A CSQC_MouseMove that eats the mouse with the
+cursor hidden is not mirrored. A later non-render-target view in the same frame would overwrite the depth the viewmodel
+hold reads. Recorded runs never warp: ranked play gets it only with a journal row and reader support (worldofsurf-62's
+review, Lex's decision).
+
+## Patch 1912 - bhop_canals beside Momentum: no sun through wall seams, fog at the scene's exposure, neutral bloom (engine + plugin)
+
+**Problem.** Lex, 29 Nov, saves 46-50 beside Momentum: "sometimes on the seams of displacement and wall, we get the sun
+leaking though"; "My Fog seems less contrasty? or whiter?"; the sky "isn't blown out as much" (his r_bloom is 0, and
+r_bloom 1 drew a yellow blob round the sun).
+
+**Cause.** (1) r_shadows_bias (2 world units, from before the world cast, P1765) lifts a receiver within 2 units of a
+concave corner clear of the corner's own depth: a bright line along save 48's dark seam (gone at 0.5, thinner at 1; casting
+the displacements from both sides changed nothing). (2) The fog colour ignored the auto-exposure that the world, sky and
+unlit surfaces follow, so on an exposed-down view (0.67 at save 50) it hazed ~20% brighter than the scene: the far end's
+median 78 against Momentum's 70. (3) bloom_filter cut each channel at 0.7, keeping a warm grey sky's red and green and
+dropping its blue.
+
+**Change.** r_shadows_bias 0.5. GLBE_FogColour scales the fog colour by r_autoexposure_sky (the exposure's 1/2.2 power;
+1 off auto-exposed views) wherever it is uploaded (r_fog_exposure 0 = before). bloom_filter thresholds by luminance and
+keeps the hue (r_bloom_luma 0 = per channel). The plugin's hl2_lightprobe names each light's type and position.
+
+**Verified.** Rig at Lex's saves (setpos from their state, zero gravity, his cfg): save 48's seam line gone at bias 0.5;
+saves 46/47 unchanged, save 50 only thin bush branches (1028 px), surf_hallow at 3 replay poses within its noise. Fog at
+save 50: far median 78.2 -> 69.9 (Momentum 70.3), p5 50.7 -> 44.9 (37.5); walls/ground within 1.5 levels. Bloom 1 at
+save 49: no yellow; sky p95 253 (Momentum 253), wall median 53 (54).
+
+**Left.** With bloom on the auto-exposure reads the bloomed frame and darkens save 50 below Momentum (its readback
+should precede bloom). Saturation is 5-20% under Momentum's in every region. The start's jerry cans and barrels
+(prop_physics, lit by two light_spots above them through the light cube) stay flat where Momentum shows lit edges. The
+sun sprite shows as a disc where Momentum's sky is blown out round it.
+
+## Patch 1877 - The one-frame angle rule convicts only where it aligned frames to moves (readers only, game ..32042d3a)
+
+**Problem.** 87 of the 92 stored receipt FAULTs (28 Nov) were false angle FAULTs from reccheck's clock join: 84 the
+one-frame rule judging at a fallback offset 0 after the frames had named a delay (73; the sweep at +2..+34 read <= 3.4%)
+or on a fast client at 1-27% cover (11, one LAN key); 3 the sweep rule at 0 on runs 3 ticks late whose vote saw 3-8
+matched moves. Checked against the files (12 by hand): misalignment, not lies; an honest 350 ms rig faulted the same way.
+
+**Change.** tools/reccheck.py only; no format change. Where no offset aligns to 0.05 deg the one-frame rule joins within a
+tick of the delay the frames name (P1599's vote, or a refused winner missing at most ANG_LAG_NAMES of what offset 0
+misses, which also moves the sweep's join when the vote is too thin). On a covered client whose join would fault, a
+delay step (c >= 0, within ANG_CMD_STEP, at most ANG_STEP_SEGS change places, runs under ANG_STEP_RUN ignored) takes over
+its stretches for both rules. A widened or stepped join convicts but never clears (BLIND); under ANG_SOLO_COVER the rule
+does not convict; P1856's one-frame excusal applies only at an exact join.
+
+**Verified.** reccheck 1376 / rcptcheck 865 / hidcheck 1680 on the tree with P1872; the P1877 case (58 checks, 22 fail on
+main); three lenses x four review rounds, ~50 mutants killed. Review probes: every lie FAULTs except the stated limits;
+honest delay steps/spikes on the 2 covered fleet pairs read BLIND (main: FAULT). Combined Pi shadow over 3,081 live
+receipts (main with P1872 vs this): 87 FAULT -> VALID/BLIND, 5 kept (independent run-clock faults), no new FAULT.
+Limits (BACKLOG): a 1-move lead or lag inside the window; a lie that is exactly a constant delay over one stretch reads
+as a step; at partial cover a lazy cheat that leaves the .view alone is BLIND; honest prices (two spikes, three delay
+levels, a drift, a step then a spike to a third offset, +-1 label jitter on ~10% of frames) still fault. Deploys with
+the next surfd generation; the owner approved re-reading stored receipts after it goes live (28 Nov).
+
+## Patch 1913 - WOS-Launcher.exe: a "DL" icon, built by CI and ready for SignPath Foundation signing (game tools/src/release/site + Quakers-Launcher; no engine change)
+
+**Problem.** Lex (29 Nov): the download launcher has no icon, and Windows Defender complains about it. build.rs linked
+only a VERSIONINFO; the Windows launcher was built once on a Windows PC (8de1339) and every release since 0.1.49
+republished the same unsigned bytes (sha256 c8ce46f0...), because a Linux host cannot build it. Lex chose code signing
+through SignPath Foundation (free for open source; publisher shown as "SignPath Foundation").
+
+**Change.** Icon: tools/brand_assets.py draws src/brand/wos-dl.{svg,ico} (the WOS icon's grid and letter box, "DL" in ink
+#00131f on the site's red #ff5c5c; `--only` because Chromium 158 does not reproduce the Edge 155 rasters); Quakers-Launcher
+c788ace links assets/wos-dl.ico as "1 ICON" (rc.exe on MSVC, windres on windows-gnu). CI: Quakers-Launcher
+.github/workflows/windows.yml (main ff65baa) builds and tests the MSVC exe on windows-latest for every push/PR, checks the
+icon and version resource, uploads it unsigned with provenance; a manual run on main with "sign" runs a separate sign job
+(no repository code, token only in environment "signing", main only) that submits it to SignPath and has Windows check the
+signature (valid, timestamped, signer SignPath Foundation). Site: codesigning.html (SignPath's required policy:
+attribution, roles, privacy) linked from every footer, live since 29 Nov 03:46Z. Release: release.ps1 -WindowsBootstrapRun
+<run id> (Linux host): bootstrap.ps1 Get-CIBootstrapRun saves GitHub's run record and artifacts; Use-CIBootstrap checks,
+before any build, that the run is a successful manual windows run on main of -WindowsLauncherRoot's clean commit, each zip
+hashes to GitHub's digest, the signature verifies (openssl smime), is Authenticode (content type, SpcPeImageData) for this
+exe's Authenticode hash, was made by one CA/B code-signing certificate named SignPath Foundation that chains to a root
+pinned in src/release/codesign-roots.pem (none yet: the first signed release adds it), and that the signed exe is the
+run's unsigned build plus only that signature.
+
+**Verified.** Icon: mingw cross build, 7/7 icon frames byte-identical in the PE, wine runs it; CI MSVC build green
+(111 launcher tests on Windows, red icon pixel read back). Sign wiring: a manual sign run built, entered environment
+"signing" and stopped at "set SIGNPATH_ORGANIZATION_ID ... and SIGNPATH_API_TOKEN". Release: test_bootstrap_reuse.ps1 63
+passed; mutation sweep 36/40 guards killed (survivors: gh/openssl tool failures, and a repeated artifact count); a real
+Microsoft-signed PE32+ verified end to end against Microsoft's published root (chain, digest binding; one flipped byte
+refused). Two independent review rounds (supply-chain lens): round 1's seven findings fixed (signer read from the
+unsigned certificate bag, token in the build job, late failure, untested guards, gh host, ${{ }} in scripts, concurrency);
+round 2 found nothing material. Not run: a SignPath-signed run (needs Lex's application) or a release with it. Players
+still get the unsigned 8de1339 launcher until then; PATCHNOTES gets its line with that release.
+
+## Patch 1911 - Every map: fewer walks over the world's batches, the entities' leaves and QC's cvar names (engine + plugin)
+
+**Problem.** Lex: "anything else that we could do to improve the avg framerate?". A bhop_canals profile after P1910:
+Surf_PushChains/PopChains (inlined into Surf_DrawWorld) were 4.5% of the main thread, every cycle a cache miss walking
+every world batch twice a view; VBSP_FindTouchedLeafs for every network and CSQC entity every frame ~3% (stack samples:
+CL_LinkPacketEntities), though nearly none move; QC cvar() lookups through the case-insensitive hash ~1.4%; the sun
+cascades' world chunk loop chased surface -> batch -> shadowbatch, two misses a face (~60% of Sh_GenShadowFace); depth
+passes searched every env_cubemap per prop for a reflection cube no depth program reads; the server looked portal
+fields up by name per portal per player move.
+
+**Change.**
+- r_surf.c / mod_vbsp.c: the plugin lists each world batch on its first mesh of a top-level view (VBSP_EMIT_SURF ->
+  Surf_ChainNote, deduplicated by a per-batch mark indexed by sortsequence); push and pop touch only listed batches.
+  Batches off the list have meshes == firstmesh == 0, so the whole walk changed nothing there. Falls back to the whole
+  walk for an older plugin (no chainnoted), an overflow, or r_chainlist 0.
+- cl_ents.c / pr_csqc.c: an entity's leaves are kept by entity number while its box and the world stay
+  (cl_entleafmemo 0 = walk every frame).
+- pr_bgcmd.c / cvar.c: PF_Cvar_FindOrGet keeps the cvar a string address found, checked by an exact compare with that
+  cvar's name and trusted only while no cvar has been freed since (cvar_freeepoch); pr_cvarslots 0 = hash every call.
+- gl_shadow.c: the cascade chunk list holds each face's mesh and shadowbatch in Morton order.
+- gl_alias.c: depth and stencil passes give props no envmap (no Mod_CubemapForOrigin).
+- sv_user.c: AddEntityToPmove's portal fields use evalc caches reset on every progs load.
+
+**Verified.** bhop_canals, Lex's cfg, interleaved same-run A/B on his canals replay (two 7 s stretches, the machine
+shared with other sessions): r_chainlist 4.67 -> 4.55 / 3.31 -> 3.17 ms; pr_cvarslots -1.1 / -0.5%; cl_entleafmemo
+-4.6 / -12.2% (noisy); the three together 5.21 -> 4.73 / 3.69 -> 3.63 ms. Paused screenshots at 5 route poses, r_dither 0:
+r_chainlist 0 vs 1 within the same-build noise floor; this build vs P1910's: the world identical, differences only in
+run-timed HUD bars and the frametime graph.
+
+**Not kept.** Instanced depth draws for prop runs (depthonly INSTANCED): +4.3% on one stretch, -1.6% on the other.
+Static props baked into P1885's kept cascade maps: exact only for props whose LOD level cannot change (the cascades pick
+it from the camera's depth along its view direction), so 0-7 props a map qualified; the upper bound (no entities in the
+kept cascades at all) was 0.32-0.37 ms.
+
+## Patch 1910 - P1907's sprite probes stop thrashing the headnode cache (plugin + client QC)
+
+**Problem.** A profile of P1907 showed VBSP_HeadnodeVisible at 2.0-2.4% of the main thread (0.5-1.6% with the sprite cull
+off): probes whose box overflows the leaf list fall back to the headnode test, and CSQC's checkpvs rows (main eye, sky
+camera, door eyes) evicted VBSP_HeadnodeVisibleCached's 4 buffer sets, so nearly every such test walked the tree
+(vbsp_pvsstat on canals' route: 5078 descents / 14.8M node visits per 10 s, against 1138 / 3.1M with the cull off).
+
+**Change.** mod_vbsp.c HNV_SETS 4 -> 64 (main eye, sky camera, up to 32 door eyes and the renderer's views). Client QC
+(game): a probe's sky-camera answer is judged once when it is linked (both are fixed) and short-circuits the per-epoch
+checks.
+
+**Verified.** Builds clean, fteqcc 0 warnings. vbsp_pvsstat, same window: 721 descents / 1.8M node visits with the cull
+on, 760 / 1.9M off. Profile share VBSP_HeadnodeVisible 0.23/1.32% (two windows). Reviewed (OR of the three checks
+unchanged; the sky camera is loaded before sprites link each frame; HNV_SETS 8 was too few for door-heavy maps -> 64).
+
+## Patch 1872 - The view is anchored to the input journal: a drawn lie on a journalled run faults (readers only, game ..db596eba)
+
+**Problem.** The .view is written by the player's own game, so a client that edits it could draw its lies (an extra
+frame showing the lied angle reads clean); no rule on the view alone can stop that (P1866 analysis; private FINDINGS).
+
+**Change.** `hidcheck.view_anchor()` reads every angle the journal held at an input frame and every recorded server
+angle set (anglecause, with its `pre`); `reccheck.journal_anchor()` requires each .view frame of command c to show an
+angle the journal recorded for c or the angle in force, judged per in-order stretch, with frameless moves compared too
+and one record budget over frames and moves. FAULT needs >=3 commands and >0.1% off beyond the cut (0.05 deg);
+BLIND for 1-2, coverage gaps (no closing `end`, opening after 64 moves, <98% of frames), journals hidcheck does not
+pass, journals without anglecause, unexplained frameless moves, or the budget. Angles can be OK only when an anchor
+passed and the journal column is OK. A late journal re-joins only on the signed finish and stores only the anchor's own
+result, never over a FAULT.
+
+**Verified.** reccheck 1317 / rcptcheck 865 / hidcheck 1680 checks; new arms fail on main and on each earlier round;
+32 mutants killed. Fleet shadow (2,969 live receipts): no new FAULT; 2 VALID/OK -> BLIND (no journal); 146 anchored,
+0 commands off. Rigs at sv_minping 350 (plain, saveloc hold with the mouse moving): anchor held; sl_load/rewind BLIND.
+Four review rounds x three lenses. Limits (BACKLOG): the first <=64 moves before both files open (needs a recorder
+fix), lies under the cut or on 1-2 commands (BLIND at most), a forged journal (accepted limit). Deploys with the next
+surfd generation (new reader cohort: needs a Root install).
+
+## Patch 1907 - every-map CPU round 5: sprites outside the PVS skipped, glare traces end at the first wall, mouse trail lighter, cold shader warm-up (engine + client QC)
+
+**Problem.** Lex, 29 Nov, after P1905: "do all of them please, I need the performance". A census on bhop_canals' replay
+route (Lex's settings) found 94-100% of the sprite glare rays and ~100% of the sky-test rays aimed at sprites outside
+the eye's PVS -- 0 of 217 centre rays that came back clear went to one -- about 0.45 ms of csprogs a frame. Glare traces
+walked the whole visual-occluder tree past the movement hit. The mouse pad's trail paid two QC calls per segment
+(MPad_Draw ~0.7 s of csprogs per 20 s). On a cold driver cache canals compiled 83 shader permutations mid-run (3.77 s,
+up to 89 ms each): its map list held 47 entries (capped at 64) and the 6 s warm budget ran out.
+
+**Change.** Client QC (game): a sprite, glow or static light shaft whose box meets no leaf in the view's PVS (portal eyes
+included; anything in the sky camera's PVS, untested and 3D-sky ones exempt) is not drawn and spends no sky or glare
+ray; a glare visit there records the blocked answer. One probe entity per slot, linked once, cached per Scene_PVSFrame
+epoch, which now also renews the frame the eye or any portal door eye changes cluster (Portal_Offer renews it too, as
+it can run after the frame's first check). vbsp_sprite_pvs 0 = before. The trail reads each ring sample once and calls
+lines_segment inline when the engine's emitters are on. canals' map warm list gains the 83 permutations a cold run
+compiled late, in route order. Engine: pr_csqc.c pvscluster (checkpvs's cluster rule), CS_PVSROWS 8 -> 40 (door eyes
+take turns per probe); mod_vbsp.c VBSP_TraceVisual traces the occluder tree only to the movement hit, fractions scaled
+back; gl_shader.c MAPREADY_PRIORITY_ENTRIES 64 -> 256 (the time budget still bounds it).
+
+**Verified.** fteqcc 0 warnings; engine and plugin build clean. Screenshots with vbsp_sprite_pvs 0/1 at five canals views,
+live overlays masked: largest pixel difference 3/255 (exposure drift), while up to 101 sprites/shafts a frame were
+culled; trail native vs reference path max 2/255 (reference vs itself 7-22). Interleaved same-stretch frame times
+(3 runs each, profiler off): 5.94 -> 5.39 ms and 4.28 -> 3.86 ms (earlier runs under heavier machine load: 8.07 -> 6.95,
+5.67 -> 5.10), every pair faster. QC profile: Sprite_Glare 0.62 -> 0.11 s per 20 s, MPad_Draw total 0.73 -> 0.33 s;
+glare-only plugin change Sprite_Glare -10..-19% (one pair). Cold cache (empty driver cache, no data/glslwarm.txt):
+late compiles 83 -> 62, 3.77 -> 3.32 s; the budget, not the list, is now the limit (parallel compile is the next step).
+Reviewed over four rounds: door-eye staleness, CS_PVSROWS thrash with many door eyes, a stale sky verdict on return
+and sky-camera-only sprites (round 1), the door offer running after Scene_PVSFrame (round 2), its renewal while the cull
+is off (round 3) -- all fixed; round 4 clean.
+Rejected on the way: NVIDIA __GL_THREADED_OPTIMIZATIONS (static views equal or slower), r_temporalscenecache on canals
+(no change).
+
+## Patch 1909 - Edit the live lobby map from F8 (game QC and mapupd only, game d56f7d5c)
+
+**Problem.** F8 could upload a new map but had no way for a mapper admin to correct its ratings or add its thumbnail after publication.
+
+**Change.** Edit Lobby Map loads the exact map in the current lobby. Publish changes uses mapupd's existing signed Mapper Admin proof, patches only changed main/bonus ratings or picture, and rejects a stale revision. New pictures have independent versioned URLs; lobby QC polls the per-map record and reapplies rating overrides without writing a BSP or zone. This changes no engine pin, protocol, or qcbuild.
+
+**Verified.** 51 mapupd tests, including signature/role refusal, thumbnail swaps, exact-map revision handling and preservation of existing BSP, zones and library membership. Final main builds all three VMs with zero warnings and clean qcframes. A dedicated Source lobby applied, replaced and removed a live override without a reload. Manual F8 acceptance and public activation pending; the installed backend still needs its privileged upgrade.
+
+## Patch 1908 - Maps filters as switches, labels centred on their ink (game QC only, game 88b712fb)
+
+**Problem.** Lex (29 Nov): the Maps screen's pill text sat "way too low"; its either/or rows (tiers) should be switches like the board's Online / Local or WOS / Momentum / CS:S; the top bar should stay floating titles (P1906 had made it a segmented control). Measured at 1080p: `UK_Label` centred capitals by FONT_CAPDROP, so in the menu's 16 px face capitals sat +1.0 px low and an all-lowercase label's x-height +2.5 px low on the 32 px pills. Nearly every Maps label is lowercase.
+
+**Change.** `UK_Label` drops by the ink a label has (`UK_HasCaps`: capitals or figures centre the capitals, otherwise the x-height, `UK_XRAISE` 0.09 em); the menu's drop is FONT_CAPDROP - 0.06 (the HUD's capitals measured on centre). New kit controls: `UK_Segs`/`UK_SegsW`, `UK_Stops` (the board's dot stops; press or drag), `UK_Toggle`/`UK_ToggleW`/`UK_ToggleTrack`, `UK_Part` ("a|b|c"). `ui_map_filters`: Tier and Sort are `UK_Segs`, Library `UK_Stops`, Extra's two and Mode's ahop / kz-climb `UK_Toggle`, GoldSrc's kinds `UK_Segs`, the Surf / Bhop switch draws `UK_ToggleTrack`; ids unchanged. `MH_Tabs` restored byte for byte from before P1906.
+
+**Verified.** All three VMs 0 warnings, qcframes clean. Headless Linux GL screenshots at 1280x720 and 1080p: labels within 0.5 px of centre. Source tests equal to main's. Clicks, drags, hover and Windows not exercised.
+
+## Patch 1878 - The similarity sweep's read budget fits a full rotation, and a moving rotation is not reported as a stall (backend only, game 9a0080ab)
+
+**Problem.** From 28 Nov ~18:05Z every sweep pass logged "sims SQL read limit reached (coverage not measured)". A
+read-only diagnosis showed no stall: every pair was measured (16,362 of 16,362; 0 pending), but one full rotation turn
+costs ~3.08M charged steps (the eligibility read checks done runs against every same-map peer) against a 1M budget,
+so each pass ran out while confirming nothing was left. The cursor moved every pass.
+
+**Change.** `surfd/sweep.py` `--sims-sql-steps` default 1M -> 4M (a measured pass used 3.125M; a full turn stops fitting
+again at ~21k pairs and then spreads over two passes). `simcheck.py` logs "rotation continues after run N, none pending
+this pass" when the budget ran out, nothing was pending and the cursor moved; "coverage not measured" stays for a
+cursor that did not move or a pass that found a pending run.
+
+**Verified.** Two new tests in `test_simcheck_rotation_resume.py` (47 moving budgets show the new note, 18 true stalls do
+not; eight passes over a measured fleet go round), both failing on the old code; simcheck/sweep/admin similarity suites
+unchanged. Deploys with the next surfd generation.
+
+## Patch 1906 - Tabs and keycaps on the kit (game QC only, game c80b4826)
+
+**Problem.** After P1900 the keycap hints were still four different boxes (UK_Hint, Results_Hint, Account_Cap, MSet_Keycap), and the main menu's top bar (display-font words with an underline), Settings' side rail and hud_gfx's tab column kept their own looks. Lex (29 Nov) asked for them on the standard.
+
+**Change.** `sh_uikit.qc` `UK_KeycapBox`/`UK_Keycap`: one outlined keycap; `UK_Keycap` puts the key on the line of the words beside it (the box is placed by FONT_CAPDROP). UK_Hint, Results_Hint, Account_Cap and MSet_Keycap draw it. `MH_Tabs`: the screens are one outlined segmented control in the display face, Disconnect (danger) and Quit as action boxes at its ends; ids and actions unchanged. `MSet_Rail`: outlined pills with the name and subtitle centred; `MSet_Strip`: pills. hud_gfx's tab column: kit pills, still picked on the press; its other controls unchanged.
+
+**Verified.** All three VMs 0 warnings, qcframes clean. Headless Linux GL screenshots: home screen, Settings, both galleries, hud_gfx. Source tests equal to main's. Hover, keys and Windows not exercised.
+
+## Patch 1905 - bhop_canals CPU round 4: world water candidates cached, portal fields cached, soundscape picks skipped when nothing resolves (engine + client QC)
+
+**Problem.** Lex, 29 Nov: "it's one of the worst maps in terms of performance, any technique we can use the better". At
+his settings (1920x1170, his cfg, warm caches) bhop_canals averaged 148 fps on the replay route, CPU-bound (GPU 1.48 ms
+of 6.77). The main-thread profile: GLBE_WaterViewsBegin walked every world batch of every view to find the few whose
+shader reflects or refracts (2.0-2.3% of the thread); CL_AddCSQCPortalsToPmove looked six lpd_* fields up by name per
+portal per frame (ED_FindField 1.2-1.5%); csprogs' Snds_Pick traced every in-range soundscape 4 times a second (about
+1.7 ms each time) although none of the map's 93 rows names a soundscape any opened script defines, so no pick could ever
+start one.
+
+**Change.** gl_backend.c: be_watercands keeps the static half of GLBE_WaterCandidate's test as a list per world model's
+own batch lists, shader generation (r_shadergeneration: every Shader_DoReload that reloads, and Shader_GetShaderBody's
+in-place re-parse) and batch generation (r_batchgeneration: Mod_Batches_Build, Mod_ResortShaders); the per-view checks
+still run on the list, in the old order; any other list (the scene cache's rbatches) is walked as before.
+r_watercandcache 0 = before. cl_ents.c: the lpd_* lookups use evalc_t caches, reset in CSQC_Shutdown and after addprogs
+(both can free the field table). Client QC (game): Snds_Pick parses its rows once per build, traces candidates nearest
+first, and returns no pick without tracing when no row's name resolves (Snds_Frame starts only a resolving row, so every
+answer was a no-op).
+
+**Verified.** Builds clean; fteqcc 0 warnings, qcframes clean. Reviewed (cache invalidation and equivalence, three
+rounds): the first cut bumped the shader generation above Shader_DoReload's every-frame early return (the cache rebuilt
+every frame), and keyed rebuilt lists only by their heads -- both fixed. perf shares, same two route stretches, before
+(r_watercandcache 0, main's csprogs) vs after: GLBE_WaterCandsUpdate 1.96/2.30% -> 0.01%; the client's ED_FindField calls
+gone (0.5-0.8% left is the local server's, SV_ReadPrydonCursor / AddEntityToPmove); csprogs Snds_Pick 0.150 s -> 0.00005 s
+per 20 s window. A wall-clock A/B was not clean (a video playing on the desktop shifted both arms mid-run), so no fps
+figure is claimed.
+
+## Patch 1875 - Save states placed whole and sealed to their recording rows (server QuakeC only, game 3e8489d8..74903245)
+
+**Problem.** P969 confirmed a buffered save's prefix row by row when it was written, but a cold load of a confirmed
+save checked only the row count, so a same-count file from another save, or a later edit, attached. state.txt was
+rewritten in place, so a crash could tear it. Multi-Session ignored the P969 key: a buffered slot attached a run.rec
+of any length, and a streamed slot's copy checked only that the file had at least its stated rows.
+
+**Change.** `SV_SaveWriteState` writes a per-process temp state and renames it into place after the prefix and its
+readback; where a rename cannot replace (Windows) the old state is moved aside and put back on failure, and a
+crash-left `.old` is recovered, or removed beside a state.txt (scan, state reads, delete). `recdigest` is a SHA-256
+chain over the prefix rows, extended by SV_RecPut as each row is written (buffered and streamed), with checkpoints
+every 4096 rows; a save records the running value beside `recprefixok 1`, and a warm rewind takes the save's key or
+re-anchors from the nearest checkpoint (under 4096 rows hashed). Every cold load, retry restore and Multi-Session
+resume hashes the file (the lobbies share data/saves and data/resume): exact count and chain, else the existing
+failed-rewind refusal; a malformed or repeated key refuses. A retry also requires the seal this server wrote
+(gamestate), and its hash time is not charged as P1692 time away. ms.txt carries the key (buffered: the cold path;
+streamed: the copy hashes 2000 rows a packet). A shared save checks the sender's seal and is sealed anew. Keyless
+saves keep their old behaviour. No engine, pin, recording-format, client or menu change.
+
+**Verified.** Four review rounds, two lenses each (evidence; cheater), the last with no findings. Headless listen-game
+arms on bhop_eazy against a control at a40db151, one pinned client, progs hashed per session, graded on the game's own
+lines (25 sessions per build in round 3, 16 in round 4; splice, retry and rewind-go re-run on the rebased build): a
+same-count splice is refused cold (control resumes it recorded); a slot replaced between park and resume in one
+process, and longer, shorter or edited Multi-Session slots, continue unrecorded (control recorded; a short streamed
+slot is refused by both); honest loads, warm cut then cold loads, retries ("seal check 0.001 s, not charged") and
+park/resume restore; rewind go at 44 s of a 6k-row run re-anchors from row 4096 (1522 rows hashed) and the next save
+needs no rehash; a crash-left `.old` is recovered, a superseded one removed. Three VMs 0 warnings, qcframes clean.
+Cost: ~1.35 us a row to hash a file and ~1.5 us per recorded row for the running chain (dev PC); NanoPi Python proxy
+1.2 us a row, 3,300 rows/s 4.3 ms/s. Detail: tools/p1875-save-seal.md (game repo).
+
+**Limits.** Integrity, not authentication (plain-text keys). A cold buffered load hashes in one frame (~0.25 s at
+187k rows on the dev PC, estimated). Lobby streamed saves and rewind-ring saves are unsealed; a stream cut by a lobby
+load keeps an unknown chain. SL_OnDisk's search_begin cost is unmeasured on the Pi. A Multi-Session resume still
+applies the slot's state.txt as before. LIVE on lobbies 28 Nov 2026 19:21Z (qwprogs 638934dd); no Build bump or release.
+
+## Patch 1900 - One button style: outlined pills for toggles, one action box (game QC only, game fc55c646)
+
+**Problem.** Lex (29 Nov) asked to see every button: the new galleries (`ui_gallery`, `hud_gallery`) drew about twelve button looks and five pill looks side by side, some labels left-aligned, and main-menu controls that followed menu glass nearly invisible. He chose: toggles, tabs and filters are pills; actions are the tournament menu's rounded box; every control wears the switches' outline; every label is centred.
+
+**Change.** `sh_uikit.qc`: `UK_Label` (centred across, down by FONT_CAPDROP, whole pixels; cuts by UTF-8 characters, never a one- or two-character label), `UK_ChipEx`/`UK_PillLook` (the outlined pill), `UK_ButtonEx` (MT_Button's box: plain, go, danger, accent, quiet, warn, selected, disabled; optional no-keyboard-nav), outlined segment wells and switch tracks; every control ignores menu glass. ui_button, ui_board_button, MT_Button, Tour_Btn, KC_Button, ZoneEdit_Button and ZonePub_Button draw the box; ui_chip, ui_filter_chip, HE_Chip and Pl_BlockChip the pill; KC_Seg, MSet_Seg, Mrow_Switch and the board, profile and keys-menu wells the segments; KC_KbChip's label is centred. Gfx_Chip (hud_gfx) is left as it was. `cl_gallery.qc`/`m_gallery.qc`: look-only galleries (they take no clicks and step aside for panels that own the cursor).
+
+**Verified.** All three VMs 0 warnings, qcframes clean, the commit built alone. Headless Linux GL screenshots before/after: both galleries, Settings, Tournament, hud_edit, the keys menu. One independent review: return values, ids and enabled-gating preserved; its findings fixed (the board button stays off keyboard navigation, galleries look-only, labels never cut to "..", UTF-8-safe cuts, the zone editor's warn colour). Source tests equal to main's. Hover, keys and Windows not exercised.
+
+## Patch 1874 - A new attempt starts with the map state a fresh connect gets (server QuakeC only, game c60a8841..8f8798a6)
+
+**Problem.** What map I/O wrote onto one player outlived the attempt that earned it: an AddOutput targetname/classname
+lasted until respawn, a spent trigger_once (lobby_retrigger) until disconnect, and queued delayed renames landed in
+the next attempt outside the bank. `!r` or a walk back into the start therefore began a run that name filters and
+one-time triggers judged by the previous attempt (census of the 93-map rotation: 6 maps gate on a name they never
+give at the start).
+
+**Change.** `SV_MapStateReset` (sv_entities.qc). A warp -- `SV_ZoneMoveAt` unless `SV_TimerWouldRestartSeg` (a stage
+restart keeps its run, like its clock), a save load into a start, a Multi-Session abort -- ends the player's touches as
+respawn does, then clears name, class, contexts, spent trigger_onces and queued name/class/context rows. A new
+attempt's arm (`SV_TimerArm`, not the stage handover) ends no touch: it keeps a name or class whose own writer
+(`run_namesrc`/`run_classsrc`, set by AddOutput, cleared by every restore and respawn) the body still overlaps and
+holds, a spent trigger_once included, and clears the rest. OnTrigger's shared `wait` window is untouched. The two
+shared-state candidates the census raised (bhop_gigaheish `nocheat`, ahop_coast C05 water teleports) are re-armed by
+the maps before a run can reach them, so no entity fix was added.
+
+**Verified.** Three review rounds, two lenses each (predicate/control flow; what a player gains). Listen-game rig with
+`lobby_enable 1` (saves offline), control origin/main against each build, graded on the server's ent_named / ent_io /
+timer / `mapstate` lines: surf_heaven name kept across `!r`, a re-arm and a load-then-walk-in in control, cleared in
+the subject; surf_happyhands trigger_once refires after `!r` only in the subject; surf_ab bonus-1 walk-in re-arms
+without the start's OnEndTouch push; `!s 2` mid-run keeps the name; a save loaded into the start resets;
+bhop_torture_hard's queued renames are dropped; surf_ace start names re-apply; gigaheish/ahop_coast unchanged.
+
+**Limits** (BACKLOG P1874). Shared switches stay one world: another player's pass between a map's own re-arm and its
+gate still changes yours; bhop_bowling's shared counters let a second client play its bonus for you. Delayed renames
+relayed through another entity (24 maps, <= 1 s) and contexts at a walk-in arm are not reset; the stage handover
+keeps the previous stage's state. LIVE on lobbies 28 Nov 2026 19:21Z (qwprogs 638934dd, with P1875).
+
+## Patch 1904 - GoldSrc maps in ordinary public lobbies (menu/backend only)
+
+**Problem.** The picker launched GoldSrc locally and the directory only admitted loose BSPs, while GoldSrc maps ship as map-scoped packages.
+
+**Change.** The picker can request an ordinary lobby and the directory checks the installed package against its GoldSrc catalogue. Operator opt-in limits selection to nodes sharing the prepared game directory and stock mounts; tournament nodes and occupied-lobby reuse guards are unchanged. GoldSrc joins report untimed and use the existing per-map movement profile. Offline play and the verified client download path are retained. No native engine change, tag or QC build bump.
+
+**Verified.** All three QuakeC VMs built with zero warnings. Join admission (17 tests), join allocator, map-pool and tournament tests passed. The native loopback picker requested an idle lobby, played `bkz_goldbhop_gs` with the unranked AG profile, and reported no timing. The missing-package client did not connect without a mirror route. The same lobby then returned to `surf_ace` via the directory. No live rollout or public client release is inferred.
+
+## Patch 1901 - net_graph: a Counter-Strike: Source style network and framerate overlay (engine client only)
+
+**Problem.** Lex (29 Nov): replicate CS:S's `net_graph 1/2/3` so players can see spikes and packet loss: bottom right, no backdrop, a line reading FPS / 1% Lows / 0.1% Lows, a line with ping, jitter, the tickrate and packets sent, and under it a rolling dot graph of the network that moves left and drops off the end, in several colours, with the frame rate graphed too, advancing once per server tick so every packet shows. The engine had `r_netgraph` (QuakeWorld's boxed latency graph, one column per outgoing move) and P801's `r_frametime` (lows over a window, top right, with a backdrop), neither of which answers that.
+
+**Change.** `net_graph` (archived; `gl_ngraph.c`, drawn from SCR_DrawTwoDimensional while connected). 1: two text lines, values coloured green/yellow/red. FPS is the last second (P801's `fps1`); the lows are P801's histogram tails over `r_frametime_window`, from `R_FrameTime_Lows`, and with only net_graph on, P801's sampler now runs only while `ca_active`, so a map load's frames do not hold the 0.1% low down for 30 s (with `r_frametime` on nothing changes). Ping is the mean round trip, over the last second, of the newest move each server packet acknowledged. Jitter is RFC 3550's interarrival jitter: per packet, |arrival gap - gap between the server's time stamps| smoothed over 16 packets. Round trips are not used for it because a move waits up to a tick for the server's next frame (15 ms of spread on a perfect line), and the float stamps are rounded to whole ticks so a long map's precision does not show up as jitter. The client reads packets only once a frame (it sleeps without watching its sockets), so about a third of a frame is a floor (2.8 ms on a localhost server at 237 fps in the rig): the text is green under max(median frame, tick/4) and red from max(2x median frame, tick/2). Tick is `pm_ticrate` (movevars, else serverinfo). Out/In are packets a second (netchan outgoing sequence, packets recorded), from 1 s apart snapshots. Loss is the share of the drawn columns that were incoming sequence gaps. 2: a dot per server packet at its round trip (cyan; yellow when its arrival was off by more than max(tick/4, median frame), which reading once a frame cannot explain, orange past max(tick, 2x median frame), red when off the top of the lane's scale, a nice step at twice the mean round trip); a red bar per missing sequence number, a yellow one per packet the server reported choked (svc_chokecount). 3: also a bar per packet for the slowest frame drawn since the previous packet, green, yellow over 1.5x and red over 2.5x the median BAR (r_frametime's stutter rule; a bar is the worst of the 3-4 frames between packets, so against the median frame most bars read yellow in the first rig run), scale a nice step at 3x the median bar. Columns are packets, so both lanes move one step per tick; the graph spans the text block (the last 64-512 packets). Packets are recorded in CL_ReadPacket after CLQW_ParseServerMessage (QuakeWorld/FTE connections, which every World of Surf server is; demos, NQ and Q2/Q3 are not recorded). A gap of more than 64 sequence numbers or 2 s restarts the graph instead of painting a load as loss. Quads and text are rebuilt only when something new arrived (the text four times a second so it can be read), and a frame only re-submits them: about 2,000 small quads at most, batched. Black 1-pixel shadows keep it legible on bright skies without a backdrop. `net_graphpos` 1 right (default), 2 centre, 3 left; `net_graphheight` the gap above the bottom edge (default 8); with `show_fps` in the same corner the overlay sits above its line.
+
+**Verified.** Linux native m-rel and win64 m-rel (mingw cross) build with no warnings in the touched files. Headless labwc 1920x1080 GL rig (root `FTESurf-worktrees/netgraph-20261129-7c`, rig.py): this client against the installed 0.1.73 `fteqw-sv64` over UDP on surf_mesa, Lex's cfg copied: screenshots of `net_graph` 1, 2 and 3, `net_graphpos` 2 and 3, and with `show_fps 1` (lifted above its line). Clean line: FPS 236-244, Ping 4 ms, Jitter 2.0-3.1 ms (the localhost floor at ~240 fps), Tick 66.7, Out/In 66-67/s, Loss 0%. `net_fakeloss 0.05` (both directions): Loss 7.9-8.7% with red bars, In 57-62/s; a temporary counter agreed with the netchan: 114 missing packets against `drop_count` 107 over 1,600 packets (the netchan counts gap events, so 2-packet gaps differ by one). The PNG writes' hitches show as red frame bars at the same columns as yellow/orange dots. Not exercised: Windows at run time, Vulkan, a real lobby line, choke (no rate-limited server), demo playback, net_graphheight. Native: tag patch-1901 = d82759413; the Linux dev install runs client 7ae842ec (git-9162-patch-1901-0-gd82759413, native m-rel) since 28 Nov 18:14Z, 0.1.73's kept as ftesurf64.pre1901-20261128T181412Z; plugins and server unchanged. Players get it with the next release.
+
+## Patch 1873 - A checked evidence file that is later replaced becomes a server-side note, never a verdict (backend only, game 089a82a0..0546fb1f)
+
+**Problem.** Late evidence is re-read (P505/P507/P510), but a .view/.hid/.rec replaced after it was checked was never
+looked at again. Players cannot replace one (the collector never overwrites and checks the receipt's digest; lobbies
+write the .rec), so any later change is host-side.
+
+**Change.** `surfd/sweep.py` keeps a print per checked source (size, mtime, ctime, inode, sha256 of the checked bytes).
+A changed print with different bytes, once settled, is inspected within the attempt bound (12 tries, a guaranteed
+watched slot per pass) and recorded ONLY as a sweepmeta note `replaced:<runid>|<source>` (latest per source), shown on
+the admin run page as "Evidence file replaced after it was checked (server-side)". The receipt row and key sightings are
+never written. A replaced .rec is described, not judged: equal ticks cannot prove the same finish (a save-load keeps
+the runid, Patch 426, so lobbies legitimately rewrite it). Same bytes only refresh the print.
+
+**Verified.** `surfd/test_receipt_replace.py` 337 checks (controls: 123 fail at a40db151; the round-1..3 designs fail
+their cases); 41 single-guard mutants caught; sweep/receipt suites unchanged. Four review rounds x two lenses (round 1
+BLOCKING: a re-finish replaces the .rec, so judging it faulted honest runs; round 2 BLOCKING: equal signed ticks still
+collide; redesigned as notes). Deploys with the next surfd generation (exclude test_receipt_replace.py from members).
+
+
+## Patch 1897 - Tournaments, bug reports and prederror reports on player stats (game QC + backend; no engine change)
+
+**Problem.** Lex (29 Nov): the stats page should show how many prederror reports and bug reports a player has made, and how many tournaments they played and won. Report points (P1737) were a plain tile; nothing counted F3 reports or tournaments per player.
+
+**Change.** The shared stats page (`cl_profile.qc`, both VMs) draws a row of four icon tiles (kit `UK_Icon`): tournament wins (+shared, gold when won), tournaments played (best place), bug reports, prederror reports (P1737's points, renamed). surfd's profile answer carries `tournaments` (`party_lobbies.standings`, the stats view's replay lifted to module level, cached per database) and `bug_reports`; a surfd without them falls back to `/api/tournament-lobbies?stats=1` (top 200; unlisted in a full page is unknown, not none). A bug report counts only where two lines agree on its id: the lobby's `data/bugpoints/p<port>.txt` (`CSEv_rp_bug_f`, written from the lobby's own `*ahash` when `cl_report.qc` names the id reportd returned; 10 an account a UTC day per lobby, re-read from its file so a reconnect does not reset it; `report credited <id> <1|0>` back, so the panel says "counts" only then) and reportd's `credits.txt` (from the stored report's meta; the flood tool's source delete appends `revoke` lines, a single delete keeps the credit). surfd counts at most 10 an account a UTC day, keeps only credited pairs while reading the lobby files, and omits the field when a ledger cannot be read. `tools/p1897_seed.py` seeds reports stored earlier into both (as the state dir's owner; refuses a cutoff after reportd's first live credit). No schema change.
+
+**Verified.** All three VMs 0 warnings, qcframes clean (each commit built alone in a clean worktree). surfd `test_web.py` 0 failed (intersection, recount, revoke, the daily cap, an unreadable file hiding the field, the profile answer carrying both fields); `test_reportd` 38 OK (credit line only for a stored report naming an 8-hex mark, mode 0600; source delete revokes, single delete does not); `test_party_lobbies` 45 OK (stats endpoint unchanged). Two independent reviews (backend/trust, QC); their findings fixed. Limits in BACKLOG (an id named once). Rides: csprogs/qwprogs the next lobby deploy, menu.dat the next release, surfd fields the next generation.
+
+## Patch 1896 - The UI kit; the main-menu leaderboard rebuilt as the in-game one (game QC only)
+
+**Problem.** Lex (29 Nov): the in-game leaderboard looks and feels much better than the main menu's. The menu board drew glass over the map list (rows showed through), flat buttons, an unstyled mode row, no podium plates, missing avatars and no age; its track list asked `/board/api/map`, which play.proto.bar does not forward (404), so every map showed only Main and a retry. An audit found each control re-implemented many times (buttons about 12 ways, pills 5+, three identical segmented controls, four slider looks).
+
+**Change.** `src/shared/sh_uikit.qc` (both VMs): metrics from one type size (`UK_Scale`, the in-game board's ladder) and the in-game board's controls (chip, mode chip, segments, switches, button, keycap hint, podium rank, tag pill, face fallback, tile, empty state, a modal window template). Control fills ignore menu glass; the window turns glass off. `cl_scores.qc` and `cl_profile.qc` helpers delegate to it (in-game pixels unchanged: the HUD never sets glass). `m_board.qc` redrawn on it at UK_Scale(16): title + player search + my profile, WOS/Momentum/CS:S segments, the mode row, legs beside # / player / time / delta / age (podium plates, initials where surfd has no picture, own/Linux/controller name colours with their tooltips), keycap footer; a row click opens the player's Stats page. When the course list fails, the legs come from the groups answer (`/api/board?groups=`). Recipes and the remaining local widgets: `tools/uikit.md`.
+
+**Verified.** All three VMs 0 warnings, qcframes clean, each commit built alone. Headless Linux GL screenshots on the lobby build (v0.1.73 + this, release 0.1.73's fteqcc): menu board before/after on surf_mesa and surf_kitsune (11 legs from groups, the retry gone); the in-game board on surf_mesa matches its pre-kit screenshot. One independent QC review; its findings fixed (the search list closes on an outside press and resets with the board). Hover, keys and Windows not exercised.
+## Patch 1899 - Smoother save practice: no stall on a reload after a cancel, no snap at a late release (client QC, game 30a5adc0)
+
+**Problem.** Lex, 29 Nov, after ~2 h of segmented practice on surf_hallow bonus 4 in a lobby: "the game was quite
+stuttery" and "please fix the prederrors". His prederror rings (command intervals and the lobby's acks) showed two
+things. (1) 34 of 38 loads froze the client 46-108 ms (median ~65 ms): the practice loop is load -> fail back in the
+start -> load, and the cancel's new run cleared the trail rows (Trail_Open -> Trail_RawClear) and moved the view buffer
+to rec_fa_view with every mark zeroed (Rec_ViewFailKeep -> Rec_ViewDrop), so each load of the save just practised read
+trail.txt (a QC fgets loop over every row) and run.view in that frame. (2) 90 of his 125 prediction errors (26-29 Nov)
+were at save releases: 62 of 547 releases came back from the lobby still held, still, on the release's own command and
+two ticks out on the next -- where this client had already predicted. The replay started from the held answer, past the
+release op, so the next command was predicted held too: the view snapped back one to six ticks (38-283 units at surf
+speed) and forward again a packet later. The lobby's cause was not reproduced locally (41 rig releases on main's and
+the lobby's 7b08b0476 server, also under net_fakeloss 0.05 + 20 ms, all answered at the release's command).
+
+**Change.** (1) Trail_RawClear keeps the rows it replaces (tr_old); Trail_Load swaps them back when the save's mark row
+is still at its place there (Trail_MarkedOld, P1756's test). Rec_ViewFailKeep snapshots the marks (rec_fa_mark);
+Rec_ViewLoaded takes the kept attempt's buffer back when it still ends the save's prefix at its mark row (P1757's test),
+marks past the cut cleared; never for a gift. Every site that hands a save number to another save (a gift, the lobby's
+placement, Rec_ViewSaved, a go at a reused id) zeroes the snapshot's mark as well. (2) CSQC_PredictPlayerPreMove records
+this client's body after each command (the next command's pre-move input, never a chain start's). In P1238's stale-hold
+branch, a chain that starts from a still held answer at the release's own command or the next -- for a release carried
+predicted, held where this client was held before it, and no stringcmd load since -- starts from the recorded body.
+The prederr reporter notes exactly commands R..R+1 (PE_ExpectSpan); a refused release snaps back one command later.
+
+**Verified.** fteqcc 0 warnings, qcframes clean. Two independent reviews over three rounds (predicates and control flow;
+what gets written or uploaded): a gift into a reused number loading the kept attempt's frames, a stringcmd load passing
+the override, a too-wide expectation, and ack rows the replay tool reads were found and fixed. Lobby rig (local server
++ client, sv_minping 15, 300 fps cap, surf_hallow bonus 4, 20 saves over 59 s, 8x load -> attempt -> back in the start ->
+load), ABBA main a40db151 vs (1): worst frame per load 11.1-17.1 ms -> 7.2-11.3 ms, the view file read gone from every
+load (the rig's loads cost less than Lex's, so his gain is not measured here). (2) checked for non-interference only;
+the lobby case needs play.
+
+## Patch 1865 (writer) - The server records svcfte_setangledelta angle operations, switch off (engine 957309de8..49bbbff22, game 96cf85ba; landed 29 Nov, NOT deployed)
+
+**Problem.** See Patch 1865 (readers): FTE clients receive most server angle sets (teleports) as svcfte_setangledelta, and SV_SendFixAngle's FIXANGLE_DELTA branch never called SV_AngleCause, so those operations left no REC row, client marker or journal observation.
+
+**Change.** `anglecause.h`: format `qwdel2n` (service 85 + three angle16) with a REC-only context (target float32 bits, the lastcmd shorts subtracted and their command sequence, outgoing packet sequence) and canonical `angleack` rows. `sv_send.c`: the delta branch builds the exact wire bytes, calls the game's 6-argument SV_RecAngleOperationCtx, writes the bytes unchanged after it, and records through SV_RecAngleAck (4 arguments, under the row's nonce) the newest command of the first packet acknowledging the carrying one (`sv_user.c`); a delta spends an operation identity only once its row is written; a target outside +/-1e6 deg goes out the pre-P1865 way; a 5-argument (P1565) callback still gets QW ABS only, so engine and progs swap in either order. `cl_parse.c`, `in_generic.c`: a delta marker binds only an immediately following, byte-equal svcfte_setangledelta; its observation journals the disposition (consumed, predicted, direct) and the packet sequence as a 16th word (ABS lines unchanged). `sv_ccmds.c` (native verifier), `sv_held_ledger.c`: accept canonical delta and ack rows. Game `src/server/sv_timer.qc`: both callbacks are behind `rec_anglecause_delta` (default 0); off, delta operations are refused, no ack row is written and ABS rows are written as before.
+
+**Verified.** `anglecause_test.c` PASS (also ASan/UBSan); at main + this patch: test_anglecause 42, test_hidcheck 1680/0, test_reccheck 1254/0, test_rcptcheck 827/0, surfd test_sweep 0 failed. Linux client/server/fteqcc/plugins: warning set identical to the parent 77b1937dc (0 new); all three VMs 0 warnings, qcframes clean. Four review rounds x two lenses (round 4 both NON-BLOCKING; landing with the switch off is safe); patch-ids equal the reviewed branch p1865c. Not deployed: the lobbies still run 7b08b0476 (also surfd's verifier, sweep.py ENGINE) and no client release carries it. Order left: lobby engine + these progs (switch off) -> client release -> switch on, with a threshold that reads only identity_unresolved/_longest.
+
+## Patch 1898 - Do not cast world sun shadows on skyless Source maps
+
+**Problem.** An imported BSP can contain `light_environment` and a tool-added `env_cascade_light` without any sky faces. The live sun cascade pass then lets the sealed room's world geometry shadow its own baked lamp lighting, producing a broad, unstable edge in the stage 1 room of `surf_anubis`.
+
+**Change.** `Sh_SunWorldMesh` requires at least one real sky surface before admitting the Source world mesh to the sun cascades. Cache the skyless result with the existing map mesh cache; map purge resets it. Leave baked lighting, model casters, the lamp path and normal sky-map casting untouched. This is a map-level test, not a per-room test within a map that has sky.
+
+**Verified.** Linux/OpenGL on RTX 2080 SUPER, four cascades and `r_shadows_worldcast 1`. Anubis slot 007 plus two view offsets now match the prior model-only reference apart from animated effects. No world depth draws on Anubis; a controlled model still casts. On `bhop_canals`, the world draws and the comparison against `r_shadows_worldcast 0` shows that the shadow still reaches visible geometry. Anubis's GPU shadow bucket measured 0.22 ms before and 0.02 ms after in the controlled pose; uncapped whole-frame results were noisy. Windows/Vulkan and installed-client bytes not qualified here. No protocol, QC build or server change.
+
+## Patch 1893 - Overhead names wear the avatar's base colour (client QC)
+
+**Problem.** Overhead names drew white or followed name markup, even when the avatar wore another colour.
+
+**Change.** Read the viewer's resolved `bottomcolor_rgb`, the same lower-overlay tint the body uses. Draw the plain name and its black shadow as raw text so inline colours cannot override the tint. Keep the existing width bound, fade and visibility checks. The cross, player picture or swatch, chat and scoreboard are unchanged. No engine change.
+
+**Verified.** All three QuakeC builds: zero warnings and clean `qcframes`. In a two-client dedicated loopback test with Linux GL, the old label was white and then honoured red name markup. The new label used custom orange, turned green after an in-session base edit, and used the spring-green preset after the override was cleared, not the purple cross or red markup. Screenshot pixels and label draw counters confirmed each case. A wide name still ended with an ellipsis. No public-lobby or Windows runtime claim.
+
+## Patch 1892 - BrightZenith's bhop_canals bundle: shader warm list, batched cascade depth, a leaner collision walk (engine + client QC, game 13104413)
+
+**Problem.** BrightZenith's hitch audit of bhop_canals (an AI bot measuring fps averages and 0.1% lows): late shader compiles on first sight, one depth draw per world batch in every sun cascade, and the collision walk's trace cache and bounds clip on the hot path of every trace.
+
+**Change.** (1) glsl/mapwarm/bhop_canals.txt (game): a 47-row, versioned, loose per-map list the map-ready warm-up compiles first; it only prioritises existing GL programs, never loads one it names or a package override. (2) gl_shadow.c: adjacent world shadow batches on the same static VBO whose depth-only draws are interchangeable (GLBE_CascadeDepthRun: the stock depth program, no deforms, offsets or masks, the same cull) go out as one multi-draw; -nosuncascadebatch = before. (3) com_bih.c: the trace cache picks its slot from a cheaper hash (the whole key still decides a hit); the node walk rejects both children at once when an inherited axis misses (the same inclusive test the per-child BIH_BoundsIntersect made), and on x86-64 SSE2 builds without FMA clips the move box with packed single floats in the scalar code's exact operation order (minps/maxps keep the macros' tie and NaN choice). (4) cl_watch.qc: the replay chrome's title and paused clock strings are built when they change, not every frame.
+
+**Verified.** Reviewed (two independent reads + mine): traces bit-identical by construction. pm_dettest on 9 maps and pm_verify of the cached recorded runs on the lobby engine's commit (7b08b0476, server build) and this branch, same content: all 2942 output lines identical (load timings aside) -- pm_dettest hashes on 9 maps, 82 pm_verify verdicts (2 full PASS re-sims, ahop_coast 25934 ticks), and 10 of Lex's bhop_canals saves through pm_recsim, every one an EXACT REPLAY on both. Its canals timing rides in P1880's (the measurements stack on it).
+
+## Patch 1891 - An overflowed entity box's split parts are remembered
+
+**Problem.** P1823 culls an entity whose leaf record overflowed by splitting its box until each part's record fits:
+up to 511 tree walks for an entity out of sight, redone for every view of every frame. On a still bhop_canals frame
+VBSP_BoxLeafnums_r + VBSP_FindTouchedLeafs were ~5% of the main thread.
+
+**Change.** gl_alias.c R_EntPVSSplit: the parts a box splits into, with their leaf records, are kept in a 128-entry
+table by the box's exact bits and the world (flushed by Surf_NewMap); a test asks only the view's PVS of them. The
+same parts or'd: the same answer. r_entpvs_splitcache 0 = before.
+
+**Verified.** In the same screenshot A/B as P1889 (both toggled together); the walks are gone from the profile.
+
+## Patch 1889 - Each view walks only the static props it can still draw
+
+**Problem.** VBSP_PrepareFrame walked every static prop for every view of every frame: bhop_canals has 3126, of which
+its 3D sky view draws at most 15 and the main view at most 257 (prop_census at 3 route poses). Each prop record holds
+a whole entity_t, so the walk strode ~3 MB of memory twice a frame: VBSP_PrepareFrame was 5-6% of the main thread.
+
+**Change.** Per view level, a list of the props that view may draw (or cast from) while its PVS memo (P1261) stands
+and its eye stays within hl2_propcand (256) of where the list was made. A prop is left off only when the walk would
+reject it for every eye in that ball: past its fade distance (or hl2_propdist) by more than the margin, or loaded, out
+of the view's PVS and farther than the sun shadow's reach plus the margin. The list is remade with the memo (a reset
+counter), on any change of the fade / shadow-reach settings, or when the eye leaves the ball; the frame that remakes it
+walks every prop as before. The per-prop verdict moves into a byte array so a frame no longer touches every record to
+reset it. hl2_propcand 0 = before.
+
+**Verified.** prop_census verdict counts identical to the previous build at 7 checks (3 poses, sky room on and off,
+shadows on and off); lists 31-334 props (main) and 15 (3D sky). Screenshots hl2_propcand 256 vs 0 at 7 poses identical
+(one pose differs on 63 px by at most 4 levels in the sky band, which tracks shot time, not the setting). Main-thread
+profile: VBSP_PrepareFrame 5-6% -> 2%.
+
+**Review.** prop_census: a prop off a list keeps the verdict it had when the list was made (the right one can change between FADED and PVS as the eye moves inside the margin); only drawn counts are per frame.
+
+**Timing (P1889 + P1891 over P1880-P1888, 1x route, all effects).** Adjacent clean A/B pairs +11.6% and +6.3% avg fps (185.1 -> 206.5, 208.5 -> 221.6); 1% low 90.1/91.7 -> 94.2/98.3, 0.1% low 71.8/69.5 -> 73.6/79.2.
+
+## Patch 1888 - Nearest-cubemap answers remembered by origin
+
+Mod_CubemapForOrigin: a 1024-entry table keyed by the origin's exact bits, the model and its cubemap array/count
+remembers the winning cubemap (checked against that cubemap's origin) and returns its current image.
+
+**Review.** The table is cleared in Surf_NewMap.
+
+## Patch 1887 - The water capture scan reads a batch's own fields before its shader
+
+GLBE_WaterCandidate read every world batch's shader flags (the world's lists hold every batch; unseen ones have no
+meshes this view) before its mesh count: 2.5% of a canals main thread. Same answer, cheap fields first.
+
+## Patch 1886 - skysegment: a pre-test for the sprite sky traces (engine + client QC, game 8cfad3e3)
+
+**Problem.** cl_sprites.qc Sprite_SkyTest traces eye -> sprite and asks whether the first hit is a sky/ face: 0.37 ms of
+csprogs a frame on bhop_canals' route (its ray budget is spent whenever the eye moves).
+
+**Change.** Engine builtin `float skysegment(vector start, vector end)`: 0 when no brush with a sky/ side meets the
+segment (the trace's answer is then "not sky"), 1 when one might, -1 when it cannot say. World brushes with a sky/ side
+(BIH_EnumBrushes, brush pairs included; canals 500) in a small box tree, tested by box then by the brush's planes (only
+erring towards "meets"); inline models with a sky/ side (canals 28, func_water_analog among them) where this frame's
+solid csqc entities wearing them are (unturned: brushes in model space; turned: box). skysegment_info. Game: asked
+first (checkbuiltin; vbsp_sprite_skypre 0 = always trace).
+
+**Verified.** 48-54% of sky tests answered without a trace; Sprite_SkyTest 0.96 -> 0.66 s self over the same 18 s
+segment; screenshots with it on and off, every verdict re-taken after a far seek, identical at six poses.
+
+**Review.** The cache is forgotten in Surf_NewMap (a world reloaded into the same model_t with its tree at the same address kept the old load's brush pointers), and the box tests grow by the plane test's 0.25 slack so a graze never reads as a miss.
+
+## Patch 1885 - The main view's sun cascades keep the world's shadow depth
+
+**Problem.** Nothing in the world moves, but every cascade drew it again every frame (about 55-65% of the remaining
+shadow cost on bhop_canals after P1883; the rest is props and players).
+
+**Change.** A cascade box only moves by whole texels (Sh_OrthoAlignToPoint snaps to the cascade's lattice), so the
+world's depth in a cell is the last frame's shifted by whole texels. Each cascade past r_shadows_staticworld_first (1)
+draws the world once into a kept map (shadowmap 4+s) r_shadows_staticworld (192) texels larger on every side; per frame
+its cell is cleared, the window under the box copied in (glCopyImageSubData; loaded on GL 4.3 / ARB_copy_image) and only
+entities drawn over it. The box keeps the anchor's depth centre along the sun, so depth values are the kept map's, and
+the slot matrix is built from that centre. Drawn again when the window would leave the kept map, the eye has moved a
+quarter of the depth range along the sun, a setting changes, the world reloads, or r_shadows_staticworld_age (5 s)
+passes -- at most one cascade a frame (the others draw their world into the cell that frame). 0 = before.
+
+**Verified.** Paused screenshots on vs off at 6 poses identical but for <=115 px (max 12 levels: depth quantisation at
+the kept depth centre); after a 0.12 s move (a non-centred window) identical at 3 poses; a fixed-step moving capture
+on vs off differs less than two runs with it on (median 1433 vs 12690 px).
+
+**Review.** A failed atlas setup after the pre-pass restores the view the pre-pass changed; a failed kept-map setup clears r_shadow_orthodepth. Receivers choose their cascade partly by depth, so the kept depth centre may now drift only r_shadows_staticworld_drift (0.0625, was a fixed 0.25) of the depth range along the sun before the kept map is drawn again. Screenshots on vs off afterwards: identical at 3 of 7 poses, <= 17 px (max 12 levels) at the others.
+
+## Patch 1884 - One nearest-cubemap search per entity per pass
+
+R_GAlias_GenerateBatches called Mod_CubemapForOrigin (every env_cubemap: ~143 on bhop_canals) for each surface of each
+entity in every pass (views, 3D sky, each cascade); now once per entity, when its first batch is made. Exact.
+
+## Patch 1883 - The main view's far sun cascades take turns
+
+**Problem.** All four sun cascades were drawn every frame; the outer two (bhop_canals radii 1333/4000 of 148/444/1333/4000)
+hold nearly all of the world and props they cast. Shadows were the largest single cost with every effect on (r_shadows
+2 -> 0 saved 1.8-2.4 ms a frame at paused route poses), split between world depth (generate) and re-walking the entity
+lists once per cascade (entity draw, 0.25-0.76 ms).
+
+**Change.** gl_shadow.c Sh_GenerateCascadeAtlas: for the main view (recurse 0, the views' atlas) the inner half of the
+cascades is drawn every frame and the outer half one a frame in turn; a cascade not drawn keeps its depth and the slot
+matrix it was drawn with (sh_maincascades, GLBE_Save/RestoreFakeShadowState), so the static world shadows exactly as
+before and only casters beyond the second cascade update every other frame. GLBE_BeginShadowMapEx(clear false) +
+GLBE_ClearShadowCell clear just the cells drawn. Drawn again at once on any setting it uses, a world reload, anything
+else drawing into the atlas (a portal, r_shadows_capturecascades 0), or the eye moving r_shadows_cascadestagger_move
+(0.25) of the cascade's radius. r_shadows_cascadestagger 0 = before.
+
+**Verified.** bhop_canals, 4 cascades: 3 shadow-map sides a frame (8 before P1880, 4 after it). A fixed-step capture
+(capturefixed, 30 fps, 43 frames) of a moving replay clip with r_shadows_cascadestagger 1 vs 0: differences only on
+swaying grass and the sun glare (time phase); none at shadow edges. Route timing: see P1880.
+
+**Review.** The outer-half index was a variable named `far`, which <windows.h> defines away: the mingw build broke (now `nfar`). The single-map fake path also drops the kept cells.
+
+## Patch 1882 - A water capture shades with the sun cascades its view drew this frame
+
+**Problem.** A reflection or refraction capture is a whole R_RenderScene and reached Sh_GenerateFakeShadows, drawing all
+the cascades again around its own eye (two more sets on a frame with both captures; r_capturerate 60 at 170 fps = one
+frame in three) into the atlas the main view had drawn, so the main view's batches after the water sampled the capture's
+cascades.
+
+**Change.** The main view saves its slot state after its cascade pass (sh_viewcascades); a direct capture (recurse 1,
+capturekind >= 1) restores it instead of drawing. A refraction's eye is the view's own; a reflection shows the world above
+the water around the real eye, which the view's concentric cascades are centred on (its own were centred under the
+water). r_shadows_capturecascades 0 = before.
+
+**Verified.** Built and run on bhop_canals (captures are rare on its route); route timing with the set below.
+
+**Review.** Anything else drawing into the views' atlas (a portal's or capture's own cascades, the single-map sun) now also drops the saved slot state when a recursed view drew it (Sh_FakeAtlasSpoiled), so a later capture cannot pair the main view's matrices with a portal's depth.
+
+## Patch 1881 - The sun's nine visibility rays at 60 a second each (client QC, game 78b56113)
+
+cl_sun.qc Sun_Draw traced all nine 32768-unit rays (+ nine through the 3D sky) every frame the eye moved; now round-robin
+at nine per 1/60 s (each answer at most 1/60 s old, under the 50 ms fade); first look / 3D sky toggle / 64-unit jump
+traces all nine; a still eye finishes the nine (P1804's answer exactly). Sun_Draw and Sprite_SkyTest compare
+trace_surfacename with strncasecmp (no strtolower tempstring per ray). csprogs profile moving: Sun_Draw 0.34 -> 0.12 ms.
+
+## Patch 1880 - The 3D sky room keeps its sun cascades between frames
+
+**Problem.** GLBE_DrawWorld runs Sh_GenerateFakeShadows for every view; the sky room's view is drawn first, from the main
+view's sky batches, so it drew four cascades around the sky camera every frame and the main view then drew its own four
+(r_speeds: 8 shadow-map sides a frame at r_shadows_cascades 4 on bhop_canals; 3D sky view 861-1166 draw calls, 0.7-0.85
+ms CPU).
+
+**Change.** The sky room's cascades live in shadowmap[3] with their slot matrices and are drawn again only when a setting
+they use changes, the world reloads, the sky camera moves r_shadows_skyroommove (0.125) of the nearest cascade's radius,
+or 1/r_shadows_skyroomrate (10) s passes. Other views select the views' atlas again (GLBE_UseShadowAtlas).
+r_shadows_skyroomrate 0 = before.
+
+**Verified.** Paused 33.96 s: 8 -> 4 sides, 3D sky draws 861 -> 85, sky CPU 0.68 -> 0.42 ms, frame 7.54 -> 7.09 ms.
+Overlay-free screenshots at 6 route poses identical outside same-mode animation noise. Paused toggles: -0.50/-0.27 ms
+(6 s / 34 s).
+
+Route timing for the set (P1880-P1884 engine + P1881 QC, over origin/main + BrightZenith's canals bundle), every effect
+on (hl2_water 2, hl2_refract 1, r_bloom 1, r_shadows 2, Lex's saved graphics), Linux RTX 2080 SUPER 1280x720 4xMSAA,
+alternated A-B-B-A, warm caches:
+  replay 4x (whole route): A 145/152 avg, 71/74 1%, 48/54 0.1%  ->  B 171 avg, 82 1%, 62 0.1%
+  replay 1x clean route:   A 163.4/177.7 avg, 77.6/93.4 1%, 56.9/80.3 0.1%, 38.8/71.5 0.01%
+                           B 207.6/204.1 avg, 104.8/101.4 1%, 90.5/80.8 0.1%, 74.6/63.5 0.01%
+  -> mean 171 -> 206 avg (+21%), 1% +21%, 0.1% +25%.
+
+## Patch 1890 - Menu highlights follow the pointer; the sky-room sun respects vbsp_skyroom (client QC, game a3fe5d49)
+
+**Problem.** fteqcc binds `=` tighter than `&&`, so three assignments stored their first operand. `hot = live && sui_is_hovered(id)` in cl_gamemode.qc (Movement mode rows) and cl_gfx.qc (Gfx_Chip) stored `live`: every live row and chip drew hovered all the time and hovering changed nothing. `sky = vbsp_skyroom_have && cvar("vbsp_skyroom")` in cl_sun.qc stored the map flag, so with the sky room turned off the sun's visibility trace still went through the sky room and undrawn scenery there could hide the sun.
+
+**Change.** The three right-hand sides are parenthesised. A statement scan of the game's src/ (single- and multi-line assignments) finds no other unwrapped `&&`/`||` assignment; AGENT_NOTES' list of older ones was stale (all wrapped earlier) and now says so.
+
+**Verified.** 0 warnings. A/B in an isolated software-EGL fixture on surf_pantheon_css with main's progs, only csprogs swapped: with the pointer parked, control and fix differ by 9585 px in Movement-mode rows 2-7 and 4201 px in the Graphics chips; hovering rows 2 and 3 changes 0 px on the control and about 1750 px (that row only) on the fix; the current row is unchanged; the Render-scale chip highlights alone under the pointer, with its tooltip. The sun fix is not exercised in a live map: it needs a spot where sky-room scenery blocks the sun (bhop_canals, surf_lt_unicorn and surf_sodacity have both a sky_camera and an env_sun).
+
+## Patch 1870 - Uploaded TAS runs on the TAS board can be watched in game (backend only, game 9b5d96fe)
+
+**Problem.** Lex, 28 Nov: clicking Rounin's surf_sandtrap2 TAS record (an upload through tasupd, filed on the TAS board by tasindex since P1806) did nothing watchable. tasindex filed upload rows with rep 0 because surfd served no tasupd file, so the client's row click (cl_scores.qc Scores_OnlineHandOff) stopped at "no recording was kept".
+
+**Change.** `surfd/surfd.py`: replays kind `tasup` under TASUP_DIR (DATA_DIR/tasup; leaf tasup-<id>-<sha16>.rec, `_TASLEAF_OK`); /api/replay serves it, hides it for a banned owner or a current reject like a run, and adds nosniff. `surfd/tasindex.py`: for a row that is or will be filed, copies tasupd's .rec checked against its sha256 before the write lock (repairing a lost or wrong copy each pass), files a replays row and points the board row at it; a file the client could not store gets rep 0 (`game_finds_begin` replays PF_fgets and Online_RecName's header scan, incl. blank lines, the 4095-byte read cap and `ver >= 1`); a current reject takes the row off and its replays row is kept so the reject sticks (also on --withdraw); unnamed copies are swept after an hour; copy problems log once under --quiet, every pass otherwise (totals `norep`). Client unchanged: Online_ReplayFetchIn + Watch_Open already play FTESURF-REC 5 `foreign` files. The web board still withholds community/TAS recordings by policy.
+
+**Verified.** surfd/test_tasindex.py 41/41 (23 new: served bytes equal the upload, rep-0 rows gain a rep, sha mismatch, replaced/removed/lobby-taken uploads, ban/reject, dry run, withdraw, sweep safety, the client header scan byte cases); 25 mutants each fail a test. test_replays/admin/board/evidence/sweep/web/boardarchive/story/tas/tasupd/ranked/join/oldgame/plat match origin/main. Six review rounds (control flow; readers and serving security; four on the fixes); the last found nothing: its own C model of PF_fgets/COM_StringParse/COM_ParseCString/atof, 683,832 inputs, 0 accepted that the client cannot store (51,000 more against round 5's model, also 0). Rehearsed on copies of the 28 Nov 08:35Z live databases: pass 1 gave Rounin's surf_sandtrap2 main and Proto's bonus 4 uploads reps, pass 2 nothing, surfd served both byte-exact. Not yet watched in the live game: deploy order is the generation, then tasindex.
+
+## Patch 1862 - CS:GO weapon workshop: CS:S guns mount themselves, real CS:GO paint kits, seed and wear
+
+**Problem.** The `knife`, `usp` and `glock` viewmodels come from Counter-Strike: Source, but nothing mounted it unless the player had typed `fs_load "steam:Counter-Strike Source/cstrike"` (which also saves the mount forever); otherwise they stayed invisible. The CS:GO finish presets were not CS:GO paint kits: "Marble" used `hydrographic/marbleized.vtf` with a hard-coded palette (CS:GO Marble Fade is `anodized_multi/smoke2.vtf`, wear 0.00-0.08), every finish wore through generated noise instead of the authored wear/grunge maps, gloves had only neutral previews, the CS:GO USP-S/Glock and 13 faction arm rigs were missing, and the seed had no CS:GO meaning.
+
+**Change.** Engine: `fs_css_weapon_mount` (no arguments) mounts the installed Steam CS:S pack for the session only: no `fs_addons.txt` write, no `_downloads`, no search-order or model purge; server-issued calls are rate-limited to one per 30 s; `fs_css_weapon_assets` reports 1/-1. Scoped read-only aliases keep the cosmetic assets out of the normal VFS: `models/ftesurf/css/v_pist_glock18.*` reads only `cstrike_pak_dir.vpk`, `models/ftesurf/legacy/{v_pist_223,v_pist_glock18}.*` and `materials/ftesurf/legacy/{customization,v_models}/*.vtf` read only the Legacy `pak01_dir.vpk`; all uncached, refused when `fs_puremode` >= 2; `fs_legacy_viewmodels` reports readiness. The hl2 plugin opens a scoped pistol's `.ani` beside its MDL and refuses a scoped model without a mesh, so CSQC falls back to CS:S. `r_viewmodel_fov_csgo` also covers the scoped pistols. A searchpath rebuild (`fs_restart`, a finished download) closes the session packs, so it now also clears their readiness and CSQC mounts them again; a missing Legacy install reports `fs_legacy_viewmodels -1` so CSQC stops asking (a workshop click still retries); a pure server refuses the CS:S mount with its own message; the plugin's scoped-name tests ignore case like the alias. The scoped Legacy guns' animations are CS:GO frame animations (every clip flag 0x40): the plugin now decodes them with the knife decoder in `mod_hl2_weapon.h` (previously knives only) and reads each gun's `.ani` beside its MDL, so the USP-S, Glock and SSG 08 play their draw/idle/fire/inspect clips with the hands posed from their skeleton; the old RLE decoder gives 0x40 clips the base pose instead of walking them. A scoped gun whose frame clips fail to import is refused, so CSQC keeps the CS:S gun rather than a rest-pose mesh. `models/ftesurf/legacy/v_snip_ssg08.*` joins the aliases (the scout). Client QC: equipping a CS:S weapon whose model is missing issues the mount; `weapon_workshop` (also `knife_menu`, and an optional Keys bind) has Knives / Pistols / Gloves tabs, Stock or Custom kit, a model-filtered picker over 156 weapon and 72 glove kits generated from the player's Legacy `items_game.txt` (`tools/scan_paintkit_catalog.py`; labels, ids and parameters only, no art), wear limited to each kit's range, seed, random seed and inspect; Custom adds scale, rotation, X/Y offset and tint. `weapon_catalog.glsl` / `glove_catalog.glsl` composite the kit's pattern and palette with the model's masks, AO, position, surface, grunge and wear maps. Pattern offset X, offset Y and rotation come from Valve's `CUniformRandomStream` (Numerical Recipes ran1) seeded with the paint seed, in that order, applied as Source's texture transform. Cosmetic cvars are local only; nothing is networked, except that the synced viewmodel setup's hands range (shared `VM_Range`, and `surfd/viewmodel.py` in the next generation) now covers rows 32-63 for the new faction rigs.
+
+**Verified.** Isolated software-EGL client, `surf_pantheon_css` (SageWolf's `smoke.py` arms plus `seed`/`mainglove`): cold USP equip mounts CS:S with `fs_addons.txt` unchanged; a mount path argument is refused; no CS:S install leaves the gun hidden (`ready 0`) without a crash; Legacy-first then CS:S Glock gets the CS:S model. Catalog arm (release and ASan): 4 knife kits, a refused pistol kit on a knife, 13 faction rigs, 9 glove kits, both Legacy pistols with kits, pickers, back to the CS:S Glock: 37 screenshots, clean exit. Seed arm: 13 placements (Case Hardened, Marble Fade, a glove kit; seeds 0/1/387/661/1000) equal a C-semantics reference of the generator to the printed digits. Review round (engine lens, client lens) fixes: reload arm, pre-fix engine keeps `fs_legacy_viewmodels 1` after `fs_restart` and the scoped texture is Not found; fixed engine reads 0, CSQC remounts, the texture resolves. Round 2: the Default T knife keeps its isolated texture with a kit mode on (round-1 csprogs `painted 0`, fixed `painted 1`); `tools/test_viewmodel_ranges.py` holds surfd's limits to `VM_Range`. Guns (owner report: CS:GO pistols drew in front of the hands, unanimated): the plugin now imports the USP-S's 8, the Glock's 6 and the SSG 08's 7 frame-animation clips; screenshots show each gun held by the hands through draw, idle, fire and inspect, and the SSG 08 scope glass no longer draws white. Silencer arm: right click plays `@detach` then `@attach`, and the muzzle region changes by 418 px and back to 0. Lighting/skins round (owner report: finishes unlit by the map, SSG 08 scopes wrong, Acid Fade grey): finishes are lit like defaultskin (the bot's clamp hid a NaN from a zero viewmodel light_dir), reflect the batch's nearest env_cubemap (`$reflectcube` on a samplerCube), and take each material's weapon UV / wear scale, exponent map and `$envmaptint` from its customization VMT; `only_first_material` kits leave the SSG 08 scope stock, normal-map kits use their map. A 157-finish audit (USP-S 35, Glock 45, SSG 08 32, Butterfly 34, Sporty 11) beside CS:GO's own econ icons matched colour families except patina, fixed after it (Blue Steel, Stained, Stainless now steel; Case Hardened keeps its hues). Not compared side by side with CS:GO itself; wear/grunge placement and lighting are approximations; no desktop GPU or Windows run. Known limit, as with `fs_knife_mount`: a server (stuffcmd or its CSQC) can trigger the CS:S mount, which then stays for the session and can answer later maps' lookups.
+
+## Patch 1861 - CS:GO gloves and arms no longer corrupt memory when they load
+
+**Problem.** `Mod_HL2_ReadPose` (hl2 plugin) wrote every entry of an animation's pose chain to `out[pose->bone]`, checking only that the FIRST entry was not bone 255. CS:GO Legacy glove and hand rigs store their animation as CS:GO frame animations (`mstudioanimdesc_t` flag 0x40), not RLE pose chains, and this decoder read them as chains anyway: a read-only walk of the installed `pak01_dir.vpk` (17 of the knife catalogue's 106 Legacy MDLs: every glove family, bare/ghost hands, `t_arms_phoenix`, `v_glove_anarchist`) yields a "bone 72" in a 48-bone rig, and `v_knife`/`v_knife_gg` past their 38 bones. Each such entry wrote one 48-byte matrix about 1.1 KB past the pose buffer. Picking any Legacy glove row in the knife menu reaches it; the damage shows later, if at all, as a glibc `malloc(): invalid next size` abort. (Corrected 28 Nov: this entry first called those entries real chain tails; they are misread frame-animation data.)
+
+**Change.** The loop stops at the first entry whose bone is 255 or `>= numbones`; the remaining bones keep the base pose, so no write leaves the buffer whatever the data. The rigs' own idle animation is not used for drawing (CSQC poses the hands from the weapon's skeleton). Patch 1862 additionally stops this decoder walking 0x40 clips at all and decodes the ones viewmodels need in `mod_hl2_weapon.h`.
+
+**Verified.** ASan client + plugin built from this commit alone, main's own progs, `surf_pantheon_css`, Butterfly, knife menu rows 34-49 (software EGL, isolated basedir): with the guard reverted, the first row (Glove Anarchist) gives an ASan heap-buffer-overflow WRITE in `Mod_HL2_ReadPose` and the client aborts; with it, all 16 rows load and draw normally posed hands, no sanitizer report, clean exit. The same pair on the held weapon-workshop branch (13 more faction rigs, 9 glove kits) also faults without the guard and passes with it. The Linux release plugin and a Win64 cross-build (`fteplug_hl2_x64.dll`, mingw-w64) compile with no warning in `mod_hl2.c`. Not run on Windows or a desktop GPU.
+
+## Patch 1869 - A malformed journal view can no longer stop or empty the journal's content check (reader only, lands after 0.1.73)
+
+**Problem.** Found by P1865 codec review round 4 and its attack follow-ups, all pre-existing on main: with anglecause 1, an inf in a journal `v` line was faulted by the parser but still reached AngleCauseTrace, whose math.remainder raised; rcptcheck caught it and stored the journal as "" (content check did not run), so a hand-edited journal skipped its check. A huge finite yaw (the identity tolerance grows as |yaw| x 2^-22) let 20 deg no-count turns read clean at yaw ~1e8, and a finite yaw past ~1e304 overflowed _short_span.
+
+**Change.** `tools/hidcheck.py`: the trace's remainder calls go through _rem360 (a non-finite angle is NaN: compares false, binds nothing); |yaw| > 720 faults like a non-finite view (CL_ClampPitch keeps an honest yaw under 360; fleet 28 Nov: 271 journals, 8.5M v rows, |yaw| <= 360, |pitch| <= 89); |pitch| > 90 (possibly honest: a local server's maxpitch) leaves that frame's and the next frame's pitch unjudged (counted as clamp) and changes nothing else; _short_span is bounded. `tools/rcptcheck.py`: a raising check_hid stores BLIND with the exception as the detail, never "".
+
+**Verified.** test_anglecause 42 (4 new; each fails on the commit before it), test_hidcheck 1680/0, test_reccheck 1254/0, test_rcptcheck 827/0, test_journal_snapshots, test_receipt_ticks. Reviewer fuzz: 20,568 numeric mutations (main 12-16 raises, P1869 0) and 9,973 structural ones (0). Four review rounds x two lenses: round 3 attack BLOCKING (marking the whole view stream unusable for one out-of-range row also disabled the counts join, so one appended row erased a journal's FAULTs); round 4 both NON-BLOCKING. Open (BACKLOG): the pre-existing pitch-clamp dodge (kpitch, dy, or an out-of-range pitch on the injected frame makes it unresolved, not accused).
+
+## Patch 1868 - A receipt covers only the finish it is for (backend, game e494aab4..114bdd07)
+
+**Problem.** A save-load after a finish keeps the runid (Patch 426) and the first receipt of a runid wins, so a later, faster finish has no receipt of its own; surfd joined receipts to runs by runid only, so admin's top-10 and the NOEV marks showed that later finish with the earlier finish's verdict and angles (both P1867 reviewers: with P1867 every such row would read VALID).
+
+**Change.** `surfd/surfd.py`: receipts gains ticks INTEGER NOT NULL DEFAULT -2 (receipts_v8, additive; -2 = not read since); noev_reasons is keyed (runid, ticks) and says 'finish' when the runid's receipt is for another finish. `surfd/sweep.py`: stores the receipt's svticks (the server's count; equal to the signed ticks on every VALID receipt). `surfd/admin.py` + templates: top-10 attaches a receipt to a main-course run only when its ticks match ('other finish' otherwise), the run page flags a kept run's replay ('covers: another finish'); -1 (an unkept finish signs its own -1) and -2 attach as before; stage rows keep their run's receipt. `surfd/web/board.js`: the 'finish' tooltip. Ownership joins unchanged.
+
+**Verified.** surfd/test_p1868_finish.py (10 equality checks), test_noev (finish reason, -1 attaches, 0 detaches, rows sharing a runid judged by their own ticks), tools/test_receipt_ticks (server count stored), test_admin, test_board, test_sweep, test_web pass. 28 Nov snapshot (read-only, receipts filled from svticks): top-10 detaches exactly 3 genuine rows (bhop_g3 2767, ahop_coast 17130, ahop_coast 16704) and the run page flags only their 16 replays. Three review rounds x two lenses: round 2 predicate BLOCKING (-1 detaching would mislabel 4 honest practice finishes and 211 abandon evidence replays), round 3 both NON-BLOCKING. Before SURFD_NOEV is switched on, an honest later finish needs its own receipt (server: one receipt per finish; BACKLOG). Rides gen1859 with P1867.
+
+## Patch 1865 (readers) - Readers bind svcfte_setangledelta angle operations (reader only, game 51ddf7e7; writer: Patch 1865 (writer))
+
+**Problem.** 28 Nov, all 271 stored journals: clients saw 913 server angle jumps, the server recorded 20 operations: P1565 records absolute sets only and our clients receive relative ones (SV_SendFixAngle never recorded those), so 750 frames stay unexplained and keep 81 of 121 unverified journals unverified.
+
+**Change.** `tools/hidcheck.py`, `tools/reccheck.py`: 'qwdel2n' angleop rows (target, lastcmd, packet) and angleack rows; frame binding by the engine's real command order with P136's resample window; delta operations are never accounted (server-matched frames count as held, i.e. unresolved; labels are client-written); odd acks license nothing, malformed ones fault; predicted counted only with a <=0.05 deg correction and an earlier jump of the delta's size. `surfd/sweep.py`: 15- or 16-word journal lines. The writer (lobby engine sv_send.c + game QC, switch rec_anglecause_delta default off; client in_generic.c) landed 29 Nov, switch off, not deployed: Patch 1865 (writer). Order: readers (gen1859) -> lobby engine + progs, switch off -> client release -> switch on.
+
+**Verified.** test_anglecause 38, test_hidcheck 1680/0, test_reccheck 1254/0, test_rcptcheck 827/0, test_sweep. Codec r4: native, held ledger and Python agree on 3,876 mutated rows; 5,000 fuzzed pairs, 0 crashes; 500 journals + 375 RECs read as main. Four review rounds x two lenses (round 3 attack blocking for switch-on; round 4 both NON-BLOCKING: switch-on safe if a threshold reads only identity_unresolved/_longest, since held, framed, predicted and ghost counts are forgeable).
+
+## Patch 1867 - A receipt is joined to the kept finish it signs when several share its runid (reader only, game 4c341454)
+
+**Problem.** A save-load after a finish keeps the runid (Patch 426), so one runid can have several kept finishes (live 28 Nov: 88 runids, 403 files, up to 39 for one; 8 for one ahop_coast session). rcptcheck.join_rec took the first recording whose header carried the runid, in directory order, so 6 live receipts of four players FAULTed "the receipt signs ticks X but the recording finish is Y" against another finish of their runid (two also compared their view with it, angles FAULT). Each had its own finish on disk. The receipt's ticks are server-bound (SV_RecRcpt refuses a held receipt whose ticks differ; join_ticks checks the client's against svticks), so the mismatch was a pairing error, never evidence against the player.
+
+**Change.** `tools/rcptcheck.py` join_rec: when more than one recording carries the runid, the one whose last `end` row finishes at the signed ticks is joined, stopping at the first match; none: the first found, as before; -1/0 ticks: the first, as before; one recording: unchanged. At most two recordings are held at once. A later recording that fails mid-read defers the receipt only if it may be the signed finish (an evidence-tree <runid>.rec, or a kept file whose <ticks>_ stamp equals the signed ticks); the first recording's failure defers, as before.
+
+**Verified.** tools/test_receipt_ticks.py 28/0 (10 new; the first's control, the parent's first-found join, faults the same pair; each review fix's test fails on the commit before it); test_rcptcheck 827/0; test_sweep 0 failed. Shadow of all 2,917 live receipts (Pi, read-only): exactly the 6 FAULT -> VALID (two also angles FAULT -> BLIND), nothing else moves. Four review rounds x two lenses (predicate/stored evidence; what a cheater gains): round 1 BLOCKING (every recording of the runid held in memory, player-growable), rounds 2-4 NON-BLOCKING (an unreadable later file deferred forever; a tie joined a known non-match; streaming cost; the stamp rule). Accepted limits: a recording that opens but fails mid-read and may be the signed finish holds the receipt (and receipts_through) until it reads, the same class as the parent's first-recording defer; a decoy finish at exactly the signed ticks found first is joined (no gain demonstrated). surfd attaches a receipt to every run of its runid, so P1867 deploys with P1868. Rides the next reader-pin generation.
+
+## Patch 1864 - Lobby writes under a sweep's held write lock answer clearly; run submits and tournament results wait longer (backend only, game 053cb323)
+
+**Problem.** 28 Nov 04:50:25Z and 06:05:24Z a lobby heartbeat and two tournament game writes got HTTP 500 "database is locked" (BEGIN IMMEDIATE past connect()'s 5 s busy wait) while a sweep pass held the write lock; a 'storage' reply during a live match marks it broken and aborts it.
+
+**Change.** `surfd/surfd.py`, `surfd/tournaments.py`: db_locked() classifies busy by sqlite result code (SQLITE_LOCKED stays 500: a same-connection conflict is a code fault); heartbeat answers 503 + Retry-After 2 at once (it repeats); /api/run waits up to RUN_BUSY_MS 10 s (a lobby never resends a run) and run_db_done() restores the normal wait after its main commit; /api/tournaments/game waits up to TOUR_BUSY_MS 8 s; locks log a warning, not a traceback.
+
+**Verified.** surfd/test_db_busy.py 10/10 (8 fail on the parent; each reviewer revert fails its own test); test_surfd, test_tournaments, test_social, test_admin pass; test_ranked's one ban-routes check and test_board's intermittent migration race fail the same on the parent. Two review rounds (control flow/availability), both non-blocking. Known limit (measured): during a long lock 12 heartbeats x 5 s fill the 4 request threads and reads stall on parent and P1864 alike, and the lobby's TQ_HTTP_WAIT counts queue time, so the 8 s wait helps only while the queue is short; the larger lever is shorter sweep lock holds. Rides the next surfd generation.
+
+## Patch 1863 - No save while a native load is still opening; a load of a save cut there is cancelled (server QC, game 5d783c21)
+
+**Problem.** 27 Nov: 15 segmented lobby runs of one player faulted in reccheck ("savejoin requires a new session before movement" / "session at N, its pause at N-1"). Cause, found by review and reproduced in a real game: a save taken after a native (snapshot) load but before that load's session opened (P1827 keeps the restored epoch unopened until the save-lock is released and a move is admitted) cuts its recording prefix inside the load's open pause; loading it later writes a bare `resume` there.
+
+**Change.** `src/server/sv_saveloc.qc`: SV_SaveLocCreate refuses ("save: the load is still opening -- let go of the save-lock and move first") while SV_RecLive && rec_sl_seedwait && rec_rec_sesspend; SV_RewindSample and SV_RewindTASHead skip that window. A plain load of a save already cut inside a savejoin's open pause takes the existing void ("the save's recording could not be restored"): buffered recordings by a bounded scan back to the open `pause` (the writer puts `savejoin` immediately before it), streamed (lobby) recordings by the restored open pause (rs_pend), which also cancels a rare same-packet save in an unpinned window. Retry, multi-session resume and native loads are untouched. csprogs unchanged (bd41fc6c = 0.1.72).
+
+**Verified.** Real game (headless local server+client, stream on, worktrees/acland-20261128-62/round8): the 0.1.72 build reproduces the exact 27 Nov fault pair; P1863 refuses the held save and the run finishes clean (0 faults); loading the old build's poisoned save cancels the run; normal save/load/finish clean; buffered `tas back` inside the window clean. Build 0 warnings with the 0.1.72 compiler; qwprogs e7884e33. Three review rounds (control flow/traps; recorded evidence/cheater): round 1 BLOCKING on the first design (it refused the second load, which broke held stepping, `tas back` twice and failed-release escape, and missed the real cause), rounds 2-3 NON-BLOCKING (stream coverage, TAS head, bounded scan added). The 15 faulted recordings stay faulted (one tick of movement is unproven). Found on the way, pre-existing on 0.1.72: `tas back` right after a start can fault "run clock goes backwards" in the view file (separate follow-up).
+
+## Patch 1860 - Angle check: moves the command rule cannot see may not help clear a run (reader only, game 0b569e33)
+
+**Problem.** Found by P1856 review round 4: a sidecar that leaves out the frames for the ticks it lies about leaves those moves uncovered (normal under the tick rate), so the one-frame rule's 75% cover floor let it lie on ~24% of a run and keep a tight OK. Round 1 of this patch found the same with frames kept but relabelled to one tick (counted out of step, not frameless) and with a header-declared run carrying no numbers at all.
+
+**Change.** `tools/reccheck.py`: on a numbered recording (`cmdseq 1`), the share of in-run moves the command rule did not join -- no number (`cseq -1`, or no `cseq` record at all), no frame of their own command, or frames out of step with the clock -- over ANG_CMD_FRAMELESS (5%) keeps `angle_rule` below tight: rcptcheck stores BLIND, never OK, never FAULT. Same denominator as the one-frame cover. Recordings without the header are unchanged.
+
+**Verified.** test_reccheck 1254/0, test_rcptcheck 827/0; the new arms fail on the parent and on each pre-fix commit (dropped, relabelled +30/+90 and 24%, one frame copied under 300 commands, the .rec's numbers stepping back, a lie under a held-view tail, a sequence jump, a header with no numbers, `cseq -1` past the end). Fleet (Pi, read-only, 232 receipts): 0 verdict changes; honest share over 39 numbered runs median 0.67%, max 4.75%; 493 of 493 numbered lobby recordings since 20 Nov carry `cseq`. Two review rounds x two lenses (attack; predicate/stored evidence): round 1 blocking (relabel) and non-blocking (header path), round 2 non-blocking; fuzz 6,000 seeds: only OK -> BLIND, all over 5%. Accepted limits: a lie on under 5% of moves (one 1-2 s block) still clears; a pre-existing wide drawn-path acceptance (an extra frame beyond the lie) is a follow-up. Rides the reader-pin generation (gen1857).
+
+## Patch 1856 - Angle check stops falsely faulting remote lobby players (reader only, game 0211b974)
+
+**Problem.** The one-frame and sweep angle rules join each move to the screen by the .view tick label, which a remote client stamps late. Live 28 Nov, 17 of 232 fleet runs with sidecars carried an angle FAULT that the P1613 command rule contradicts (95-100% of their moves matched to their own command's frames, 0.00-0.02% off the drawn path).
+
+**Change.** `tools/reccheck.py`: for a client whose median command delay is >= ANG_CMD_REMOTE (2 ticks), where the one-frame or sweep rule would fault, a disagreement on a move lying on its own command's drawn path (a contiguous own-path group) is excused, only when that turns the run's angle FAULT into none (the command rule does not fault, every faulting clock rule clears, no other validation fault). Any excusal keeps `angle_rule` below tight, so rcptcheck stores BLIND, never OK. A run that faults anyway stores today's figures and text unchanged; runs without command numbers are untouched.
+
+**Verified.** Fleet (Pi, read-only, 232 receipts): 17 FAULT -> BLIND, 0 new faults, the 2 historical OK runs stay OK. Differential fuzz up to 20,000 seeds: no new OK, no new FAULT; FAULT -> BLIND only with excusals. Local corpus (390 pairs): one honest remote run FAULT -> BLIND. test_reccheck 1234/0, test_rcptcheck 827/0. Seven independent review rounds (attack and predicate lenses); rounds 1-4 blocking and redesigned (the first design, a command-rule overrule, was withdrawn), rounds 5-7 non-blocking with their findings fixed. Owner go 28 Nov. Known price: a client forging the command column on a remote-looking connection gets BLIND rather than FAULT for lies inside its own drawn path, no better than today's reader already allows by other means. Rides the reader-pin generation.
+
+## Patch 1859 - Similarity collector re-measures reader-dependent skips (backend + reader, game f3af055e)
+
+**Problem.** Live 28 Nov, 15,237 of 15,873 stored similarity pairs were `unmodelled`/`malformed` skips made by the installed reader, which predates REC 12/14 move rows (P1671). The collector never re-compares a stored pair, so installing the newer reader would have left every one of them a skip for good.
+
+**Change.** `tools/census/recsim.py` declares `READER_REVISION = 2`. `sims` gains two additive columns through `ensure_schema`: `reader` (the revision that made a row; existing rows 1) and `tried` (the last revision that attempted it without the reader running; 0). With a reader of a higher revision, a pair whose only rows are unmodelled/malformed/no-rows skips made and tried by older revisions counts as unobserved again and is re-measured once, in place (same id, same orientation first, UPDATE OR IGNORE). When the reader never runs on the pair (a peer file missing, the source unavailable, a comparison that raises) only `tried` moves, so nothing loops and nothing claims a measurement that did not happen. Replacements count as stored (the process worker refuses notable > stored); the note says `sims re-measured N (M unjudgeable)` apart from additions. `sweep.py --dry-run` prints the backlog (distinct same-leg run pairs, read as revision 1 before the columns exist; ten times the pass's read allowance, 0.9M steps at live size). With the installed revisionless reader nothing changes.
+
+**Verified.** `surfd/test_simcheck_remeasure.py` 15/15, `test_simcheck_remeasure_process.py` (the real recsim through the cron worker; fails on the round-1 code with "similarity worker returned an invalid result") and a dry-run arm in `test_simcheck_dry_schema.py`; each review round's arms fail on the commit before its fix. All simcheck suites, test_admin, test_sweep and test_simcheck_runtime pass. Five review rounds (one blocking finding in rounds 2 and 4 each, both fixed); a reviewer's 6,000-database check found the backlog count equal to the collector's own predicate. Rides the next surfd generation together with the reader pins; that kit must treat `sims.reader`/`sims.tried` like P1855's yaw columns (added by the first sweep, never compared as table text).
+
+## Patch 1858 - Similarity collector resumes a budget-limited source rotation (backend only)
+
+**Problem.** Live 28 Nov the collector's source cursor sat at the newest run. Each pass wrapped to id 0 and judged 653 complete runs before the oldest incomplete one, about 1.24M SQLite steps against the 1M pass budget, so the read was abandoned on every pass ("sims SQL read limit reached" on 251 of the last 300 sweeps) and 65 runs stayed incomplete for 4-23 days. Fleet coverage otherwise 99.6% of 15,933 same-leg pairs.
+
+**Change.** Source selection reads candidate run ids 8 at a time and judges only those per read (starting at the batch's first id, so stretches of non-run rows are walked once). When a pass stops short -- read limit, deadline, time budget, or a caller that stops before admitting the row found -- it commits the source cursor past the runs it found ineligible; a rotation that fits writes nothing. One batch must fit the budget: about 26 VM steps a peer, so maps under ~4,500 runs (largest live: 94).
+
+**Verified.** On a snapshot of the live database the parent stays at cursor 87429 for 8 passes; P1858 reaches run 44365 on pass 3. `surfd/test_simcheck_rotation_resume.py` 6/6 (starvation, a fitting rotation writes nothing, the cursor never passes an eligible run across 40 budgets, deadline between reads, deadline after the finding read, a 60,000-row evidence stretch); the parent fails 5 of them (all but the fitting rotation), and each review-round arm fails on the commit before its fix. All simcheck suites pass; a reviewer's 150-database fuzz found no skipped work and full liveness. Reviewed (rounds 1-2). Rides the next surfd generation.
+
+## Patch 1857 - Review-only season strafe flag (tool, timer and admin panel; no engine code)
+
+**Problem.** strafestats' strafe-quality step (the 280 u/s discontinuity) cannot judge one run: a full-power optimiser sits about 2.5 standard deviations from honest on a single run. Averaged over a season it separates (18 and 28 Nov measurements), but nothing computed it routinely or showed it to a reviewer.
+
+**Change.** `tools/seasonflag.py` measures each lobby recording once (honest, and with StrafePro v2 at max power added above its gate as the margin control), caches by path, size and mtime, keys players by receipt signing key (else owner name) and writes a report atomically: for each player with at least 20 measurable runs, the season mean's z against the other qualifying players, the z an always-on optimiser would have, and a review flag at z >= 3.0. A daily proto user timer (`tools/ftesurf-seasonflag.{service,timer}`, not crontab) writes it to the surfd data dir; the admin's Top 10 page gains a read-only "Season strafe flag" card (`/admin/api/seasonflag`, bounded and validated; missing, oversized or malformed reads "unavailable", never an empty clean list). Nothing is accused, ranked or hidden. One player with several keys shows as several rows.
+
+**Verified.** On the Pi's 7,358 recordings (read-only) the tool reproduces the hand measurement exactly: 523 measurable runs, 41 players, 8 qualifying, honest max |z| 2.37, always-on min z 3.15, none flagged; a cached rerun takes 0.4 s and 26 MB. `tools/test_seasonflag.py` 8/8 (honest pool unflagged, an always-on player alone flagged, half-time lower, under-20 never compared, two players no z, atomic write); `surfd/test_admin_seasonflag.py` 4/4; all admin tests pass. The card was rendered headlessly with the real report. The admin half rides the next surfd generation.
+
+## Patch 1855 - Similarity turn counts and review-truth fixes (backend only)
+
+**Problem.** The similarity reader computed a turning (yaw) agreement that separates replays (1.0) from honest pairs (max 0.41), but nothing stored it, so a reviewer never saw it. The run admin page explained the current verdict only when that attempt was among the 200 newest shown, so a long history hid it. The authenticated current-file check could report "matches" after its own deadline, or when the file name was atomically replaced during the read. A collector whose support could not load reported nothing, which looked like an idle collector with full coverage. The bounded reader decoded a capture through a full text copy and built each movement stream several times per comparison.
+
+**Change.** `recsim.compare_paths` returns optional `yaw` agree/turning counts over its existing alignment, only at equal positive tick rates; unreadable yaw is missing, never zero. The collector stores validated counts in two new nullable `sims` columns for new source-bound comparisons only (no backfill, no requeue; older readers, writers and rows stay "unavailable"). The authenticated run page shows them; public endpoints are unchanged. The admin explanation picks the current verdict independently of the display window; the current-file check abstains past its deadline or when the name no longer names the opened file; a missing collector reports "coverage not measured". The bounded reader decodes incrementally and builds each stream once. The runtime package pins `heldmeta.py` with the other paired readers and preflights the exact bytes it installs. No capture, scoring, threshold, ranking or enforcement change.
+
+**Verified.** Focused suites 61 + 3 + 14 + parsing pass; similarity collector bank 324 + standalone; 79 admin tests; public board checks. Reader allocation on a fixed 3.16 MB synthetic input: traced peak 40.6 MB -> 3.3 MB, two stream builds instead of 20, identical comparison results over 250 reference alignments. `test_noev`'s two-thread migration flake (BACKLOG) appears on pristine main too. Not deployed: rides the next surfd generation. From TrueTiger's reviewtruth/simyaw/simmem candidates.
+
+## Patch 1854 - Windows HTTPS uploads keep sending when the TLS buffer fills
+
+**Problem.** On Windows (Schannel), `SSPI_WriteBytes` returned 0 once more than 8 KB of encrypted data was waiting, without pushing any of it to the socket. The HTTP client writes the whole request before it reads, so nothing else drained the buffer: a large upload (a run view over HTTPS, P1704) stopped mid-body until the server timed it out. A write to a closed connection was also reported as "try later", so the upload's retry never started.
+
+**Change.** While above the 8 KB mark, the writer flushes pending ciphertext first and accepts more only after it drains; the intake cap is unchanged. A socket error while flushing (a negative write; a would-block still returns 0) and a missing stream now return `VFS_ERROR_EOF`, which HTTP maps to status 903, and the existing receipt code retries 900+. No queue, consent, evidence-selection or ranking change. Linux (GnuTLS) is untouched.
+
+**Verified.** `tools/test_winsspi_backpressure.py` drives the production Schannel write/encode path through a bounded fake sink: the original code fails the short-write recovery and all three closed-connection cases, the patched code passes all five (uninterrupted, short write, closed while throttled, closed at the mark, closed before the first record), each body delivered exactly once in order. The changed file compiles and links into a full Win64 client (`make FTE_TARGET=win64 m-rel`; same pre-existing diagnostics). Not yet observed on native Windows over real TLS, and not an attribution of the 21 Nov 408.
+
+## Patch 1853 - Startup ignores downloaded quake.rc/config files; file search skips bad patterns
+
+**Problem.** A server can list `quake.rc` (or `hexen.rc`, `q3config.cfg`, `config.cfg`) in its precache; the download lands in `<gamedir>/downloads/`, an addon mount. `CL_ExecInitialConfigs` counted that copy, took the Quake branch on every later launch and skipped `cfg/default.cfg` and the player's own settings (`ftesurf.cfg`): engine defaults, uploads back to defaults. A downloaded `config.cfg` alone also skipped `ftesurf.cfg`. Separately, `FS_EnumerateFilesEachSys` handed a pattern that `FS_GetCleanPath` rejected (NULL) or emptied straight to `Sys_EnumerateFiles`, which can crash on a bad search pattern.
+
+**Change.** Startup picks its config layout only from non-addon copies (`CL_StartupConfigDepth`: the exec path's ignore-pure lookup, refusing `SPF_ADDON` like exec already does), for `default.cfg`, `quake.rc`, `hexen.rc`, `q3config.cfg` and `cfg/default.cfg`. When `config.cfg` exists only in an addon, the manifest's own settings file (`MAINCONFIG`, World of Surf's `ftesurf.cfg`) is executed directly. A local `autoexec.cfg` now runs when either default (root or `cfg/`) is local: World of Surf ships only `cfg/default.cfg`, so a player's own `autoexec.cfg` starts running (it did not before); an addon or download `autoexec.cfg` still never runs. Native file enumeration skips rejected and empty patterns like the package path does; valid patterns and a callback's early stop are unchanged. QUAKETC and dedicated-server startup are unchanged.
+
+**Verified.** `tools/test_startup_files.py` (14 synthetic games, headless client, exact exec order): original 8 pass / 6 fail (every planted-download case), patched 14 pass, including local Quake/Hexen/Q3 layouts, a packaged `quake.rc`, named settings and the three autoexec cases. On a copy of World of Surf's real `default.fmf` + `cfg/` with a planted `downloads/quake.rc`, the installed client ran neither `ftesurf.cfg` nor anything else; the patched client ran `ftesurf.cfg` (and `autoexec.cfg`) with and without the plant. `tools/test_fs_enumeration.py`: original passes NULL/empty patterns to the OS call, patched 4/4. Linux and Win64 clients link with no new warnings in the changed files. Native Windows startup not yet run.
+
+## Patch 1852 - Draw replacement water when its VMT include is missing
+
+**Problem.** The `surf_utopia` pools showed the missing-texture checkerboard with replacement on. The BSP supplied water patch VMTs, but their base include was absent; the parser reported a found-but-unparsed material, bypassing the missing-water fallback.
+
+**Change.** Remember the missing include separately from a syntax error. For BSP-classified water only, use the existing translucent fallback and look up the missing base material's fog colour when the patch name has no indexed fog. Keep the missing-asset diagnostics and respect `hl2_missingtint`; do not substitute for a VMT that loads.
+
+**Verified.** Matched Linux llvmpipe runs at the start pool showed checkerboard on baseline, translucent water on the fix, and checkerboard with replacement off. A supplied synthetic base VMT prevented fallback on both plugins. The native HL2 plugin built with no new warnings. Client renderer only; no release or fleet deployment.
+
+## Patch 1851 - Post-finish map reset and disconnect actions (QC only)
+
+**Problem.** The reset op used the last latched stage even after a terminal finish. Leaving a server was only exposed through the native console command.
+
+**Change.** Resolve reset as map start when the timer finished and is not handing off to the next stage. Use that rule for both predicted move preparation and server execution, without a stage-local saved start or stage-only timer request. The client consumes the exact public chat command `!disconnect` locally; the shared menu header offers the same action to the left of Lobbies only on a live connection.
+
+**Verified.** All three QC targets built without warnings and passed the frame gate. In an isolated two-stage loopback fixture the original build reset to stage 2 after finishing; both the candidate's predicted reset and its string-command fallback returned to map start and preserved the mid-run stage 2 reset. Console `say` and a real chat-draft Enter disconnected without forwarding `!disconnect`; `!disconnect later` still sent chat. At 640x480 in Linux software GL, the red action rendered left of Lobbies, a pointer click disconnected, and the action was absent before connecting and after leaving.
+
+## Patch 1850 - Tournament buzzer beaters and map selection (QC and backend)
+
+**Problem.** Draft cards reserved most of the metadata line for the picker or banner even when their name was short. The round timer cut off unfinished attempts, and a CS:S variant could enter the draft when its existing Momentum counterpart failed the tier/qualification filter.
+
+**Change.** The draft gives measured tier and stage text priority. Hosts can toggle default-on buzzer beaters and save a local default for new rooms. The owning server lets clean main runs started before expiry finish for up to two extra minutes; it settles when none remain or a strict majority of connected competitors (at least two votes in a duel) agree to skip. Normal finish submission is unchanged. Select new map pools from Momentum provenance before applying tier and qualification; only use CS:S where there is no published Momentum counterpart. Existing frozen drafts retain exact-build pin checks. Ship the compatible backend before the matching menu/server; no engine pin, schema or QC Build change.
+
+**Verified.** All three QC VMs build with zero warnings. The native menu fixture passed 44 checks (including full metadata for picks/bans with short/long names and preference routing); native server passed 45 checks (including restart/restore rejection, cap and vote quorum). 110 focused backend tests passed, including normal ranked submission on a reserved node and catalogue/source controls. These are isolated checks, not live player, renderer, or deployment acceptance.
+
+## Patch 1847 - Optional second keyboard turn speed
+
+**Problem.** The two keyboard turn directions shared one yaw speed, so a player could not bind a second speed directly.
+
+**Change.** Add native `+left2` and `+right2` commands and the archived `cl_yawspeed2`. The alternate pair takes priority over the original pair when active; releasing it restores any still-held original turn. Rates do not stack. Both pairs share the existing yaw clamp, mirroring, speed modifier and strafe behavior. World of Surf defaults both speeds to 60 degrees/s, leaves bindings unchanged, and recognizes the alternate binds in its key display and spectate cleanup.
+
+**Verified.** Linux client build and all three QuakeC VMs pass (zero QC warnings). On a synthetic local map, the native client measured both directions at 60 and 120 degrees/s, alternate priority for same and opposite directions, primary resumption, 1.5x speed, mirrored yaw, the existing 900 degrees/s clamp, no yaw during strafe, and no stale yaw after releasing a masked tap. An archive-only config save kept the alternate speed and both bindings. No platform key-event, Windows runtime, or live multiplayer acceptance.
+
+## Patch 1846 - Compact transparent tournament standings (game QC only)
+
+**Problem.** The tournament banner and standings made a nearly screen-wide dark panel over the run timer. Long map and player names could cross the right-aligned clocks.
+
+**Change.** The in-play overlay stays inside the left third, capped at 288 virtual units, and moves below the measured run timer when their bounds meet. Fit names to the space left after drawing the time, and truncate long text with an ellipsis instead of widening the HUD. Use text shadows in place of the dark plates. Centre announcements and tournament timing, ranking and F6 controls are unchanged.
+
+**Verified.** Zero warnings for all three QC VMs and the qcframes gate passed. In a Linux GL fixture, the baseline crossed the 640x480 timer crop and darkened the gaps; the candidate stopped at x=207, preserved the timer crop byte-for-byte (centre and left anchors), and left the gaps unchanged. A 1278x692 frame passed the same centre-clock and transparency checks. Centre countdown drew in all arms. Not a live multiplayer test; no native pin or QC Build change.
+
+## Patch 1845 - scoped mapper access and tournament beta badges (QC and backend)
+
+**Problem.** F8 map uploads were granted out of band, beta competitors received
+no distinct recognition, and the accounts table put every inventory action on
+every row. Title profiles could also read an unset consent mirror.
+
+**Change.** The Mapper Admin grant authorizes only map uploads, checked against
+the linked Steam account at signed begin and before publication. Existing legacy
+upload roles still work. Tournament Tester recognizes the accepted live competitor
+roster, including DNFs, with a one-time backfill from the recorded Beta journal.
+Account inventory has one grouped Manage dialog; the title and in-game profiles
+share wrapping badge chips. Title profiles read the menu's real consent record.
+The legacy role mask and game message prefix are unchanged. No engine code,
+engine pin, or QC Build bump.
+
+**Verified.** Local inventory, signed map upload, tournament, social, playstats and
+public board regressions pass. Chromium exercised actual grants, removals and
+items on the fixture admin API. All three QC VMs compiled with zero warnings;
+640x480 and 1280x720 native GL fixture profiles showed both new chips versus the
+same legacy-only payload and preserved the old chips. These are not production
+account or upload checks.
+
+## Patch 1843 - preserve shading on unbumped props with invalid tangents
+
+**Problem.** Some unbumped Source models have zero or normal-parallel imported
+UV tangents. The model shader still uses that frame for live sunlight and
+reflections. Normalizing an unusable binormal and projecting through a collapsed
+frame can produce featureless white faces instead of the authored texture.
+
+**Change.** Before normalization, unbumped vertex lighting checks frame lengths
+and relative normal/tangent cross magnitude. Only an unusable frame gets a stable
+orthogonal pair around its existing unit geometric normal. Usable authored frames,
+including mirrored ones, and every bumped-material path are unchanged. Lighting,
+reflections, shadows, exposure, masks and texture coordinates remain enabled and
+unchanged; there is no new setting or model-name exception.
+
+**Verified.** An isolated same-view native ABA reproduced white with the guard
+OFF, restored wood detail with it ON, then reproduced white again when restored
+OFF, with reflections, lighting and shadows held enabled. The temporary test
+control is not part of this change. `tools/test_vertexlit_tangent_frame.py`
+compiles the literal helper as float C++: 240 checks pass at both O0 and O2;
+the modelled old no-guard control fails both. The Linux HL2-only build succeeds,
+and its embedded shader matches the production source with no test control.
+One warning is in an unchanged material-parser comment, not the new helper.
+Native GLSL/installed-byte checks remain distinct from these numerical controls.
+No performance gain or closed-Source parity claim is made.
+
+## Patch 1842 - narrow ordinary REC14 structural input cadence (reader only)
+
+**Problem.** Per-packet poses can exceed the mover tick frequency while carrying
+truthful consumed-clock timestamps. A physical sample-density fault alone cannot
+separate that chronology from inserted or retimed poses. Native pose selection
+also does not independently validate every visual timestamp.
+
+**Change.** The Python reader may substitute a complete structural input-boundary
+witness only at the unchanged upper-density fault, for otherwise-valid finished
+ordinary REC14 in a fresh counted Source17, fixed-divisor, zero-exclusion subset.
+All poses bind to canonical QC float32 consumed-clock boundaries; every input
+horizon obeys the native RunCmdPart bound. Supported PMS1 endpoints close outgoing
+inputs and derive fine/whole restored origins independently. The outgoing endpoint
+and first resumed pre-input share one owner: a pose after the restored seed before
+that input is prohibited. Optional poses and true zero-duration inputs are distinct
+from positive-duration zero-tick inputs. Fresh writer-shaped P1675 startlag is
+untimed metadata only; it never moves the origin. Every active pin rate is checked.
+The fresh pose's six position/velocity values must restate its seed at writer
+precision; exact replay does not independently compare that pre-input body.
+Known plat/pad finish marks remain non-clock metadata with unchanged diagnostics.
+Unsupported evidence retains the original rate fault; malformed evidence refuses.
+
+No native, movement, QC writer, version/codec, signing, receipt, ranking or engine
+commit-pin change. Structural COMPLETE is not NativePASS or eligibility. The
+public reader contract is `tools/p1842-input-cadence.md` in the QC repository.
+
+**Verified.** Registered pure-Python behavioral suite: 1,196 checks, zero failures.
+Four immutable ordinary recordings received separate revision-bound structural
+grades: three density-only refusals resolve and a sparse control stays unchanged.
+A duplicate at a genuine restored seam with an adjusted sample count refuses for
+lack of a new owner. Earlier fixture mistakes and the initial safe refusal of
+unrecognized startlag remain preserved in private test evidence, not regraded.
+Bootstrap-body mutations refuse and writer-rounded seed restatements pass. A
+paired same-byte comparison of 306 canonical recordings and 34 sidecars against
+the pre-change reader, using unchanged helpers, introduced zero faults; existing
+76 recording and 8 sidecar faults remained unchanged.
+
+**Limits / rollout.** Actual view/fzin/park contexts are explicitly outside this subset. Independent
+diff review, installed-caller/reader closure, root/platform and native operational
+gates remain separate. No build-number bump, live activation or publication is
+claimed. The engine implementation and existing commit pin remain unchanged.
+
 ## Patch 1838 - faster lobby load readiness and scalable filesystem lookup
 
 **Problem.** A 1,024-bucket filename index produced long collision chains with large mounted

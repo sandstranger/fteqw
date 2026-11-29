@@ -23,6 +23,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifdef GLQUAKE
 #include "glquake.h"
+#include "r_latewarp.h"	//FTESurf Patch 1914
 #include "renderque.h"
 #include "shader.h"
 #include "vr.h"
@@ -108,6 +109,7 @@ static int scenepp_postproc_cube_size;
 
 static fbostate_t fbo_vr;
 static fbostate_t fbo_gameview;
+static fbostate_t fbo_lwhud, fbo_lwscene;	//FTESurf Patch 1914: r_latewarp's HUD layer and scene target
 static fbostate_t fbo_postproc;
 static fbostate_t fbo_postproc_cube;
 
@@ -146,6 +148,8 @@ void GL_ShutdownPostProcessing(void)
 	GLBE_FBO_Destroy(&fbo_gameview);
 	GLBE_FBO_Destroy(&fbo_postproc);
 	GLBE_FBO_Destroy(&fbo_postproc_cube);
+	GLBE_FBO_Destroy(&fbo_lwhud);	//FTESurf Patch 1914 (Destroy hands the window back first)
+	GLBE_FBO_Destroy(&fbo_lwscene);
 	R_BloomShutdown();
 }
 
@@ -2996,6 +3000,21 @@ static void GLR_AutoExposureRead(void)
 		Cvar_ForceSet(&r_autoexposure_current, va("%.3f %.3f (bright %.3f, average %.3f)", r_autoexposure_value, ae_target, bright, sum / n));
 	}
 }
+/*FTESurf Patch 1915: will this frame's GLR_AutoExposureFrame issue a read?  With bloom on, the view is then blitted
+  once before R_BloomBlend so the exposure measures the scene, as Source's histogram does, not the scene plus its bloom
+  (which drove the exposure down: bhop_canals save 50 below Momentum's with r_bloom 1).  r_autoexposure_prebloom 0 = read
+  the finished, bloomed view as before.*/
+cvar_t r_autoexposure_prebloom = CVARD("r_autoexposure_prebloom", "1", "FTESurf Patch 1915: with r_bloom on, the auto-exposure measures the view before its bloom is added (as Source's does). 0 = the finished view, bloom included.");
+static qboolean GLR_AutoExposureReadDue(qboolean rtview)
+{
+	if (!r_autoexposure_prebloom.ival || !r_autoexposure.ival || !cl.worldmodel || !(cl.worldmodel->engineflags & MDLF_SOURCEHDR) ||
+		cl.worldmodel != ae_world || ae_pending)
+		return false;
+	if (host_framecount == ae_framecount || (r_refdef.flags & RDF_NOWORLDMODEL) || rtview ||
+		r_refdef.vrect.width < vid.width/2 || r_refdef.vrect.height < vid.height/2)
+		return false;
+	return Sys_DoubleTime() - ae_lastread >= 0.1;
+}
 static void GLR_AutoExposureFrame(qboolean rtview)
 {
 	extern float r_autoexposure_value;
@@ -3071,6 +3090,79 @@ static void GLR_AutoExposureFrame(qboolean rtview)
 	r_autoexposure_sky.value = ae_skyvalue = pow(r_autoexposure_value * ((r_exposure.value > 0) ? r_exposure.value : 1), 1/2.2);
 }
 
+/*FTESurf Patch 1914: r_latewarp's GL redirects; client/r_latewarp.h has the contract. From the first view of a frame to
+  the composite the HUD layer stands in for the window (GLBE_FBO_SetWindow), taking every 2D draw as coverage; the main
+  view's finished passes go to the scene target instead; just before the swap the real window gets both, warped.*/
+static texid_t lw_scenedepth;
+static uploadfmt_t GL_LateWarp_Format(void)
+{
+	if ((vid.flags & VID_FP16) && sh_config.texfmt[PTI_RGBA16F])
+		return PTI_RGBA16F;		//a float window keeps its range
+	if ((vid.flags & VID_SRGB_FB_LINEAR) && sh_config.texfmt[PTI_RGBA8_SRGB])
+		return PTI_RGBA8_SRGB;	//GL_FRAMEBUFFER_SRGB encodes into it as into the window; sampling decodes
+	return PTI_RGBA8;
+}
+//(P1914 review) the top of every refresh: a capturing frame an error left half done hands the window back, so a
+//loading screen or the editor drawn next is drawn to the window, not to the HUD layer
+void GL_LateWarp_FrameReset(void)
+{
+	LateWarp_FrameAbort();
+	GLBE_FBO_SetWindow(NULL, false);	//rebinds only if the stand-in was bound (a video capture's FBO stays)
+}
+void GL_LateWarp_FrameBegin(void)
+{
+	texid_t hud;
+	qboolean supported = GLBE_CoverageSupported() && gl_config.ext_framebuffer_objects &&
+		gl_config.arb_shader_objects && sh_config.texture_non_power_of_two_pic;
+	unsigned int stencil = Sh_StencilShadowsActive();
+	GLBE_FBO_SetWindow(NULL, false);	//a frame that ended early (an error) must not leave the window redirected
+	lw_scenedepth = r_nulltex;
+	if (!LateWarp_FrameBegin(supported))
+		return;
+	hud = R2D_RT_Configure("rt/$latewarphud", vid.pixelwidth, vid.pixelheight, GL_LateWarp_Format(), RT_IMAGEFLAGS);
+	GLBE_FBO_Update(&fbo_lwhud, FBO_RB_DEPTH|(stencil?FBO_RB_STENCIL:0), &hud, 1, r_nulltex, vid.pixelwidth, vid.pixelheight, 0);
+	GLBE_FBO_SetWindow(&fbo_lwhud, true);
+	GL_ForceDepthWritable();	//(and the colour mask: alpha must clear too)
+	qglClearColor(0, 0, 0, 0);
+	qglClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | (stencil?GL_STENCIL_BUFFER_BIT:0));
+}
+static void GL_LateWarp_SceneBegin(texid_t depth)
+{	//no clear: the qualifying view covers the whole target, and its first pass is opaque
+	texid_t scene = R2D_RT_Configure("rt/$latewarpscene", vid.pixelwidth, vid.pixelheight, GL_LateWarp_Format(), RT_IMAGEFLAGS);
+	GLBE_FBO_Update(&fbo_lwscene, 0, &scene, 1, r_nulltex, vid.pixelwidth, vid.pixelheight, 0);
+	GLBE_FBO_SetWindow(&fbo_lwscene, false);
+	lw_scenedepth = depth;
+}
+static void GL_LateWarp_SceneEnd(void)
+{
+	if (R2D_Flush)
+		R2D_Flush();
+	GLBE_FBO_SetWindow(&fbo_lwhud, true);
+	GLBE_FBO_Push(NULL);	//bound whatever the post-process chain left bound
+}
+void GL_LateWarp_Composite(void)
+{
+	unsigned int w, h;
+	texid_t scene, hud;
+	if (!LateWarp_Capturing())
+		return;
+	if (R2D_Flush)
+		R2D_Flush();
+	GLBE_FBO_SetWindow(NULL, false);
+	GLBE_FBO_Push(NULL);	//the real window, whatever was bound
+	GL_Set2D(false);
+	qglDisable(GL_SCISSOR_TEST);
+	scene = LateWarp_SceneDrawn() ? R2D_RT_GetTexture("rt/$latewarpscene", &w, &h) : r_nulltex;
+	if (!TEXVALID(scene))
+	{	//no scene covers the window: the HUD layer composites over black (a covered window needs no clear)
+		GL_ForceDepthWritable();
+		qglClearColor(0, 0, 0, 1);
+		qglClear(GL_COLOR_BUFFER_BIT);
+	}
+	hud = R2D_RT_GetTexture("rt/$latewarphud", &w, &h);
+	LateWarp_DrawComposite(scene, lw_scenedepth, hud, true);
+}
+
 void GLR_RenderView (void)
 {
 	int dofbo = *r_refdef.rt_destcolour[0].texname || *r_refdef.rt_depth.texname;
@@ -3084,6 +3176,7 @@ void GLR_RenderView (void)
 	int oldfbo = 0;
 	qboolean forcedfb = false;
 	qboolean fbdepth = false;
+	qboolean lwcapture = false;	//FTESurf Patch 1914: r_latewarp takes this view's finished picture
 
 	qboolean rtview = dofbo;	//FTESurf Patch 1230: dofbo is set again below for the post-process target
 
@@ -3328,6 +3421,11 @@ void GLR_RenderView (void)
 			r_refdef.flags |= RDF_SCENEGAMMA;
 	}
 
+	//FTESurf Patch 1914: the frame's main view goes through the FBO, with its depth as a texture (the viewmodel hold)
+	lwcapture = !rtview && LateWarp_ViewQualifies();
+	if (lwcapture)
+		fbdepth = forcedfb = true;
+
 	//disable stuff if its simply not supported.
 	if (dofbo || !gl_config.arb_shader_objects || !gl_config.ext_framebuffer_objects || !sh_config.texture_non_power_of_two_pic)
 	{
@@ -3506,6 +3604,8 @@ void GLR_RenderView (void)
 		vid.fbpheight = vid.pixelheight;
 	}
 	r_refdef.flipcull = 0;
+	if (lwcapture && !dofbo)
+		lwcapture = false;	//FTESurf Patch 1914: no FBO after all: it draws into the HUD layer like any other
 
 	if (qglPNTrianglesiATI)
 	{
@@ -3537,7 +3637,7 @@ void GLR_RenderView (void)
 	GLBudget_Set(GPUB_OTHER);	//FTESurf Patch 782: this view's clears and setup
 	if (!(r_refdef.flags & RDF_NOWORLDMODEL) && R_RenderScene_Cubemap())
 	{
-
+		lwcapture = false;	//FTESurf Patch 1914: not one perspective camera
 	}
 	else
 	{
@@ -3552,6 +3652,8 @@ void GLR_RenderView (void)
 		// render normal view
 		GLBudget_Set(GPUB_WAIT);	//FTESurf Patch 782: the world walk is CPU; the first batch ends the wait
 		R_RenderScene ();
+		if (lwcapture)
+			LateWarp_ViewDrawn();	//FTESurf Patch 1914: the camera it was drawn with
 		//FTESurf Patch 1230: this view's depth is in rt/$lastgameviewdepth -- unless its camera is one a
 		//target view cannot match (the underwater fov wobble above, which target views skip; stereo).
 		if (!rtview && r_scenedepth.ival && TEXVALID(sourcedepth) && r_refdef.stereomethod == STEREO_OFF &&
@@ -3594,6 +3696,8 @@ void GLR_RenderView (void)
 			GLBE_InvalidateAttachments(BEPASS_DEPTH|BEPASS_STENCIL);	//renderbuffer depth: never read again, never stored
 		GLBE_FBO_Pop(oldfbo);
 	}
+	if (lwcapture)	//FTESurf Patch 1914: the finished picture, and everything that reads it, goes to the scene target
+		GL_LateWarp_SceneBegin(sourcedepth);
 
 	GLBE_RenderToTextureUpdate2d(false);
 	GL_Set2D (2);
@@ -3623,7 +3727,17 @@ void GLR_RenderView (void)
 		}
 		sourcetex = R_RenderPostProcess (sourcetex, sourcedepth, RDF_ANTIALIAS, scenepp_antialias, "rt/$antialiased");
 		if (r_refdef.flags & RDF_BLOOM)
+		{
+			if (TEXVALID(sourcetex) && scenepp_rescaled && GLR_AutoExposureReadDue(rtview))
+			{	//FTESurf Patch 1915: the scene alone for the exposure's read; R_BloomBlend then draws over all of it
+				GLBE_FBO_Sources(sourcetex, sourcedepth);
+				R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 1, 1, 0, scenepp_rescaled);	//draws $sourcecolour
+				if (R2D_Flush)
+					R2D_Flush();
+				GLR_AutoExposureFrame(rtview);
+			}
 			R_BloomBlend(sourcetex, r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height);
+		}
 	}
 
 	if (R2D_Flush)
@@ -3642,6 +3756,8 @@ void GLR_RenderView (void)
 	RSpeedEnd(RSPEED_POSTPROC);
 	}
 	GLR_AutoExposureFrame(rtview);	//FTESurf Patch 1764: the finished view, before CSQC draws its HUD over it
+	if (lwcapture)
+		GL_LateWarp_SceneEnd();	//FTESurf Patch 1914: back to the HUD layer for CSQC's HUD
 
 	checkglerror();
 }

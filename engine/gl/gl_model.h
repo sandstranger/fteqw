@@ -1216,7 +1216,41 @@ typedef struct model_s
 	//leaves both 0, and its far brushes keep mover 15's collision).  APPEND-ONLY likewise.
 	unsigned int	farfixbrushes;
 	qboolean		farfixknown;
+	//FTESurf Patch 1911: the world batches given a mesh since the last top-level Surf_PopChains.  A loader that notes them
+	//(the hl2 plugin's VBSP_EMIT_SURF, through Surf_ChainNote) sets chainnoted, and a view's push/pop then resets those
+	//batches alone instead of walking every batch of the world (bhop_canals: 4-5% of the main thread, all cache misses).
+	//The engine sizes the arrays in memgroup (Surf_PushChains); chainmark is indexed by a batch's sortsequence-1 and holds
+	//chaingen while it is listed; chainoverflow sends the frame back to whole walks.  APPEND-ONLY like the fields above.
+	struct batch_s	**chainbatches;
+	unsigned int	*chainmark;
+	unsigned int	numchainbatches, maxchainbatches, chainmarks, chaingen;
+	qboolean		chainnoted, chainoverflow;
+	//FTESurf Patch 1917: set by the engine around its LightPointFold call for a model the vmt shaders will light with the
+	//live cascade sun (gl_alias.c R_ModelFoldNoSun): the hl2 plugin then leaves the sun out of the fold, so the fold's
+	//directional term is the map's own lights and the shader keeps it.  APPEND-ONLY like the fields above.
+	qboolean		lightfoldnosun;
+	//FTESurf Patch 1919: Source's lighting state for a model at a point (hl2 plugin, VBSP_LightPointSource): fills out
+	//with SRCLIGHT_VEC4S vec4s in vertexlit.glsl's e_srclight layout (client/render.h), linear light, world axes; nosun
+	//leaves the sun to the live cascades.  false = no state there.  NULL = none.  APPEND-ONLY like the fields above;
+	//the plugin sets it only on an exe answering plugmodeltail1919_name.
+	qboolean		(*LightPointSource)(struct model_s *model, const vec3_t point, qboolean nosun, float *out);
 } model_t;
+
+//FTESurf Patch 1911: a world batch about to take its first mesh of this view; lists it once per top-level view
+static inline void Surf_ChainNote(model_t *m, struct batch_s *b)
+{
+	unsigned int k = b->user.bmodel.sortsequence - 1;
+	if (k >= m->chainmarks)
+		m->chainoverflow = qtrue;	//not a world batch Mod_Batches made: whole walks this frame (qtrue: C++ plugins include this)
+	else if (m->chainmark[k] != m->chaingen)
+	{
+		m->chainmark[k] = m->chaingen;
+		if (m->numchainbatches < m->maxchainbatches)
+			m->chainbatches[m->numchainbatches++] = b;
+		else
+			m->chainoverflow = qtrue;
+	}
+}
 
 #define MDLF_EMITREPLACE     0x0001 // particle effect engulphs model (don't draw)
 #define MDLF_EMITFORWARDS    0x0002

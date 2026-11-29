@@ -5777,7 +5777,13 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 			if (inbody && (SV_RecSim_RecordArgs(ln, "angleop") || SV_RecSim_RecordArgs(ln, "anglecause")))
 			{
 				if (!anglecap || !AC_PhysicalLine(physical, physicalsize, &content) ||
-					!AC_Record(physical, content, svc_setangle))
+					!AC_RecordService(physical, content, svc_setangle, svcfte_setangledelta))
+				{ RECSIM_REFUSE("malformed angle operation metadata"); FS_FreeFile(buf); return; }
+				continue;
+			}
+			if (inbody && SV_RecSim_RecordArgs(ln, "angleack"))	// P1865
+			{
+				if (!anglecap || !AC_PhysicalLine(physical, physicalsize, &content) || !AC_AckRecord(physical, content))
 				{ RECSIM_REFUSE("malformed angle operation metadata"); FS_FreeFile(buf); return; }
 				continue;
 			}
@@ -5794,7 +5800,7 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 						content != sizeof("anglecause 1")-1 || memcmp(physical, "anglecause 1", content))
 					{ RECSIM_REFUSE("malformed anglecause capability"); FS_FreeFile(buf); return; }
 				}
-				if (SV_RecSim_RecordArgs(ln, "angleop"))
+				if (SV_RecSim_RecordArgs(ln, "angleop") || SV_RecSim_RecordArgs(ln, "angleack"))
 				{ RECSIM_REFUSE("angle operation outside body"); FS_FreeFile(buf); return; }
 				if (!strcmp(ln, "begin"))
 					{ inbody = true; continue; }

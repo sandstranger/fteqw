@@ -5,6 +5,7 @@
 #include "shader.h"
 #include "glquake.h"
 #include "vr.h"
+#include "r_latewarp.h"	//FTESurf Patch 1914
 #include <string.h>
 
 #ifdef __GLIBC__
@@ -145,6 +146,8 @@ cvar_t r_ignoreentpvs						= CVARD ("r_ignoreentpvs", "0", "Disables pvs culling
 //FTESurf Patch 1698: with the sky a hole (gl_warp.c), what is drawn must be what the PVS holds, as Source's client leaf system culls.
 cvar_t r_entpvs_source = CVARD("r_entpvs_source", "1", "FTESurf Patch 1698: on a Source map, entities and persistent decals with a leaf record are culled by each view's PVS and areas even under r_ignoreentpvs 1, as Source culls every renderable; one without a record is still drawn. 0: frustum only (before Patch 1698).");
 cvar_t r_entpvs_active = CVARFD("r_entpvs_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NORESET, "Set by the engine: 1 while r_entpvs_source applies to the loaded map (a Source map). CSQC culls its own polygons by the PVS when it reads 1.");
+cvar_t r_entpvs_splitcache = CVARD("r_entpvs_splitcache", "1", "FTESurf Patch 1891: remember the parts an overflowed entity box splits into (r_entpvs_exact), by the box, so later views and frames test only the view's PVS against them. Exact. 0 splits the box again for every test (before Patch 1891).");
+cvar_t r_watercandcache = CVARD("r_watercandcache", "1", "FTESurf Patch 1905: keep the list of world batches whose shader reflects or refracts, per world batch lists and shader generation, so each view's water setup tests those instead of walking every world batch. Exact. 0 walks every batch every view (before Patch 1905).");
 cvar_t r_entpvs_exact = CVARD("r_entpvs_exact", "1", "FTESurf Patch 1823: under r_entpvs_source, an entity too big for its leaf record is drawn only when a leaf its box touches is in the view's PVS (the box is split until each part's record fits). 0: any visible leaf under the node holding the box draws it (before Patch 1823).");
 qboolean R_EntPVSSource(void)
 {
@@ -331,6 +334,7 @@ cvar_t r_fb_bmodels							= CVARAFD("r_fb_bmodels", "1",
 cvar_t r_fb_models							= CVARAFD  ("r_fb_models", "1",
 													"gl_fb_models", CVAR_SEMICHEAT, "Enables the use of lumas on models. Note that if ruleset_allow_fbmodels is enabled, then all models are unconditionally fullbright in deathmatch, because cheaters would set up their models like that anyway, hurrah for beating them at their own game. QuakeWorld players suck.");
 cvar_t gl_overbright_models					= CVARFD("gl_overbright_models", "0", CVAR_SEMICHEAT|CVAR_ARCHIVE, "Doubles the brightness of models, to match QuakeSpasm's misfeature of the same name.");
+cvar_t r_srclight						= CVARD ("r_srclight", "1", "FTESurf Patch 1919: light Source models without a VRAD bake as Source's VertexLitGeneric does (SDK 2013 common_vs_fxc.h DoLighting): the leaf ambient cube plus the four brightest lights reaching the model, each with its own direction, distance falloff and spot cone, lambert (half-lambert squared on $halflambert), per vertex, per pixel through a bumpmap, in linear light.\n0: the light fold (one direction and two levels from the same cube and lights).");
 cvar_t r_modellight_moverate				= CVARD ("r_modellight_moverate", "1", "FTESurf Patch 1398: on a Source map, how many times a second a moving model (a mover's rider, a swarm, another player) re-samples the world's light while it stays within 64 units of its last sample; each sample traces to every world light in range (surf_centipedes' 105 flying skulls did it every frame). Each new sample is blended in from the light shown, over as long as the last one was kept, so there is no step; a jump of 256 units shows it at once. Momentum does not re-light moving props at all. Still models, and every model on a Quake map, keep Patch 105's exact cache. 0 = every frame it moves.");
 cvar_t r_viewmodel_lightrate				= CVARFD("r_viewmodel_lightrate", "60", CVAR_ARCHIVE, "FTESurf Patch 1280: how many times a second the first-person viewmodel re-samples the world's light at your eye. Every viewmodel entity (a knife, its arms, a sleeve) shares the sample; on a Source map each one traces to every world light in range. 0 = every frame.");
 cvar_t r_viewmodel_maxlight					= CVARFD("r_viewmodel_maxlight", "0", CVAR_ARCHIVE, "Per-channel ceiling on the ambient/shade light sampled at the player's eye for the first-person viewmodel. 0 = off (engine default — viewmodel takes the full lightmap value, which can blow out the gun on bright floors / lava / white tiles). Try 96..160 to soften the brightening without losing low-light response.");
@@ -417,6 +421,10 @@ cvar_t r_loadlits							= CVARFD("r_loadlit", "1", CVAR_ARCHIVE, "Whether to loa
 cvar_t r_menutint							= CVARF	("r_menutint", "0.68 0.4 0.13",
 												CVAR_RENDERERCALLBACK);
 cvar_t r_netgraph							= CVARD	("r_netgraph", "0", "Displays a graph of packet latency. A value of 2 will give additional info about what sort of data is being received from the server.");
+//FTESurf Patch 1901: the Counter-Strike: Source style overlay (gl_ngraph.c, R_NetGraphOverlay)
+cvar_t net_graph							= CVARFD("net_graph", "0", CVAR_ARCHIVE, "FTESurf Patch 1901. A network and framerate overlay in the style of Counter-Strike: Source's, with no backdrop.\n1: two lines: FPS (the last second) with the 1% and 0.1% lows (over r_frametime_window), then ping, jitter (RFC 3550, from the server's packet time stamps), the server tick, packets sent and received a second, and packet loss.\n2: also a dot for every server packet, its round trip time, moving left one step per packet: cyan steady, yellow off by more than a frame or a quarter tick, orange more than a tick early or late, red off the top; red bars are packets that never arrived, yellow ones the server held back (choke).\n3: also a bar per packet for the slowest frame since the previous packet: green, yellow over 1.5x the typical bar, red over 2.5x (a stutter).");
+cvar_t net_graphpos							= CVARFD("net_graphpos", "1", CVAR_ARCHIVE, "FTESurf Patch 1901. Where net_graph sits along the bottom: 1 right, 2 centre, 3 left.");
+cvar_t net_graphheight						= CVARFD("net_graphheight", "8", CVAR_ARCHIVE, "FTESurf Patch 1901. How far net_graph's bottom edge is above the bottom of the screen, in virtual pixels.");
 extern cvar_t r_lerpmuzzlehack;
 extern cvar_t mod_h2holey_bugged, mod_halftexel, mod_nomipmap;
 cvar_t r_nolerp								= CVARF	("r_nolerp", "0", CVAR_ARCHIVE);
@@ -1183,6 +1191,7 @@ void GLRenderer_Init(void)
 	Cvar_Register (&gl_dither, GRAPHICALNICETIES);
 	Cvar_Register (&r_fog_cullentities, GRAPHICALNICETIES);
 	Cvar_Register (&r_fog_linear, GLRENDEREROPTIONS);
+	{ extern cvar_t r_fog_exposure; Cvar_Register (&r_fog_exposure, GLRENDEREROPTIONS); }	//FTESurf Patch 1912
 	Cvar_Register (&r_sourcewater, GLRENDEREROPTIONS);
 	Cvar_Register (&r_fog_exp2, GLRENDEREROPTIONS);
 	Cvar_Register (&r_heightfog, GLRENDEREROPTIONS);
@@ -1667,6 +1676,9 @@ void Renderer_Init(void)
 	Cvar_Register(&r_autoexposure_bright, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_minavg, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_hdrsat, GRAPHICALNICETIES);	//FTESurf Patch 1775
+#ifdef GLQUAKE
+	{ extern cvar_t r_autoexposure_prebloom; Cvar_Register(&r_autoexposure_prebloom, GRAPHICALNICETIES); }	//FTESurf Patch 1915
+#endif
 	Cvar_Register(&r_autoexposure_current, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_sky, GRAPHICALNICETIES);
 	Cvar_Register(&r_dither, GRAPHICALNICETIES);	//FTESurf Patch 1785
@@ -1747,6 +1759,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_scenedepth_drawn, GRAPHICALNICETIES);
 	Cvar_Register (&r_colourcorrection, GRAPHICALNICETIES);	//FTESurf Patch 288
 	Cvar_Register (&r_postprocess, GRAPHICALNICETIES);	//FTESurf Patch 1459
+	LateWarp_Init();	//FTESurf Patch 1914: r_latewarp
 	Cvar_Register (&r_underwateroverlay, GRAPHICALNICETIES);	//FTESurf Patch 1013
 	Cvar_Register (&r_fxaa, GRAPHICALNICETIES);
 	Cvar_Register (&r_graphics, GRAPHICALNICETIES);
@@ -1811,6 +1824,8 @@ void Renderer_Init(void)
 	Cvar_Register (&r_entpvs_source, GRAPHICALNICETIES);	//FTESurf Patch 1698
 	Cvar_Register (&r_entpvs_active, GRAPHICALNICETIES);
 	Cvar_Register (&r_entpvs_exact, GRAPHICALNICETIES);
+	Cvar_Register (&r_entpvs_splitcache, GRAPHICALNICETIES);
+	Cvar_Register (&r_watercandcache, GRAPHICALNICETIES);
 	Cvar_Register (&r_fullbright, SCREENOPTIONS);
 	Cvar_Register (&r_drawentities, GRAPHICALNICETIES);
 	Cvar_Register (&r_drawviewmodel, GRAPHICALNICETIES);
@@ -1818,8 +1833,12 @@ void Renderer_Init(void)
 	Cvar_Register (&r_waterwarp, GRAPHICALNICETIES);
 	Cvar_Register (&r_speeds, SCREENOPTIONS);
 	Cvar_Register (&r_netgraph, SCREENOPTIONS);
+	Cvar_Register (&net_graph, SCREENOPTIONS);	//FTESurf Patch 1901
+	Cvar_Register (&net_graphpos, SCREENOPTIONS);
+	Cvar_Register (&net_graphheight, SCREENOPTIONS);
 
 	Cvar_Register (&r_temporalscenecache, GRAPHICALNICETIES);
+	{ extern cvar_t r_chainlist; Cvar_Register (&r_chainlist, GRAPHICALNICETIES); }	//FTESurf Patch 1911
 	Cvar_Register (&r_dynamic, GRAPHICALNICETIES);
 	Cvar_Register (&r_lightmap_saturation, GRAPHICALNICETIES);
 
@@ -1879,6 +1898,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_viewmodel_maxlight, GRAPHICALNICETIES);
 	Cvar_Register (&r_viewmodel_lightrate, GRAPHICALNICETIES);	//FTESurf Patch 1280
 	Cvar_Register (&r_modellight_moverate, GRAPHICALNICETIES);	//FTESurf Patch 1398
+	Cvar_Register (&r_srclight, GRAPHICALNICETIES);	//FTESurf Patch 1919
 	Cvar_Register (&r_modellight_fallback, GRAPHICALNICETIES);
 	Cvar_Register (&r_modellight_bilinear, GRAPHICALNICETIES);
 	Cvar_Register (&r_modellight_cache, GRAPHICALNICETIES);

@@ -462,6 +462,7 @@ typedef struct {
 		SP_E_L_MUL,
 		SP_E_L_AMBIENT,
 		SP_E_L_AMBIENTCUBE,	//FTESurf Patch 268 C: vec3[6], Source's six-face ambient cube (entity_t::light_cube), world axes. GL only.
+		SP_E_SRCLIGHT,		//FTESurf Patch 1919: vec4[SRCLIGHT_VEC4S], Source's lighting state (entity_t::srclight), exposed. GL only.
 		SP_E_EYEPOS, /*viewer's eyepos, in model space*/
 		SP_V_EYEPOS, /*viewer's eyepos, in world space*/
 		SP_W_FOG,
@@ -598,6 +599,7 @@ typedef struct programshared_s
 	unsigned geom:1;			//has a geometry shader
 	unsigned rayquery:1;		//needs a top-level acceleration structure.
 	unsigned warned:1;			//one of the permutations of this shader has already been warned about. don't warn about all of them because that's potentially spammy.
+	unsigned stockglsldepth:1;	// actual engine-embedded, unmodified GL depthonly program; refreshed on reload
 	unsigned short numsamplers;	//shader system can strip any passes above this
 	unsigned int defaulttextures;	//diffuse etc
 
@@ -995,6 +997,7 @@ void GLBE_Init(void);
 void GLBE_Shutdown(void);
 void GLBE_SelectMode(backendmode_t mode);
 void GLBE_DrawMesh_List(shader_t *shader, int nummeshes, mesh_t **mesh, vbo_t *vbo, texnums_t *texnums, unsigned int beflags);
+qboolean GLBE_CascadeDepthRun(const shader_t *first, const shader_t *next, const vbo_t *vbo, unsigned int flags);
 void GLBE_DrawMesh_Single(shader_t *shader, mesh_t *meshchain, vbo_t *vbo, unsigned int beflags);
 void GLBE_SubmitBatch(batch_t *batch);
 batch_t *GLBE_GetTempBatch(void);
@@ -1017,6 +1020,7 @@ void GLBE_VBO_Destroy(vboarray_t *vearray, void *mem);
 void GLBE_FBO_Sources(texid_t sourcecolour, texid_t sourcedepth);
 int GLBE_FBO_Push(fbostate_t *state);
 void GLBE_FBO_Pop(int oldfbo);
+void GLBE_FBO_SetWindow(fbostate_t *state, qboolean coverage);	//FTESurf Patch 1914
 void GLBE_FBO_Destroy(fbostate_t *state);
 int GLBE_FBO_Update(fbostate_t *state, unsigned int enables, texid_t *destcol, int colourbuffers, texid_t destdepth, int width, int height, int layer);
 int GLBE_SceneMSAA_Samples(void);	//FTESurf Patch 1260
@@ -1031,6 +1035,8 @@ void GLBE_SceneMSAA_ReadEnd(void);
 #endif
 
 qboolean GLBE_BeginShadowMap(int id, int w, int h, uploadfmt_t encoding, int *restorefbo);
+qboolean GLBE_BeginShadowMapEx(int id, int w, int h, uploadfmt_t encoding, int *restorefbo, qboolean clear);	//FTESurf Patch 1883
+void GLBE_ClearShadowCell(int x, int y, int w, int h);	//FTESurf Patch 1883: GL bottom-origin pixels of the bound shadow map
 void GLBE_EndShadowMap(int restorefbo);
 void GLBE_SetupForShadowMap(dlight_t *dl, int texwidth, int texheight, float shadowscale);
 
@@ -1050,6 +1056,19 @@ void GLBE_ClearFakeShadowSlot(int slot, const vec4_t cell);		//neutral matrix: p
 void GLBE_SetFakeShadowSlotInfo(int slot, const vec4_t info);	//nettest: per-slot metadata (l_fakeshadowinfo) -- x = sun-suppression factor for perspective lamp cells
 texid_t GLBE_GetFakeShadowAtlasTexture(void);					//nettest: the atlas depth texture (r_shadows_propshadows_showatlas debug view)
 void GLBE_FlushProjection(void);								//P114b: invalidate the cached render projection so the next per-cell depth pass re-reads r_refdef.m_projection_std
+typedef struct
+{	//FTESurf Patch 1880: the receivers' sun-cascade slot state, kept with the atlas it was drawn into (gl_shadow.c: the 3D sky room's)
+	float matrix[MAX_FAKESHADOW_SLOTS][16];
+	vec4_t cell[MAX_FAKESHADOW_SLOTS];
+	vec4_t info[MAX_FAKESHADOW_SLOTS];
+	int count;
+} fakeshadowstate_t;
+void GLBE_SaveFakeShadowState(fakeshadowstate_t *st);
+void GLBE_RestoreFakeShadowState(const fakeshadowstate_t *st, int atlas);
+qboolean GLBE_ShadowAtlasKept(int id, int w, int h, uploadfmt_t encoding);
+void GLBE_UseShadowAtlas(int id);
+qboolean GLBE_CanCopyShadow(void);	//FTESurf Patch 1885
+qboolean GLBE_CopyShadowRect(int srcid, int sx, int sy, int dstid, int dx, int dy, int w, int h);	//FTESurf Patch 1885
 
 qboolean GLVID_ApplyGammaRamps (unsigned int size, unsigned short *ramps);	//called when gamma ramps need to be reapplied
 qboolean GLVID_Init (rendererstate_t *info, unsigned char *palette);		//the platform-specific function to init gl state
