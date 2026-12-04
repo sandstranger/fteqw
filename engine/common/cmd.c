@@ -1314,10 +1314,6 @@ static void Cmd_Exec_f (void)
 			Cbuf_InsertText (fs_manifest->defaultoverrides, level, false);
 
 #if defined(HAVE_LEGACY) && defined(HAVE_CLIENT)
-		//Nazi Zombies: Portable keeps its own (the app's buttons send its keys): with none of the menu files
-		//M_GameType knows it counts as quake, and quake's binds would replace its default.cfg, cvars and all
-		if (!FS_GameIsNZP())
-		{
         const int activeGame = M_GameType();
         RemoveLine("seta sensitivity",s);
         RemoveLine("alias zoom_in",s);
@@ -1342,7 +1338,6 @@ static void Cmd_Exec_f (void)
         else{
             s = va(replacementq3binds,s);
         }
-		}
 #endif
 	}
 #ifndef QUAKETC
@@ -4841,8 +4836,7 @@ static void Cmd_WriteConfig_f(void)
 		//and data/ is where the gamecode reads its own data files from.  Strict, to
 		//match the cfg_save branch below: one command, one permission rule.
 		//(Patch 483)
-		//Nazi Zombies: Portable's menu saves its settings so (menuqc's localcmd is insecure), as nzp-team/fteqw allows it.
-		if (Cmd_IsInsecure() && !FS_GameIsNZP())
+		if (Cmd_IsInsecure())
 		{
 			Con_Printf ("%s %s: not allowed\n", Cmd_Argv(0), Cmd_Args());
 			return;

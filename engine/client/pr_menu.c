@@ -2855,7 +2855,6 @@ static struct {
 	{"vlen",					PF_vlen,					9},
 	{"vectoyaw",				PF_vectoyaw,				10},
 	{"vectoangles",				PF_vectoangles,				11},
-	{"rotatevectorsbyangle",	PF_rotatevectorsbyangles,	0},	//Rad-Therapy's menu calls it; menu_world has v_forward etc.
 	{"crossproduct",			PF_crossproduct,			0},
 	{"random",					PF_random,					12},
 	{"localcmd",				PF_localcmd,				13},

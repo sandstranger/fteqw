@@ -904,7 +904,6 @@ char *FS_GetGamedir(qboolean publicpathonly);
 const char *FS_GamedirAlias(const char *dir);	//FTESurf P1593
 const char *FS_GamedirWireName(const char *dir);	//FTESurf P1593
 qboolean FS_GamedirIdentityInstall(void);	//FTESurf P1593
-qboolean FS_GameIsNZP(void);	//Nazi Zombies: Portable, whose gamecode needs nzp-team/fteqw's changes
 char *FS_GetManifestArgs(void);
 int FS_GetManifestArgv(const char **argv, int maxargs);
 

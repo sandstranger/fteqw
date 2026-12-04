@@ -10541,11 +10541,8 @@ static void QCBUILTIN PF_cl_sys_openfolder (pubprogfuncs_t *prinst, struct globa
 qboolean CSQC_KeyPress(int key, int unicode, qboolean down, unsigned int devid)
 {
 	static qbyte csqckeysdown[K_MAX];
-	static unsigned int csqctouchasmouse;	//devices whose touch went to the csqc as mouse1 (see below)
 	void *pr_globals;
 	int ie = down?CSIE_KEYDOWN:CSIE_KEYUP;
-	unsigned int qcdevid = devid;
-	qboolean handled;
 
 	if (!csqcprogs || !csqcg.CSQC_InputEvent || ie >= dpcompat_csqcinputeventtypes.ival)
 		return false;
@@ -10558,7 +10555,7 @@ qboolean CSQC_KeyPress(int key, int unicode, qboolean down, unsigned int devid)
 	G_FLOAT(OFS_PARM0) = ie;
 	G_FLOAT(OFS_PARM1) = MP_TranslateFTEtoQCCodes(key);
 	G_FLOAT(OFS_PARM2) = unicode;
-	G_FLOAT(OFS_PARM3) = qcdevid;
+	G_FLOAT(OFS_PARM3) = devid;
 
 	//small sanity check, so things don't break too much if things get big.
 	if ((unsigned)devid >= sizeof(csqckeysdown[0])*8)
@@ -10586,48 +10583,12 @@ qboolean CSQC_KeyPress(int key, int unicode, qboolean down, unsigned int devid)
 	if (!down)
 		csqc_realkey = false;
 	PR_ExecuteProgram (csqcprogs, csqcg.CSQC_InputEvent);
-	handled = G_FLOAT(OFS_RETURN);
-
-	/*A touch the csqc leaves alone while it shows a cursor (Nuclide's VGUI: FreeCS's buy and team menus) is a
-	  click there, as menuqc already has it (MP_KeyEvent). Its release follows the press even if the cursor
-	  went away in between. The cursor goes to the finger first: the csqc hears positions only from
-	  IN_MoveMouse, after this, and a tap can be down and up within one frame.*/
-	if (key == K_TOUCH && !handled &&
-		(down ? !!(key_dest_absolutemouse & kdm_game) : !!(csqctouchasmouse & (1u<<devid))))
-	{
-		qboolean realkey = csqc_realkey;
-		if (down)
-			csqctouchasmouse |= 1u<<devid;
-		else
-			csqctouchasmouse &= ~(1u<<devid);
-
-		if (CSIE_MOUSEABS < dpcompat_csqcinputeventtypes.ival)
-		{
-			csqc_realkey = false;	/*a position is nobody's press*/
-			G_FLOAT(OFS_PARM0) = CSIE_MOUSEABS;
-			G_FLOAT(OFS_PARM1) = mousecursor_x;	//already in virtual units
-			G_FLOAT(OFS_PARM2) = mousecursor_y;
-			G_FLOAT(OFS_PARM3) = qcdevid;
-			PR_ExecuteProgram (csqcprogs, csqcg.CSQC_InputEvent);
-			csqc_realkey = realkey;
-		}
-
-		G_FLOAT(OFS_PARM0) = ie;
-		G_FLOAT(OFS_PARM1) = MP_TranslateFTEtoQCCodes(K_MOUSE1);
-		G_FLOAT(OFS_PARM2) = unicode;
-		G_FLOAT(OFS_PARM3) = qcdevid;
-		if (down)
-			qcinput_scan = G_FLOAT(OFS_PARM1);
-		PR_ExecuteProgram (csqcprogs, csqcg.CSQC_InputEvent);
-		handled = G_FLOAT(OFS_RETURN);
-	}
-
 	csqc_realkey = false;
 	csqc_realkey_signs = csqc_realkey_browses = csqc_realkey_pastes = 0;
 	qcinput_scan = 0;	//and stop replay attacks
 	qcinput_unicode = 0;
 
-	return handled;
+	return G_FLOAT(OFS_RETURN);
 }
 qboolean CSQC_MousePosition(float xabs, float yabs, unsigned int devid)
 {

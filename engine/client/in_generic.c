@@ -18,7 +18,7 @@ static cvar_t m_forcewheel_threshold = CVARD("m_forcewheel_threshold", "32", "Mo
 static cvar_t cl_tas_mouselock = CVARD("cl_tas_mouselock", "1", "Lock physical mouse look while your own TAS body is paused. 0 deliberately enables free look; authored step angles and UI cursor still work.");
 #ifdef ANDROID
 //the app's on-screen stick and buttons move and attack: a game's config must not make a side of the screen a strafe
-//pad whose taps are mouse1/mouse2 (Nazi Zombies: Portable's sets 1: its attack button aimed down the sights every tap)
+//pad whose taps are mouse1/mouse2 (the attack button passes its touch on to the screen: each tap was a mouse2 too)
 #define M_TOUCHSTRAFE_FLAGS CVAR_NOSET
 #else
 #define M_TOUCHSTRAFE_FLAGS CVAR_ARCHIVE
