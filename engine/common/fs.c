@@ -224,6 +224,9 @@ static const gamemode_info_t gamemode_info[] = {
 #endif
 	/* maintained by frag-net.com ~eukara */
 	{"-halflife",	"halflife",	"Rad-Therapy",	{"valve/liblist.gam"},	HLCFG,	{"valve"},	"Rad-Therapy",	"https://www.frag-net.com/pkgs/halflife.txt", "valve-patch-radtherapy;fteplug_ffmpeg"},
+	//Counter-Strike as FreeCS (QuakeC, Nuclide) over Rad-Therapy: their valve/ and cstrike/ packages (games/freecs)
+	//go next to the player's own Half-Life and Counter-Strike data, in the home directory. Nothing is downloaded for it.
+	{"-cstrike",	"cstrike",	"FTE-FCS",		{"cstrike/liblist.gam"},	HLCFG,	{"valve", "cstrike"},	"Counter-Strike (FreeCS)",	NULL,	NULL},
 	{"-gunman",	"gunman",	"Rad-Therapy",		{"rewolf/liblist.gam"},	HLCFG,	{"rewolf"},	"Gunman Chronicles",	"https://www.gunmanchronicles.com/packages.txt", "rewolf-patch-gunman;fteplug_ffmpeg"},
 	{"-halflife2",	"halflife2",	"Rad-Therapy-II",	{"hl2/gameinfo.txt"},	HL2CFG,	{"hl2", "hl2mp"},	"Rad-Therapy II",						"https://www.frag-net.com/pkgs/halflife2.txt", "hl2-patch-radtherapy2;fteplug_ffmpeg;fteplug_ode;fteplug_hl2"},
 	{"-gmod9",	"halflife2",	"Rad-Therapy-II",	{"gmod9/gameinfo.txt"},	HL2CFG,	{"css", "hl2", "hl2mp", "gmod9"},	"Free Will",		"https://www.frag-net.com/pkgs/halflife2.txt", "hl2mp-mod-gmod9;fteplug_ffmpeg;fteplug_ode;fteplug_hl2"},
