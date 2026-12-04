@@ -16,7 +16,14 @@ static cvar_t m_filter = CVARF("m_filter", "0", CVAR_ARCHIVE);
 static cvar_t m_forcewheel = CVARD("m_forcewheel", "1", "0: ignore mousewheels in apis where it is abiguous.\n1: Use mousewheel when it is treated as a third axis. Motion above a threshold is ignored, to avoid issues with an unknown threshold.\n2: Like 1, but excess motion is retained. The threshold specifies exact z-axis distance per notice.");
 static cvar_t m_forcewheel_threshold = CVARD("m_forcewheel_threshold", "32", "Mousewheel graduations smaller than this will not trigger mousewheel deltas.");
 static cvar_t cl_tas_mouselock = CVARD("cl_tas_mouselock", "1", "Lock physical mouse look while your own TAS body is paused. 0 deliberately enables free look; authored step angles and UI cursor still work.");
-static cvar_t m_touchstrafe = CVARAFD("m_touchstrafe", "0", "m_strafeonright", CVAR_ARCHIVE, "0: entire screen changes angles only.\n1: right hand side controls strafing.\n2:left hand side strafes.");
+#ifdef ANDROID
+//the app's on-screen stick and buttons move and attack: a game's config must not make a side of the screen a strafe
+//pad whose taps are mouse1/mouse2 (Nazi Zombies: Portable's sets 1: its attack button aimed down the sights every tap)
+#define M_TOUCHSTRAFE_FLAGS CVAR_NOSET
+#else
+#define M_TOUCHSTRAFE_FLAGS CVAR_ARCHIVE
+#endif
+static cvar_t m_touchstrafe = CVARAFD("m_touchstrafe", "0", "m_strafeonright", M_TOUCHSTRAFE_FLAGS, "0: entire screen changes angles only.\n1: right hand side controls strafing.\n2:left hand side strafes.");
 //static cvar_t m_fatpressthreshold = CVARFD("m_fatpressthreshold", "0.2", CVAR_ARCHIVE, "How fat your thumb has to be to register a fat press (touchscreens).");
 static cvar_t m_longpressthreshold = CVARFD("m_longpressthreshold", "1", CVAR_ARCHIVE, "How long to press for it to register as a long press (touchscreens).");
 static cvar_t m_touchmajoraxis = CVARFD("m_touchmajoraxis", "1", CVAR_ARCHIVE, "When using a touchscreen, use only the major axis for strafing.");
