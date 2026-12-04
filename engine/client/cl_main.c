@@ -65,14 +65,14 @@ cvar_t	cl_disconnectreason = CVARAFD("_cl_disconnectreason", "", /*q3*/"com_erro
 cvar_t	cl_pure		= CVARD("cl_pure", "0", "0=standard quake rules.\n1=clients should prefer files within packages present on the server.\n2=clients should use *only* files within packages present on the server.\nDue to quake 1.01/1.06 differences, a setting of 2 is only reliable with total conversions.\nIf sv_pure is set, the client will prefer the highest value set.");
 cvar_t	cl_sbar		= CVARFC("cl_sbar", "0", CVAR_ARCHIVE, CL_Sbar_Callback);
 cvar_t	cl_hudswap	= CVARF("cl_hudswap", "0", CVAR_ARCHIVE);
-cvar_t	cl_maxfps	= CVARFD("cl_maxfps", "250", CVAR_ARCHIVE, "Sets the maximum allowed framerate. If you're using vsync or want to uncap framerates entirely then you should probably set this to 0. Set cl_yieldcpu 0 if you're trying to benchmark. While playing with the Source movement module, a cap under its tick rate (1/pm_ticrate: 66.67 surf, 100 bhop) is raised to it (FTESurf Patch 1472).");
+cvar_t	cl_maxfps	= CVARFD("cl_maxfps", "250", CVAR_ARCHIVE, "Sets the maximum allowed framerate. If you're using vsync or want to uncap framerates entirely then you should probably set this to 0. Set cl_yieldcpu 0 if you're trying to benchmark. While playing with the Source movement module, a cap under its tick rate (1/pm_ticrate: 66.67 surf, 100 bhop) is raised to it (FTESurf Patch 1472), unless the server runs sv_cheats 1 (Patch 1936).");
 //nettest: set to 1 by the engine when the user launched STRAIGHT into a game (+connect / +map / a demo) so
 //MenuQC's m_init can SKIP the menu backdrop (whose own `map` would otherwise clobber the launch command).
 //Must be a REGISTERED cvar (not a Cvar_Get/USERCREATED one) so it survives the post-CL_Init usercreated-cvar
 //reset; CVAR_NOSAVE keeps it out of config.cfg.
 cvar_t	cl_launchintogame = CVARFD("cl_launchintogame", "0", CVAR_NOSAVE|CVAR_NORESET, "Engine-set: 1 when launched with a +connect/+map/demo command-line so the mod menu can skip its backdrop.");
 static cvar_t	cl_maxfps_slop	= CVARFD("cl_maxfps_slop", "3", CVAR_ARCHIVE, "If a frame is delayed (eg because of poor system timer precision), this is how much sooner to pretend the frame happened (in milliseconds). If it is set too low then the average framerate will drop below the target, while too high may result in excessively fast frames.");
-static cvar_t	cl_idlefps	= CVARAFD("cl_idlefps", "60", "cl_maxidlefps"/*dp*/, CVAR_ARCHIVE, "This is the maximum framerate to attain while idle/paused/unfocused.");
+static cvar_t	cl_idlefps	= CVARAFD("cl_idlefps", "60", "cl_maxidlefps"/*dp*/, CVAR_ARCHIVE, "This is the maximum framerate to attain while idle/paused/unfocused. In a game with the Source movement module it is never under the tick rate (66.67 surf, 100 bhop), unless the server runs sv_cheats 1 (FTESurf Patch 1936).");
 cvar_t	cl_yieldcpu = CVARFD("cl_yieldcpu", "1", CVAR_ARCHIVE, "Attempt to yield between frames. This can resolve issues with certain drivers and background software, but can mean less consistant frame times. Will reduce power consumption/heat generation so should be set on laptops or similar (over-hot/battery powered) devices.");
 cvar_t	cl_nopext	= CVARF("cl_nopext", "0", CVAR_ARCHIVE);
 static cvar_t	cl_pext_mask = CVAR("cl_pext_mask", "0xffffffff");
@@ -187,7 +187,22 @@ cvar_t	skin		= CVARAF("skin",		"",			"_cl_playerskin"/*dp*/, CVAR_ARCHIVE | CVAR
 cvar_t	model		= CVARAF("model",		"",			"_cl_playermodel"/*dp*/, CVAR_ARCHIVE | CVAR_USERINFO);
 cvar_t	topcolor	= CVARF("topcolor",		"13",			CVAR_ARCHIVE | CVAR_USERINFO);
 cvar_t	bottomcolor	= CVARF("bottomcolor",	"12",			CVAR_ARCHIVE | CVAR_USERINFO);
-cvar_t	rate		= CVARAFD("rate",		"30000"/*"6480"*/,		"_cl_rate"/*dp*/, CVAR_ARCHIVE | CVAR_USERINFO, "A rough measure of the bandwidth to try to use while playing. Too high a value may result in 'buffer bloat'.");
+cvar_t	rate		= CVARAFD("rate", "200000", "_cl_rate"/*dp*/, CVAR_ARCHIVE | CVAR_USERINFO, "Requested gameplay download rate in bytes/sec. 0 uses the server's limit (unlimited if the server also sets sv_maxrate 0). Use cmd rate to see the effective limit.");
+#ifndef QUAKETC
+static cvar_t cl_rate_migrated = CVARFD("cl_rate_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER, "Whether the old World of Surf default rate has been migrated.");
+static qboolean cl_rate_migration_pending;
+
+static void CL_MigrateRateDefault_f(void)
+{
+	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_rate_migrated.ival || cl_rate_migration_pending ||
+	    Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+		return;
+	/* Saved configs included the old default even when the player never changed it. */
+	if (!strcmp(rate.string, "30000"))
+		Cvar_Set(&rate, rate.enginevalue);
+	cl_rate_migration_pending = true;
+}
+#endif
 static cvar_t	drate		= CVARFD("drate",		"3000000",	CVAR_ARCHIVE | CVAR_USERINFO, "A rough measure of the bandwidth to try to use while downloading (in bytes per second).");		// :)
 static cvar_t	noaim		= CVARF("noaim",		"",			CVAR_ARCHIVE | CVAR_USERINFO);
 cvar_t	msg			= CVARFD("msg",			"1",		CVAR_ARCHIVE | CVAR_USERINFO, "Filter console prints/messages. Only functions on QuakeWorld servers. 0=pickup messages. 1=death messages. 2=critical messages. 3=chat.");
@@ -477,6 +492,7 @@ void CL_UpdateWindowTitle(void)
 void CL_MakeActive(char *gamename)
 {
 	extern int fs_finds;
+	const char *maxvel;
 	if (fs_finds)
 	{
 		Con_DPrintf("%i additional FS searches\n", fs_finds);
@@ -530,6 +546,13 @@ void CL_MakeActive(char *gamename)
 
 	SCR_EndLoadingPlaque();
 	CL_UpdateWindowTitle();
+
+	maxvel = Cvar_ServerValue(Cvar_FindVar("sv_maxvelocity"));
+	if (maxvel)
+	{
+		char quoted[128];
+		Con_Printf("Server sv_maxvelocity: %s\n", COM_QuotedString(maxvel, quoted, sizeof(quoted), true));
+	}
 
 #ifdef MVD_RECORDING
 	if (sv_demoAutoRecord.ival && !sv.mvdrecording && !cls.demorecording && !cls.demoplayback && MVD_CheckSpace(false))
@@ -2410,6 +2433,7 @@ void CL_ClearState (qboolean gamestart)
 #endif
 
 	CL_ReconfigureCommands(cls.protocol);
+	CL_NetCapture_Clear();
 
 	CL_UpdateWindowTitle();
 
@@ -5369,6 +5393,7 @@ void CL_ReadPacket(void)
 		MSG_ChangePrimitives(cls.netchan.netprim);
 		CLQW_ParseServerMessage ();
 		CL_NetGraph_Packet();	//FTESurf Patch 1901
+		CL_NetCapture_Packet();
 		break;
 	case CP_UNKNOWN:
 		break;
@@ -6252,6 +6277,7 @@ void CL_Init (void)
 		InfoBuf_SetStarKey (&cls.userinfo[seat], "*ver", ver);
 		InfoBuf_SetStarKey (&cls.userinfo[seat], "*agmove", "1");
 		InfoBuf_SetStarKey (&cls.userinfo[seat], "*pmprofile", STRINGIFY(PMPROFILE_CLIENTVERSION));	//Patch 1589; 1591 = AG autohop
+		InfoBuf_SetStarKey (&cls.userinfo[seat], "*phasebin", "1");	//FTESurf Patch 1942: svcfte_sourcephase
 	}
 
 	InitValidation();
@@ -6393,6 +6419,10 @@ void CL_Init (void)
 	Cvar_Register (&topcolor,					cl_controlgroup);
 	Cvar_Register (&bottomcolor,				cl_controlgroup);
 	Cvar_Register (&rate,						cl_controlgroup);
+#ifndef QUAKETC
+	Cvar_Register (&cl_rate_migrated,			cl_controlgroup);
+	Cmd_AddCommand ("cl_migrateratedefault", CL_MigrateRateDefault_f);
+#endif
 	Cvar_Register (&drate,						cl_controlgroup);
 	Cvar_Register (&msg,						cl_controlgroup);
 #ifdef Q2CLIENT
@@ -7634,13 +7664,34 @@ extern double Sys_FramePacePredictDelay(double fps);
 #define FRAMEPACING_ANCHORDELAY(interval, now, ref) ((interval) - ((now) - (ref)))
 #endif
 
+/*FTESurf Patch 1936: the server runs sv_cheats 1. cls.allow_cheats alone is not it: every single-player game sets that
+  whatever sv_cheats says. So both: the client's server-derived allowance (never a client cvar; "strict" clears it) and
+  the server's own cheats -- its *cheats star key, or a local server's cvar for protocols without serverinfo.*/
+qboolean CL_ServerSvCheats(void)	//Patch 1938: r_latewarp.c's test cvars ask it too
+{
+	if (!cls.allow_cheats || cls.demoplayback)
+		return false;
+	if (!stricmp(InfoBuf_ValueForKey(&cl.serverinfo, "*cheats"), "on"))
+		return true;
+#ifdef HAVE_SERVER
+	{
+		extern cvar_t sv_cheats;
+		if (sv.state == ss_active && sv_cheats.ival)
+			return true;
+	}
+#endif
+	return false;
+}
 //FTESurf Patch 1472: while playing with the Source mover, a frame cap under its tick rate is raised to it -- below
 //it one usercmd covers two of pm_source.c's whole ticks with one input. Lex, 10 Nov: nobody plays under 66 fps.
+//Patch 1936: every cap goes through here (cl_maxfps, cl_idlefps, minimized, sys_framepacing's grid), and the server's
+//sv_cheats 1 lifts the floor (Lex, 29 Nov: "allow lower BELOW if sv_cheats 1 is on").
 float CL_MaxFPSFloor(float fps)
 {
 	float tickfps;
 	if (fps <= 0 || cls.state != ca_active || cls.demoplayback ||
-		(movevars.physicsmode != PHYSMODE_SOURCE && movevars.physicsmode != PHYSMODE_AG) || movevars.ticrate <= 0)
+		(movevars.physicsmode != PHYSMODE_SOURCE && movevars.physicsmode != PHYSMODE_AG) || movevars.ticrate <= 0 ||
+		CL_ServerSvCheats())
 		return fps;
 	tickfps = 1.0f / movevars.ticrate;
 	if (movevars.physicsmode == PHYSMODE_AG && tickfps > 250)
@@ -7767,7 +7818,7 @@ double Host_Frame (double time)
 
 	if (idle && cl_idlefps.value > 0 && !(vrflags&VRF_OVERRIDEFRAMETIME))
 	{
-		double idlesec = 1.0 / cl_idlefps.value;
+		double idlesec = 1.0 / CL_MaxFPSFloor(cl_idlefps.value);	//FTESurf Patch 1936: unfocused, still one frame a tick
 		if (idlesec > 0.1)
 			idlesec = 0.1; // limit to at least 10 fps
 #ifdef HAVE_MEDIA_ENCODER
@@ -7842,8 +7893,13 @@ double Host_Frame (double time)
 			maxfps = 4;
 #endif
 	}
-	if (vid.isminimized && (maxfps <= 0 || maxfps > 10))
-		maxfps = 10;
+
+	if (vid.isminimized)
+	{	//10 fps -- FTESurf Patch 1936: but never under the tick rate in a game (minimized mid-run, the run goes on)
+		float minimizedfps = CL_MaxFPSFloor(10);
+		if (maxfps <= 0 || maxfps > minimizedfps)
+			maxfps = minimizedfps;
+	}
 
 	predict = maxfps > 0 && maxfpsignoreserver && !vid.isminimized && !cls.timedemo
 #ifdef HAVE_MEDIA_ENCODER
@@ -8501,6 +8557,10 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 			// The normal config.cfg exec would also load these named settings.
 			Cbuf_AddText(va("exec %s\n", COM_QuotedString(fs_manifest->mainconfig, quoted, sizeof(quoted), false)), RESTRICT_LOCAL);
 		}
+		// After the saved profile; autoexec and final +set overrides win.
+		// Custom quake.rc/hexen.rc paths keep control of their own config order.
+		if (!Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+			Cbuf_AddText ("cl_migrateratedefault\n", RESTRICT_LOCAL);
 		if ((def != FDEPTH_MISSING || cfgdef != FDEPTH_MISSING) && !FS_FileIsAddonOnly("autoexec.cfg"))
 			Cbuf_AddText ("exec autoexec.cfg\n", RESTRICT_LOCAL);
 	}
@@ -8543,6 +8603,14 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 
 	//and disable the 'you have unsaved stuff' prompt.
 	Cvar_Saved();
+#ifndef QUAKETC
+	if (cl_rate_migration_pending)
+	{
+		// Mark the archive after startup's dirty-state reset, for normal autosave.
+		Cvar_Set(&cl_rate_migrated, "1");
+		cl_rate_migration_pending = false;
+	}
+#endif
 
 	Ruleset_Scan();
 }

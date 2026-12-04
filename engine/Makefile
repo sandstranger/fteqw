@@ -863,6 +863,7 @@ GLQUAKE_OBJS =		\
 	gl_draw.o		\
 	gl_backend.o		\
 	gl_rmain.o		\
+	gl_latewarp2.o	\
 	gl_rmisc.o		\
 	gl_rsurf.o		\
 	gl_screen.o		\

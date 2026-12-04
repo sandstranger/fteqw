@@ -3767,7 +3767,7 @@ static cvar_t r_shadows_worldcast;
 qboolean Sh_LiveSunCascades(void)
 {
 	extern cvar_t r_shadows, r_shadows_sunlm, r_shadows_sunfloor, r_shadows_propselfshadow;
-	return r_shadows.ival == 2 && r_shadows_cascades.ival > 1 && r_shadows_slots.ival <= 1 &&
+	return r_shadows.value == 2 && r_shadows_cascades.ival > 1 && r_shadows_slots.ival <= 1 &&
 		r_shadows_worldcast.ival && r_shadows_propselfshadow.ival &&
 		r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0 &&
 		r_shadows_sunlm.vec4[0] + r_shadows_sunlm.vec4[1] + r_shadows_sunlm.vec4[2] > 0;
@@ -6203,6 +6203,11 @@ static void Sh_DrawShadowMapLight(dlight_t *l, vec3_t colour, vec3_t axis[3], qb
 draws faces facing the light
 Note: Backend mode must have been selected in advance, as must the light to light from
 */
+#ifdef GLQUAKE
+qboolean GLBE_QueueSourceLight(dlight_t *light, const vec3_t colour);
+void GLBE_FlushSourceLights(const qbyte *vis);
+#endif
+
 static void Sh_DrawEntLighting(dlight_t *light, vec3_t colour, qbyte *pvs)
 {
 	int tno;
@@ -6254,7 +6259,8 @@ static void Sh_DrawEntLighting(dlight_t *light, vec3_t colour, qbyte *pvs)
 			break;
 #ifdef GLQUAKE
 		case QR_OPENGL:
-			GLBE_BaseEntTextures(pvs, NULL);
+			if (!GLBE_QueueSourceLight(light, colour))
+				GLBE_BaseEntTextures(pvs, NULL);
 			break;
 #endif
 #ifdef VKQUAKE
@@ -7024,13 +7030,15 @@ void Sh_PreGenerateLights(void)
 	qbyte *lvis;
 	int i;
 
-	if (r_shadow_realtime_world_importlightentitiesfrommap.modified)
+	if (r_shadow_realtime_world_importlightentitiesfrommap.modified ||
+		(r_source_rtlights.modified && cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP)))
 	{
 		rtlights_first = RTL_FIRST;
 		rtlights_max = RTL_FIRST;
 	}
 
 	r_shadow_realtime_world_importlightentitiesfrommap.modified = false;
+	r_source_rtlights.modified = false;
 	r_shadow_realtime_world_lightmaps.value = atof(r_shadow_realtime_world_lightmaps.string);
 	if (!cl.worldmodel)
 		return;
@@ -7225,13 +7233,14 @@ void Sh_CheckSettings(void)
 		}
 	}
 
-	cansmap = cansmap && (r_shadows.ival==2);
+	cansmap = cansmap && (r_shadows.value == 2);
 	if (r_fakeshadows != cansmap)
 	{
 		r_fakeshadows = cansmap;
 		Shader_NeedReload(false);
 	}
-	r_blobshadows = r_fakeshadows?0:r_shadows.value;	//force it off the hacky way.
+	// The legacy path takes an opacity, not a mode number.
+	r_blobshadows = (!r_fakeshadows && r_shadows.value > 0) ? min(1.0f, r_shadows.value) : 0;
 }
 
 void Sh_CalcPointLight(vec3_t point, vec3_t light)
@@ -7322,6 +7331,7 @@ void Sh_DrawLights(qbyte *vis)
 	if (r_shadow_realtime_world.modified ||
 		r_shadow_realtime_world_shadows.modified ||
 		r_shadow_realtime_world_importlightentitiesfrommap.modified ||
+		r_source_rtlights.modified ||
 		r_shadow_realtime_dlight.modified ||
 		r_shadow_realtime_dlight_shadows.modified ||
 		r_shadow_shadowmapping.modified || r_shadows.modified ||
@@ -7490,6 +7500,8 @@ void Sh_DrawLights(qbyte *vis)
 	}
 
 #ifdef GLQUAKE
+	if (qrenderer == QR_OPENGL)
+		GLBE_FlushSourceLights(vis);
 	if (gl_config.arb_shader_objects)
 	{
 		dlight_t sun = {0};

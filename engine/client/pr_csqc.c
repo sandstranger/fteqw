@@ -130,6 +130,7 @@ typedef struct {
 #undef globalentity
 #undef globalstring
 #undef globalfunction
+	float *portal_exitclip_normal, *portal_exitclip_dist;
 } csqcglobals_t;
 static csqcglobals_t csqcg;
 
@@ -218,6 +219,14 @@ static float *CSQC_FindCmdContextGlobal(const char *name)
 	return value;
 }
 
+/*FTESurf Patch 1938: the csprogs' `float latewarp_runack;` -- set by its .view writer once the run's header declares the
+  latched r_latewarp, cleared by the engine at every run edge (r_latewarp.c LateWarp_RunLatch). Only QC writes a QC
+  global, and an older csprogs has none, so a recorded run is warped only when its own header said so.*/
+static float *csqc_latewarpack;
+float *CSQC_LateWarpAck(void)
+{
+	return csqcprogs ? csqc_latewarpack : NULL;
+}
 static void CSQC_FindGlobals(qboolean nofuncs)
 {
 	static eval_t junk;
@@ -247,6 +256,12 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 
 	csqcg.predinput_sequence_lo = CSQC_FindCmdContextGlobal("predinput_sequence_lo");
 	csqcg.predinput_sequence_hi = CSQC_FindCmdContextGlobal("predinput_sequence_hi");
+	csqcg.portal_exitclip_normal = (float *)PR_FindGlobal(csqcprogs, "portal_exitclip_normal", 0, &typ);
+	if (csqcg.portal_exitclip_normal && (typ & 0xfff) != ev_vector)
+		csqcg.portal_exitclip_normal = NULL;
+	csqcg.portal_exitclip_dist = (float *)PR_FindGlobal(csqcprogs, "portal_exitclip_dist", 0, &typ);
+	if (csqcg.portal_exitclip_dist && (typ & 0xfff) != ev_float)
+		csqcg.portal_exitclip_dist = NULL;
 
 #define ensurefloat(name)	do{if (!csqcg.name) csqcg.name = &junk._float;}while(0)
 #define ensureint(name)		do{if (!csqcg.name) csqcg.name = &junk._int;  }while(0)
@@ -380,6 +395,7 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 	csqc_world.g.defaultgravitydir = csqcg.global_gravitydir;
 	csqc_world.g.drawfont = (float*)PR_FindGlobal(csqcprogs, "drawfont", 0, NULL);
 	csqc_world.g.drawfontscale = (float*)PR_FindGlobal(csqcprogs, "drawfontscale", 0, NULL);
+	csqc_latewarpack = (float*)PR_FindGlobal(csqcprogs, "latewarp_runack", 0, NULL);	//FTESurf Patch 1938
 
 	if (!csqc_world.g.physics_mode)
 	{
@@ -3220,6 +3236,7 @@ void QCBUILTIN PF_R_SetViewFlag(pubprogfuncs_t *prinst, struct globalvars_s *pr_
 		break;
 	case VF_MINDIST:
 		r_refdef.mindist = *p;
+		r_refdef.flags |= RDF_EXPLICITMINDIST;
 		break;
 	case VF_MAXDIST:
 		r_refdef.maxdist = *p;
@@ -6823,6 +6840,12 @@ Two things the caller has to get right, neither of them obvious:
     CL_ClearState zeroes the counters on every map change (cl_main.c) -- so
     resolve the index per map, not once at startup.
 */
+static void QCBUILTIN PF_cs_netcapture (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float action = G_FLOAT(OFS_PARM0);
+	RETURN_TSTRING(CL_NetCapture_Query(action == 1 ? 1 : action == 2 ? 2 : 0));
+}
+
 static void QCBUILTIN PF_cs_getdeltacount (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	float mi = G_FLOAT(OFS_PARM0);
@@ -8150,6 +8173,7 @@ static struct {
 //	{"readsingleentitystate",	PF_ReadSingleEntityState,		370},
 	{"deltalisten",				PF_DeltaListen,					371},		// #371 float(string modelname, float flags) deltalisten  (EXT_CSQC_1)
 	{"getdeltacount",			PF_cs_getdeltacount,			0},		//FTESurf Patch 270
+	{"netcapture",				PF_cs_netcapture,			0},		// P2108: string(float action)
 
 	{"dynamiclight_spawnstatic",PF_R_DynamicLight_AddStatic,0},
 	{"dynamiclight_get",		PF_R_DynamicLight_Get,		372},
@@ -8768,6 +8792,7 @@ void CSQC_Shutdown(void)
 		World_Destroy(&csqc_world);
 		csqcprogs->Shutdown(csqcprogs);
 		csqc_world.progs = csqcprogs = NULL;
+		csqc_latewarpack = NULL;	//FTESurf Patch 1938
 		CL_PortalFieldsReset();	//FTESurf Patch 1905: its field cache points into the freed table
 	}
 	else
@@ -9923,7 +9948,7 @@ qboolean CSQC_UseGamecodeLoadingScreen(void)
 }
 
 //evil evil function. calling qc from inside the renderer is BAD.
-qboolean CSQC_SetupToRenderPortal(int entkeynum)
+qboolean CSQC_SetupToRenderPortal(int entkeynum, plane_t *exitclip)
 {
 #ifdef TEXTEDITOR
 	if (editormodal)
@@ -9937,6 +9962,7 @@ qboolean CSQC_SetupToRenderPortal(int entkeynum)
 		{
 			int oself = *csqcg.self;
 			void *pr_globals = PR_globals(csqcprogs, PR_CURRENT);
+			qboolean hasclip = csqcg.portal_exitclip_normal && csqcg.portal_exitclip_dist;
 
 			*csqcg.self = EDICT_TO_PROG(csqcprogs, e);
 			VectorCopy(r_refdef.vieworg, G_VECTOR(OFS_PARM0));
@@ -9945,9 +9971,22 @@ qboolean CSQC_SetupToRenderPortal(int entkeynum)
 			VectorCopy(vright, csqcg.v_right);
 			VectorCopy(vup, csqcg.v_up);
 			VectorCopy(r_refdef.vieworg/*r_refdef.pvsorigin*/, csqcg.trace_endpos);
+			// Optional explicit destination clip plane. A zero normal keeps
+			// the legacy transformed mesh plane for existing CSQC portals.
+			if (hasclip)
+			{
+				VectorClear(csqcg.portal_exitclip_normal);
+				*csqcg.portal_exitclip_dist = 0;
+			}
 
 			PR_ExecuteProgram (csqcprogs, e->xv->camera_transform);
 
+			memset(exitclip, 0, sizeof(*exitclip));
+			if (hasclip)
+			{
+				VectorCopy(csqcg.portal_exitclip_normal, exitclip->normal);
+				exitclip->dist = *csqcg.portal_exitclip_dist;
+			}
 			VectorCopy(csqcg.v_forward, vpn);
 			VectorCopy(csqcg.v_right, vright);
 			VectorCopy(csqcg.v_up, vup);
@@ -10669,6 +10708,19 @@ qboolean CSQC_Gyroscope(float x, float y, float z, unsigned int devid)
 	G_FLOAT(OFS_PARM4) = z;
 	PR_ExecuteProgram (csqcprogs, csqcg.CSQC_InputEvent);
 	return G_FLOAT(OFS_RETURN);
+}
+
+qboolean CSQC_WeaponMouse(void)
+{
+	void *pr_globals;
+	if (!csqcprogs || !csqcg.CSQC_WeaponMouse || csqc_nogameaccess || cls.state != ca_active ||
+	    cls.demoplayback || cl.splitclients != 1)
+		return false;
+
+	CSQC_ChangeLocalPlayer(0);
+	pr_globals = PR_globals(csqcprogs, PR_CURRENT);
+	PR_ExecuteProgram(csqcprogs, csqcg.CSQC_WeaponMouse);
+	return G_FLOAT(OFS_RETURN) == 1;
 }
 
 qboolean CSQC_ConsoleLink(char *text, char *info)

@@ -38,8 +38,11 @@ DELIVERY_HEADER = r"""
 #define PEXT_CSQC 1
 #define PEXT2_REPLACEMENTDELTAS 1
 #define PEXT2_VRINPUTS 2
+#define PEXT2_PREDINFO 4
+#define UF_SV_REMOVE 1
 #define PEXT_HEXEN2 1
 #define PHYSMODE_SOURCE 1
+#define PHYSMODE_AG 2
 #define GT_PROGS 1
 #define GT_Q1QVM 2
 #define SCP_NETQUAKE 1
@@ -62,26 +65,26 @@ DELIVERY_HEADER = r"""
 typedef unsigned char qbyte;
 typedef int qboolean;
 typedef struct {int ival;} cvar_t;
-static cvar_t dpcompat_stats={0},pm_physicsmode={1};
+static cvar_t dpcompat_stats={0},pm_physicsmode={1},sv_phasebin={1};
 static struct {int info,gametype;} svs={0,GT_PROGS};
-static struct {struct {void *worldmodel;} world;} sv;
+static struct {struct {void *worldmodel;float physicstime;} world;} sv;
 static struct {float gravity;} movevars={800};
 static double realtime;
 static void Con_Printf(const char *fmt,...) {(void)fmt;}
 #define Sys_Printf Con_Printf
 static void Sys_Error(const char *fmt,...) {(void)fmt;abort();}
 static const char *InfoBuf_ValueForKey(const void *p,const char *s) {(void)p;(void)s;return "1";}
-enum {svcfte_choosesplitclient=0xe0,svcfte_updatestatstring,svcfte_updatestatfloat,svcdp_updatestatbyte,svcqw_updatestatbyte,svcnq_updatestatlong,svcqw_updatestatlong,svc_entgravity,svcfte_setanglebase,svcfte_voicechat};
+enum {svcfte_choosesplitclient=0xe0,svcfte_updatestatstring,svcfte_updatestatfloat,svcdp_updatestatbyte,svcqw_updatestatbyte,svcnq_updatestatlong,svcqw_updatestatlong,svc_entgravity,svcfte_setanglebase,svcfte_voicechat,svcfte_sourcephase,svcfte_updateentities=0xb0};
 typedef struct {qbyte *data;int cursize,maxsize,allowoverflow,overflowed,prim;} sizebuf_t;
 struct resendinfo_s {unsigned bits,flags;int entnum;};
 typedef struct {int sequence,numresend;unsigned numresendstats;unsigned short resendstats[32];struct resendinfo_s *resend;int baseanglelocked[MAX_SPLITS];short baseangles[MAX_SPLITS][3];int packetsizeout,ping_time;double senttime;} client_frame_t;
 typedef struct {int incoming_sequence,outgoing_sequence;struct {int type;} remote_address;} netchan_t;
 typedef struct {struct {int goalentity;} *v;} edict_t;
-typedef struct client_s {unsigned fteprotocolextensions,fteprotocolextensions2;int protocol,pextknown,spec_track;const char *name;edict_t *edict;struct client_s *controlled,*controller;struct {client_frame_t *frames;} frameunion;netchan_t netchan;sizebuf_t datagram;int statsi[256];float statsf[256];const char *statss[256];unsigned pendingstats[16],pendingdeltabits[64],pendingcsqcbits[64];int lastsequence_acknowledged,delta_sequence,baseanglelock,seat;short baseangles[3];int damage,calc_calls,data_calls;int desired;const char *phase;} client_t;
+typedef struct client_s {unsigned fteprotocolextensions,fteprotocolextensions2;int protocol,pextknown,spec_track;const char *name;edict_t *edict;struct client_s *controlled,*controller;struct {client_frame_t *frames;} frameunion;netchan_t netchan;sizebuf_t datagram;int statsi[256];float statsf[256];const char *statss[256];unsigned pendingstats[16],pendingdeltabits[64],pendingcsqcbits[64];int lastsequence_acknowledged,delta_sequence,baseanglelock,seat,last_sequence;short baseangles[3];int damage,calc_calls,data_calls;int desired;const char *phase;int phasebin;} client_t;
 #define ISQWCLIENT(c) ((c)->protocol==0)
 #define ISNQCLIENT(c) ((c)->protocol==1)
 #define ISQ2CLIENT(c) 0
-static int wire_size,force_overflow,entity_admitted;
+static int wire_size,force_overflow,entity_admitted,emit_player;
 static int body_limit;
 static qbyte wire[8192];
 static int Netchan_GetMaxUnreliable(netchan_t *n) {(void)n;return 1200;}
@@ -109,10 +112,24 @@ static void SV_WriteClientdataToMessage(client_t *c,sizebuf_t *msg) {
  c->data_calls++;assert(c->calc_calls>0);if(c->controlled)assert(c->controlled->calc_calls>0);
  if(c->damage) {MSG_WriteByte(msg,0xa0);MSG_WriteByte(msg,1);MSG_WriteByte(msg,1);for(int i=0;i<3;i++)MSG_WriteShort(msg,1);c->damage=0;}
 }
+@ENTINDEX@
 static void SV_WriteEntitiesToClient(client_t *client,sizebuf_t *msg,int ignore) {
  (void)ignore;body_limit=msg->maxsize;int i;client_frame_t *frame=&client->frameunion.frames[client->netchan.incoming_sequence&UPDATE_MASK];
+ struct resendinfo_s *resend=frame->resend;unsigned outno=0;
  @VR@
- @PREDICATE@ {entity_admitted++;MSG_WriteByte(msg,0xb0);MSG_WriteFloat(msg,0);MSG_WriteShort(msg,0);}
+ @PREDICATE@ {
+ @ENTITY_HEADER@
+  entity_admitted++;
+  if (emit_player) {
+   @ENTITY_ADMISSION@ { /* same guard as the real entity loop */
+    SV_EmitDeltaEntIndex(msg,1,false,true);
+    MSG_WriteFloat(msg,512); /* representative changed local origin */
+    resend[outno++]=(struct resendinfo_s){4,0,1};
+   }
+  }
+  MSG_WriteShort(msg,0);
+ }
+ frame->numresend=outno;
  frame->sequence=client->netchan.incoming_sequence;
  if(force_overflow) {frame->resend[frame->numresend++]=(struct resendinfo_s){4,8,52};client->pendingdeltabits[52]=0;client->pendingcsqcbits[52]=0;qbyte bytes[1200]={0};SZ_Write(msg,bytes,1200);}
 }
@@ -132,7 +149,7 @@ static void init(void) {
  for(int i=0;i<4;i++){frames[i].resend=records[i];frames[i].sequence=-1;}
  c.frameunion.frames=frames;c.fteprotocolextensions2=1;c.fteprotocolextensions=1;c.edict=&ed;c.name="fixture";c.netchan.incoming_sequence=1;c.lastsequence_acknowledged=0;
  c.datagram=(sizebuf_t){dg,0,1200,1,0,0};c.desired=7;c.phase="1:100:0:0.014";c.damage=1;sv.world.worldmodel=&c;
- force_overflow=0;entity_admitted=0;wire_size=0;
+ force_overflow=0;entity_admitted=0;emit_player=0;wire_size=0;
 }
 static int pending(client_t *cl,int stat) {return !!(cl->pendingstats[stat>>5]&(1u<<(stat&31)));}
 int main(void) {
@@ -154,10 +171,15 @@ int main(void) {
  check(wire_size>0&&c.statsi[0]==12&&!pending(&c,0)&&!pending(&seat,435)&&strstr(c.statss[179],"101"),"requeue emits current newer values then actual ACK leaves them delivered");
  init();frames[1].sequence=0;frames[1].numresendstats=1;frames[1].resendstats[0]=5;frames[1].numresend=1;records[1][0]=(struct resendinfo_s){16,32,51};c.lastsequence_acknowledged=-1;SV_SendClientDatagram(&c);
  check(frames[1].sequence==1&&c.pendingdeltabits[51]==16&&c.pendingcsqcbits[51]==32,"ring slot retires stale records before current sequence assignment");
- init();c.datagram.cursize=1134;SV_SendClientDatagram(&c);
- check(body_limit==66&&entity_admitted==1&&pending(&c,0),"exact mandatory plus shared entity admission defers stats and retains optional ledger");
- init();c.fteprotocolextensions2|=PEXT2_VRINPUTS;c.baseangles[0]=1;c.baseangles[1]=2;c.baseangles[2]=3;c.datagram.cursize=1126;SV_SendClientDatagram(&c);
- check(body_limit==74&&entity_admitted==1&&pending(&c,0),"VR prefix measured reserve preserves exact entity admission boundary");
+ init();emit_player=1;c.datagram.cursize=1125;SV_SendClientDatagram(&c);
+ check(body_limit==75&&pending(&c,0)&&frames[1].numresend==1&&records[1][0].entnum==1&&wire[14]==0xb0&&wire[19]==1,
+       "exact mandatory plus shared entity admission defers stats and retains optional ledger");
+ init();emit_player=1;c.pendingdeltabits[0]=UF_SV_REMOVE;c.fteprotocolextensions2|=PEXT2_VRINPUTS;c.baseangles[0]=1;c.baseangles[1]=2;c.baseangles[2]=3;c.datagram.cursize=1117;SV_SendClientDatagram(&c);
+ check(body_limit==83&&pending(&c,0)&&frames[1].numresend==2&&records[1][0].entnum==0&&records[1][1].entnum==1&&wire[22]==0xb0&&wire[28]==0x80&&wire[29]==1,
+       "VR prefix measured reserve preserves exact entity admission boundary");
+ init();emit_player=1;c.phase=NULL;c.datagram.cursize=1116;SV_SendClientDatagram(&c);
+ check(body_limit==84&&!pending(&c,0)&&frames[1].numresend==1&&wire[0]==svcqw_updatestatbyte&&wire[17]==0xb0&&wire[22]==1,
+       "optional numeric stat uses spare bytes without deferring the local state");
  init();c.protocol=1;c.pextknown=1;c.datagram.cursize=1168;SV_SendClientDatagram(&c);
  check(c.data_calls==1&&body_limit==32,"NQ keeps original unreserved flow, excluded from QW repair");
  init();c.fteprotocolextensions2=0;c.datagram.cursize=1168;SV_SendClientDatagram(&c);
@@ -178,9 +200,9 @@ def delivery(a, text, compiler, env):
     user = (source_root / 'sv_user.c').read_text()
     fixed = 'void SV_RequeueFrame(' in ents
     fragments = []
-    for anchor in ['static qboolean SV_WritePendingStringStat(', 'static void SV_DiffReplacementStats(', 'static void SV_WritePendingStats(', 'static unsigned int SV_PrepareReplacementStats(', 'static void SV_WriteMandatoryClientdata(']:
+    for anchor in ['static qboolean SV_PhaseFromText(', 'static qboolean SV_WritePendingStringStat(', 'static void SV_DiffReplacementStats(', 'static void SV_WritePendingStats(', 'static unsigned int SV_PrepareReplacementStats(', 'static void SV_WriteMandatoryClientdata(']:
         if anchor in text:
-            fragments.append(block(text, text.index(anchor)).replace('extern cvar_t pm_physicsmode;', ''))
+            fragments.append(block(text, text.index(anchor)).replace('extern cvar_t pm_physicsmode;', '').replace('extern cvar_t sv_phasebin;', ''))
     if fixed:
         fragments.insert(0, block(ents, ents.index('int SV_ReplacementEntityReserve(')))
         fragments.insert(0, block(ents, ents.index('void SV_RequeueFrame(')))
@@ -197,17 +219,27 @@ def delivery(a, text, compiler, env):
     match = re.search(r'#define SV_REPLACEMENT_ENTITY_ADMISSION (\d+)', server)
     if match:
         admission = match[1]
-    # Extract the actual VR prefix and admission predicate from the entity writer.
+    # Use the actual framing and both admission predicates. Only the local
+    # entity payload and the PVS service are doubles.
     vrstart = ents.index('if (client->fteprotocolextensions2 & PEXT2_VRINPUTS)', ents.index('sequence = client->netchan.outgoing_unreliable'))
     vr = block(ents, vrstart)
     predstart = ents.index('if (msg->cursize + ', vrstart + len(vr))
     predicate = ents[predstart:ents.index(chr(10), predstart)]
+    header_start = ents.index('/*start writing the packet*/', predstart)
+    loop = ents.index('for(j = 1;', header_start)
+    entity_header = ents[header_start:loop]
+    admission_check = re.search(r'if \((msg->cursize \+ .*?) > msg->maxsize\)', ents[loop:])
+    assert admission_check, 'entity loop admission check not found'
+    entity_admission = 'if (' + admission_check[1] + ' <= msg->maxsize)'
+    entindex = block(ents, ents.index('static void SV_EmitDeltaEntIndex('))
     voice_start = user.index('if (buf->maxsize - buf->cursize < ring->datalen+')
     voice_end = user.index(chr(10) + chr(9)*2 + '}', voice_start)
     voice = user[voice_start:voice_end].replace('break;', 'return;')
     header = DELIVERY_HEADER.replace('@ADMISSION@', admission)
     buffer = block(common, common.index('void SZ_Clear (')) + block(common, common.index('void *SZ_GetSpace (')) + block(common, common.index('void SZ_Write ('))
-    producers = DELIVERY_PRODUCERS.replace('@VR@', vr).replace('@PREDICATE@', predicate).replace('@VOICE@', voice)
+    producers = (DELIVERY_PRODUCERS.replace('@VR@', vr).replace('@PREDICATE@', predicate)
+                 .replace('@ENTINDEX@', entindex).replace('@ENTITY_HEADER@', entity_header)
+                 .replace('@ENTITY_ADMISSION@', entity_admission).replace('@VOICE@', voice))
     code = header + buffer + producers + chr(10).join(fragments) + DELIVERY_TESTS
     c = a.output / 'delivery.c'
     c.write_bytes(code.encode('utf8'))
@@ -231,10 +263,11 @@ def delivery(a, text, compiler, env):
         'ring slot retires stale records before current sequence assignment',
         'exact mandatory plus shared entity admission defers stats and retains optional ledger',
         'VR prefix measured reserve preserves exact entity admission boundary',
+        'optional numeric stat uses spare bytes without deferring the local state',
         'voice payload plus five boundary defers rather than overflowing',
     }
     failed = {line[5:] for line in run.stdout.splitlines() if line.startswith('FAIL ')}
-    return 0 if failed == expected and run.returncode == len(expected) and 'DELIVERY SUMMARY checks=15' in run.stdout else 1
+    return 0 if failed == expected and run.returncode == len(expected) and 'DELIVERY SUMMARY checks=16' in run.stdout else 1
 
 
 def main():
@@ -252,7 +285,9 @@ def main():
     if 'static void SV_DiffReplacementStats(' in text:
         branch = '{ SV_DiffReplacementStats(client, m, statsi, statsf, statss); SV_WritePendingStats(client, pnum, msg, frame, m); }'
     helper_anchor = 'static qboolean SV_WritePendingStringStat('
-    helper = block(text, text.index(helper_anchor)) if helper_anchor in text else ''
+    helper = block(text, text.index(helper_anchor)).replace('extern cvar_t sv_phasebin;', '') if helper_anchor in text else ''
+    if 'static qboolean SV_PhaseFromText(' in text:     # Patch 1942: the binary phase's parser rides before it
+        helper = block(text, text.index('static qboolean SV_PhaseFromText(')) + helper
     if 'static void SV_DiffReplacementStats(' in text:
         helper += block(text, text.index('static void SV_DiffReplacementStats('))
         helper += block(text, text.index('static void SV_WritePendingStats(')).replace('extern cvar_t pm_physicsmode;', '')
@@ -265,22 +300,24 @@ def main():
 #define MAX_CL_STATS 256
 #define STAT_FS_SOURCEPHASE 179
 #define PHYSMODE_SOURCE 1
+#define PHYSMODE_AG 2
 #define PEXT2_REPLACEMENTDELTAS 1
 #define true 1
 #define false 0
 #define ISNQCLIENT(c) 0
+#define ISQWCLIENT(c) 1
 typedef int qboolean;
 typedef struct {int ival;} cvar_t;
-static cvar_t dpcompat_stats={0},pm_physicsmode={1};
+static cvar_t dpcompat_stats={0},pm_physicsmode={1},sv_phasebin={1};
 static struct {int info;} svs;
 static int advertise=1;
 static const char *InfoBuf_ValueForKey(const void *p,const char *key) {(void)p;(void)key;return advertise?"1":"";}
 #define Z_Free free
 #define Z_StrDup strdup
-enum { svcfte_choosesplitclient=0xe0,svcfte_updatestatstring,svcfte_updatestatfloat,svcdp_updatestatbyte,svcqw_updatestatbyte,svcnq_updatestatlong,svcqw_updatestatlong };
+enum { svcfte_choosesplitclient=0xe0,svcfte_updatestatstring,svcfte_updatestatfloat,svcdp_updatestatbyte,svcqw_updatestatbyte,svcnq_updatestatlong,svcqw_updatestatlong,svcfte_sourcephase };
 typedef struct {unsigned char data[8192];size_t cursize,maxsize;int allowoverflow,overflowed;} sizebuf_t;
 typedef struct {unsigned numresendstats;unsigned short resendstats[32];} client_frame_t;
-typedef struct {unsigned fteprotocolextensions2;int statsi[256];float statsf[256];const char *statss[256];unsigned pendingstats[16];} client_t;
+typedef struct {unsigned fteprotocolextensions2;int statsi[256];float statsf[256];const char *statss[256];unsigned pendingstats[16];int phasebin;} client_t;
 static void SZ_Clear(sizebuf_t *b) {b->cursize=0;b->overflowed=0;}
 static void *SZ_GetSpace(sizebuf_t *b,int length) {
  if(b->cursize+length>b->maxsize) {SZ_Clear(b);b->overflowed=1;}
@@ -297,12 +334,22 @@ static void schedule(client_t *client,int pnum,sizebuf_t *msg,client_frame_t *fr
 '''
     fixture = r'''
 }
-typedef struct {int phase_count,phase_seat,num_count,float_count,long_count,long_value;float float_value;char phase[128];} decoded_t;
+typedef struct {int phase_count,phase_seat,num_count,float_count,long_count,long_value,binary,flags;float float_value;char phase[128];} decoded_t;
 static decoded_t decode(const sizebuf_t *b) {
  decoded_t d={0};size_t p=0;
  while(p<b->cursize) {
   int seat=0,op=b->data[p++];
   if(op==svcfte_choosesplitclient) {assert(p+2<=b->cursize);seat=b->data[p++];op=b->data[p++];}
+  if(op==svcfte_sourcephase) {  // Patch 1942: flags, owner, long tag, float carry [, float stamina]; rebuilt as the client does
+   assert(p+10<=b->cursize);int flags=b->data[p++],owner=b->data[p++];unsigned tag=0,cb=0,sb=0;
+   for(int i=0;i<4;i++)tag|=(unsigned)b->data[p++]<<(i*8);
+   for(int i=0;i<4;i++)cb|=(unsigned)b->data[p++]<<(i*8);
+   union{unsigned u;float f;}cv,sv;cv.u=cb;
+   if(flags&1) {assert(p+4<=b->cursize);for(int i=0;i<4;i++)sb|=(unsigned)b->data[p++]<<(i*8);sv.u=sb;
+    snprintf(d.phase,sizeof(d.phase),"%d:%u:%u:%.9g:%.9g",owner,tag&0xffff,tag>>16,cv.f,sv.f);}
+   else snprintf(d.phase,sizeof(d.phase),"%d:%u:%u:%.9g",owner,tag&0xffff,tag>>16,cv.f);
+   d.phase_count++;d.phase_seat=seat;d.binary=1;d.flags=flags;continue;
+  }
   assert(p<b->cursize);int stat=b->data[p++];
   if(op==svcfte_updatestatstring) {
    size_t first=p;while(p<b->cursize&&b->data[p])p++;assert(p<b->cursize);
@@ -341,6 +388,21 @@ static void one(const char *name,int numerics,int phase,int slots,size_t max,int
  } else if(phase)check((c.pendingstats[(STAT_FS_SOURCEPHASE+MAX_CL_STATS)>>5]&(1u<<(STAT_FS_SOURCEPHASE&31)))!=0,"unsent phase remains pending");
  for(int i=0;i<256;i++)free((void*)c.statss[i]);
 }
+// Patch 1942: same schedule, *phasebin client; the decoded text must parse to the very values the text carries.
+static int same_phase(const char *a,const char *b) {
+ unsigned long o1,l1,h1,o2,l2,h2;float c1,c2,s1=0,s2=0;int n1,n2;
+ n1=sscanf(a,"%lu:%lu:%lu:%f:%f",&o1,&l1,&h1,&c1,&s1);n2=sscanf(b,"%lu:%lu:%lu:%f:%f",&o2,&l2,&h2,&c2,&s2);
+ return n1==n2&&n1>=4&&o1==o2&&l1==l2&&h1==h2&&!memcmp(&c1,&c2,4)&&(n1<5||!memcmp(&s1,&s2,4));
+}
+static void one_bin(const char *name,const char *text,int pnum,size_t max,int phasebin,int cvar,int expect_bin,int expect_any) {
+ client_t c={0};client_frame_t f={0};sizebuf_t b={0};int ints[256]={0};float floats[256]={0};const char *strings[256]={0};
+ c.fteprotocolextensions2=PEXT2_REPLACEMENTDELTAS;c.phasebin=phasebin;sv_phasebin.ival=cvar;pm_physicsmode.ival=1;advertise=1;b.maxsize=max;
+ strings[STAT_FS_SOURCEPHASE]=text;schedule(&c,pnum,&b,&f,256,ints,floats,strings);decoded_t d=decode(&b);
+ int pend=(c.pendingstats[(STAT_FS_SOURCEPHASE+MAX_CL_STATS)>>5]&(1u<<(STAT_FS_SOURCEPHASE&31)))!=0;
+ check(d.phase_count==expect_any&&d.binary==expect_bin&&(!expect_any||(d.phase_seat==pnum&&(expect_bin?same_phase(d.phase,text):!strcmp(d.phase,text))))&&pend==!expect_any&&f.numresendstats==(unsigned)expect_any,name);
+ for(int i=0;i<256;i++)free((void*)c.statss[i]);
+ sv_phasebin.ival=1;
+}
 static void resend_newer(void) {
  client_t c={0};client_frame_t f={0};sizebuf_t b={0};int ints[256]={0};float floats[256]={0};const char *strings[256]={0};
  c.fteprotocolextensions2=1;pm_physicsmode.ival=1;advertise=1;b.maxsize=sizeof(b.data);strings[179]="1:100:0:0.014";
@@ -363,6 +425,16 @@ int main(void) {
  one("exact split-seat phase boundary fits",0,1,0,5+strlen("1:100:0:0.014"),1,1,1,1);
  one("numeric float/long paths with no phase",0,0,0,8192,1,1,1,0);
  resend_newer();
+ one_bin("binary phase for an advertising client, same values","1:100:0:0.014",0,8192,1,1,1,1);
+ one_bin("binary phase with cs16 stamina","1:65535:3:0.00600000937:250",0,8192,1,1,1,1);
+ one_bin("binary phase exact split-seat boundary fits","1:100:0:0.014",1,13,1,1,1,1);
+ one_bin("binary phase one byte short stays pending","1:100:0:0.014",1,12,1,1,0,0);
+ one_bin("sv_phasebin 0 keeps text","1:100:0:0.014",0,8192,1,0,0,1);
+ one_bin("unadvertised client keeps text","1:100:0:0.014",0,8192,0,1,0,1);
+ one_bin("unparsable phase stays text for the client's checks","1:100:0:abc",0,8192,1,1,0,1);
+ one_bin("binary stamina exact boundary, no seat prefix","1:100:0:0.014:250",0,15,1,1,1,1);
+ one_bin("binary stamina one byte short stays pending","1:100:0:0.014:250",0,14,1,1,0,0);
+ one_bin("64+ character phase stays text (the client's cap)","1:100:0:0.0140000000000000000000000000000000000000000000000000000001",0,8192,1,1,0,1);
  printf("SUMMARY checks=%d failures=%d\n",checks,failures);return failures;
 }
 '''

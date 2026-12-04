@@ -429,6 +429,7 @@ typedef struct refdef_s
 	qboolean	insideportal;		/*a portal's view or one nested inside it*/
 	qboolean	skyroom_noleafsky;	/*FTESurf Patch 880: the hl2 plugin found this view's eye leaf without 3D sky in its PVS*/
 	qbyte		*sceneentvis;		/*FTESurf Patch 1698: this view's unclipped cluster PVS (PrepareFrame's entvis) for r_entpvs_source; NULL: none*/
+	qboolean	sourcewaterfog;		/*GL chose authored Source water fog for this view, not a CSQC override*/
 } refdef_t;
 
 extern	refdef_t	r_refdef;
@@ -581,7 +582,7 @@ enum imageflags
 	IF_PREMULTIPLYALPHA	= 1<<14,	//rgb *= alpha
 
 	IF_HDRDECOMPRESS	= 1<<15,	//nettest: Source compressed-HDR (RGBS) face stored in a BGRA8 VTF — decode rgb*alpha*8 (linear read, Patch 1758) to float, sRGB-encoded under vid_srgb 0. Set via the $hdr: shader name prefix.
-	IF_UNUSED16			= 1<<16,	//
+	IF_POINTMIP			= 1<<16,	//authored point sampling with filtered minification
 	IF_INEXACT			= 1<<17,	//subdir info isn't to be used for matching
 
 	IF_WORLDTEX			= 1<<18,	//gl_picmip_world
@@ -757,6 +758,12 @@ qboolean R_RegisterVRDriver(void *module, struct plugvrfuncs_s *vrfuncs);
 qboolean R_UnRegisterModule(void *module);
 void R_AnimateLight (void);
 void R_UpdateHDR(vec3_t org);
+#define SOURCE_AE_ROWS 32
+#define SOURCE_AE_COLS 64
+extern cvar_t r_exposure, r_autoexposure, r_autoexposure_rate, r_autoexposure_current, r_autoexposure_sky, r_autoexposure_prebloom;
+extern float r_autoexposure_value;
+void R_ExposedFogColour(vec3_t out);
+float R_SourceExposureMeasure(const qbyte *rows, int width, qboolean bgra, float readexposure);
 void R_UpdateLightStyle(unsigned int style, const char *stylestring, float r, float g, float b);
 void R_BumpLightstyles(unsigned int maxstyle);	//bumps the cl_max_lightstyles array size, if needed.
 qboolean R_CalcModelLighting(entity_t *e, struct model_s *clmodel);

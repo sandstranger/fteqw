@@ -383,6 +383,7 @@ extern shader_t *shader_draw_fill_trans;
 #define NG_RING		512		//power of two; the most columns drawn
 #define NG_GAPMAX	64		//lost/choked columns one gap may add; a longer gap restarts the graph
 enum {NGC_PACKET, NGC_LOST, NGC_CHOKE};
+enum {NG_FPS, NG_TIMING, NG_TRAFFIC_IN, NG_BANDWIDTH_IN, NG_TRAFFIC_OUT, NG_BANDWIDTH_OUT, NG_LABEL_NET, NG_LABEL_FRAME, NG_LINES};
 typedef struct
 {
 	double at;		//realtime of the read (lost/choked: of the packet that revealed them)
@@ -412,8 +413,8 @@ static struct
 	double nexttext;
 	struct {double t; unsigned int in, out;} rate[8];
 	int rates;
-	conchar_t text[4][192], shadow[4][192];	//line 1, line 2, net lane label, frame lane label
-	float textw, textwat, labelw[2];
+	conchar_t text[NG_LINES][192], shadow[NG_LINES][192];
+	float textw, textwat, inwidth, labelw[2];
 	float netscale, framescale, median, colmedian;	//median frame (P801), median frame bar
 
 	qboolean dirty;
@@ -421,7 +422,7 @@ static struct
 	int lmode, lpos, lheight, show;
 	ngquad_t q[NG_MAXQUADS];
 	int nq;
-	float x, y[4];			//text left; line 1, line 2, net lane top, frame lane top
+	float x, y[NG_LINES];	//text left; text baselines and lane tops
 } ng;
 
 static float NG_Tick(void)
@@ -453,7 +454,7 @@ void CL_NetGraph_Choke(int count)
 //cl_main.c, once for each sequenced server packet the netchan accepted, after it is parsed
 void CL_NetGraph_Packet(void)
 {
-	int seq = cls.netchan.incoming_sequence, gap, i;
+	int seq = cls.netchan.incoming_sequence, gap, choked, i;
 	float dev = -1, tick, d;
 	double ds, now = Sys_DoubleTime();	//the read itself: the client polls up to 3 times a frame
 	outframe_t *f;
@@ -479,9 +480,12 @@ void CL_NetGraph_Packet(void)
 	else
 		gap = seq - ng.inseq - 1;
 
-	for (i = 0; i < gap; i++)
+	/* QW replies use the incoming command sequence. Reported choke is part
+	 * of the sequence gap, not additional missing packets. */
+	choked = bound(0, ng.choke, gap);
+	for (i = 0; i < gap - choked; i++)
 		NG_Push(NGC_LOST, -1, -1);
-	for (i = 0; i < min(ng.choke, NG_GAPMAX); i++)
+	for (i = 0; i < choked; i++)
 		NG_Push(NGC_CHOKE, -1, -1);
 	ng.choke = 0;
 
@@ -550,6 +554,29 @@ static void NG_Parse(int line, const char *s)
 	}
 	*o = 0;
 }
+static void NG_FormatBandwidth(char *text, size_t size, float bytes)
+{
+	if (!(bytes >= 0) || !isfinite(bytes))
+		Q_snprintfz(text, size, "--");
+	else
+		Q_snprintfz(text, size, "%.2f kB/s", bytes / 1000.0);
+}
+
+static void NG_BuildBandwidth(void)
+{
+	float pi, po, bi, bo;
+	char in[48], out[48];
+
+	//Use the same measured client-socket byte rates as cl_status. During
+	//demo playback these counters include decoded demo bytes, not socket traffic.
+	if (cls.demoplayback || !NET_GetRates(cls.sockets, &pi, &po, &bi, &bo))
+		bi = bo = -1;
+	NG_FormatBandwidth(in, sizeof(in), bi);
+	NG_FormatBandwidth(out, sizeof(out), bo);
+	NG_Parse(NG_BANDWIDTH_IN, va("^xbbbIn: ^xfff%s   ", in));
+	NG_Parse(NG_BANDWIDTH_OUT, va("^xbbbOut: ^xfff%s", out));
+}
+
 static float NG_Width(int line)
 {
 	int px, py, w;
@@ -560,6 +587,12 @@ static float NG_Width(int line)
 	w = Font_LineWidth(ng.text[line], e);
 	Font_EndString(font_console);
 	return w * (float)vid.width / vid.rotpixelwidth;
+}
+
+static float NG_Widest(int a, int b)
+{
+	float wa = NG_Width(a), wb = NG_Width(b);
+	return max(wa, wb);
 }
 
 static int NG_FloatCompare(const void *a, const void *b)
@@ -573,8 +606,8 @@ static void NG_BuildText(void)
 	int nbars = 0;
 	static const float netsteps[] = {20, 30, 50, 75, 100, 150, 200, 300, 500, 1000};
 	static const float framesteps[] = {2, 5, 10, 15, 20, 30, 50, 100, 200, 500, 1000};
-	float fps1, low1, low01, tick, ping = 0, allping = 0, in = -1, out = -1, loss = 0, w, dt;
-	int i, n = 0, alln = 0, lost = 0, got = 0, old;
+	float fps1, low1, low01, tick, ping = 0, allping = 0, in = -1, out = -1, loss = 0, choke = 0, w, ratew, dt;
+	int i, n = 0, alln = 0, lost = 0, got = 0, choked = 0, old;
 	char line[512];
 	ngcol_t *c;
 
@@ -587,7 +620,7 @@ static void NG_BuildText(void)
 		ng.median = 0;
 		Q_snprintfz(line, sizeof(line), "^xbbbFPS: ^xfff--   ^xbbb1%% Lows: ^xfff--   ^xbbb0.1%% Lows: ^xfff--");
 	}
-	NG_Parse(0, line);
+	NG_Parse(NG_FPS, line);
 
 	//rates over the last second, from snapshots taken here
 	memmove(&ng.rate[1], &ng.rate[0], sizeof(ng.rate[0]) * (countof(ng.rate)-1));
@@ -603,12 +636,14 @@ static void NG_BuildText(void)
 		out = (ng.rate[0].out - ng.rate[old].out) / dt;
 	}
 
-	//ping over the last second, loss over the drawn columns
+	//ping over the last second, loss and choke over the drawn columns
 	for (i = 0; i < (ng.show ? ng.show : 200) && i < (int)ng.n; i++)
 	{
 		c = &ng.col[(ng.n - 1 - i) & (NG_RING-1)];
 		if (c->kind == NGC_LOST)
 			lost++;
+		else if (c->kind == NGC_CHOKE)
+			choked++;
 		else if (c->kind == NGC_PACKET)
 		{
 			got++;
@@ -626,8 +661,11 @@ static void NG_BuildText(void)
 			}
 		}
 	}
-	if (lost + got)
-		loss = lost * 100.0f / (lost + got);
+	if (got + lost + choked)
+	{
+		loss = lost * 100.0f / (got + lost + choked);
+		choke = choked * 100.0f / (got + lost + choked);
+	}
 	tick = NG_Tick();
 	{
 		char pings[32], jits[32], ticks[32], outs[32], ins[32];
@@ -644,17 +682,19 @@ static void NG_BuildText(void)
 		else
 			Q_snprintfz(ticks, sizeof(ticks), "^xfff--");
 		if (out >= 0)
-			Q_snprintfz(outs, sizeof(outs), "^xfff%.0f/s", out);
+			Q_snprintfz(outs, sizeof(outs), "^xfff%.0f pps", out);
 		else
 			Q_snprintfz(outs, sizeof(outs), "^xfff--");
-		if (in >= 0 && ng.active)	//fewer than the tick: the server is not sending every tick
-			Q_snprintfz(ins, sizeof(ins), "%s%.0f/s", (tick && in < 0.9/tick) ? "^xed4" : "^xfff", in);
+		if (in >= 0 && ng.active)	//fewer replies observed than the nominal tick rate
+			Q_snprintfz(ins, sizeof(ins), "%s%.0f pps", (tick && in < 0.9/tick) ? "^xed4" : "^xfff", in);
 		else
 			Q_snprintfz(ins, sizeof(ins), "^xfff--");
-		Q_snprintfz(line, sizeof(line), "^xbbbPing: %s   ^xbbbJitter: %s   ^xbbbTick: %s   ^xbbbOut: %s   ^xbbbIn: %s   ^xbbbLoss: %s%s%%",
-			pings, jits, ticks, outs, ins, NG_Colour(loss, 0.01, 2), NG_Num(loss, 1));
+		NG_Parse(NG_TIMING, va("^xbbbPing: %s   ^xbbbJitter: %s   ^xbbbTick: %s", pings, jits, ticks));
+		NG_Parse(NG_TRAFFIC_IN, va("^xbbbIn: %s   ", ins));
+		NG_Parse(NG_TRAFFIC_OUT, va("^xbbbOut: %s   ^xbbbLoss: %s%.1f%%   ^xbbbChoke: %s%.1f%%",
+			outs, NG_Colour(loss, 0.01, 2), loss, NG_Colour(choke, 0.01, 2), choke));
 	}
-	NG_Parse(1, line);
+	NG_BuildBandwidth();
 
 	//lane scales: twice the drawn packets' mean round trip; three times the median frame (as r_frametime)
 	ng.netscale = NG_Nice(alln ? max(allping/alln * 2, allping/alln + 20) : 20, netsteps, countof(netsteps));
@@ -667,18 +707,22 @@ static void NG_BuildText(void)
 	else
 		ng.colmedian = ng.median;
 	ng.framescale = NG_Nice(ng.colmedian > 0 ? ng.colmedian * 3 : 20, framesteps, countof(framesteps));
-	NG_Parse(2, va("^xbbbnet ^xfff%g ms", ng.netscale));
-	NG_Parse(3, va("^xbbbframe ^xfff%g ms", ng.framescale));
+	NG_Parse(NG_LABEL_NET, va("^xbbbnet ^xfff%g ms", ng.netscale));
+	NG_Parse(NG_LABEL_FRAME, va("^xbbbframe ^xfff%g ms", ng.framescale));
 
+	//Use the same Out column on both rows, even with proportional fonts.
+	ng.inwidth = NG_Widest(NG_TRAFFIC_IN, NG_BANDWIDTH_IN);
+	ratew = ng.inwidth + NG_Widest(NG_TRAFFIC_OUT, NG_BANDWIDTH_OUT);
 	//the block's width grows at once and shrinks after 3 s, so the text does not shuffle as digits change
-	w = max(NG_Width(0), NG_Width(1));
+	w = NG_Widest(NG_FPS, NG_TIMING);
+	w = max(w, ratew);
 	if (w >= ng.textw || realtime - ng.textwat > 3)
 	{
 		ng.textw = w;
 		ng.textwat = realtime;
 	}
-	ng.labelw[0] = NG_Width(2);
-	ng.labelw[1] = NG_Width(3);
+	ng.labelw[0] = NG_Width(NG_LABEL_NET);
+	ng.labelw[1] = NG_Width(NG_LABEL_FRAME);
 }
 
 static void NG_Quad(float x, float y, float w, float h, float r, float g, float b, float a)
@@ -706,9 +750,9 @@ static void NG_BuildQuads(float gx, float colw, float dot)
 	ngcol_t *c;
 
 	ng.nq = 0;
-	lane[0] = ng.y[2];
+	lane[0] = ng.y[NG_LABEL_NET];
 	laneh[0] = ng.lch * 4;
-	lane[1] = ng.y[3];
+	lane[1] = ng.y[NG_LABEL_FRAME];
 	laneh[1] = ng.lch * 3;
 	for (pass = 0; pass < 2; pass++)
 	{
@@ -784,6 +828,12 @@ static void NG_BuildQuads(float gx, float colw, float dot)
 }
 
 //SCR_DrawTwoDimensional, every rendered frame while connected
+static void NG_DrawText(int line, float x, float y)
+{
+	Draw_ExpandedString(font_console, x+1, y+1, ng.shadow[line]);
+	Draw_ExpandedString(font_console, x, y, ng.text[line]);
+}
+
 void R_NetGraphOverlay(void)
 {
 	static const vec2_t tc[4];
@@ -830,7 +880,7 @@ void R_NetGraphOverlay(void)
 	colw = max(1, floor(ch / 8));
 	dot = max(2, floor(ch / 8));
 	blockw = max(ng.textw, 64 * colw);
-	show = bound(64, (int)(blockw / colw), NG_RING);	//the graph spans the text
+	show = bound(64, (int)ceil(blockw / colw), NG_RING);	//the graph spans the text
 	if (ch != ng.lch || vid.width != ng.lw || vid.height != ng.lh || mode != ng.lmode || pos != ng.lpos || height != ng.lheight || show != ng.show)
 		ng.dirty = true;
 	ng.show = show;
@@ -840,7 +890,7 @@ void R_NetGraphOverlay(void)
 	ng.lmode = mode;
 	ng.lpos = pos;
 	ng.lheight = height;
-	blockw = show * colw;
+	blockw = max(ng.textw, show * colw);
 	if (pos == 3)
 		right = 8 + max(ng.labelw[0], ng.labelw[1]) + 6 + blockw;
 	else if (pos == 2)
@@ -854,12 +904,13 @@ void R_NetGraphOverlay(void)
 	y = bottom;
 	if (mode >= 3)
 		y -= ng.lch * 3 + 4;
-	ng.y[3] = y;
+	ng.y[NG_LABEL_FRAME] = y;
 	if (mode >= 2)
 		y -= ng.lch * 4 + 4;
-	ng.y[2] = y;
-	ng.y[1] = y - ch - 2;
-	ng.y[0] = ng.y[1] - ch;
+	ng.y[NG_LABEL_NET] = y;
+	ng.y[NG_BANDWIDTH_IN] = y - ch - 2;
+	for (i = NG_TRAFFIC_IN; i >= NG_FPS; i--)
+		ng.y[i] = ng.y[i+1] - ch;
 	ng.x = right - blockw;
 
 	if (mode >= 2)
@@ -871,14 +922,16 @@ void R_NetGraphOverlay(void)
 	}
 	ng.dirty = false;
 
-	Draw_ExpandedString(font_console, ng.x+1, ng.y[0]+1, ng.shadow[0]);
-	Draw_ExpandedString(font_console, ng.x, ng.y[0], ng.text[0]);
-	Draw_ExpandedString(font_console, ng.x+1, ng.y[1]+1, ng.shadow[1]);
-	Draw_ExpandedString(font_console, ng.x, ng.y[1], ng.text[1]);
+	for (i = NG_FPS; i <= NG_BANDWIDTH_IN; i++)
+		NG_DrawText(i, ng.x, ng.y[i]);
+	NG_DrawText(NG_TRAFFIC_OUT, ng.x + ng.inwidth, ng.y[NG_TRAFFIC_IN]);
+	NG_DrawText(NG_BANDWIDTH_OUT, ng.x + ng.inwidth, ng.y[NG_BANDWIDTH_IN]);
 	for (i = 0; i < mode - 1; i++)
 	{	//the lane's scale, left of its top
-		Draw_ExpandedString(font_console, gx - 6 - ng.labelw[i] + 1, ng.y[2+i] + 1, ng.shadow[2+i]);
-		Draw_ExpandedString(font_console, gx - 6 - ng.labelw[i], ng.y[2+i], ng.text[2+i]);
+		int label = NG_LABEL_NET + i;
+		NG_DrawText(label, gx - 6 - ng.labelw[i], ng.y[label]);
 	}
 	R2D_ImageColours(1, 1, 1, 1);
 }
+
+#include "../client/cl_netcapture.inc"

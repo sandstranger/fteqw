@@ -334,9 +334,10 @@ typedef struct
 #define LFLAG_CREPUSCULAR	(1<<10)	//weird type of sun light that gives god rays
 #define LFLAG_ORTHO			(1<<11)	//sun-style -light
 #define LFLAG_FORCECACHE	(1<<12)	//shadowmap/surfaces should be cached from one frame to the next.
-#define LFLAG_LINEARFALLOFF	(1<<13)	//the Quake II rerelease's shadow lights: linear falloff, as KEX/Q2REPRO's (l_lightlinear), not 1-d²/r²
+#define LFLAG_LINEARFALLOFF	(1<<14)	//(after upstream took 13 for LFLAG_SOURCE_RT) the Quake II rerelease's shadow lights: linear falloff, as KEX/Q2REPRO's (l_lightlinear), not 1-d²/r²
 
-#define LFLAG_INTERNAL		(LFLAG_LIGHTMAP|LFLAG_FLASHBLEND|LFLAG_FORCECACHE|LFLAG_LINEARFALLOFF)	//these are internal to FTE, and never written to disk (ie: .rtlights files shouldn't contain these)
+#define LFLAG_SOURCE_RT		(1<<13)	//authored Source realtime light
+#define LFLAG_INTERNAL		(LFLAG_LIGHTMAP|LFLAG_FLASHBLEND|LFLAG_FORCECACHE|LFLAG_SOURCE_RT|LFLAG_LINEARFALLOFF)	//these are internal to FTE, and never written to disk (ie: .rtlights files shouldn't contain these)
 #define LFLAG_DYNAMIC (LFLAG_LIGHTMAP | LFLAG_FLASHBLEND | LFLAG_NORMALMODE)
 
 typedef struct dlight_s
@@ -1543,6 +1544,13 @@ extern float	packet_latency[NET_TIMINGS];
 int CL_CalcNet (float scale);
 void CL_NetGraph_Packet(void);	//FTESurf Patch 1901
 void CL_NetGraph_Choke(int count);
+qboolean CL_NetCapture_Active(void);
+void CL_NetCapture_Clear(void);
+void CL_NetCapture_Choke(unsigned int count);
+void CL_NetCapture_Packet(void);
+void CL_NetCapture_Frame(double now, qboolean idle);
+void CL_NetCapture_Prediction(double now, double elapsed);
+const char *CL_NetCapture_Query(int action);
 void CL_CalcNet2 (float *pings, float *pings_min, float *pings_max, float *pingms_stddev, float *pingfr, int *pingfr_min, int *pingfr_max, float *dropped, float *choked, float *invalid);
 void CL_ClearParseState(void);
 void CL_Parse_Disconnected(void);
@@ -1673,7 +1681,8 @@ qboolean CSQC_Init (qboolean anycsqc, const char *csprogsname, unsigned int chec
 const char *CSQC_FailReason(void);	//ftesurf (P282): why the last CSQC_Init returned false, for the caller that knows the consequence
 qboolean CSQC_ConsoleLink(char *text, char *info);
 void	 CSQC_RegisterCvarsAndThings(void);
-qboolean CSQC_SetupToRenderPortal(int entnum);
+struct plane_s;
+qboolean CSQC_SetupToRenderPortal(int entnum, struct plane_s *exitclip);
 qboolean CSQC_DrawView(void);
 qboolean CSQC_DrawHud(playerview_t *pv);
 qboolean CSQC_DrawScores(playerview_t *pv);

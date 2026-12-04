@@ -163,7 +163,10 @@ cvar_t sv_highchars			= CVAR("sv_highchars", "1");
   write 16m.*/
 cvar_t sv_uploadmax			= CVARCD("sv_uploadmax", "8000000", CvarPostfixKMG, "Maximum size of a single client upload -- run evidence, or a snap. 0 for no limit.");
 cvar_t sv_recupload_https	= CVARD("sv_recupload_https", "0", "1: clients that can send run views to the World of Surf HTTPS collector (play.proto.bar) are asked to send them there instead of to this server. For the official lobbies only: the collector keeps only runs whose receipts it can read.");	//FTESurf Patch 1704
-cvar_t sv_maxrate			= CVARCD("sv_maxrate", "50000", CvarPostfixKMG, "This controls the maximum number of bytes any indivual player may receive (when not downloading). The individual user's rate will also be controlled by the user's rate cvar.");
+/* P1935: allow a near-MTU gameplay snapshot each tick even on 100 Hz maps.
+ * Keep the cap finite per client; a higher cap does not generate extra traffic. */
+cvar_t sv_maxrate			= CVARCD("sv_maxrate", "200000", CvarPostfixKMG, "Server-to-client gameplay budget in bytes/sec per player. A lower client rate wins. 0 disables this cap. File downloads have a separate limit.");
+cvar_t sv_phasebin			= CVARD("sv_phasebin", "1", "1: send the Source prediction phase (stat 179) as a binary svcfte_sourcephase to clients that advertise *phasebin, about half the bytes of the text form, same values. 0: always the text stat.");	//FTESurf Patch 1942
 cvar_t sv_maxdrate			= CVARAFCD("sv_maxdrate", "500000",
 									"sv_maxdownloadrate", 0, CvarPostfixKMG, "This cvar controls the maximum number of bytes sent to each player per second while that player is downloading.\nIf this cvar is set to 0, there will be NO CAP for download rates (if the user's drate is empty/0 too, then expect really fast+abusive downloads that could potentially be considered denial of service attacks)");
 cvar_t sv_minping			= CVARFD("sv_minping", "", CVAR_SERVERINFO, "Simulate fake lag for any players with a ping under the value specified here. Value is in milliseconds.");
@@ -5110,7 +5113,7 @@ dominping:
 			if (cl->state >= cs_connected)
 			{
 				if (cl->send_message)
-					cl->chokecount++;
+					cl->chokecount++, cl->chokedmerged++;
 				else
 					cl->send_message = true;	// reply at end of frame
 
@@ -5223,7 +5226,7 @@ qboolean SV_ReadPackets (float *delay)
 						if (cl->state >= cs_connected)
 						{	//make sure they didn't already disconnect
 							if (cl->send_message)
-								cl->chokecount++;
+								cl->chokecount++, cl->chokedmerged++;
 							else
 								cl->send_message = true;	// reply at end of frame
 
@@ -6205,7 +6208,10 @@ void SV_InitLocal (void)
 	Cvar_Register (&sv_protocol,	cvargroup_servercontrol);
 	Cvar_Register (&sv_guidhash,	cvargroup_servercontrol);
 	Cvar_Register (&sv_serverip,	cvargroup_servercontrol);
+	extern cvar_t sv_portalgun_stage, sv_portalgun_lobbies;
 	Cvar_Register (&sv_public,	cvargroup_servercontrol);
+	Cvar_Register (&sv_portalgun_stage, cvargroup_servercontrol);
+	Cvar_Register (&sv_portalgun_lobbies, cvargroup_servercontrol);
 	sv_public.restriction = RESTRICT_MAX;	//no disabling this over rcon.
 	Cvar_Register (&sv_listen_qw,	cvargroup_servercontrol);
 	Cvar_Register (&sv_listen_nq,	cvargroup_servercontrol);
@@ -6274,6 +6280,7 @@ void SV_InitLocal (void)
 	Cvar_Register (&sv_uploadmax, cvargroup_servercontrol);	//FTESurf Patch 418
 	Cvar_Register (&sv_recupload_https, cvargroup_servercontrol);	//FTESurf Patch 1704
 	Cvar_Register (&sv_maxrate, cvargroup_servercontrol);
+	Cvar_Register (&sv_phasebin, cvargroup_servercontrol);	//FTESurf Patch 1942
 	Cvar_Register (&sv_maxdrate, cvargroup_servercontrol);
 	Cvar_ForceCallback(&sv_maxrate);
 	Cvar_ForceCallback(&sv_maxdrate);
@@ -6627,6 +6634,8 @@ void SV_ExtractFromUserinfo (client_t *cl, qboolean verbose)
 
 	val = InfoBuf_ValueForKey (&cl->userinfo, "nogib");
 	cl->gibfilter = !!atoi(val);
+
+	cl->phasebin = atoi(InfoBuf_ValueForKey(&cl->userinfo, "*phasebin")) >= 1;	//FTESurf Patch 1942
 
 	// rate command
 	val = InfoBuf_ValueForKey (&cl->userinfo, "rate");

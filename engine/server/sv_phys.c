@@ -64,7 +64,7 @@ static cvar_t sv_movementprofile = CVARFD("sv_movementprofile", "", CVAR_NOTFROM
 static cvar_t sv_goldsrcprofile = CVARFD("sv_goldsrcprofile", "ag-250", CVAR_NOTFROMSERVER|CVAR_MAPLATCH, "Patch 1659: the movement a GoldSrc (BSP 30) map runs while sv_movementprofile is default: ag-100, ag-250, ag-1000 or cs16 (anything else: ag-250). Never applied on a tournament server.");
 static cvar_t sv_goldsrcview = CVARFD("sv_goldsrcview", "auto", CVAR_NOTFROMSERVER|CVAR_MAPLATCH, "Patch 1665/1687: the eye height on a GoldSrc (BSP 30) map. auto: the mode's own, Counter-Strike's (17 above the body's centre) under cs16 and Half-Life's (28) under ag-*; hl: always 28; cs: always 17. The camera and what aims from the eye (+use) move; movement and the water test keep the profile's eye.");
 
-static cvar_t pm_sourceversion = CVARFD("pm_sourceversion", STRINGIFY(PMSRC_VERSION), CVAR_SERVERINFO|CVAR_NOSET, "Source mover version used by this server (read-only). 3 adds swimming; 4 linked portals; 5 keeps a linked portal landing exact; 6 keeps moving as the hull clears a linked door; 7 traces a static prop's collision hull as its convex pieces; 8 recovers a surfer pinned to the face it is sliding along; 9 traces a prop hull whose indices overflowed as it really is; 10 honours Momentum's limitmovement and slide triggers; 11 adds Source's ceiling eye clearance and water-lip assist; 12 meets a prop hull's pieces where they really are, so a crease between two pieces no longer snags a surfer; 13 collides the displacements Patch 256 re-wound on their visible side, not four units in front of it; 14 reads pm_fixslopes 2 and 3 (Momentum 0.10's RNGFix and ahop); 15 zeroes vertical speed on landing as Source does, so a jump on the tick a teleport sets you down goes at full height; 16 collides brushes more than 32000 units from the origin as they are (Strata maps; a map without any records 15); 17 collides solid Source props (prop_dynamic) through their .phy pieces as brushes, as static props. Old clients need updating to predict them correctly.");
+static cvar_t pm_sourceversion = CVARFD("pm_sourceversion", STRINGIFY(PMSRC_VERSION), CVAR_SERVERINFO|CVAR_NOSET, "Source mover version used by this server (read-only). 3 adds swimming; 4 linked portals; 5 keeps a linked portal landing exact; 6 keeps moving as the hull clears a linked door; 7 traces a static prop's collision hull as its convex pieces; 8 recovers a surfer pinned to the face it is sliding along; 9 traces a prop hull whose indices overflowed as it really is; 10 honours Momentum's limitmovement and slide triggers; 11 adds Source's ceiling eye clearance and water-lip assist; 12 meets a prop hull's pieces where they really are, so a crease between two pieces no longer snags a surfer; 13 collides the displacements Patch 256 re-wound on their visible side, not four units in front of it; 14 reads pm_fixslopes 2 and 3 (Momentum 0.10's RNGFix and ahop); 15 zeroes vertical speed on landing as Source does, so a jump on the tick a teleport sets you down goes at full height; 16 collides brushes more than 32000 units from the origin as they are (Strata maps; a map without any records 15); 17 collides solid Source props (prop_dynamic) through their .phy pieces as brushes, as static props; 18 picks the VBSP box-sweep contact plane before backing off by the collision epsilon. Old clients need updating to predict these collisions correctly.");
 cvar_t	sv_friction			 = CVAR( "sv_friction", "4");
 cvar_t	sv_waterfriction	 = CVAR( "sv_waterfriction", "4");
 cvar_t	sv_wallfriction		 = CVARD( "sv_wallfriction", "1", "Additional friction when running into walls");
@@ -548,7 +548,7 @@ static int WPhys_FlyMove (world_t *w, wedict_t *ent, const vec3_t gravitydir, fl
 		trace = World_Move (w, ent->v->origin, ent->v->mins, ent->v->maxs, end, MOVE_NORMAL, (wedict_t*)ent);
 
 		impact = trace.ent;
-		if (impact && impact->v->solid == SOLID_PORTAL)
+		if (impact && impact->v->solid == SOLID_PORTAL && !SV_IsContactGate(w, impact))
 		{
 			vec3_t move;
 			vec3_t from;
@@ -754,7 +754,7 @@ static trace_t WPhys_PushEntity (world_t *w, wedict_t *ent, vec3_t push, unsigne
 	trace = World_Move (w, ent->v->origin, ent->v->mins, ent->v->maxs, end, traceflags, (wedict_t*)ent);
 
 	impact = trace.ent;
-	if (impact && impact->v->solid == SOLID_PORTAL)
+	if (impact && impact->v->solid == SOLID_PORTAL && !SV_IsContactGate(w, impact))
 	{
 		vec3_t move;
 		vec3_t from;
@@ -1399,7 +1399,7 @@ static void WPhys_Physics_Noclip (world_t *w, wedict_t *ent)
 	{
 		trace = World_Move (w, ent->v->origin, ent->v->mins, ent->v->maxs, end, MOVE_NOMONSTERS, (wedict_t*)ent);
 		impact = trace.ent;
-		if (impact && impact->v->solid == SOLID_PORTAL)
+		if (impact && impact->v->solid == SOLID_PORTAL && !SV_IsContactGate(w, impact))
 		{
 			vec3_t move;
 			vec3_t from;
@@ -4358,12 +4358,14 @@ static void SV_ApplyMovementProfile(const char *mapname)
 	Q_snprintfz(tick, sizeof(tick), "%g", p->tick);
 	SV_AGOverride("pm_ticrate", tick); SV_AGOverride("pm_stepheight", "18");
 	SV_AGOverride("sv_friction", "4"); SV_AGOverride("sv_airaccelerate", "10");
+	// Keep the profile's default cap, but let the player follow live sv_maxvelocity.
+	SV_AGOverride("pm_maxvelocity", "0");
 	if (PM_ProfileHL2(p->kind))
 	{	// Stock HL2 (SDK gamemovement + hl2_player speeds) with Momentum's surf fixes off.
 		SV_AGOverride("pm_physicsmode", "1"); SV_AGOverride("sv_gravity", "600");
 		SV_AGOverride("sv_stopspeed", "100"); SV_AGOverride("sv_accelerate", "10");
 		SV_AGOverride("sv_maxspeed", "190"); SV_AGOverride("pm_jumpvelocity", "160");
-		SV_AGOverride("sv_maxvelocity", "3500"); SV_AGOverride("pm_maxvelocity", "3500");
+		SV_AGOverride("sv_maxvelocity", "3500");
 		SV_AGOverride("pm_standheight", "72"); SV_AGOverride("pm_duckheight", "36");
 		SV_AGOverride("pm_viewheight", "64"); SV_AGOverride("pm_duckviewheight", "28");
 		SV_AGOverride("pm_duckspeed", "0.333"); SV_AGOverride("pm_viewscale", "1");
@@ -4387,7 +4389,7 @@ static void SV_ApplyMovementProfile(const char *mapname)
 		SV_AGOverride("pm_physicsmode", "2"); SV_AGOverride("sv_gravity", "800");
 		SV_AGOverride("sv_stopspeed", cs ? "75" : "100"); SV_AGOverride("sv_accelerate", cs ? "5" : "10");
 		SV_AGOverride("pm_edgefriction", "2"); SV_AGOverride("sv_maxspeed", cs ? "250" : "320");
-		SV_AGOverride("sv_maxvelocity", "2000"); SV_AGOverride("pm_maxvelocity", "2000");
+		SV_AGOverride("sv_maxvelocity", "2000");
 		SV_AGOverride("pm_standheight", "72"); SV_AGOverride("pm_duckheight", "36");
 		SV_AGOverride("pm_viewheight", cseye ? "17" : "28"); SV_AGOverride("pm_duckviewheight", "12");
 		InfoBuf_SetValueForKey(&svs.info, "pm_agversion", "1");

@@ -2962,6 +2962,9 @@ void QCBUILTIN PF_fopen (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 	const char *fallbackread;
 	int i;
 	size_t insize;
+#if defined(CSQC_DAT) && !defined(SERVERONLY)
+	qboolean localgsindex = !strcmp(name, "downloads/" FS_GOLDSRC_LOCAL_INDEX);
+#endif
 
 	Con_DPrintf("qcfopen(\"%s\", %i) called\n", name, fmode);
 
@@ -3019,14 +3022,18 @@ void QCBUILTIN PF_fopen (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 #if defined(CSQC_DAT) && !defined(SERVERONLY)
 	//ftesurf (P1102): any VM reads a map table only from the gamedir's own loose files, and
 	//only as FILE_READ or FILE_READSTREAM: a package, downloads/ or a server's path could hold one.
-	if (QC_MenuTable(name) && (fmode == FRIK_FILE_READ || fmode == FRIK_FILE_READ_DELAY || fmode == FRIK_FILE_READSTREAM
+	if ((QC_MenuTable(name) || localgsindex) &&
+	    (fmode == FRIK_FILE_READ || fmode == FRIK_FILE_READ_DELAY || fmode == FRIK_FILE_READSTREAM
 	                           || fmode == FRIK_FILE_READNL || fmode == FRIK_FILE_MMAP_READ || fmode == FRIK_FILE_MMAP_RW))
 	{
 		if (fmode != FRIK_FILE_READ && fmode != FRIK_FILE_READ_DELAY && fmode != FRIK_FILE_READSTREAM)
 			return;
 		Q_strncpyz(pf_fopen_files[i].name, name, sizeof(pf_fopen_files[i].name));
 		pf_fopen_files[i].accessmode = fmode == FRIK_FILE_READSTREAM ? FRIK_FILE_READSTREAM : FRIK_FILE_READ_DELAY;
-		pf_fopen_files[i].file = FS_OpenTableVFS(name, fmode == FRIK_FILE_READSTREAM);
+		if (localgsindex)
+			pf_fopen_files[i].file = FS_OpenVFS(FS_GOLDSRC_LOCAL_INDEX, "rb", FS_GAMEDOWNLOADS);
+		else
+			pf_fopen_files[i].file = FS_OpenTableVFS(name, fmode == FRIK_FILE_READSTREAM);
 		pf_fopen_files[i].ofs = 0;
 		if (pf_fopen_files[i].file)
 		{
@@ -9194,6 +9201,9 @@ qc_extension_t QSG_Extensions[] = {
 	{"FTE_CSQC_HL2_WATER_BUDGET", check_hl2_waterbudget, 0,{NULL}, "Local programmable OpenGL renderer has the live hl2_water policy and a loaded material loader providing vmt/waterbudget. Mode 4 needs no scene captures; availability is not a driver-compilation guarantee."},
 	{"FTE_CSQC_HL2_WATER_SCREEN", check_hl2_waterscreen, 0,{NULL}, "FTESurf Patch 1020: hl2_water 5 (screen-space Source water) works here: GL with $currentdepth and a material loader whose vmt/water has the SCREEN branch."},
 	{"FTESURF_PREDICT_BVSET", NULL, 0,{NULL}, "FTESurf Patch 1025: CSQC_PredictPlayerMove may write predmove_bvset/predmove_bvsetflag, an AddOutput basevelocity the next predicted command pays exactly, as the server's carrier does."},
+#endif
+#ifdef HAVE_SERVER
+	{"FTESURF_PORTAL_PRACTICE2", NULL, 0,{NULL}, "Owner-scoped practice gates use a hull-contact aperture in player movement only (FTESurf P1929)."},
 #endif
 	{"FTESURF_SV_GRAVITY_PERCMD", NULL, 0,{NULL}, "FTESurf Patch 1211: a player's .gravity reaches the mover on the next command, not the next network send, and svc_entgravity rides every frame. SSQC publishes it so CSQC predicts gravity only against a server that does this."},
 	{"FTE_CSQC_WINDOWCAPTION",			NULL,	1,{"setwindowcaption"}, "Provides csqc with the ability to change the window caption as displayed when running windowed or in the task bar when switched out."},

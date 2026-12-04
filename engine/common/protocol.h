@@ -434,12 +434,16 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define svcfte_csqcentities_sized	92	//entity lump for csqc (with size info)
 #define svcfte_setanglebase			93	//updates the base angle (and optionally locks the view, otherwise nudging it without race conditions.)
 #define svcfte_spawnstaticsound2	94	//*sigh*
-//PEXT2_H2EFFECTS, uHexen2's own messages:
-#define svcfte_h2starteffect		95	// [byte] index [byte] CE_ type, then the effect's fields (uHexen2's svc_start_effect, with the mission pack's smoke frame)
-#define svcfte_h2endeffect			96	// [byte] index
-#define svcfte_h2soundpos			97	// [short] entnum [byte] channel [coord3] origin: moves a playing sound (uHexen2's svc_sound_update_pos)
-#define svcfte_h2particleexplosion	98	// [coord3] origin [short] colour [short] radius [short] count
-#define svcfte_h2raineffect			99	// [coord3] origin [coord3] size [angle] x dir [angle] y dir [short] colour [short] count
+//FTESurf Patch 1942: stat 179 (Source prediction phase) in binary, only to a client whose userinfo has *phasebin:
+//[byte] flags (1: stamina follows) [byte] owner [long] command tag (hi<<16|lo) [float] carry [float] stamina
+#define svcfte_sourcephase			95
+//PEXT2_H2EFFECTS, uHexen2's own messages. At the top of the range below 128 (NQ reads a byte with 128 set as an
+//entity update): upstream numbers its own from 93 up, and took 95 (svcfte_sourcephase) after these had it.
+#define svcfte_h2starteffect		123	// [byte] index [byte] CE_ type, then the effect's fields (uHexen2's svc_start_effect, with the mission pack's smoke frame)
+#define svcfte_h2endeffect			124	// [byte] index
+#define svcfte_h2soundpos			125	// [short] entnum [byte] channel [coord3] origin: moves a playing sound (uHexen2's svc_sound_update_pos)
+#define svcfte_h2particleexplosion	126	// [coord3] origin [short] colour [short] radius [short] count
+#define svcfte_h2raineffect			127	// [coord3] origin [coord3] size [angle] x dir [angle] y dir [short] colour [short] count
 
 //fitz svcs
 #define svcfitz_skybox				37
@@ -1759,6 +1763,7 @@ typedef struct q1usercmd_s
 #define RDF_SKYROOMENABLED		(1u<<25)	//skyroom position is known, be prepared to draw the skyroom if its visible.
 #define RDF_NOENTS				(1u<<27)	//FTESurf Patch 868: a water reflection that draws only the world (the hl2 plugin skips its props walk).
 #define RDF_WORLDONLY			(1u<<28)	//FTESurf P1345: noclip overview, world + structural brush models, no props/effects.
+#define RDF_EXPLICITMINDIST		(1u<<29)	//local CSQC VF_MINDIST override, not a server rdflag
 //FTESurf Patch 288: a colour-correction LUT, r_colourcorrection.  Its own stage
 //rather than a use of RDF_CUSTOMPOSTPROC, because a Source map's grade is set BY
 //THE MAP and r_postprocshader is set by the user -- one must not evict the other.

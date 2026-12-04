@@ -68,7 +68,7 @@ static void R_SceneDepthDrawn(int v)
 extern cvar_t	r_colourcorrection;	//FTESurf Patch 288
 extern cvar_t	r_postprocess;		//FTESurf Patch 1459
 extern cvar_t	r_underwateroverlay;	//FTESurf Patch 1013
-static qboolean r_uwnowarp;	//FTESurf Patch 1013: a Source volume with no overlay draws neither warp
+static qboolean r_uwnowarp;	// Suppress the legacy underwater projection warp.
 static shader_t *cc_warned;			//Patch 290: last grade shader we complained about
 extern cvar_t	r_hdr_framebuffer;
 extern cvar_t	r_exposure, r_autoexposure_sky, r_autoexposure_current, r_autoexposure, r_autoexposure_min, r_autoexposure_max, r_autoexposure_rate, r_autoexposure_target, r_autoexposure_bright, r_autoexposure_minavg, r_autoexposure_hdrsat;	//FTESurf Patch 1764/1775
@@ -110,6 +110,7 @@ static int scenepp_postproc_cube_size;
 static fbostate_t fbo_vr;
 static fbostate_t fbo_gameview;
 static fbostate_t fbo_lwhud, fbo_lwscene;	//FTESurf Patch 1914: r_latewarp's HUD layer and scene target
+void GL_LateWarp2_Shutdown(void);	//FTESurf Patch 1928: gl_latewarp2.c
 static fbostate_t fbo_postproc;
 static fbostate_t fbo_postproc_cube;
 
@@ -148,6 +149,7 @@ void GL_ShutdownPostProcessing(void)
 	GLBE_FBO_Destroy(&fbo_gameview);
 	GLBE_FBO_Destroy(&fbo_postproc);
 	GLBE_FBO_Destroy(&fbo_postproc_cube);
+	GL_LateWarp2_Shutdown();	//FTESurf Patch 1928: the presenter stops and hands the window back first
 	GLBE_FBO_Destroy(&fbo_lwhud);	//FTESurf Patch 1914 (Destroy hands the window back first)
 	GLBE_FBO_Destroy(&fbo_lwscene);
 	R_BloomShutdown();
@@ -1680,6 +1682,20 @@ static qboolean GLR_PortalScreenRectAt(batch_t *batch, int level, srect_t *out)
 	return false;
 }
 
+// A Source Water refraction looking out of the pool must render the far-side scene
+// in air fog. The water pass still fogs at the interface; keep fog over the full
+// distance for geometry drawn directly underwater. Do not apply this to glass,
+// mirrors or arbitrary portals just because the eye happens to be in water.
+qboolean R_SourceRefractIntoAir(const refdef_t *outer, const batch_t *batch, int portaltype, const plane_t *clip)
+{
+	// As in GLBE_WaterOtherShares, refraction depth distinguishes Source Water
+	// from reflective glass. This also works on a combined capture batch.
+	unsigned int flags = batch->shader->flags;
+	return outer->sourcewaterfog && !outer->recurse && outer->globalfog.density &&
+		portaltype == 3 && batch->ent == &r_worldentity && clip->normal[2] > 0.99f &&
+		(flags & SHADER_HASREFRACTDEPTH) && !(flags & (SHADER_HASPORTAL|SHADER_HASRIPPLEMAP));
+}
+
 float r_portalproj[16];	//FTESurf Patch 1475: the projection the last portal view rendered with (a mirror's is oblique)
 qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[2], int portaltype)
 {
@@ -1858,27 +1874,39 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 //			memset(newvis, 0xff, pvsbytes);
 		}
 		Matrix4x4_CM_ModelViewMatrixFromAxis(vmat, vpn, vright, vup, r_refdef.vieworg);
+		if (R_SourceRefractIntoAir(&oldrefdef, batch, portaltype, &plane))
+		{
+			CL_BlendFog(&r_refdef.globalfog, &cl.oldfog[FOGTYPE_AIR], realtime, &cl.fog[FOGTYPE_AIR]);
+			r_refdef.sourcewaterfog = false;
+		}
 		break;
 
 	case 0:		/*q3 portal*/
 	default:
 #ifdef CSQC_DAT
-		if (CSQC_SetupToRenderPortal(batch->ent->keynum))
 		{
-			oplane = plane;
+			plane_t exitclip;
+			if (CSQC_SetupToRenderPortal(batch->ent->keynum, &exitclip))
+			{
+				Matrix4x4_CM_ModelViewMatrixFromAxis(vmat, vpn, vright, vup, r_refdef.vieworg);
+				if (DotProduct(exitclip.normal, exitclip.normal) > 0.99f)
+					plane = exitclip;
+				else
+				{
+					oplane = plane;
+					// Transform the old surface plane into the new view matrix.
+					Matrix4_Invert(r_refdef.m_view, ivmat);
+					Matrix4_Multiply(ivmat, vmat, trmat);
+					plane.normal[0] = -(oplane.normal[0] * trmat[0] + oplane.normal[1] * trmat[1] + oplane.normal[2] * trmat[2]);
+					plane.normal[1] = -(oplane.normal[0] * trmat[4] + oplane.normal[1] * trmat[5] + oplane.normal[2] * trmat[6]);
+					plane.normal[2] = -(oplane.normal[0] * trmat[8] + oplane.normal[1] * trmat[9] + oplane.normal[2] * trmat[10]);
+					plane.dist = -oplane.dist + trmat[12]*oplane.normal[0] + trmat[13]*oplane.normal[1] + trmat[14]*oplane.normal[2];
+				}
 
-			//transform the old surface plane into the new view matrix
-			Matrix4_Invert(r_refdef.m_view, ivmat);
-			Matrix4x4_CM_ModelViewMatrixFromAxis(vmat, vpn, vright, vup, r_refdef.vieworg);
-			Matrix4_Multiply(ivmat, vmat, trmat);
-			plane.normal[0] = -(oplane.normal[0] * trmat[0] + oplane.normal[1] * trmat[1] + oplane.normal[2] * trmat[2]);
-			plane.normal[1] = -(oplane.normal[0] * trmat[4] + oplane.normal[1] * trmat[5] + oplane.normal[2] * trmat[6]);
-			plane.normal[2] = -(oplane.normal[0] * trmat[8] + oplane.normal[1] * trmat[9] + oplane.normal[2] * trmat[10]);
-			plane.dist = -oplane.dist + trmat[12]*oplane.normal[0] + trmat[13]*oplane.normal[1] + trmat[14]*oplane.normal[2];
-
-			if (Cvar_Get("temp_useplaneclip", "1", 0, "temp")->ival)
-				portaltype = 1;	//make sure the near clipplane is used.
-			break;
+				if (Cvar_Get("temp_useplaneclip", "1", 0, "temp")->ival)
+					portaltype = 1;	//make sure the near clipplane is used.
+				break;
+			}
 		}
 #endif
 		surfent = batch->ent;
@@ -2908,18 +2936,16 @@ r_refdef must be set before the first call
   1) brings the brightest r_autoexposure_bright of the pixels to r_autoexposure_target, raises a dark frame until its
   average reaches r_autoexposure_minavg, and clamps to the band; the value eases there at r_autoexposure_rate and
   multiplies r_exposure on lightmaps and model light (R_UpdateHDR, BE_ModelExposure).*/
-#define AE_ROWS 32
 #ifndef GL_ALREADY_SIGNALED
 #define GL_ALREADY_SIGNALED 0x911A
 #endif
 #ifndef GL_CONDITION_SATISFIED
 #define GL_CONDITION_SATISFIED 0x911C
 #endif
-#define AE_COLS 64
 static GLuint ae_pbo;
 static size_t ae_pbosize;
 static GLsync ae_fence;
-static int ae_pending, ae_rowbytes, ae_framesout;
+static int ae_pending, ae_width, ae_framesout;
 static float ae_readexp = 1, ae_target = 1, ae_skyvalue = 1;
 static double ae_lastread, ae_lastframe;
 static int ae_framecount = -1;
@@ -2946,65 +2972,22 @@ static void GLR_AutoExposureShutdown(void)
 	ae_pbo = 0;
 	ae_pbosize = 0;
 }
-static int GLR_AutoExposureCmp(const void *a, const void *b)
-{
-	float x = *(const float*)a, y = *(const float*)b;
-	return (x > y) - (x < y);
-}
 static void GLR_AutoExposureRead(void)
 {
-	static float lin[256];
-	static float samp[AE_ROWS*AE_COLS];
 	const qbyte *px;
-	int r, c, n = 0, w = ae_rowbytes / 4;
-	double sum = 0;
-	float bright, target;
-	if (!lin[255])
-		for (r = 0; r < 256; r++)
-			lin[r] = pow(r / 255.0, 2.2);
 	qglBindBufferARB(GL_PIXEL_PACK_BUFFER_ARB, ae_pbo);
 	px = qglMapBufferRange ? qglMapBufferRange(GL_PIXEL_PACK_BUFFER_ARB, 0, ae_pbosize, GL_MAP_READ_BIT) : qglMapBufferARB(GL_PIXEL_PACK_BUFFER_ARB, GL_READ_ONLY_ARB);
 	if (px)
 	{
-		for (r = 0; r < AE_ROWS; r++)
-			for (c = 0; c < AE_COLS; c++)
-			{
-				const qbyte *p = px + r*ae_rowbytes + ((c*2+1) * w / (AE_COLS*2)) * 4;
-				//FTESurf Patch 1775: a clamped channel counts at least r_autoexposure_hdrsat on its own -- a saturated red sign
-				//is not a white one
-				float cr = lin[p[0]] / ae_readexp, cg = lin[p[1]] / ae_readexp, cb = lin[p[2]] / ae_readexp;
-				float l;
-				if (p[0] >= 250 && cr < r_autoexposure_hdrsat.value) cr = r_autoexposure_hdrsat.value;
-				if (p[1] >= 250 && cg < r_autoexposure_hdrsat.value) cg = r_autoexposure_hdrsat.value;
-				if (p[2] >= 250 && cb < r_autoexposure_hdrsat.value) cb = r_autoexposure_hdrsat.value;
-				l = 0.2126f*cr + 0.7152f*cg + 0.0722f*cb;
-				samp[n++] = l;
-				sum += l;
-			}
+		ae_target = R_SourceExposureMeasure(px, ae_width, false, ae_readexp);
 		qglUnmapBufferARB(GL_PIXEL_PACK_BUFFER_ARB);
 	}
 	qglBindBufferARB(GL_PIXEL_PACK_BUFFER_ARB, 0);
-	if (!n)
-		return;
-	qsort(samp, n, sizeof(*samp), GLR_AutoExposureCmp);
-	bright = samp[(int)bound(0, (1 - r_autoexposure_bright.value) * (n-1), n-1)];
-	target = r_autoexposure_target.value / max(bright, 1e-4f);
-	if ((sum / n) * target < r_autoexposure_minavg.value)
-		target = r_autoexposure_minavg.value / max(sum / n, 1e-5);
-	{
-		float lo = max(r_autoexposure_min.value, 0.01f);
-		ae_target = bound(lo, target, max(r_autoexposure_max.value, lo));
-	}
-	{
-		extern float r_autoexposure_value;
-		Cvar_ForceSet(&r_autoexposure_current, va("%.3f %.3f (bright %.3f, average %.3f)", r_autoexposure_value, ae_target, bright, sum / n));
-	}
 }
 /*FTESurf Patch 1915: will this frame's GLR_AutoExposureFrame issue a read?  With bloom on, the view is then blitted
   once before R_BloomBlend so the exposure measures the scene, as Source's histogram does, not the scene plus its bloom
   (which drove the exposure down: bhop_canals save 50 below Momentum's with r_bloom 1).  r_autoexposure_prebloom 0 = read
   the finished, bloomed view as before.*/
-cvar_t r_autoexposure_prebloom = CVARD("r_autoexposure_prebloom", "1", "FTESurf Patch 1915: with r_bloom on, the auto-exposure measures the view before its bloom is added (as Source's does). 0 = the finished view, bloom included.");
 static qboolean GLR_AutoExposureReadDue(qboolean rtview)
 {
 	if (!r_autoexposure_prebloom.ival || !r_autoexposure.ival || !cl.worldmodel || !(cl.worldmodel->engineflags & MDLF_SOURCEHDR) ||
@@ -3062,19 +3045,19 @@ static void GLR_AutoExposureFrame(qboolean rtview)
 		w = r_refdef.vrect.width * vid.fbpwidth / vid.width;
 		h = r_refdef.vrect.height * vid.fbpheight / vid.height;
 		y = vid.fbpheight - (r_refdef.vrect.y * vid.fbpheight / vid.height + h);
-		if (w >= AE_COLS && h >= AE_ROWS)
+		if (w >= SOURCE_AE_COLS && h >= SOURCE_AE_ROWS)
 		{
-			ae_rowbytes = w * 4;
+			ae_width = w;
 			if (!ae_pbo)
 				qglGenBuffersARB(1, &ae_pbo);
 			qglBindBufferARB(GL_PIXEL_PACK_BUFFER_ARB, ae_pbo);
-			if (ae_pbosize != (size_t)ae_rowbytes * AE_ROWS)
+			if (ae_pbosize != (size_t)w * 4 * SOURCE_AE_ROWS)
 			{
-				ae_pbosize = (size_t)ae_rowbytes * AE_ROWS;
+				ae_pbosize = (size_t)w * 4 * SOURCE_AE_ROWS;
 				qglBufferDataARB(GL_PIXEL_PACK_BUFFER_ARB, ae_pbosize, NULL, GL_STREAM_READ_ARB);
 			}
-			for (r = 0; r < AE_ROWS; r++)
-				qglReadPixels(x, y + (r*2+1) * h / (AE_ROWS*2), w, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void*)(size_t)(r * ae_rowbytes));
+			for (r = 0; r < SOURCE_AE_ROWS; r++)
+				qglReadPixels(x, y + (r*2+1) * h / (SOURCE_AE_ROWS*2), w, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void*)((size_t)r * w * 4));
 			qglBindBufferARB(GL_PIXEL_PACK_BUFFER_ARB, 0);
 			ae_fence = qglFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 			ae_pending = !!ae_fence;
@@ -3104,9 +3087,19 @@ static uploadfmt_t GL_LateWarp_Format(void)
 }
 //(P1914 review) the top of every refresh: a capturing frame an error left half done hands the window back, so a
 //loading screen or the editor drawn next is drawn to the window, not to the HUD layer
+qboolean GL_LateWarp2_Refresh(void);	//FTESurf Patch 1928: gl_latewarp2.c
+qboolean GL_LateWarp2_Engaged(void);
+void GL_LateWarp2_FrameBegin(void);
+void GL_LateWarp2_SceneBegin(texid_t depth);
+void GL_LateWarp2_SceneEnd(void);
+void GL_LateWarp2_FrameSnapshot(void);
+void GL_LateWarp2_Shutdown(void);
 void GL_LateWarp_FrameReset(void)
 {
+	LateWarp_RunLatch();	//FTESurf Patch 1938: a run's r_latewarp is latched at its edge, before CSQC writes its .view header
 	LateWarp_FrameAbort();
+	if (GL_LateWarp2_Refresh())
+		return;	//Patch 1928: r_latewarp 2 engaged: this refresh's set is the window (the real one is the presenter's)
 	GLBE_FBO_SetWindow(NULL, false);	//rebinds only if the stand-in was bound (a video capture's FBO stays)
 }
 void GL_LateWarp_FrameBegin(void)
@@ -3115,8 +3108,14 @@ void GL_LateWarp_FrameBegin(void)
 	qboolean supported = GLBE_CoverageSupported() && gl_config.ext_framebuffer_objects &&
 		gl_config.arb_shader_objects && sh_config.texture_non_power_of_two_pic;
 	unsigned int stencil = Sh_StencilShadowsActive();
-	GLBE_FBO_SetWindow(NULL, false);	//a frame that ended early (an error) must not leave the window redirected
 	lw_scenedepth = r_nulltex;
+	if (GL_LateWarp2_Engaged())
+	{	//Patch 1928: the set's HUD layer stays the window; r_clear just cleared it opaque
+		LateWarp_FrameBegin(supported);
+		GL_LateWarp2_FrameBegin();
+		return;
+	}
+	GLBE_FBO_SetWindow(NULL, false);	//a frame that ended early (an error) must not leave the window redirected
 	if (!LateWarp_FrameBegin(supported))
 		return;
 	hud = R2D_RT_Configure("rt/$latewarphud", vid.pixelwidth, vid.pixelheight, GL_LateWarp_Format(), RT_IMAGEFLAGS);
@@ -3128,13 +3127,24 @@ void GL_LateWarp_FrameBegin(void)
 }
 static void GL_LateWarp_SceneBegin(texid_t depth)
 {	//no clear: the qualifying view covers the whole target, and its first pass is opaque
-	texid_t scene = R2D_RT_Configure("rt/$latewarpscene", vid.pixelwidth, vid.pixelheight, GL_LateWarp_Format(), RT_IMAGEFLAGS);
+	texid_t scene;
+	if (GL_LateWarp2_Engaged())
+	{
+		GL_LateWarp2_SceneBegin(depth);	//Patch 1928: this set's scene target, and a copy of the depth
+		return;
+	}
+	scene = R2D_RT_Configure("rt/$latewarpscene", vid.pixelwidth, vid.pixelheight, GL_LateWarp_Format(), RT_IMAGEFLAGS);
 	GLBE_FBO_Update(&fbo_lwscene, 0, &scene, 1, r_nulltex, vid.pixelwidth, vid.pixelheight, 0);
 	GLBE_FBO_SetWindow(&fbo_lwscene, false);
 	lw_scenedepth = depth;
 }
 static void GL_LateWarp_SceneEnd(void)
 {
+	if (GL_LateWarp2_Engaged())
+	{
+		GL_LateWarp2_SceneEnd();	//Patch 1928
+		return;
+	}
 	if (R2D_Flush)
 		R2D_Flush();
 	GLBE_FBO_SetWindow(&fbo_lwhud, true);
@@ -3144,6 +3154,11 @@ void GL_LateWarp_Composite(void)
 {
 	unsigned int w, h;
 	texid_t scene, hud;
+	if (GL_LateWarp2_Engaged())
+	{	//Patch 1928: no composite here; the swap publishes this set and the presenter warps it
+		GL_LateWarp2_FrameSnapshot();
+		return;
+	}
 	if (!LateWarp_Capturing())
 		return;
 	if (R2D_Flush)
@@ -3241,26 +3256,29 @@ void GLR_RenderView (void)
 	if (r_refdef.flags & RDF_UNDERWATER)
 	{
 		extern cvar_t r_projection;
-		//FTESurf Patch 1013: a Source water volume draws its $underwateroverlay, or no warp when it has none
-		//(the hl2 plugin names it per frame). A shader that cannot draw keeps the engine's warp (Patch 290).
-		//"none" leaves RDF_UNDERWATER set: the fog choice below reads it.
-		if (*r_underwateroverlay.string && cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP))
+		if (cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP))
 		{
-			if (!strcmp(r_underwateroverlay.string, "none"))
-				r_uwnowarp = true;
-			else
+			// Only an authored overlay may warp a Source view. Leave immersion set for fog.
+			uwpostproc = NULL;
+			if (!r_uwnowarp && r_waterwarp.value > 0 && !r_projection.ival &&
+				*r_underwateroverlay.string && strcmp(r_underwateroverlay.string, "none"))
 			{
 				shader_t *s = R_RegisterCustom(NULL, r_underwateroverlay.string, SUF_NONE, NULL, NULL);
 				if (s && s->prog && s->numpasses)
 					uwpostproc = s;
 			}
+			// Do not fall back to FOV warp if the view cannot run post-processing.
+			r_uwnowarp = true;
+			if (uwpostproc)
+				r_refdef.flags |= RDF_WATERWARP;
 		}
-		if (!r_waterwarp.value || r_projection.ival)
+		else if (!r_waterwarp.value || r_projection.ival)
 			r_refdef.flags &= ~RDF_UNDERWATER;	//no warp at all
 		else if (r_waterwarp.value > 0 && uwpostproc && !r_uwnowarp)
 			r_refdef.flags |= RDF_WATERWARP;	//try fullscreen warp instead if we can
 	}
 
+	r_refdef.sourcewaterfog = false;
 	if (!r_refdef.globalfog.density)
 	{
 		extern cvar_t r_fog_linear;
@@ -3271,9 +3289,9 @@ void GLR_RenderView (void)
 			(r_viewcontents & FTECONTENTS_WATER) && !(r_viewcontents & (FTECONTENTS_LAVA|FTECONTENTS_SLIME));
 		int fogtype = ((sourcewater || (r_refdef.flags & RDF_UNDERWATER)) && cl.fog[FOGTYPE_WATER].density)?FOGTYPE_WATER:FOGTYPE_AIR;
 		CL_BlendFog(&r_refdef.globalfog, &cl.oldfog[fogtype], realtime, &cl.fog[fogtype]);
+		r_refdef.sourcewaterfog = sourcewater && fogtype == FOGTYPE_WATER && r_fog_linear.ival;
 
-		//A cheap fallback for Source water without authored material fog. Do not
-		//tie immersion to RDF_UNDERWATER: r_waterwarp 0 clears that effect flag.
+		// A cheap fallback for Source water without authored material fog.
 		if (sourcewater && !cl.fog[FOGTYPE_WATER].density && Cvar_VariableValue("vbsp_fog"))
 		{
 			VectorSet(r_refdef.globalfog.colour, 0.055f, 0.18f, 0.20f);

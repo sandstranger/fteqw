@@ -2464,8 +2464,11 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 	char key[MAX_OSPATH];
 	char value[MAX_OSPATH];
 	char *qmark;
+	const char *pg = fname;
 	qboolean cond, srgbkey, dxtrue;
 	float fogtmp[3];
+	if (!Q_strncasecmp(pg, "materials/", 10)) pg += 10;
+	if (Q_strncasecmp(pg, "ftesurf/pg1/", 12) && Q_strncasecmp(pg, "ftesurf/pg2/", 12)) pg = NULL;
 	for(;line;)
 	{
 		srgbkey = false;
@@ -2473,6 +2476,18 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 		if (ttype == TTP_RAWTOKEN && !strcmp(key, "}"))
 			break;	//end-of-block
 		line = cmdfuncs->ParseToken(line, value, sizeof(value), &ttype);
+		if (pg)
+		{
+			static const char weapon[] = "models/weapons/v_models/v_portalgun/";
+			char *p;
+			for (p = value; *p; ++p)
+				if (*p == '\\') *p = '/';
+			if (!Q_strncasecmp(value, weapon, sizeof(weapon)-1) && strlen(value) + 12 < sizeof(value))
+			{
+				memmove(value + 12, value, strlen(value) + 1);
+				memcpy(value, pg, 12);
+			}
+		}
 		if (ttype == TTP_RAWTOKEN && !strcmp(value, "{"))
 		{	//sub block. we don't go into details here.
 			//insert and replace blocks do the same thing in practice 
@@ -6232,6 +6247,7 @@ static qboolean Mat_VMT_DetailScript(const char *args, char *script, size_t size
 	vmtstate_t *st;
 	const char *s = strchr(args, '/'), *mat = s ? strchr(s + 1, '/') : NULL;
 	float maxd = atof(args), fade = s ? atof(s + 1) : 0;
+	char maskarg[64] = "";
 	qboolean ok;
 
 	if (!mat || maxd <= 0)
@@ -6240,11 +6256,19 @@ static qboolean Mat_VMT_DetailScript(const char *args, char *script, size_t size
 	memset(st, 0, sizeof(*st));
 	ok = VMT_ReadVMT(mat + 1, st) && *st->tex[0].name;
 	if (ok)
+	{
+		// Detail cells write depth and aren't sorted per sprite. Represent authored
+		// translucency as coverage, not as a blend pass; keep legacy masking for
+		// atlases with no alpha mode, and don't infer translucency from VTF alpha.
+		if (st->alphatest)
+			Q_snprintfz(maskarg, sizeof(maskarg), "#MASK=%f", st->alphatestref > 0 ? st->alphatestref : 0.5f);
 		Q_snprintfz(script, size,
-			"\tprogram \"vmt/detail#MAXD=%g#FADE=%g\"\n"
+			"\tprogram \"vmt/detail#MAXD=%g#FADE=%g%s%s\"\n"
 			"\tdiffusemap \"%s%s.vtf\"\n"
 			"\tcull disable\n\tsurfaceparm nodlight\n\tsurfaceparm noshadows\n\tsurfaceparm nomarks\n"
-			"}\n", maxd, fade, strcmp(st->tex[0].name, "materials/")?"materials/":"", st->tex[0].name);
+			"}\n", maxd, fade, st->translucent_vmt && !st->additive ? "#TEXOPACITY" : "", maskarg,
+			strcmp(st->tex[0].name, "materials/") ? "materials/" : "", st->tex[0].name);
+	}
 	if (st->sourcefile)
 		plugfuncs->Free(st->sourcefile);
 	plugfuncs->Free(st);

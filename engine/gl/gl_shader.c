@@ -2433,7 +2433,7 @@ qboolean Com_PermuOrFloatArgument(const char *shadername, char *arg, size_t argl
 	//dies with C1503 "undefined variable s_shadowmap" (seen on the hl2 plugin's vmt/lightmapped).
 	//Declaring the sampler whenever fake shadows COULD enable is free: nothing binds it and all
 	//usage stays behind #ifdef FAKESHADOWS.
-	if (arglen == 11 && !strncmp("FAKESHADOWS", arg, arglen) && (r_fakeshadows || r_shadows.ival == 2))
+	if (arglen == 11 && !strncmp("FAKESHADOWS", arg, arglen) && (r_fakeshadows || r_shadows.value == 2))
 		return true;
 #endif
 	if ((arglen==5||arglen==6) && !strncmp("DELUXE", arg, arglen) && r_deluxemapping && Shader_PermutationEnabled(PERMUTATION_BUMPMAP))
@@ -3146,6 +3146,9 @@ qboolean Shader_ProgramIsLive(const program_t *prog)
 static struct sbuiltin_s sbuiltins[] =
 {
 #include "r_bishaders.h"
+#ifdef VKQUAKE
+#include "r_vmtvulkan.h"
+#endif
 	{QR_NONE}
 };
 void Shader_UnloadProg(program_t *prog)
@@ -3490,6 +3493,9 @@ struct shader_field_names_s shader_unif_names[] =
 /**/{"l_lightposition",			SP_LIGHTPOSITION},	//light position in modelspace
 	{"l_lightdirection",		SP_LIGHTDIRECTION},	//light direction in modelspace (ortho lights only, instead of position)
 /**/{"l_lightcolourscale",		SP_LIGHTCOLOURSCALE},//ambient/diffuse/specular scalers
+	{"l_sourcegroup_count", SP_SOURCEGROUPCOUNT},
+	{"l_sourcegroup_pos[0]", SP_SOURCEGROUPPOS},
+	{"l_sourcegroup_rgb[0]", SP_SOURCEGROUPRGB},
 /**/{"l_cubematrix",			SP_LIGHTCUBEMATRIX},//matrix used to control the rtlight's cubemap projection
 /**/{"l_cubeworld",				SP_LIGHTCUBEWORLD},	//FTESurf Patch 1732: the projection alone, world space (INSTANCED props)
 /**/{"l_shadowmapproj",			SP_LIGHTSHADOWMAPPROJ},	//compacted projection matrix for shadowmaps

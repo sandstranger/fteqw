@@ -1,5 +1,598 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2124 — Compare runs from the leaderboard
+
+**Change.** Client QuakeC adds a Compare button beside Line. Only one leaderboard replay can hold the Comparison HUD reference; changing or clearing that reference leaves separately checked lines alone. The default comparison still works with no selected row. This reuses the existing replay endpoints and recording format. No native change, engine repin, protocol change or QC Build bump.
+
+**Verified.** A rendered Linux client on a dedicated loopback used the leaderboard's real mouse handler to select two rows. Both recordings were fetched over HTTP and became comparison references; the active button turned the HUD off without clearing the checked line. A separate runtime probe exercised the selected recording anchors and the existing default fallback. Live services and Windows were not exercised.
+
+## Patch 2123 — Keep speed through Source ramp seams
+
+**Problem.** On surf_skatelife Bonus 1, epsilon-adjusted brush entry could pick a bevel instead of a steep ramp face. On two seams it falsely grounded the player and removed downward velocity; on a third it clipped the airborne player against the wrong plane.
+
+**Change.** Source mover 18 selects the limiting plane of VBSP box sweeps by geometric entry, then backs off from that plane by the existing epsilon. Bevels that actually limit entry still count. Point/non-VBSP traces and the prop physics trace rules are unchanged. The trace cache keys the new mode; old mover pins retain their existing behavior. Updated predicting clients are needed for a mover 18 server. No wire format or QuakeC Build change.
+
+**Verified.** Same-hull casts in Momentum selected the steep ramp at all three repro spots. The updated Linux client and server cleared all three in a real save load and agreed to within 0.06 units after the initial warp. The hands-off line still reaches the map's normal fail trigger. Old v17 recordings on two maps replayed exactly; a supported bevel landing and a concave V-trough had identical v17/v18 trajectories. Lex accepted the local movement preview.
+
+## Patch 2122 — Fix Vulkan paint, rampwear and streaming allocation
+
+**Problem.** Vulkan drew paint as squares and displayed raw rampwear atlas colours. Under heavy draw loads a failed Vulkan streaming allocation could also reach the driver as a buffer bind.
+
+**Change.** Embed a Vulkan circular paint program and a matching rampwear atlas decoder. The client selects the paint shader on Vulkan, leaving OpenGL unchanged. Check streaming allocation, bind and map results and retry another compatible host-visible type when direct streaming runs out of device memory. This does not change renderer defaults or claim Vulkan performance or shadow parity.
+
+**Verified.** Paired Linux OpenGL/Vulkan captures on the RTX 2080 SUPER measured a matching circular paint mask and reduced rampwear effect error from 36.59 to 1.16 on a 0–255 scale. The Vulkan candidate passed the same control with the Vulkan validation layer and completed the Coast no-visibility stress case that previously crashed. These are GPU results from the source candidate before integration onto current main; current main was built separately. Windows was not tested.
+
+## Patch 2121 — Restore bidirectional portals on bhop_2006isback
+
+**Problem.** The World of Surf and Momentum downloads are byte-identical. The BSP's six active `linked_portal_door` entities include two that omit `partnername`: `startstage3` and `exitstage3`. Both are valid destinations but neither side rendered or crossed in the missing direction.
+
+**Change.** The shared BSP load fix supplies those two missing links, keyed by map, door name and origin in server and client QC. Explicit partners and later server `SetPartner`/activation/size updates stay authoritative. Other maps' intentionally one-way doors are unchanged. This reuses the existing portal renderer, native prediction and portal-state messages; no native pin, protocol or QC Build change.
+
+**Verified.** Linux NoDeploy built three VMs with zero warnings and passed qcframes. In a rendered dedicated 0.1.81 loopback the control had four apertures; the patch had six, rendered the two previously missing views and traversed all six directions. With 500 ms outgoing move delay, both restored directions crossed locally before the server could receive the move; with prediction disabled they waited for the server. Matched crossing positions agreed to the prediction dump's 0.01-unit precision on the initial pass. The final build also served its exact CSQC to a stock 0.1.81 client and crossed all six ways; under software rendering one crossing had a 2.22-unit offset on the first ACK, then 0.02 units. Windows and hosted lobbies were not exercised.
+
+## Patch 2120 — Predict the Chaos rings and Deadline final-stage key
+
+**Problem.** `surf_chaos` changes the activator's targetname at each ring (`*144..148`); `surf_deadline` does the same at the stage-four key (`*175`). These are immediate `OnStartTouch` outputs, not delayed map I/O. The failure teleports use negated name filters. The old prediction judged those against separately delivered player userinfo and could send a valid run back until the server corrected it.
+
+**Change.** On the two audited BSPs, seed the route name from the local player's snapshot stat and replay the existing immediate route-name rows at their brush touch edges, including the route entry/reset rows. Later commands in that replay use the new name for the named ring/key filters. Replaying starts again from the server seed; speculation never writes server name, time or run state. Legacy servers retain their prior name path. This is server and client QC over the existing stat-delta format; no BSP or engine-pin change.
+
+**Verified.** Linux NoDeploy compiled all three VMs with no warnings and passed qcframes. On the published maps with the rendered 0.1.81 client and dedicated QW, the old Deadline control falsely predicted `*184` after collecting the key. With the patch, valid key crossings did not predict that teleport at 180 or 700 ms added outgoing delay. Chaos ring-one and ring-two probes crossed the matching fail volumes without a false teleport; intentionally missing the first ring or Deadline key still predicted the fail teleport. Probes covered those interactions, not full runs or other high-latency corrections. Windows and real WAN play remain untested.
+
+## Patch 2119 — Restore the moving brushes in surf_funhouse_v1
+
+**Problem.** Four solid linear brushes and three solid rotators were frozen by default; the non-solid rotating teleport carrier was excluded from the decorative clock because its child has gameplay collision.
+
+**Change.** The verified Funhouse BSP opts four sliders into the existing solid pusher path. The map's `Open`, `Close` and `OnFully*` wiring runs against the pusher's accepted position. Four rotators use the authored angular speeds and timer reversals. Two teleport hulls and a button follow their parent; the client stops predicting those teleports at the static lump positions. Net brush transforms use existing delta snapshots and interpolation. A definition sent once cannot predict solid pusher blocking or the exact time of a server touch. The decorative logos and other maps keep their existing motion paths. No engine pin, protocol or QC Build change.
+
+**Verified.** Zero-warning Linux NoDeploy QC build and qcframes. Dedicated QW and rendered EGL on the map (entity visibility held open for the probe): all eight brushes static in the control, active in the candidate. The four sliders cycled over their authored travel and the three timers reversed their rotators. The sliding teleport and button kept their offsets and traces hit the rotating teleport's moving hull while missing its vacated position. Client telemetry sampled sub-snapshot slider coordinates; predicted static teleports fell from 24 to 22. Windows, full-route play and hosted deployment were not exercised.
+
+## Patch 2118 — Send bhop_anomalous brush walls to lobby clients
+
+**Problem.** `bhop_anomalous` has no VIS lump and its playable leaves all use area zero. The server's area filter can omit its `func_wall` brush models from snapshots even though the server still collides with them. The client cannot draw or predict collision with models it hasn't received.
+
+**Change.** Bypass the server visibility filter for inline `func_wall` models on this map only. Keep the original brush solidity, render modes and map bytes. The stock client already knows how to draw and collide with the ordinary solid brush entities. No engine, protocol or client update.
+
+**Verified.** Zero-warning Linux NoDeploy build including qcframes. With the published 0.1.81 client on a dedicated loopback lobby, the reported save pose shows the missing brush again. A controlled drop at that brush went from server-only grounding to matching client/server grounding, height and vertical speed. The same map also booted in an isolated copy of the live ARM64 server with the server-only build and unchanged client VM.
+
+## Patch 2117 — Open the stage 8 gate on surf_vegetables
+
+**Problem.** The floor trigger fired `Open`, but the solid `func_movelinear` was frozen. It blocked the authored teleport to stage 9.
+
+**Change.** Admit just the matching stage 8 brush to the existing solid BSP pusher path. It rises 257 units at 100 units per second and fires `OnFullyOpen` on arrival; the map's existing output closes it after five seconds. Other brushes keep their existing behavior. No engine, client QC, protocol or QC Build change.
+
+**Verified.** Linux NoDeploy compiled all three VMs with zero warnings and passed qcframes. On the actual BSP with the released 0.1.81 engine and a dedicated loopback client, the unpatched control touched the trigger but stopped at the door. The patched client reached the stage 9 teleport twice; the door took the authored path, waited five seconds, and reblocked the same player hull each time. The uninstrumented build also loaded the reported slot 004 and reached stage 9. No live deployment.
+
+## Patch 2116 — Time Add paint camera moves and cuts to the brush
+
+**Problem.** The first camera followed the contact it had already painted. It could lag around a bend or swing toward a distant ramp after the brush arrived.
+
+**Change.** The client frames a short lookahead along the current ramp and eases its aim and eye as the brush leaves that framing. The lookahead stops at discontinuities. A large travel gap, opposite face or hidden ramp resets the overview before its first dot is revealed, not during a batch from the old shot. Dolly steps check both the path and the view of the brush, cutting if solid geometry blocks the old view. The paint stream and engine/plugin pin are unchanged.
+
+**Verified.** Zero-warning Linux NoDeploy build, including qcframes. Dedicated QW plus EGL on Classics stage 13: continuous moves on the opening stretch, gap cuts before dots 282, 386, 425, 460, 483 and 518, and an obstruction cut at dot 422. The 528 saved dots (35 inverted) were byte-identical to P2115; normal HUD and view returned after the hold. Captured all 208 frames at 24 fps. Kitsune still painted 51 dots on a demo row and zero on the row without a demo. Gameplay feel and manual input acceptance remain pending.
+
+## Patch 2115 — Paint recorded ramp contacts from the scoreboard
+
+**Problem.** Lines shows a run's trajectory, not where the rider actually touched the map. There was no HUD-free way to reveal a run as paint on its ramps.
+
+**Change.** Add paint reuses the scoreboard's replay acquisition and replay lifetime, without building the scrubber, HUD or line. A bounded sample reader uses recorded contact planes and standing/ducked hull support points, projected onto the visible surface, to mark both floor and overhead ramps. Older/imported runs use local hull/slope traces. The existing local paint brush and limits apply; contact dots arrive about every 10 ms rather than waiting through long gaps in the demo. An approach-side TAS Overview shot reframes on advancing paint, slowly orbits, and pulls clear of obstructions. The HUD and viewmodel are hidden during the cinematic only. The native table supports an optional tenth cell; older providers fall back to the existing SUI table.
+
+**Verified.** Linux NoDeploy fteqcc build: all three QCs, zero warnings. Linux ImGui plugin built with warnings as errors. Isolated dedicated socket and EGL client: Kitsune stage 2 recorded row produced 51 dots; its companion lobby row had no action and the same command put down zero dots. Before/during/after screenshots show the button beside Lines (SUI and native), the painted ramp with no HUD, and HUD restoration. Classics stage 13 saved 528 dots, including 35 with an inverted slope normal; the saved brush was RGB 255/32/152 at size 28. The previous ImGui plugin fell back to SUI and still painted 51 dots. The unchanged replay checker passed its 1,467 checks; its read-only scan of 582 existing files reported 138 corpus faults (including header-only lobby rows). Live online fetch, real mouse/Esc input and owner camera-feel acceptance were not exercised by that smoke test.
+
+## Patch 2114 - Reserve space for player updates in QuakeWorld snapshots
+
+**Problem.** The replacement-delta budget left room for the entity admission margin but omitted the snapshot framing. When optional stats filled the rest of a datagram, the entity loop could admit no updates after writing the header.
+
+**Change.** Reserve nine more bytes for the opcode, server time, optional reset index and terminator, ahead of optional stats. This affects QuakeWorld servers using replacement deltas. No wire-format, client, or movement changes.
+
+**Verified.** The delivery fixture uses production framing and admission checks with a representative local-player delta. Both exact-boundary cases (plain and VR with reset) fail without the reserve and pass with it; with spare room, a numeric stat and the entity update both fit. 54 scheduling and 16 delivery checks passed. On `surf_tensor2`, the released 0.1.81 client loaded, held and released a save with both dedicated servers on clean and impaired loopback. That real-client test did not reproduce the reported snap-back or exercise the tight budget. This fix is not a diagnosis of that incident.
+
+## Patch 2113 - Chat portal Practice, share feedback, and weapon mouse controls
+
+**Problem.** Solo portal equip required both `net_enabled 0` and cheats. Share could close before sending a portal request, and several rejection or cancellation paths had no feedback. Weapon attacks depended on the user's current mouse binds.
+
+**Change.** Let a solo loopback player use portal Practice without global cheats or a network restart. Keep the existing lobby opt-in and per-attempt Practice rules. Both chat aliases and console commands use the same server equip path. A Share portal request gives the server the final decision, with a reason when refused; share outcomes reach both players. A CSQC opt-in at native gameplay dispatch routes mouse presses through the normal attack and release commands without writing to the binding table. UI mouse handling and old gamecode keep their ordinary path. No protocol or QC build number change.
+
+**Verified.** Linux isolated client/server runs exercised both chat aliases, the linked pair fired by real mouse events with custom binds, switching to USP, disabling the override/viewmodel and dropping. The dedicated two-client run showed the portal offer card and verified F3 accept, Practice for the guest, stop, and offers-off feedback. Separate offers verified a one-mark layout delivered, a position-only save accepted, and F4 declining live paint. Linux client/server and all QC compiled; Win64 client/server cross-build and TLS audit passed. No Windows runtime or hosted deployment.
+
+## Patch 2112 - Live speed cap and server console readback
+
+**Problem.** The GoldSrc and stock HL2 profiles set `pm_maxvelocity` to a fixed value, so the player and prediction ignored changes to `sv_maxvelocity` even with cheats on.
+
+**Change.** Leave `pm_maxvelocity` at its follow-server setting in those profiles while keeping their default `sv_maxvelocity` (2000 for GoldSrc, 3500 for HL2). The existing movement lock still refuses changes with cheats off and restores the profile cap when cheats are turned off. On remote signon, print the server's advertised `sv_maxvelocity` in the console; the bare cvar query continues to read the live server value. No protocol or QC build number change.
+
+**Verified.** Dedicated Linux loopback with a zone-free BSP30 using the automatic AG 250 profile: `sv_maxvelocity 100` limited forward movement to 100 u/s, raising it to 6000 allowed 320 u/s without a map reload, and turning cheats off restored 2000. The client reported 100 on join, 6000 on query after the change, then 2000 after relock. Linux client/server and QuakeC builds, `pm_selftest`, and Win64 client/server cross-build and TLS audit passed. No Windows runtime or hosted deployment.
+
+## Patch 2111 - Import local GoldSrc maps on Linux
+
+**Problem.** Ad-hoc GoldSrc BSPs can collide with Source map names; the official GoldSrc downloader must not accept local packages as catalogue entries.
+
+**Change.** Add an offline Import action in the GoldSrc finder. It scans a local folder and ZIP/RAR inbox with a bounded Python helper shipped under the existing signed asset namespace. The Linux client checks both helper files against its byte pins before execution, passes data paths as arguments, and polls completion without blocking the menu. The importer puts unique per-map PK3s in a separate local index. Local Play checks the PK3, mounts it and its installed GoldSrc dependencies, and retires the mounts at map change. Server-sourced commands and dedicated map loads keep the official catalogue path. Windows keeps the official GoldSrc library without the Linux import action.
+
+**Verified.** Linux and Windows engine builds, QC builds, synthetic archive/folder cases, and a Linux offline finder click/search/play followed by a same-named Source map (GoldSrc mounts retired). Validated the carried helper files and refusal of a mismatched helper. No public deployment in this patch.
+
+## Patch 2110 - Story/Event search and catalogue editing
+
+**Problem.** Players had to scroll entire ladders, and adding or changing a Story/Event course required editing and publishing a file outside the game.
+
+**Change.** Add per-ladder search and a SUI editor for linked Developer accounts: fill or append slots, unlist/relist, edit Bronze through Platinum, bulk apply a challenge, and change trophy unlocks. Show reserved-slot and missing-rule counts. The native menu signature binds `storyedit` to the exact payload hash and is allowed only while disconnected. surfd checks the linked Developer badge, validates the ladder and publishes atomically against its revision. Editing is opt-in; no new protocol/evidence or QC Build.
+
+**Verified.** Native Linux EGL with rendered menus and loopback-only surfd: Story and Events searches, an unchanged locked result, confirmed map/Platinum publication, unlist/relist, and bulk challenge plus unlock change. The linked Zoner control could not open the editor. Backend tests cover permission, revision and parser behavior; no live catalogue or service changed.
+
+## Patch 2109 - Source rendering fixes for the Vulkan preview
+
+**Change.** Include built-in Vulkan Source material programs and their reproducible shader generator. Improve water captures and fog, 3D sky rendering, unlit and lightmapped materials, alpha effects, and Source prop vertex data. Supply valid fallback normals and tangents when an imported model omits them. Reduce streaming uniform padding to the device's safe alignment and reuse baked prop colours where supported. Keep the existing renderer default; auto-exposure and other experimental paths remain opt-in. No gameplay, network protocol, or QC Build change.
+
+**Verified.** Linux client and HL2 plugin builds; 21 paired OpenGL/Wayland Vulkan camera captures on surf_tensor2, surf_demise, ahop_coast, and bhop_canals using the embedded shaders and no loose Vulkan blobs. The Coast sweep reported no Vulkan validation errors. The generator validated all 19 shaders with SPIR-V tools. Windows x64 client, dedicated server, and HL2 plugin cross-build and TLS check passed; Windows native runtime was not tested. This is a preview: image and performance parity, particularly in Demise's prop-heavy scenes, is not complete.
+
+## Patch 2108 - In-game network and FPS reports
+
+**Problem.** Players feeling repeatable stutter had to collect multiple console dumps. A packet sequence gap, late client read, and slow frame could look similar on the graph.
+
+**Change.** F3's report panel and `report net` start a passive, opt-in 30-second capture. Sample accepted QW packets, move-ACK RTT, read timing, unexplained sequence gaps, server-reported choke, bytes, client frames and prediction, in 2-second buckets. Auto-submit via the existing report inbox, show the report number on acknowledgement, retain a failed upload for manual retry, allow discard before send. No screenshot, account hash, address field, or packet contents. No rate, HUD, game protocol, movement, or backend schema change. This is client-read timing, not kernel arrival timing or a paired server trace.
+
+**Verified.** Linux OpenGL over real dedicated UDP with elevated RTT, injected gaps and a low FPS interval, graph/frame HUD disabled. Cancelled run produced no upload. Local unmodified reportd accepted the same diagnostic on retry after the fixture forced a 503, and the client printed its stored report number. Recorder, graph and reportd regression tests passed; Win64 cross-build only (no Windows runtime or hosted rollout).
+
+## Patch 2107 - Zoner is the zone publishing grant (backend only)
+
+**Problem.** Operators could assign the Zoner badge in Accounts but the signed zone upload checked an unrelated service allowlist.
+
+**Change.** Check the stored Zoner badge for the account proven by the signed upload. Keep existing link, ban, client, and payload checks. Removing the badge blocks future submissions; other badges and the legacy role alone do not authorize them. Keep legacy data for rollback, and refuse a legacy cutover that silently removes active access.
+
+**Verified.** Signed upload, inventory and installer tests pass, including badge-only authorization, revocation after challenge, and read-only cutover checks. The full zone suite has its known malformed-history failure on the local stack. No game, engine, or QC Build change; not a live rollout.
+
+## Patch 2104 - Search the admin Accounts page and clarify badges (web only)
+
+**Problem.** The admin Accounts table cannot filter its rows, and the distinction between recognition badges and publishing grants is hidden in the badge management dialog.
+
+**Change.** Filter the authenticated list in the browser by player name, SteamID, badge, item, state, or note. Show badge names, keep the filter after actions, and distinguish the Zoner badge, Zone Admin grant, and Mapper Admin's F8 access. No new endpoint, role, permission, or engine change.
+
+**Verified.** Chromium control and subject on an isolated Flask service, including a real targeted badge removal with a filter active. Inventory tests exercise all manual badge grants and revocations through the admin route and check the game/API reads. Signed zone upload denies a Zoner badge on its own, accepts with a separate grant, and denies again after revoke. The full zone suite still has its baseline malformed-history failure on the local Flask/Python stack; the upload suite passes.
+
+## Patch 2103 - NaissanceE authored lighting and grouped OpenGL prop passes
+
+**Problem.** NaissanceE uses hundreds of Source light entities and per-axis Strata prop scales. Importing all lights with individual additive prop passes makes some views expensive, and a single render scale does not preserve the authored shape.
+
+**Change.** Opt in to Source realtime light import and OpenGL grouping through the NaissanceE render CFG. Group eligible opaque prop passes without removing lights; unmatched materials, shadowed lights and forced PBR use the ordinary path. The renderer reads the allowlisted integer `// render_set` declarations from trusted loose `cfg/maps/render_*.cfg` headers before loading the client world, independently of script `exec`. Other maps retain the default light importer. Strata props retain their authored render axes, without changing their collision transform. No movement, protocol or qcbuild change.
+
+**Verified.** Linux OpenGL at stock specular settings: 909 lights imported and grouped/ungrouped/grouped snapshots across three stationary views averaged about 10.2/15.9/10.1 ms, 3.3/8.0/3.3 ms and 2.6/7.9/2.6 ms. The ungrouped images were comparable to repeat capture variation. Map transition restored the defaults; a trusted loose declaration applied while a symlink targeting outside the mount did not. Vulkan X11 loaded and presented the map without using OpenGL grouping. Win64 client and HL2 plugin cross-build and TLS object audit passed; no native Windows playthrough or hosted deployment.
+
+## Patch 2102 - Lobby portal Practice and automatic Portal weapon mounts
+
+**Problem.** Public main lacked the portal Practice implementation from the 0.1.80 release branch. Retail models and materials also required manual setup, and everyone saw the same portal colours.
+
+**Change.** Bring the released portal Practice mover, visibility updates and exit-plane clipping to main. Only the owner and consenting guests can traverse its gates. Both weapon commands request the corresponding fixed Steam VPK, mounted client-side at low priority for the session only. Separate model and material names keep the two retail weapons from colliding. The game keeps a non-retail fallback and uses owner-specific local/remote rim and effect colours. The lobby profile enables Practice without requiring cheats.
+
+**Verified.** Linux engine client, dedicated server and HL2 plugin build; all `pm_selftest` checks pass. Dedicated loopback lobby with `net_enabled 1`, `sv_cheats 0`: both retail models equip and draw without manual mounts, the guest traverses after accepting, and the unshared runner cannot cross. In the timed fixture only the unrelated runner's stage and finish reached the local submission sink. This is not a hosted-lobby deploy or a Windows runtime check.
+
+## Patch 2101 - Align the net_graph In and Out columns
+
+**Problem.** The bandwidth row used two units and its labels did not line up with the packet-rate row.
+
+**Change.** Both rows put In before Out and use a shared font-measured column offset. Bandwidth uses decimal kB/s only. Rate sampling, loss, choke, and demo placeholders are unchanged.
+
+**Verified.** Linux OpenGL over real loopback UDP: both columns aligned in modes 1–3, with unequal live rates in kB/s matching `cl_status` after conversion. The off control hid the graph. Bandwidth and choke fixtures passed; the edited source compiled for Win64 with MinGW. No Windows runtime check.
+
+## Patch 2100 - Remove the false [menu] label from global chat (client QC only)
+
+**Problem.** The lobby client treated any room message without a recognized legacy lobby tag as a menu post. Current lobby messages carry a map/course prefix and got mislabeled too.
+
+**Change.** Format other room messages as `Name: body` without guessing their origin. Preserve the stored body, legacy lobby tags and board announcements. No change to sending, storage, protocol, engine code or qcbuild.
+
+**Verified.** Both QC builds had zero warnings and passed qcframes. Headless Linux, isolated dedicated socket: `p2100-roomchat.cfg` reproduced the false label on the old build and checked eight formatted outputs per build, including stage, bonus, spectator, bracketed text, legacy tags and board announcements. Synthetic relay input; no live deployment or rendered HUD test.
+
+## Patch 2093 - Measured upload and download in net_graph
+
+`net_graph` modes 1–3 show client Out/In throughput in bytes/s and bits/s below the packet counts (now labeled `pps`). Decimal prefixes scale each unit independently. The new row uses the same client-socket sample as `cl_status`, not the configured `rate` or `sv_maxrate`, and shows `--` during demo playback rather than counting replay bytes as network traffic. No networking policy or protocol change.
+
+**Verified.** `tools/test_netgraph_bandwidth.py` exercises the production formatter and socket sampler, including a two-second bucket, direction, idle, and demo behavior; the existing choke fixture passes 9/9. A standalone Linux dedicated server and OpenGL client over UDP showed about 2.5 kB/s incoming and 3.8 kB/s outgoing, consistent with `cl_status`, while `cmd rate` still reported a 200000 B/s limit. Modes 1–3 and off checked at right, center, and left; the changed Win64 unit compiles with MinGW, not tested in-game on Windows.
+
+## Patch 2092 - Static-prop pixel fades restore the ahop_coast train
+
+**Problem.** The bridge train is compiled into the Source static-prop lump, not the entity list. The loader dropped the screen-space fade flag and treated the cars' 32/24 pixel thresholds as distances in world units. The models loaded but were culled along the bridge.
+
+**Change.** Retain the fade mode, then use the projected model bounds to fade by size in the current view. A pixel threshold cannot exclude a prop from the world-distance candidate cache. Props with ordinary distance fades or no authored fade retain their existing policy. D3D9 and legacy D3D8 report the real 3D viewport to the fade calculation, including subviews. No map override, collision or protocol change.
+
+**Verified.** Matched OpenGL shots from the save-10 bridge pose on the original map: current-main plugin hides the train; the candidate shows the tanker and freight cars with the candidate cache on and off. The view stayed fixed in a separate FOV 100/150/70 comparison with the same 74-entry candidate list. The production helper passed 91 checks at `-O0`, `-O2` and with ASan/UBSan. Win64 HL2 plugin links and the active D3D9 source compiles with MinGW; no native Windows run. D3D8 is off in the normal Win64 build and fails to compile with the same unrelated errors in both arms when enabled explicitly. The stock Vulkan Wayland control failed at swapchain initialization before loading the map, so Vulkan runtime is unverified.
+
+## Patch 2091 - Replay video: hide net_graph and tune the shutter (game menu QC only)
+
+**Problem.** The engine draws `net_graph` outside the replay HUD, so it leaked into videos with HUD set to Hidden.
+Film blur averaged only two to four frames, depending on the selected rate, and the presets were the only choices.
+
+**Change.** Suppress and restore `net_graph` as a capture setting for Hidden takes. Light and Film sample up to 8 and
+16 subframes respectively; Custom sets subframes and shutter length separately. The menu caps subframes against the
+existing 1000 Hz engine capture limit so video rate and playback time still agree. The raw PNG fallback captures at the
+output rate without blur. No engine code, engine pin, protocol or qcbuild change.
+
+**Verified.** Linux listen-server control, `p2091-vidrec.cfg`, with a synthetic one-second replay. The old menu exports
+the graph in a Hidden take. The new menu omits it, restores `net_graph 3` after the take, and keeps it for Shown.
+Custom 16/50 sends 480 subframes per second with eight blended; FFprobe reports 59 frames at 30 fps for both the
+blurred and unblurred takes (796x570, 1.966 s including the end hold). With FFmpeg absent, both raw takes save PNGs
+at 30 fps. All three VMs compile without warnings and qcframes passes. Windows and subjective blur review are open.
+
+## Patch 1948 - Saved player colours: your pick always wins (game QC only: sv_lobby.qc, cl_avatar.qc)
+
+**Problem.** A lobby gave a requested body swatch only while nobody else wore it, so a saved colour depended on who was
+there. With Patch 340's random free colour, Auto differed from lobby to lobby.
+
+**Change.** Body colour is exact body RGB, then the older `lobbyrgb`, then the saved swatch whoever else wears it, then Auto:
+a hash of the linked account, or of the game GUID without one. Auto resets the body only; the belt is a separate choice.
+Two players may wear the same colour (Lex, 30 Nov). This replaces Patch 340's free-colour rule and Patch 1941's
+shared-colour rule: a hashed Auto never re-rolls. Patch 1941's staggered pose publishes are unchanged.
+
+**Verified.** `tools/player_colour_smoke.py` in an isolated network namespace with synthetic linked accounts, patch-1947
+engine: main's game code (b1b094e2, or 2d06ddd9, which only adds a record) gives a second player asking for green magenta;
+this change keeps both green with separate belts. Body and belt follow the account to a second lobby and install, exact RGB survives a
+restart and a second lobby, and Auto clears the body only and survives a lobby hop. All three VMs compile in a clean
+checkout and qcframes is clean. Headless only: the in-game look is in lextest.md. Not on the lobbies.
+
+## Patch 1947 - Preserve translucent Source detail sprites (hl2 plugin)
+
+**Problem.** The special detail-sprite shader hard-cut every atlas at alpha 0.5.
+Coast's grass atlas explicitly asks for translucency, and many of its filtered
+texels fall below that cutoff, so grass could appear sparse before reaching its
+actual distance fade.
+
+**Change.** For detail atlases explicitly marked `$translucent`, combine sampled
+texture opacity with the existing squared-distance coverage. Dither once rather
+than sorting/blending the cells; this approximates coverage, not full Source
+surface compositing. Authored `$alphatest` keeps its threshold (and existing
+alpha-to-coverage option); unmarked and additive atlases retain the fallback
+cutout. Cell culling, authored distances, no-shadow detail surfaces and ordinary
+model/shadow shaders are unchanged. Fiellu's CS:S foliage is an ordinary cutout
+prop and did not reproduce the reported transparency with its provider mounted;
+no foliage-specific model or global alpha override was needed.
+
+**Verified.** Native Linux GL on the actual maps and a four-opacity Coast card,
+including stock, custom cutout, mixed mask/opacity, near/fade/end/far, detail
+disable and restart controls. `tools/test_detail_opacity.py` exercises the script
+options and compiles the shader permutations. No claim of closed-Source pixel
+parity or support for previously unhandled detail material proxies/additive blend.
+
+Integrated 30 Nov 2026 with Patch 1944. That build compiled and passed its load probe, but this patch was not re-tested separately in it.
+
+## Patch 1944 - Blob-shadow crash, Source water haze and warp, additive fades, point-sampled textures, fingerless-glove skin (client renderer, hl2 plugin; game QC cl_knife_catalog.qc, knife_skin.glsl)
+
+**Problem.** Five client faults, each found and fixed in its own task root. (1) Both blob-shadow producers called the decal callback
+with its newer context fields (shader, flags, page, lighting, UV range) uninitialised, and `BE_GenPolyBatches` indexed the batch list
+by an unchecked shader sort; a released Linux crash decodes to that indexed read. (2) `r_shadows` 2.5 counted as mode 2, and other
+values above 1 went to the blob path as an opacity. (3) Source translucent passes fogged their colour before Patch 1814's linear-light conversion, so a fully
+fogged pass brightened the surface behind it. (4) `vmt/uwoverlay` failed to compile on NVIDIA GL (conflicting
+`e_rendertexturescale` declarations), and Source water fell back to Quake's whole-view warp. (5) An `AddA` particle whose fade went
+below zero darkened a float target. Also: point-sampled Source textures shimmered at range, and the bare skin under fingerless
+gloves drew black when another bare-arm texture won the path.
+
+**Change.** (1) `CL_Decal_InitStrips` initialises every producer and opens strips lazily; the sort is range-checked. (2) Only exactly 2
+selects shadow maps; the blob opacity is clamped to 0..1. (3) Fog is applied after the conversion (`hl2_fog_alphamul 1` keeps the old
+path). (4) `uwoverlay` declares what it uses; a Source map's water never uses the Quake warp, and only GL draws an authored overlay
+(Vulkan and D3D draw none). (5) Such particles are skipped when drawn; their simulated fade and lifetime are unchanged.
+Point-sampled VTFs keep nearest magnification but use a filtered minification footprint (`IF_POINTMIP`, GL only); Patch 1559's
+alpha-bearing NOMIP textures are unchanged. The bare-arm surface uses the mounted Legacy texture with `knife_skin`.
+
+**Verified.** Integrated on 6db7e5efc / 64a2dbe2 with P1930, P1947 and P1902: 146 compiler warnings before and after with the same list,
+all three VMs 0 warnings, and the regenerated `mat_vmt_progs.h` matches apart from its banner. Native NVIDIA GL, main against this build,
+same probe: main logs the `uwoverlay` compile error on `surf_tensor2` and this build does not; main curves the view underwater and
+this build does not; the forearm and fingers of glove row 37 are black on main and skin here. Both builds finished the nine-value
+`r_shadows` sequence on `surf_rampbug` and the loads of `surf_anubis`, `surf_fiellu` and `surf_pantheon_css`. NOT shown by this run:
+the blob-shadow crash (it did not recur in the author's control either; found by inspection), the haze fix (the pose is too dark to
+judge) and the particle fade; those rest on each author's own arms. `surf_despair`'s distant brick is visibly smoother, but the
+whole-frame difference between quarter-unit steps was mixed (2.78/2.99 on main, 3.10/2.58 here), so reduced shimmer is NOT
+confirmed here and the look awaits Lex. Vulkan compiled but was not run; D3D was neither built nor run.
+
+## Patch 1943 - The HUD editor scrolls at full size, and the strafe bar has a width and a height (game QC only: cl_hudedit.qc, cl_hud.qc, sh_uikit.qc, sui_sys.qc)
+
+**Problem.** A player: hud_edit "becomes blurry" when its options open, and the strafe bar's width cannot be set. Since build 65 the panel halved its scale when an open pane made it taller than the window (16 px text to 8): at 1280x720 a pane of one or two options did it, at 1080p Display Info and Line labels did. The strafe bar was a fixed 260 x 6 units.
+
+**Change.** The panel keeps its scale. Its list, between the title and the `reset all` / `done` block, is a `sui_scroll_view`; the thumb sits in the right-hand padding, so the rows keep their width. Opening a pane keeps the clicked row in place where there is room, then scrolls the whole pane into view. The wheel is taken only over the panel (both notches are +jump in default.cfg), and a notch's release goes where its press went. `sui` works out what is under the cursor only when the mouse moves, so the editor looks again when its rows move under a still pointer. A number field scrolled out of view is dropped, as a closed pane's is; one cut by the view's edge is clipped to it, and the view's clip is put back after it. `sui_scroll_view_begin` pushes its content frame on whole pixels (the offset keeps its fraction); menu.dat shares it. `hud_strafe_width` / `hud_strafe_height` multiply the shipped size (the length is capped at the screen's width), from drag bars (option kind `r`, 25-400% in 5% steps) on the kit's new `UK_Slider`. `reset all` writes both as literals, and the editor's placeholder uses the same size function as the bar.
+
+**Verified.** Control: v0.1.77's source with its own fteqcc rebuilds the live lobby csprogs 5851689c and qwprogs 1d4c4934; this build's qwprogs is the same 1d4c4934 (csprogs 0ba7b73f). 0 warnings, qcframes clean; a clean checkout of the commit gives the same three files as the tested build. Headless rig on the 0.1.77 dev engine at 1280x720, 1280x515 and 1920x1080, and hud_scale 1, 2 and 3 at 1080p. Pointer on Splits' show/hide box, one notch down, click without moving: this build sets the text-size chip now under it; the same build without the re-check turns Splits on. A thumb drag reaches the end; a notch off the panel is not taken. The number field types and applies, is clipped when half out of view, and closes when scrolled out (checked at 1280x515; the first run at 1280x720 never scrolled it out, so it proved nothing). `reset all` returns both sizes to 1. The bar is 260 / 520 / 1040 px at 50 / 100 / 200%, and 900% stops at the window's width; in noclip the placeholder has the drawn width. Turning on the ground, the fill ended at frac -0.023 (50%) and 0.044 (200%), each between the `hud_strafe_probe` readings before and after its shot (-0.020 and -0.027; 0.143 and 0.037). Not tested: a real mouse, the fill in the air or on a ramp, menu.dat's scrolling lists, and a client older than 0.1.77.
+
+## Patch 1942 - Binary Source prediction phase for clients that ask (engine common/protocol.h, server/server.h, sv_main.c, sv_send.c, client/cl_main.c, cl_parse.c)
+
+**Problem.** Stat 179, the Source prediction phase (Patch 924: owner, command tag, sub-tick carry, cs16 stamina), is QC text and changes with every command, so it rides nearly every reply: 21 B on the wire for a 66-tick spawn, 26-28 B in cs16. Patch 1935's capture put it at 42.6% of downstream payload; Patch 1939's shortest-decimal form saved 1 B of it.
+
+**Change.** A client puts `*phasebin 1` in its userinfo. For such a QW client, `SV_WritePendingStringStat` parses the QC text with the grammar `CL_CacheSourcePhase` reads and writes `svcfte_sourcephase` (95): flags byte (1 = stamina), owner byte, the tag as a long, the carry as raw float bits, then the stamina. Pending/resend bookkeeping is the text path's, so a lost packet resends the current value; text that does not parse stays text, so the client's own checks see it. The client rebuilds the text (`%.9g` reads back as the same float) and calls `CL_SetStatString`, so caching, MVD playback and validation are unchanged. `sv_phasebin 0` sends text to everyone. Older clients do not ask and older servers ignore the key, so both keep the text. Text of 64+ characters (the client's own cap) stays text, and the client ends the game on flag bits it was not promised rather than misread what follows. Known cost: a QW demo a P1942 client records holds svc 95 raw, so older engines cannot play it (run evidence and server MVDs carry no such packets).
+
+**Verified.** Loopback relay rig, one session switching `sv_phasebin` 0 -> 1 between arms on `surf_gigapede`: 21 B text -> 11 B binary, mean downstream payload 53.53 -> 43.60 B per update (-18.5%); the text's `0.00800001`, the client's rebuilt `0.00800000969` and the wire bytes are all float 0x3c031279. cs16 (`sv_movementprofile cs16`): 26-28 -> 15 B, mean 82.55 -> 64.75 B, stamina rebuilt. The 0.1.76 client on this server and this client on the lobbies' b6603fe98 server both kept text. 0 prediction errors moving in every arm. `tools/test_sourcephase_stats.py` (already stale on main: no PHYSMODE_AG) compiles the new helper and adds ten binary-path cases: 69/69 checks pass. Two independent review rounds: no blocking defects; round 1's should-fix items (demo note above, the fixture) and the length/flags nits are in, round 2 found nothing new. Lobbies need their engine swap; players need a release.
+
+## Patch 1941 - Lobby avatars: staggered pose publishes, and shared colours that stop re-rolling past 12 players (game QC only: sv_pose.qc, sv_lobby.qc)
+
+**Problem.** Two costs in a full lobby, found while measuring P1939 with 24 bots and one viewer. (1) At a publish gap of one tick every body publishes every tick, so when the lobby grows past `lobby_av_budget`'s threshold and the gap becomes two, every body skips the same tick and publishes on the same next one, and stays in step: snapshots alternated 51/73 B and 534 B. (2) With 13+ players all twelve colours are taken, so both holders of a shared colour saw it as taken, found nothing free and re-rolled it every colour pass. Bodies and chat names changed colour, and `topcolor`, `bottomcolor`, `tc`, `lc` and `lrgb` were re-broadcast to every client for each such player: 65 KB in 6 s at 25 players, during the 4 Hz window after a join (1 Hz after).
+
+**Change.** (1) A routine publish is due on a moved tick when `(pb_frame + entnum) mod pb_capticks == 0`; the same frame again refreshes (two commands in one frame), and a missed phase goes on the next packet past the gap. Gap 1 is unchanged. (2) `Lobby_ColourFor` keeps the held colour when no colour is free; when one frees up, the first sharer moves to it.
+
+**Verified.** Dedicated server + 24 spinning bots (rig-only `ConsoleCmd` hook, not committed) + one headless viewer through a counting relay, 6 s, `cl_shownet 2` accounting at the client. Per update: mean 469.7 -> 298.5 B, p50 533 -> 293, p90 1140 -> 315, p99 2104 -> 533, max 2136 -> 555; svc_setinfo 65,403 -> 0 B; pose LOOK sends 881 -> 24; downstream 31.3 -> 19.9 KB/s. The control run's 31 KB/s is over the old 30,000 client rate. No production or multi-client test; the client (cl_body.qc) is unchanged.
+
+## Patch 1939 - Old clients' default rate lifted on lobbies, choke causes in cmd rate, a shorter prediction string, per-second rates that divide (engine common/net_wins.c, server/server.h, sv_main.c, sv_send.c, sv_user.c; game QC sv_main.qc, sv_player.qc, cfg/lobby/lobby.cfg)
+
+**Problem.** Follow-ups to Patch 1935's audit. (1) The 200,000 B/s client default reaches players only with a release, and the lower of client and server rate wins: every released engine still asks for 30,000 B/s, while a lobby's body stream alone may spend 24,000 B/s per viewer (`lobby_av_budget`). (2) net_graph's Choke merges two causes: the rate limit withholding a reply, and two client packets arriving before one server send pass (QW sends one reply per pass). Raising `rate` fixes only the first. (3) Stat 179, the Source prediction phase string, rides nearly every reply and printed the sub-tick carry with `%.9g`. (4) `NET_GetRates` and its two siblings multiplied a bucket's counts by its elapsed seconds instead of dividing, so a 2 s bucket read four times its real rate in `cl_status` and the old `r_netgraph` text.
+
+**Change.** (1) Lobby QC, once a second: a real client whose userinfo `rate` is exactly `30000` and whose `*ver` names no `-patch-` tag or one below 1939 (the first tag carrying P1935's own migration) gets `forceinfokey(rate, lobby_ratelift)`, default 200000. Only the server's copy for that connection changes, never the player's config; any other value is left alone, and an old client cannot pick exactly 30000 on a lobby (29999 works). `lobby_ratelift 0` turns it off. (2) Two per-connection counters at the existing choke sites; `cmd rate` adds `Choked replies since connect: N by rate, M merged`. (3) `SV_PhaseNum` sends the shortest of `%.6g`/`%.7g`/`%.8g` that reads back through `stof` as the same float, else `%.9g`; the precision is kept per player and recounted only when the carry moves. Values under 1e-4 keep `%.9g`. (4) One `NET_RollRates` divides; the three copies call it.
+
+**Verified.** Linux dedicated server + headless clients over loopback UDP through a counting relay, isolated netns (rig in FTESurf-worktrees/netrate2-20261130-b7). (1) The released 0.1.76 client (`git-9196-patch-1916-10`, default 30000): `cmd rate` 200000 within a second, server log names the lift, its own `rate` cvar still `"30000" (default)`; `rate 25000` kept; `lobby_ratelift 0` control stayed 30000; a patch-1939 client's explicit `rate 30000` was kept. (2) `rate 2500`: 554 rate chokes in a 5 s arm, none after 200000. A relay sending upstream packets in back-to-back pairs: 167 merged, 0 rate, 66.7 up / 33.3 down pps at 200000. (3) Every float in [1e-4, 2000] (204 million) reads back identically through `strtof`, 0 mismatches. On `surf_gigapede` the spawn carry was `0.0120000103` -> `0.01200001`: 1 B a reply (22 -> 21 B stat), 3654 -> 3585 B/s. An exact 0.005 saves 8 B; a real cut needs a binary encoding (not done: protocol and replay gate). 0 prediction errors moving, new and 0.1.76 clients. (4) Client at 1.4 fps (700 ms frames, 1.4 s buckets): relay 1.428 pps; fixed `cl_status` 1.42857, 0.1.76 2.8. No production, Windows or WAN test; the counters reach the lobbies with their next engine swap.
+
+## Patch 1930 - Use air fog for Source Water refraction looking out of a pool (OpenGL)
+
+**Problem.** Looking out through water, distant dry geometry was fogged as though the entire ray ran through the pool.
+The live refraction pass copied its parent view's water fog and then the water surface pass applied its own fog at the interface.
+
+**Change.** When the primary Source view selected authored linear water fog, an upward world Water refraction with depth
+blends the existing air fog for that capture only. This matches Source's `CUnderWaterView::CRefractionView::Draw` calling
+`EnableWorldFog` before drawing above-water geometry. Use the existing refraction-depth Water marker so shared batches are
+covered. The outer view keeps its authored water fog and its normal restore path. Above-water refraction, glass, reflections,
+non-level surfaces, portals, nested/other backends, and fallback fog are not changed.
+
+**Verified.** Focused C selector test, Linux release build, matched real NVIDIA OpenGL air/entry/exit and raw refraction
+captures. Captured dry geometry regained detail with authored submerged geometry unchanged. A separate supported coastal
+map preserved sky, air and submerged foreground controls. This does not change material parsing, controller values,
+exposure settings, warp, or the above-water look of the water surface.
+
+Integrated 30 Nov 2026 with Patch 1944. That build compiled and passed its load probe, but this patch was not re-tested separately in it.
+
+## Patch 1927 - Angles judged for the attempt after a recording's last restore (readers only, game 2aa51dbb..7b040502)
+
+**Problem.** Any valid `resume` or `retry` made reccheck's angle join "unavailable" for the whole run: no command rule,
+no journal anchor, angles BLIND for every restored run, including clean retries, which stay ranked (20 Nov).
+
+**Change.** tools/reccheck.py (+ rcptcheck's stored detail); no format change. SV_RecRewind cuts the body back to the
+loaded save's mark, so the attempt after the last valid restore is joined on its own: its first move at the restore's
+tick (plus a retry's parkclock gap), its frames the tail of P1922's kept frames whose command numbers run on from its
+first command (without a P1922 step there, frames within VIEW_RESTORE_LAND of the tick are left out). The existing
+one-frame, sweep and command rules and the journal anchor judge it; conviction counts the attempt alone and the sweep
+rule needs 100 joined moves. Any in-run move before the restore keeps the angles from clearing: BLIND at best, never
+OK. Abstains (unavailable, as before) when no `cseq` anchors the first move or it is unnumbered, a pause, a viewing-clock
+edge or an fzin outside the restore's own hold follows, a restore record after it is malformed, the reset-history
+guard is closed, the hold clock is unusable, or P1922 faulted the run clock.
+
+**Verified.** reccheck 1463 / rcptcheck 924; 54 new reader cases (main fails most) and 23 receipt cases; a mutant of
+every guard and frame rule fails its arm. Real pairs: the rig rewind and load and the live restored receipts that
+number their moves join at a steady delay, command rule 0.00% off path, journals hold. Pi shadow through
+sweep.read_receipt over all 3118 live receipts: no verdict, angles or journal change (4 receipts' stored detail only).
+Three review rounds (correctness, adversarial). Limits: moves before the last restore are not yet judged; unnumbered
+attempts stay unavailable; the one-frame rule's false positive below a 2-tick command delay (local saves only) now also
+reaches restored attempts (BACKLOG). Rides the next surfd generation; no receipt verdict changes on the live fleet.
+
+## Patch 1940 - Import Momentum BHOP-HL1 into a separate board (WOS backend only)
+
+**Problem.** The Momentum importer used map-name prefixes to decide what to fetch. It missed some bhop maps and did not import the separate BHOP-HL1 mode.
+
+**Change.** Select the boards advertised by Momentum. Keep standard bhop and BHOP-HL1 times, personal bests and replay links separate. The live account queries retain their partial index; WOS ranked results and existing combined boards are unchanged. No engine build, protocol, QC or database schema change.
+
+**Verified.** Seven focused offline regressions and the importer, account and board suites passed. Both affected queries use `runs_live` on the production SQLite schema. The four reported boards imported 7,482 times and two real demos converted and were served in isolated testing. Deployment and client UI rollout are separate; existing mixed-mode demo files are preserved for explicit migration.
+
+## Patch 1938 - r_latewarp runs during recorded runs, declared in the run's files (engine client; game QC and readers)
+
+**Problem.** Lex, 29 Nov, asked whether r_latewarp 2 must stay cheats-only and chose "Also during runs". Both modes stood
+aside whenever a run recorded (TF_RECORDING or the input journal) because the .view states the angle each frame was drawn
+at; mode 2 also needed the server's cheats.
+
+**Design** (worldofsurf-62's evidence rules): the frame lines stay the SIMULATED angles; what the warp showed on top is
+declared once per run -- a `.view` header line, never a body line (today's reccheck faults an unknown body line and only
+notes an unknown header key) -- and in the journal ('lw', a kind hidcheck notes); the mode is latched at the run's start;
+forwarded mouse reports keep arrival stamps without ever running backwards; the test cvars never reach a journal.
+
+**Change.**
+- client/r_latewarp.c: the gates no longer refuse on TF_RECORDING or the journal; mode 2 drops cls.allow_cheats (demos and
+  other players' views still refused). LateWarp_RunLatch (top of every refresh, gl_rmain.c) latches r_latewarp,
+  r_latewarp_max and r_latewarp_pos on the recording edge into read-only cvars r_latewarp_runmode/runmax/runpos and clears
+  the csprogs' `latewarp_runack` global (pr_csqc.c CSQC_LateWarpAck; only QC writes a QC global, an older csprogs has
+  none). During a run the warp turns only once that run's csprogs acknowledged; capture and mode 2's presenter follow the
+  latched mode regardless, so nothing restarts at the edge and an undeclared frame shows exactly what was drawn.
+  An open journal gets 'lw <mode> <max> <positional>' (dt 0) at in_journal_begin (after `begin`) and at every change.
+- client/in_generic.c: the peek and IN_LateWarp_LookScale no longer refuse with the journal open. IN_MouseMoveAt stamps a
+  forwarded report with its arrival time, raised to the latest stamp already in the ring or the journal when it would run
+  behind it (the frame's 'v' line is stamped after the drain), counted (r_latewarp_stats "forwarded stamps raised") and,
+  at the journal's close, written into it as 'lwraise <dt 0> <n> <max_us> <clamped>' with this journal's count of lines
+  IN_Journal_Line clamped to dt 0 (must stay 0; the clamp would hide hidcheck's backwards-time fault) -- worldofsurf-62's
+  ask: both are in the file itself. 'lw' changes stop once the recording flag falls (until the next run's latch).
+- gl/gl_latewarp2.c + gl/gl_vidwayland.c: the presenter stamps and pushes each report under an input lock that
+  WL_PumpEvents holds across draining the forward queue FIRST and then dispatching its own queue (so within one drain the
+  forwarded mouse reports precede the main queue's keys: in-frame key/mouse order is not physical order);
+  r_latewarp_debugspin's counts are flagged and dropped at the drain unless the tests are allowed right then (server
+  sv_cheats, no run recording, no journal) -- booked as consumed, so the display stops too.
+- r_latewarp_debugspin/debugturn/debugmove act only with the server's sv_cheats 1 (P1936's CL_ServerSvCheats, now
+  exported) and never while a run records or the journal is open.
+- Game (same landing): cl_replay.qc declares `latewarp <mode> <max>` (+ `positional 1`) between `hid` and `begin` in the
+  files a run leaves (history capture, archive, staged upload, stage sidecars) -- the live buffer keeps its FS_VIEWHEAD
+  header, since save states and the retry sidecar are loaded back into it -- and sets latewarp_runack in Rec_ViewBegin;
+  cl_watch.qc reads own files with the lines; hidcheck/reccheck recognise them as notes (old/new verdict tests).
+
+**Verified.** Headless labwc listen server, surf_mesa, sv_cheats 0, rec_hid 1, a 3.1 s finishing run with a relative
+virtual pointer circling throughout (tools/vptr2, r:dx,dy), r_latewarp 2 + r_latewarp_pos 1:
+- New csprogs: mid-run "mode 2 (latched for this run, declared)", the presenter engaged once for the whole session; .view
+  header `latewarp 2 6` / `positional 1`; journal `lw 0 2 6 1`; lines clamped to dt 0: 0 (forwarded stamps raised 2, max
+  0.015 ms; over a whole session up to 20, max 3.4 ms).
+- Old csprogs (0.1.76): mid-run "mode 0 (this run is not declared: unwarped)", no header lines, journal `lw 0 0 0 0` during
+  the run and `lw 0 2 6 1` after it; clamped 0.
+- Both runs (PBs, .hid kept) through today's main readers and the new ones: hidcheck ok (yaw identity holds, so the journal's
+  counts per command equal the usercmds'), reccheck ok, rcptcheck signature VALID; the reports differ only in notes
+  (old: unknown 'lw' / unknown header keys; new: "r_latewarp 2 6 1 in force", "declared for this run, positional").
+- 'lwraise': a declared run's journal closes with `lwraise 0 6 240 0` and has no 'lw' after the run; the old-csprogs run's
+  has only `lw 0 0 0 0` and `lwraise 0 4 31 0`; the new hidcheck notes them, today's notes unknown kinds; all ok, VALID.
+- worldofsurf-62's adversarial review of the evidence writer: SHIP WITH CHANGE (digest of the staged .view consistent with
+  rec_sign and the uploads; journal = what is applied; identical verdicts; old csprogs airtight; no injection path on a
+  ranked lobby). Its two hardenings (the clamp count in lwraise; the drain re-checks the test rules) and its 'lw'-after-run
+  note are in; a save/retry prefix loaded cold may hold frames shown under an earlier latch (documented).
+- r_latewarp_debugspin 90: refused on a server with sv_cheats 0 (0 counts), runs with rcon sv_cheats 1, stops when the
+  journal opens; that journal, saved, holds 0 'm' and 0 'f' lines.
+- linux64 m-rel: no new warnings; game QC 0 warnings, qcframes clean; tools/test_hidcheck.py 1685 checks and
+  tools/test_reccheck.py 1413 checks, 0 failed.
+
+**Limits.** Display only, as before: nothing the warp computes reaches usercmds, the .view frame lines, receipts or the
+journal's counts. A run on a lobby serving an older csprogs is drawn unwarped (by design). Forwarded stamps can be raised
+by up to a frame -- the same timing every Wayland report had before mode 2.
+
+## Patch 1937 - r_latewarp_pos: r_latewarp 2 also moves the picture with you between frames (engine; experimental, off by default)
+
+**Problem.** Lex, 29 Nov, on P1928: "it works well! just not in 3d motion" -- the presenter re-turns the newest frame at the
+display rate, but moving (surfing, strafing, falling) still steps at the game's frame rate. Lex chose to try it.
+
+**Change.** With r_latewarp_pos 1 the presenter (gl/gl_latewarp2.c) draws each frame as a grid mesh (r_latewarp_posgrid
+pixels a cell, default 8) lifted into 3D by the frame's depth copy and re-projected by M = P V1 (P V0)^-1
+(LateWarp_Reprojection, client/r_latewarp.c: both views from the same construction, so M is exactly the identity when
+nothing moved): V1 is turned as before and moved to the drawn eye plus the player's predicted velocity times the time since
+the frame read its input (capped at 0.25 s and r_latewarp_posmax units, default 64). Depth-tested where the mesh folds;
+infinite-depth sky only turns. Behind the mesh the picture is drawn turned only, so what moving reveals past the frame's
+edges is never black. The viewmodel's depth reads as distant (the scenery behind it was never drawn): its pixels take the
+scenery one step further along, and an overlay pass draws the held viewmodel and the HUD layer. r_latewarp_debugmove
+"x y z" (tests) replaces the extrapolation with a fixed eye offset. Without the extra programs it falls back to turning.
+Display-only, like P1928: the snapshot reads the simulated r_refdef.vieworg and pv->simvel and writes nothing back.
+
+**Verified.** Headless labwc, surf_mesa, sv_cheats 1:
+- Standing still, r_latewarp_pos 0 vs 1: the 3D view identical (every difference over 24 levels inside the net_graph box).
+- Fixed offsets compared with a frame drawn from the offset (setpos), noclip, pitch 20 over the floor grid toward the canyon
+  wall, mean absolute difference over the view (HUD rows excluded): 48 units right 4.77 levels (unwarped 15.64); 48 units
+  forward-down 2.56 (unwarped 14.56). The residue is the stretched edge where the floor meets the far wall, and the revealed
+  strip at the right edge (filled from the turned picture).
+- Noclip at 1040 u/s with cl_maxfps 8: 1215 presents moved, mean 54 units (max 64, the cap); presents 394/s, 2.66 a frame.
+- linux64 m-rel: no new warnings.
+
+**Limits.** Experimental. Linear extrapolation: a teleport, a collision or a jump's start is wrong for up to one frame.
+Depth edges stretch (rubber sheet) by up to the distance moved since the frame began, and revealed strips show the turned
+picture. Wayland GL with r_latewarp 2 only, so cheats-only until the during-runs patch.
+
+## Patch 1936 - Every frame cap stays at the movement tick rate unless the server runs sv_cheats 1 (engine client/cl_main.c)
+
+**Problem.** Lex, 29 Nov: Patch 1472 raises a cl_maxfps under the tick rate to it (1 frame = 1 tick: 66.67 on surf); check
+it holds on 100-tick bhop, and cl_idlefps (60 by default, used while the window is unfocused) "lowers your fps to bad
+levels". Both should stay at the tick rate or above, and go lower only with sv_cheats 1.
+
+**Audit.** CL_MaxFPSFloor reads the tick rate from serverinfo pm_ticrate, which the gamemode ruleset sets for bhop maps on
+any server (cfg/lobby/mode_bhop.cfg: pm_ticrate 0.01, local games too: "Momentum movement: 100 Hz tick"), so cl_maxfps was
+already floored at 100 there. It was applied to cl_maxfps and sys_framepacing's grid only: Host_Frame's unfocused cap
+(cl_idlefps) returned early under it, and a minimized window ran at 10 fps. Neither knew about sv_cheats.
+
+**Change.** CL_MaxFPSFloor also floors cl_idlefps's interval and the minimized 10 fps (in a Source/AG game; menus, demos and
+other movement unchanged). It returns the requested rate untouched when the server runs sv_cheats 1: cls.allow_cheats (the
+client's server-derived allowance; "strict" clears it) AND the server's *cheats star key (or a local server's sv_cheats
+cvar). cls.allow_cheats alone is true in every single-player game, so a plain local game keeps the floor. Cvar help text says so.
+
+**Verified.** Headless labwc, dedicated server, sv_cheats toggled by rcon, frames counted over 4.4 s (r_latewarp_stats):
+bhop_eazy (100 tick): cl_maxfps 30 -> 100 fps, with sv_cheats 1 -> 30; unfocused (window iconified) with cl_idlefps 60 ->
+100, with sv_cheats 1 -> 60. surf_mesa (66.67 tick): cl_maxfps 30 -> 66.4, with sv_cheats 1 -> 30; unfocused -> 76.8 (above
+66.67: cl_idlefps's own pacing credits up to 2 ms of spare a frame, 1/(15-2 ms); with sv_cheats 1, idle 60 gives 68 the
+same way). worldofsurf-62: lifting the floor under sv_cheats is fine, keyed on cls.allow_cheats. linux64 m-rel: no new
+warnings.
+
+**Limits.** The minimized cap was not rig-tested (Wayland never reports minimized); vsync on a display under the tick rate
+still limits frames to the display. A local game of bhop_eazy in the headless rig stalls at "Receiving map info" after the
+published-zones restart -- the 0.1.76 binary does the same, so it is not this patch; the dedicated server was used instead.
+
+## Patch 1935 - Gameplay rate headroom and separate loss/choke on net_graph
+
+**Problem.** World of Surf's QW connection targeted 66.67 commands/s on `surf_gigapede`, but the client requested only 30,000 B/s and the server silently capped higher requests at 50,000 B/s. Large replies can exhaust either cap without changing the server's physics tick. The overlay also drew both a lost column and a choked column for the same skipped QW reply. Low client FPS can independently limit both command and reply cadence.
+
+**Change.** Default `rate` and `sv_maxrate` to 200,000 B/s; the lobby config sets the same cap on existing server binaries. Use `cmd rate` on a connected client for the effective limit. A lower custom client rate still wins; the normal World of Surf startup migrates the exact archived old default once, before autoexec and final command-line overrides, then leaves it to normal config saving. Custom startup RCs stay in control of their own config. Rate 0 requests the server's policy; only when both client and server select 0 is the gameplay limiter off. Keep the cap finite; leave the transport, download cap, threaded input default and movement timing unchanged. `net_graph` partitions missing sequence slots into reported choke and remaining loss and shows both percentages.
+
+**Verified.** Linux client and dedicated server built; real QW over loopback UDP with replacement deltas. Stock `surf_gigapede` at the local spawn was already about 66.7 packets/s both ways with the old cap and uses about 3.7 KB/s downstream; the candidate kept that cadence. Test-only 1,260-byte UDP replies yielded 23.9 / 39.8 / 66.8 replies/s at effective 30k / 50k / 200k B/s, with 66.75 commands/s and 534 server ticks per eight-second window throughout. Unlimited was no faster. The lobby config alone lifted the old server cap with a client requesting 200k. Clean quit persisted the migration and relaunch respected a subsequently chosen 30k; non-default and autoexec values survived. `bhop_eazy` held about 100 pps. The compiled graph tests passed 9/9 (baseline failed four choke cases); Wayland captures distinguished pure choke from roughly 10% injected packet loss. No production, multi-player WAN or Windows validation/deploy.
+
+## Patch 1932 - Automatic Source episode mounts and explicitly rooted prop materials (engine/common/fs.c, plugins/hl2/mod_hl2.c)
+
+**Problem.** `surf_rampbug` references Episode One's `tile/tilefloor010c` even with CS:S installed; unlike Momentum, the automatic Source base mounted only `hl2_dir.vpk`. Three `surf_hallow` models embed a `materials/butterfly/...` name alongside a `$cdmaterials` directory; joining those names hides the VMTs already in the BSP.
+
+**Change.** Mount Momentum's HL2, EP2, and EP1 archives in that order, choosing the installed Half-Life 2 episode VPK when its bundled counterpart cannot mount. Keep configured games above these archives, don't persist mounts, and leave the existing optional-game catalogue and stand-ins alone. After existing MDL material probes fail, try an explicit `materials/` path directly before substituting a different skin. The dependency scanner uses the same episode order and model fallback. No banner suppression, protocol, VM, or qcbuild change.
+
+**Verified.** Native client and HL2 plugin built. Isolated EGL listen-server A/B: `surf_rampbug` 1 -> 0 load-time material misses with Momentum or the standalone episode VPK; both the tile diffuse and bump loaded. `surf_hallow` 4 -> 1, with all three recovered Butterfly images loaded. The remaining Nikki `Alpha.vmt` was not found in the tested assets; `Cable` is a separate shader fallback. An offline sweep of 85 installed BSPs found no new visible unresolved materials. No live lobby or Windows runtime test.
+
+## Patch 1931 - Finish reports distinguish an unrecognized lobby address from a missing Steam link (game QC only)
+
+**Problem.** The finish banner and results card collapsed the leaderboard's `unproven` and `unlinked` replies into “no Steam account linked”. A proxy's synthetic lobby address could trigger that label even if the account was linked.
+
+**Change.** The lobby snapshots an address refusal with the submitted finish or stage and uses it only to explain an `unproven` reply. An optional trailing reason on `*wrank` / `*srank` lets the UI distinguish the three cases. Legacy account-demotion replies are treated as unverified; legacy clients still see community demotion. No change to account proof or ranking, and no engine pin or build-number bump.
+
+**Verified.** All three VMs built without warnings and passed `qcframes`. Isolated listen-server smoke on `bhop_eazy` exercised the real reply/UI paths with six fixture replies: address refusal, unlinked, unverified, ambiguous legacy key, ranked, and certification demotion. Each also rejected a different tick count. Live deploy and a player VPN retry are not covered by this smoke.
+
+## Patch 1928 - r_latewarp 2: a presenter thread shows the newest frame re-turned to the mouse at the display rate (engine, Wayland GL; cheats-only, off by default)
+
+**Problem.** Lex, 29-30 Nov: with adaptive sync at 350-360 Hz, can r_latewarp keep adapting frames up to that rate while the
+game holds ~140 fps on bhop_canals ("I would love to see the tech even if it requires sv_cheats 1"). P1914 warps once a
+frame, so the display only changes when the game finishes a frame.
+
+**Change.** r_latewarp 2 (Wayland, desktop GL over EGL; elsewhere it acts as 1). Engaged only while the SERVER's cheats are
+on (cls.allow_cheats: serverinfo *cheats, or a local game), re-checked at the top of every refresh, and never in a demo,
+spectating, with the journal open or TF_RECORDING set (P1914's LW_FrameGate plus LW_NOCHEATS). Engaged:
+- gl/gl_latewarp2.c's presenter thread owns the window through a second EGL context in the main one's share group
+  (gl_videgl.c EGL_Presenter*, high priority where EGL_IMG_context_priority allows); the main context stays current with no
+  surface (EGL_KHR_surfaceless_context) or a 1x1 pbuffer and draws only into FBOs.
+- Each refresh draws P1914's HUD layer and scene target into one of three sets (plus a copy of the view's depth for the
+  viewmodel hold); WL_SwapBuffers publishes the set instead of swapping. Sets change hands under one mutex with GL fences
+  both ways (frame done before the presenter samples; presenter's reads done before the main thread draws again).
+- The presenter takes the newest finished set, turns it by the mouse counts that arrived after that frame read its input
+  (LateWarp_Homography, now shared with mode 1, per pixel, with LW_BuildMesh's clamps and the depth < 1/3 viewmodel hold),
+  composites the HUD over it and swaps at interval 0, pacing itself on its own frame callbacks (100 ms timeout: a hidden
+  surface gets none, and a swap waiting for one could not be stopped).
+- Input: the relative pointer moves to an event queue only the presenter dispatches; its handler forwards every report, in
+  order, through a single-producer queue to the main thread, which feeds IN_MouseMove at its next WL_PumpEvents. The frame
+  start (WL_SendKeyEvents) records how many forwarded counts its IN_Commands consumed, so the presenter's turn is exactly
+  what the game has not yet applied. IN_LateWarp_LookScale (read-only) gives the linear degrees per count (sensitivity,
+  m_yaw/m_pitch, flips, +strafe/+mlook; m_filter/m_accel not mirrored) and refuses whenever P1914's peek would.
+- The EGL window's resizes are made by the presenter while it runs (wl_lw2size); disengaging joins the thread, drains the
+  forwarded reports, then dispatches what is still queued straight to IN_MouseMove, and gives the window back.
+- r_latewarp_vsync (1: one present per compositor frame; 0 unpaced, a test), r_latewarp_debugspin (degrees of yaw a second
+  fed through the forwarding path, for rigs without a mouse), r_latewarp_shot (saves what the presenter shows), and
+  r_latewarp_stats now reports present intervals, presents per frame and the turn. screenshot goes through the presenter
+  while it runs.
+Nothing the presenter computes is written back: usercmds, .view, receipts and the journal see only the simulated angles,
+and the counts reach them through the same IN_MouseMove -> IN_Commands path as before. cl_receipt.c is unchanged.
+
+**Verified.** Headless labwc (1920x1080 custom mode at 360 Hz), surf_mesa, a local server with sv_cheats 1, linux64 m-rel
+with no new warnings:
+- Engaged, cl_maxfps 250: 348-393 presents/s, 1.5-1.6 presents per game frame. cl_maxfps 140: 3.0 presents per frame,
+  interval max 4.1 ms (the headless output sent frame callbacks above its nominal 360 Hz, so the cadence counts, not the Hz).
+- r_latewarp_debugspin 90 for ~10.6 s: the game's own yaw (viewpos) went 106.1 -> -20.8, i.e. 953 deg, the spin's rate: the
+  game consumed exactly the forwarded counts; the presenter's turn averaged 0.75 deg (max 1.5) at 140 fps, 0.96 at 250.
+- Stands aside: the journal open (in_journal_begin) disengages and in_journal_end re-engages; a menu stops the turn and the
+  spin (turned presents 998 -> 998); a server with sv_cheats 0 never engages ("server cheats off"); on a listen server
+  sv_cheats 0 disengaged mid-game and sv_cheats 1 re-engaged. r_latewarp 1 and 0 hand the window back; 2 again re-engages.
+- Five maximize toggles mid-spin: no stall, presenter shots right at both sizes (1918x1052, 1920x1054).
+- r_latewarp_shot / screenshot while engaged: the composited picture (scene turned, HUD held).
+- r_latewarp_vsync 0: ~2700 presents/s, 19 per game frame, nothing broken.
+- Mode 1 unchanged (LW_ComputeWarp now calls the shared helpers): r_latewarp_debugturn "3 0" turned 850 of 850 frames by 3
+  deg; the journal stood it aside for 600 frames, as P1914 measured. win64 m-rel links (gl_latewarp2.c is stubs there).
+- worldofsurf-62's anti-cheat read of f1f81f081: clear. cls.allow_cheats comes only from the server (*cheats is a star
+  key, or a local game), the live lobbies carry neither *cheats nor the allow bit, so mode 2 cannot engage on a ranked lobby
+  with a stock client; angles, receipts and the journal path unchanged; the one-frame TF_RECORDING edge accepted.
+
+**Limits.** Milestone 1: Wayland desktop GL only; rotation only; HUD and viewmodel held; the edges of a turn smear (clamped
+reads past the drawn frame), as in mode 1. Engine-drawn decorations (windowed without server-side ones) make it stand aside.
+A stall on the main thread keeps the old frame turning up to r_latewarp_max (6 deg default). m_accel/m_filter are not
+mirrored. Not yet felt on real hardware with adaptive sync: Lex judges that. The Vulkan backend can host the same presenter
+(r_latewarp.h's split is unchanged).
+
+## Patch 1926 - r_chainlist off by default: Patch 1911's world batch list drew stale surfaces and hid real ones after a map load (engine client/r_surf.c)
+
+**Problem.** Lex, 29 Nov (0.1.75, lobby and local): surf_kitsune2 shows "the rainbow shit from other stages" (CUSTOM/RAINBOWSCROLL
+faces outside the current PVS) through walls; "The beginning of surf_cement, half of the current PVS is not rendering";
+"framerate at the begining of stage 1 is awful, spending 20ms on swap".
+
+**Cause.** Patch 1911 (shipped in 0.1.74 and 0.1.75) resets only the world batches a view listed (Surf_ChainNote). After a map
+load some batches hold meshes they were never listed for, so no pop clears them. Drawing walks every batch, so they draw again in
+later views (other stages through walls), and their counts leave real surfaces undrawn. Rig, surf_cement save 2 in noclip, fresh
+load: r_chainlist 1 drew the corridor's left wall, floor and far wall missing (sky through) at 50 fps; r_chainlist 0 drew it whole
+at 637 fps. Toggling 0 then 1 (one full walk) drew it whole again, so the stale state comes from the load. The batch filled
+outside the list is not yet found.
+
+**Change.** r_chainlist defaults to 0 (every batch walked, as before Patch 1911). The list code stays for the next fix.
+
+## Patch 1925 - An installed Counter-Strike: Source mounts itself, as Momentum mounts it (engine common/fs.c)
+
+**Problem.** Lex, 29 Nov: "maps not rendering correct after recently updates, and textures not loading". surf_beginner: 5
+CS:S materials unresolved (cs_havana/woodm on 2865 faces) and its CS:S props missing; surf_cement: CS:S props missing. "Can
+you automount CSS mount like all the other mounts?? I thought it was supposed to get the CSS assets from Momentum mod?"
+
+**Cause.** CS:S content came only from fs_addons.txt's `steam:Counter-Strike Source/cstrike` line. Lex's dev install file had
+lost it (rewritten 25 Nov 06:29Z; the shipped default and every feed since 0.1.70 carry it). Momentum bundles no CS:S assets:
+its mount/ holds HL2/episodes content and stand-ins (grey prop hulls, no textures), and its gameinfo mounts the player's own
+cstrike_pak_dir.vpk. P889's stand-in stands aside when CS:S is installed, so such an install got neither.
+
+**Change.** FS_Addon_AutoCSS (fs_cssauto, default 1), first in FS_Addon_AutoSourceBase (boot without fs_addons.txt, every
+FS_RemountAddons, the lazy mount): when Sys_SteamHasFile finds Counter-Strike Source/cstrike/cstrike_pak_dir.vpk, mount
+`steam:Counter-Strike Source/cstrike` through FS_Addon_Mount. That is the listed-game path (dup-safe, its _downloads sibling,
+P875's loose-file sink), below the listed games and above Momentum's hl2_dir.vpk, as the default file orders them.
+
+**Verified.** Rig whose fs_addons.txt lacks the line (Lex's), surf_beginner: fs_cssauto 1 mounts cstrike_pak_dir.vpk, 0
+unresolved materials, 0 missing models; fs_cssauto 0 keeps the old picture (5 materials, 4 model loads failing).
+
 ## Patch 1924 - The Maps screen's Library switch picks the stop under the cursor, and choosing goldsrc no longer reflows the filters (client menu QC only, game f02a7412)
 
 **Problem.** Lex, 29 Nov: "the menu map selection library switch is really hard to click, clicking on momentum mod is
@@ -133,6 +726,16 @@ the bhop_eazy end-zone teleport (trigger 87 -> 97), which the trigger mirror mis
 driven (wtype key events never reached the client in the headless sway), and the W accept needs a lobby account check,
 so that path is covered by the stat rule but was not run. A server net_fakeloss blackout did not drop the client's
 packets on this rig (the server ran every command).
+
+## Patch 1902 - Jargon rider pose and TAS race ghosts (game QC only)
+
+**Problem.** Overview turned the rider toward the route target; Chase used the camera's smoothed direction of travel. The route editor could overlap the search stand-in, and automatic PB/board ghosts were still eligible during TAS.
+
+**Change.** Overview uses the search-start feet, yaw and duck state. The server appends an optional third float triple `(yaw, ducked, 0)` to the existing kind-0 visualization event when it has a target; an older client drains the extra data, and a newer client on an older server latches the local view as a fallback. Chase uses the live player's feet and view yaw, independent of the chase camera. The editor and existing detached/rewind/spectate cameras veto the Jargon search camera and its rider. Automatic race ghosts are hidden in local TAS attempts and under Jargon's third-person cameras; first-person opt-in TAS comparisons are unchanged. No movement, search, engine, or qcbuild change.
+
+**Verified.** Linux isolated `build.ps1 -NoDeploy`: all three VMs at zero warnings, `qcframes` clean. Standalone qcvm executed the production pose and packet functions against stubbed scene and message primitives: 13 checks covering old/new packet compatibility, start and live yaw, duck models, camera vetoes, and the race-ghost policies. Visual verification in-game is pending (`lextest.md`); not installed or deployed.
+
+Integrated 30 Nov 2026 with Patch 1944. That build compiled and passed its load probe, but this patch was not re-tested separately in it.
 
 ## Patch 1879 - Evidence tags on every platform, an "upload lost" notice, a Linux tag (backend + QC, game a8a4f4b0..8675a07b)
 

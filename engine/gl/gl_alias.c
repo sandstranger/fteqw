@@ -2584,7 +2584,20 @@ void R_GAlias_DrawBatch(batch_t *batch)
 				//model (mod_hl2.c, Mod_HL2_BuildVhvMap).  Tested rather than left to the
 				//arithmetic: -1 would otherwise pass the bound below and read four bytes
 				//off the front of the array.
-				if (batch->vbo)
+				if (qrenderer == QR_VULKAN && inf->firstvert >= 0 && inf->numverts <= e->vertlightverts &&
+					inf->firstvert <= e->vertlightverts - inf->numverts && mesh.numvertexes == inf->numverts)
+				{
+					// Keep the model's shared VBO immutable. Vulkan streams just the
+					// colour attribute for this instance and its local vertex indices.
+					if (e->vertlightbytes)
+					{
+						mesh.colors4f_array[0] = NULL;
+						mesh.colors4b_array = (void *)(e->vertlightbytes + (size_t)inf->firstvert * 4);
+					}
+					else if (e->vertlightcolors)
+						mesh.colors4f_array[0] = e->vertlightcolors + inf->firstvert;
+				}
+				if (qrenderer == QR_OPENGL && batch->vbo)
 				{
 					//FTESurf Patch 262: clear FIRST, bind second.  Alias_GAliasBuildMesh's
 					//early return (com_mesh.c:2015) hands back the scratch vbo_t without
@@ -4009,6 +4022,9 @@ static void BE_GenPolyBatches(batch_t **batches)
 					i, cl_numstris, (void*)shader, cl_stris[i].flags, cl_stris[i].firstvert, cl_stris[i].numvert, cl_stris[i].firstidx, cl_stris[i].numidx, cl_stris[i].lightmap);
 			continue;
 		}
+
+		if ((unsigned int)shader->sort >= SHADER_SORT_COUNT)
+			continue;
 
 		b = BE_GetTempBatch();	//after the checks: a skipped polygon no longer uses up a temp batch
 		if (!b)

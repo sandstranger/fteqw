@@ -4889,6 +4889,18 @@ static scenetris_t *CL_Decal_GetStrip(cl_adddecal_ctx_t *ctx, int page)
 	return t;
 }
 
+// Set up lazy strip allocation before any clipped fragment goes to CL_AddDecal_Callback.
+static void CL_Decal_InitStrips(cl_adddecal_ctx_t *ctx, shader_t *shader)
+{
+	ctx->t = NULL;
+	ctx->shader = shader;
+	ctx->flags = BEF_NODLIGHT|BEF_NOSHADOWS;
+	ctx->curpage = -2;
+	ctx->dolm = false;
+	ctx->srange[0] = ctx->trange[0] = 0;
+	ctx->srange[1] = ctx->trange[1] = 1;
+}
+
 //nettest: fill the decal projection ctx (axis/offset/scale + aspect footprint + lightmap gate) and
 //return the non-unit clip tangents + clipsize for Mod_ClipDecal. Shared by CL_AddDecal (transient) and
 //CL_ClipPersistDecal (persistent) so the projection/aspect/lightmap math lives in exactly one place.
@@ -4903,15 +4915,11 @@ static void CL_Decal_SetupCtx(cl_adddecal_ctx_t *ctx, shader_t *shader, vec3_t o
 
 	//nettest: the texture range mapped across the footprint, as (s0,s1,t0,t1). NULL means the
 	//identity (0..1 on both axes), which is what every caller did implicitly before this existed.
+	CL_Decal_InitStrips(ctx, shader);
 	if (texrange)
 	{
 		ctx->srange[0] = texrange[0];	ctx->srange[1] = texrange[1];
 		ctx->trange[0] = texrange[2];	ctx->trange[1] = texrange[3];
-	}
-	else
-	{
-		ctx->srange[0] = 0;	ctx->srange[1] = 1;
-		ctx->trange[0] = 0;	ctx->trange[1] = 1;
 	}
 
 	VectorNegate(up, ctx->axis[0]);
@@ -4936,10 +4944,6 @@ static void CL_Decal_SetupCtx(cl_adddecal_ctx_t *ctx, shader_t *shader, vec3_t o
 	ctx->scale[1] = 1/hradius;
 	ctx->scale[0] = 2/vradius;
 
-	ctx->t = NULL;
-	ctx->shader = shader;
-	ctx->flags = BEF_NODLIGHT|BEF_NOSHADOWS;
-	ctx->curpage = -2;
 	//nettest: this used to test fromgame == fg_quake||fg_halflife, which made EVERY decal on a Source,
 	//Quake2/3 or CoD world fullbright — VBSP sets fromgame = fg_new (plugins/hl2/mod_vbsp.c:6293) and
 	//was never in the list. Test the two PROPERTIES the interpolation actually needs instead of a game
@@ -5477,7 +5481,6 @@ void R_AddItemTimer(vec3_t shadoworg, float yaw, float radius, float percent, ve
 {
 	vec3_t eang;
 	shader_t *s;
-	scenetris_t *t;
 	cl_adddecal_ctx_t ctx;
 
 //	if (!r_shadows.value)
@@ -5516,44 +5519,9 @@ void R_AddItemTimer(vec3_t shadoworg, float yaw, float radius, float percent, ve
 	if (R2D_Flush)
 		R2D_Flush();
 
-	/*reuse the previous trigroup if its the same shader*/
-	if (cl_numstris && cl_stris[cl_numstris-1].shader == s && cl_stris[cl_numstris-1].flags == (BEF_NODLIGHT|BEF_NOSHADOWS) && cl_stris[cl_numstris-1].lightmap == -1)
-		t = &cl_stris[cl_numstris-1];
-	else
-	{
-		if (cl_numstris == cl_maxstris)
-		{
-			cl_maxstris += 8;
-			cl_stris = BZ_Realloc(cl_stris, sizeof(*cl_stris)*cl_maxstris);
-		}
-		t = &cl_stris[cl_numstris++];
-		t->shader = s;
-		t->flags = BEF_NODLIGHT|BEF_NOSHADOWS;
-		t->lightmap = -1;	//unlit
-		t->numidx = 0;
-		t->numvert = 0;
-		t->firstidx = cl_numstrisidx;
-		t->firstvert = cl_numstrisvert;
-	}
-
-	/*
-	The rest of the context CL_AddDecal_Callback reads, which this hand-built one never set: since the
-	lightmap page split the callback opens a strip of its own (CL_Decal_GetStrip) from ctx.shader/ctx.flags
-	whenever ctx.curpage differs from the fragment's page, and both were stack garbage. That made scene
-	polygons with a "shader" pointing into vertex data and flags like 0x3f666666 (0.9f): the SIGSEGVs in
-	BE_RenderMeshProgram (sky sphere) and GLBE_CaptureStaggers. Unlit, the whole texture across the footprint.
-	*/
-	ctx.t = t;
-	ctx.shader = s;
-	ctx.flags = BEF_NODLIGHT|BEF_NOSHADOWS;
-	ctx.curpage = -1;
-	ctx.dolm = false;
-	ctx.srange[0] = ctx.trange[0] = 0;
-	ctx.srange[1] = ctx.trange[1] = 1;
+	CL_Decal_InitStrips(&ctx, s);
 	Vector4Set(ctx.rgbavalue, rgb[0], rgb[1], rgb[2], percent);
 	Mod_ClipDecal(cl.worldmodel, shadoworg, ctx.axis[0], ctx.axis[1], ctx.axis[2], radius, 0,0, CL_AddDecal_Callback, &ctx);
-	if (!t->numidx)
-		cl_numstris--;
 }
 void CLQ1_AddShadow(entity_t *ent)
 {
@@ -5562,7 +5530,6 @@ void CLQ1_AddShadow(entity_t *ent)
 	vec3_t eang;
 	float tx, ty;
 	shader_t *s;
-	scenetris_t *t;
 	cl_adddecal_ctx_t ctx;
 
 	if (!r_blobshadows || !ent->model || (ent->model->type != mod_alias && ent->model->type != mod_halflife) || (ent->flags & RF_NOSHADOW))
@@ -5610,44 +5577,9 @@ void CLQ1_AddShadow(entity_t *ent)
 	if (R2D_Flush)
 		R2D_Flush();
 
-	/*reuse the previous trigroup if its the same shader*/
-	if (cl_numstris && cl_stris[cl_numstris-1].shader == s && cl_stris[cl_numstris-1].flags == (BEF_NODLIGHT|BEF_NOSHADOWS) && cl_stris[cl_numstris-1].lightmap == -1)
-		t = &cl_stris[cl_numstris-1];
-	else
-	{
-		if (cl_numstris == cl_maxstris)
-		{
-			cl_maxstris += 8;
-			cl_stris = BZ_Realloc(cl_stris, sizeof(*cl_stris)*cl_maxstris);
-		}
-		t = &cl_stris[cl_numstris++];
-		t->shader = s;
-		t->flags = BEF_NODLIGHT|BEF_NOSHADOWS;
-		t->lightmap = -1;	//unlit
-		t->numidx = 0;
-		t->numvert = 0;
-		t->firstidx = cl_numstrisidx;
-		t->firstvert = cl_numstrisvert;
-	}
-
-	/*
-	The rest of the context CL_AddDecal_Callback reads, which this hand-built one never set: since the
-	lightmap page split the callback opens a strip of its own (CL_Decal_GetStrip) from ctx.shader/ctx.flags
-	whenever ctx.curpage differs from the fragment's page, and both were stack garbage. That made scene
-	polygons with a "shader" pointing into vertex data and flags like 0x3f666666 (0.9f): the SIGSEGVs in
-	BE_RenderMeshProgram (sky sphere) and GLBE_CaptureStaggers. Unlit, the whole texture across the footprint.
-	*/
-	ctx.t = t;
-	ctx.shader = s;
-	ctx.flags = BEF_NODLIGHT|BEF_NOSHADOWS;
-	ctx.curpage = -1;
-	ctx.dolm = false;
-	ctx.srange[0] = ctx.trange[0] = 0;
-	ctx.srange[1] = ctx.trange[1] = 1;
+	CL_Decal_InitStrips(&ctx, s);
 	Vector4Set(ctx.rgbavalue, 0, 0, 0, r_blobshadows*((ent->flags & RF_TRANSLUCENT)?ent->shaderRGBAf[3]:1));
 	Mod_ClipDecal(cl.worldmodel, shadoworg, ctx.axis[0], ctx.axis[1], ctx.axis[2], radius, 0,0, CL_AddDecal_Callback, &ctx);
-	if (!t->numidx)
-		cl_numstris--;
 }
 void CLQ1_AddPowerupShell(entity_t *ent, qboolean viewweap, unsigned int effects)
 {
@@ -8719,7 +8651,7 @@ Two limitations, stated rather than hidden:
 //FTESurf Patch 1905: the six lpd_* field lookups below, cached per CSQC VM (CL_PortalFieldsReset runs in CSQC_Shutdown,
 //which frees the field table the cache points into). By name each was a strcmp walk of every csprogs field, six per
 //portal per frame: ED_FindField was 1.2-1.5% of a bhop_canals main thread.
-static evalc_t cl_lpdcache[6];
+static evalc_t cl_lpdcache[7];
 void CL_PortalFieldsReset(void)
 {
 	memset(cl_lpdcache, 0, sizeof(cl_lpdcache));
@@ -8752,12 +8684,30 @@ static void CL_AddCSQCPortalsToPmove (void)
 		if (!check->v->size[0])
 			continue;	//points are not meant to be solid -- same rule AddEntityToPmove uses
 
+		eval_t *contact = w->progs->GetEdictFieldValue(w->progs, (void*)check, "pg_contact", ev_float, &cl_lpdcache[6]);
+		qboolean practice = contact && contact->_float > 0;
+		if (practice)
+		{
+			if (cl.splitclients != 1 || cl.playerview[0].spectator || !contact || (int)contact->_float != cl.playerview[0].playernum + 1)
+				continue;
+			// In a mixed lobby, CSQC supplies this physent only for the
+			// recipient's current server-issued traversal grant.
+			if (strcmp(InfoBuf_ValueForKey(&cl.serverinfo, "sv_portalgun_stage"), "1") &&
+				strcmp(InfoBuf_ValueForKey(&cl.serverinfo, "sv_portalgun_lobbies"), "1"))
+			{
+#ifdef HAVE_SERVER
+				if (cls.netchan.remote_address.type != NA_LOOPBACK || !SV_ContactPortalsAllowed(
+					(wedict_t*)EDICT_NUM_PB(svprogfuncs, cl.playerview[0].playernum+1)))
+#endif
+					continue;
+			}
+		}
 		if (pmove.numphysent == MAX_PHYSENTS)
 			break;
 		pent = &pmove.physents[pmove.numphysent++];
 		memset(pent, 0, sizeof(*pent));
 		pent->model = NULL;		//ours are point entities sized with setsize
-		pent->isportal = true;
+		pent->isportal = practice ? PM_PORTAL_CONTACT : true;
 		pent->scale = 1;
 		pent->info = NUM_FOR_EDICT(w->progs, (struct edict_s*)check);
 		VectorCopy (check->v->origin, pent->origin);

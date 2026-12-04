@@ -181,11 +181,11 @@ static const char *svc_qwstrings[] =
 	"svcfte_csqcentities_sized",	//92
 	"NEW PROTOCOL(93)",
 	"NEW PROTOCOL(94)",
-	"svcfte_h2starteffect",		//95
-	"svcfte_h2endeffect",		//96
-	"svcfte_h2soundpos",		//97
-	"svcfte_h2particleexplosion",	//98
-	"svcfte_h2raineffect",		//99
+	"svcfte_sourcephase",			//95, FTESurf Patch 1942
+	"NEW PROTOCOL(96)",
+	"NEW PROTOCOL(97)",
+	"NEW PROTOCOL(98)",
+	"NEW PROTOCOL(99)",
 	"NEW PROTOCOL(100)",
 	"NEW PROTOCOL(101)",
 	"NEW PROTOCOL(102)",
@@ -195,6 +195,25 @@ static const char *svc_qwstrings[] =
 	"NEW PROTOCOL(106)",
 	"NEW PROTOCOL(107)",
 	"NEW PROTOCOL(108)",
+	"NEW PROTOCOL(109)",
+	"NEW PROTOCOL(110)",
+	"NEW PROTOCOL(111)",
+	"NEW PROTOCOL(112)",
+	"NEW PROTOCOL(113)",
+	"NEW PROTOCOL(114)",
+	"NEW PROTOCOL(115)",
+	"NEW PROTOCOL(116)",
+	"NEW PROTOCOL(117)",
+	"NEW PROTOCOL(118)",
+	"NEW PROTOCOL(119)",
+	"NEW PROTOCOL(120)",
+	"NEW PROTOCOL(121)",
+	"NEW PROTOCOL(122)",
+	"svcfte_h2starteffect",		//123, PEXT2_H2EFFECTS
+	"svcfte_h2endeffect",		//124
+	"svcfte_h2soundpos",		//125
+	"svcfte_h2particleexplosion",	//126
+	"svcfte_h2raineffect",		//127
 };
 
 #ifdef NQPROT
@@ -1809,6 +1828,100 @@ void CL_AutoMountForget(void)
 	cl_csprogs_pulled = 0;
 }
 
+#ifndef FTE_TARGET_WEB
+// These comment declarations are data, never a command or a CSQC builtin.
+static const struct { const char *name; int min, max, fallback; } cl_maprender[] = {
+	{"r_source_rtlights", 0, 2, 0},
+	{"r_gl_rt_lightgroups", 0, 1, 0},
+	{"r_gl_rt_groupwidth", -1, 32, -1},
+	{"r_gl_rt_groupcap", 1, 512, 512},
+};
+
+static void CL_ReadMapRenderFile(const char *name, int values[countof(cl_maprender)])
+{
+	const unsigned int blocked = SPF_TEMPORARY | SPF_SERVER | SPF_UNTRUSTED | SPF_ADDON;
+	flocation_t loc;
+	vfsfile_t *file;
+	char text[8193], *line, *next;
+	qofs_t len;
+	qboolean ok;
+
+	if (!FS_FLocateFile(name, FSLF_IGNORELINKS | FSLF_IGNOREPURE | FSLF_SECUREONLY | FSLF_DONTREFERENCE, &loc) ||
+		(loc.search->flags & (SPF_ISDIR | blocked)) != SPF_ISDIR)
+		return;
+	file = FS_OpenReadLocationRaw(name, &loc);
+	if (!file)
+		return;
+	len = VFS_GETLEN(file);
+	ok = len > 0 && len < sizeof(text) && VFSOS_IsWithinMount(file, &loc) &&
+		VFS_READ(file, text, (int)len) == (int)len;
+	VFS_CLOSE(file);
+	if (!ok || memchr(text, 0, (size_t)len))
+		return;
+	text[len] = 0;
+	line = text + (!strncmp(text, "\xef\xbb\xbf", 3) ? 3 : 0);
+	for (; line; line = next)
+	{
+		char *p, *end, *key;
+		size_t keylen, i;
+		long value;
+		next = strchr(line, '\n');
+		if (next) *next++ = 0;
+		p = line + strspn(line, " \t\r");
+		if (!*p) continue;
+		if (strncmp(p, "//", 2)) break; // declarations must be in the comment header
+		p += 2;
+		p += strspn(p, " \t");
+		if (strncmp(p, "render_set", 10) || (p[10] != ' ' && p[10] != '\t')) continue;
+		p += 10;
+		key = p + strspn(p, " \t");
+		keylen = strcspn(key, " \t");
+		p = key + keylen;
+		p += strspn(p, " \t");
+		value = strtol(p, &end, 10);
+		if (p == end) continue;
+		end += strspn(end, " \t\r");
+		if (*end && strncmp(end, "//", 2)) continue;
+		for (i = 0; i < countof(cl_maprender); ++i)
+			if (strlen(cl_maprender[i].name) == keylen && !memcmp(key, cl_maprender[i].name, keylen) &&
+				value >= cl_maprender[i].min && value <= cl_maprender[i].max)
+			{
+				values[i] = (int)value;
+				if (developer.ival)
+					Con_Printf("render cfg: %s %d (%s)\n", cl_maprender[i].name, values[i], name);
+				break;
+			}
+	}
+}
+
+static void CL_LoadMapRenderSettings(const model_t *world)
+{
+	int values[countof(cl_maprender)];
+	char map[MAX_QPATH], path[MAX_QPATH], value[16];
+	size_t i;
+
+	for (i = 0; i < countof(cl_maprender); ++i)
+		values[i] = cl_maprender[i].fallback;
+	CL_ReadMapRenderFile("cfg/maps/render_default.cfg", values);
+	if (world)
+	{
+		COM_FileBase(world->name, map, sizeof(map));
+		if (*map && strcmp(map, "default") && map[strspn(map, "abcdefghijklmnopqrstuvwxyz0123456789_-")] == 0 &&
+			!Q_snprintfz(path, sizeof(path), "cfg/maps/render_%s.cfg", map))
+			CL_ReadMapRenderFile(path, values);
+	}
+	for (i = 0; i < countof(cl_maprender); ++i)
+	{
+		cvar_t *var = Cvar_FindVar(cl_maprender[i].name);
+		if (var && !(var->flags & CVAR_USERCREATED))
+		{
+			Q_snprintfz(value, sizeof(value), "%d", values[i]);
+			Cvar_Set(var, value);
+		}
+	}
+}
+#endif
+
 static int CL_LoadModels(int stage, qboolean dontactuallyload)
 {
 	int i;
@@ -2245,6 +2358,9 @@ static int CL_LoadModels(int stage, qboolean dontactuallyload)
 
 //		if (!cl.worldmodel || cl.worldmodel->type == mod_dummy)
 //			Host_EndGame("No worldmodel was loaded\n");
+#ifndef FTE_TARGET_WEB
+		CL_LoadMapRenderSettings(cl.worldmodel);
+#endif
 		Surf_NewMap (cl.worldmodel);
 
 		pmove.physents[0].model = cl.worldmodel;
@@ -7143,6 +7259,28 @@ static void CL_SetStatString (int pnum, int stat, const char *value)
 	}
 }
 
+//FTESurf Patch 1942: stat 179 sent binary. Rebuilt as the text it replaces, so caching, demo playback and
+//CL_CacheSourcePhase's checks are the text path's; %.9g reads back as the same float.
+static void CL_ParseSourcePhase(int pnum)
+{
+	char text[96];
+	int flags = MSG_ReadByte();
+	unsigned int owner = MSG_ReadByte();
+	unsigned int tag = (unsigned int)MSG_ReadLong();
+	float carry = MSG_ReadFloat(), stamina;
+	if (!msg_badread && (flags & ~1))	//a server only sends the flags *phasebin 1 promised; anything else would misread what follows
+		Host_EndGame("svcfte_sourcephase: unknown flags %#x", flags);
+	if (flags & 1)
+	{
+		stamina = MSG_ReadFloat();
+		Q_snprintfz(text, sizeof(text), "%u:%u:%u:%.9g:%.9g", owner, tag & 0xffff, tag >> 16, carry, stamina);
+	}
+	else
+		Q_snprintfz(text, sizeof(text), "%u:%u:%u:%.9g", owner, tag & 0xffff, tag >> 16, carry);
+	if (!msg_badread)
+		CL_SetStatString(pnum, STAT_FS_SOURCEPHASE, text);
+}
+
 /*
 //if we're going to 'spend' another byte for longer indexes, we might as well spend an extra 4 bits on the type too, allowing for 64bit types etc.
 static void CL_ParseExtendedStat(int destsplit)
@@ -9063,6 +9201,9 @@ void CLQW_ParseServerMessage (void)
 			s = MSG_ReadString();
 			CL_SetStatString (destsplit, i, s);
 			break;
+		case svcfte_sourcephase:	//FTESurf Patch 1942
+			CL_ParseSourcePhase (destsplit);
+			break;
 		case svcfte_updatestatfloat:
 			i = MSG_ReadByte();
 			f = MSG_ReadFloat();
@@ -9172,6 +9313,8 @@ void CLQW_ParseServerMessage (void)
 			for (j=0 ; j<i ; j++)
 				cl.outframes[(cls.netchan.incoming_acknowledged-1-j)&UPDATE_MASK].latency = -2;
 			CL_NetGraph_Choke(i);	//FTESurf Patch 1901
+			if (i > 0)
+				CL_NetCapture_Choke(i);
 			break;
 
 		case svc_modellist:

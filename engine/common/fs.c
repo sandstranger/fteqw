@@ -9,6 +9,11 @@
 #ifdef __linux__
 #include <sys/stat.h>
 #include <errno.h>
+#if defined(HAVE_CLIENT) && defined(__linux__) && !defined(ANDROID) && !defined(FTE_TARGET_WEB)
+#include <fcntl.h>
+#include <spawn.h>
+#define FS_LOCAL_GOLDSRC_IMPORT
+#endif
 #elif (defined(__unix__) || defined(__apple__)) && !defined(ANDROID)
 #include <sys/stat.h>	//FTESurf Patch 1739: FS_SteamClientRoot
 #endif
@@ -289,6 +294,9 @@ float fs_accessed_time;	//timestamp of read (does not include flocates, which sh
 char fs_preferhint[MAX_OSPATH];
 static char fs_knife_assets_path[MAX_OSPATH];
 static char fs_css_weapon_assets_path[MAX_OSPATH];
+static char fs_portal_pack[2][MAX_OSPATH];
+static double fs_portal_retry[2];
+static cvar_t fs_portal_mounts = CVARFD("fs_portal_mounts", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Bitmask of locally mounted Portal weapon assets (Portal = 1, Portal 2 = 2).");
 #ifndef SERVERONLY
 static cvar_t fs_legacy_viewmodels = CVARFD("fs_legacy_viewmodels", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Installed CS:GO Legacy viewmodel aliases ready (local session only).");
 static cvar_t fs_css_weapon_assets = CVARFD("fs_css_weapon_assets", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Installed Counter-Strike: Source viewmodel mount: 0 not requested, 1 mounted, -1 unavailable. Session only.");
@@ -3394,6 +3402,50 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 				break;
 			}
 			goto fail;
+		}
+	}
+	// Namespaced Portal assets keep the two Source models and materials apart.
+	// Never consult map packs for these aliases. A prepared local addon can
+	// still supply the original pg2 paths when the Steam pack isn't mounted.
+	{
+		const char *scope = strchr(filename, '/');
+		if (scope && (!Q_strncasecmp(scope, "/ftesurf/pg1/", 13) || !Q_strncasecmp(scope, "/ftesurf/pg2/", 13)))
+		{
+			const char *member = scope + 13;
+			static const char material[] = "models/weapons/v_models/v_portalgun/";
+			const char *ext = COM_GetFileExtension(member, NULL);
+			int game = scope[11] - '1';
+			char asset[MAX_QPATH];
+			*asset = 0;
+			if (scope == filename + 6 && !Q_strncasecmp(filename, "models/", 7) &&
+				!Q_strncasecmp(member, "v_portalgun.", 12) &&
+				(!Q_strcasecmp(ext, ".mdl") || !Q_strcasecmp(ext, ".vvd") ||
+				 !Q_strcasecmp(member + 11, ".dx90.vtx") || !Q_strcasecmp(ext, ".ani")))
+				Q_snprintfz(asset, sizeof(asset), "models/weapons/%s", member);
+			else if (scope == filename + 9 && !Q_strncasecmp(filename, "materials/", 10) &&
+				!Q_strncasecmp(member, material, sizeof(material)-1) &&
+				(!Q_strcasecmp(ext, ".vmt") || !Q_strcasecmp(ext, ".vtf")))
+				Q_snprintfz(asset, sizeof(asset), "materials/%s", member);
+			else if (game == 1 && scope == filename + 5 && !Q_strncasecmp(filename, "sound/", 6) &&
+				(!Q_strcasecmp(member, "portalgun_shoot_blue1.wav") || !Q_strcasecmp(member, "portalgun_shoot_red1.wav") ||
+				 !Q_strcasecmp(member, "portal_open1.wav") || !Q_strcasecmp(member, "portal_exit_01.wav") ||
+				 !Q_strcasecmp(member, "portal_exit_02.wav")))
+				Q_snprintfz(asset, sizeof(asset), "sound/weapons/portalgun/%s", member);
+			if (*asset && *fs_portal_pack[game] && fs_puremode < 2)
+				for (search = com_searchpaths; search; search = search->next)
+				{
+					if ((search->flags & (SPF_TEMPORARY|SPF_UNTRUSTED)) || Q_strcasecmp(search->logicalpath, fs_portal_pack[game]))
+						continue;
+					fs_finds++;
+					if (search->handle->FindFile(search->handle, loc, asset, NULL) == FF_FOUND)
+					{
+						loc->search = search;
+						found = FF_FOUND;
+						lflags |= FSLF_UNCACHED;
+						goto fail;
+					}
+					break;
+				}
 		}
 	}
 	// One fixed read-only alias: never let CSS's same-named diffuse win this lookup.
@@ -10900,9 +10952,9 @@ void FS_ClearPreferHint(void)
 
 #define FS_MOMENTUM_BASE_SPEC "steam:Momentum Mod Playtest/mount"
 
-//P679: one pack out of Momentum's mount/ dir, private and below the configured games;
-//no persistent-list rewrite.  Mounting the whole dir would load every placeholder.
-static qboolean FS_Addon_MountMomentumPack(const char *syspath, const char *pakname)
+//Mount only the named VPK, privately below the configured games, without rewriting
+//their saved list. Mounting Momentum's whole mount/ dir would also load placeholders.
+static qboolean FS_Addon_MountSourcePack(const char *spec, const char *syspath, const char *pakname)
 {
 	char pakpath[MAX_OSPATH];
 	searchpath_t *s, *oldpaths = NULL;
@@ -10935,7 +10987,7 @@ static qboolean FS_Addon_MountMomentumPack(const char *syspath, const char *pakn
 	parent->ClosePath(parent);
 	if (!pak)
 		return false;
-	FS_AddPathHandleOrigin(&oldpaths, va(FS_MOMENTUM_BASE_SPEC "/%s", pakname), pakpath, pak, "",
+	FS_AddPathHandleOrigin(&oldpaths, va("%s/%s", spec, pakname), pakpath, pak, "",
 		SPF_ADDON|SPF_COPYPROTECTED|SPF_PRIVATE, 0, FSORIGIN_OSFILE, 0, 0, pakpath, syspath);
 	Con_DPrintf("fs_load: automatic Source pack \"%s\"\n", pakpath);
 	return true;
@@ -11015,9 +11067,24 @@ static qboolean FS_Addon_MountPack(const char *arg, const char *syspath)
 		SPF_ADDON|SPF_COPYPROTECTED|SPF_PRIVATE|SPF_UNTRUSTED, 0, FSORIGIN_OSFILE, 0, 0, syspath, dir);
 	return true;
 }
+static void FS_Addon_MountEpisode(const char *momentum, const char *bundled, char *spec, char *installed)
+{
+	char syspath[MAX_OSPATH];
+	if (momentum && FS_Addon_MountSourcePack(FS_MOMENTUM_BASE_SPEC, momentum, bundled))
+		return;
+	//An incomplete or absent Momentum install can use the corresponding Steam VPK.
+	//Probe the actual archive, not the presence of a leftover game directory.
+	if (Sys_SteamHasFile(syspath, sizeof(syspath), spec + sizeof("steam:") - 1, installed))
+		FS_Addon_MountSourcePack(spec, syspath, installed);
+}
 static qboolean FS_Addon_MountSourceBase(const char *syspath)
 {
-	return FS_Addon_MountMomentumPack(syspath, "hl2_dir.vpk");
+	qboolean hl2 = syspath && FS_Addon_MountSourcePack(FS_MOMENTUM_BASE_SPEC, syspath, "hl2_dir.vpk");
+	//Momentum's gameinfo.txt order is HL2, EP2, EP1. Keep episode variants below
+	//HL2 so they fill gaps (e.g. surf_rampbug's tile/tilefloor010c) without overriding it.
+	FS_Addon_MountEpisode(syspath, "ep2_dir.vpk", "steam:Half-Life 2/ep2", "ep2_pak_dir.vpk");
+	FS_Addon_MountEpisode(syspath, "ep1_dir.vpk", "steam:Half-Life 2/episodic", "ep1_pak_dir.vpk");
+	return hl2;
 }
 
 /*FTESurf Patch 889: Momentum's stand-ins for a game the player does not have: that game's prop
@@ -11035,21 +11102,35 @@ static const struct {const char *pak, *game, *probe;} fs_standin[] =
 	{"csgo_placeholder.vpk",	"Counter-Strike Global Offensive/csgo",	""},
 	{"portal2_placeholder.vpk",	"Portal 2/portal2",						"pak01_dir.vpk"},
 };
+//FTESurf Patch 1925 (Lex, 29 Nov): an installed CS:S mounts itself, as Momentum's gameinfo mounts its cstrike_pak_dir.vpk.
+//It came only from fs_addons.txt, so an install whose file lacks the line (an older one, or one fs_unload edited) drew every
+//CS:S material and prop missing (surf_beginner, surf_cement) while P889's stand-in stood aside, the game being installed.
+//Above Momentum's hl2_dir.vpk and below the listed games; a listed CS:S is already mounted (FS_Addon_Mount skips it).
+static cvar_t fs_cssauto = CVARFD("fs_cssauto", "1", CVAR_ARCHIVE, "ftesurf (P1925): 1 = mount Counter-Strike: Source's content whenever it is installed, as Momentum Mod does, whether or not fs_addons.txt lists it; 0 = only when listed. Takes effect at fs_restart.");
+static qboolean FS_Addon_Mount(const char *arg, unsigned int loadstuff);
+static void FS_Addon_AutoCSS(void)
+{
+	char gamepath[MAX_OSPATH], game[] = "Counter-Strike Source/cstrike", probe[] = "cstrike_pak_dir.vpk";
+	if (fs_cssauto.ival && Sys_SteamHasFile(gamepath, sizeof(gamepath), game, probe))
+		FS_Addon_Mount("steam:Counter-Strike Source/cstrike", ~0u);
+}
 //FTESurf Patch 1382: true when Momentum's hl2_dir.vpk is mounted (FS_RemountAddons' HL2 test).
 static qboolean FS_Addon_AutoSourceBase(void)
 {
 	char syspath[MAX_OSPATH], gamepath[MAX_OSPATH], game[MAX_OSPATH], probe[MAX_QPATH];
 	int i;
-	qboolean base;
-	if (!FS_Addon_ResolveEx(FS_MOMENTUM_BASE_SPEC, syspath, sizeof(syspath), true))
-		return false;
-	base = FS_Addon_MountSourceBase(syspath);
+	qboolean base, bundled;
+	FS_Addon_AutoCSS();	//FTESurf Patch 1925
+	bundled = FS_Addon_ResolveEx(FS_MOMENTUM_BASE_SPEC, syspath, sizeof(syspath), true);
+	base = FS_Addon_MountSourceBase(bundled ? syspath : NULL);
+	if (!bundled)
+		return base;
 	for (i = 0; i < countof(fs_standin) && fs_standins.ival; i++)
 	{
 		Q_strncpyz(game, fs_standin[i].game, sizeof(game));
 		Q_strncpyz(probe, fs_standin[i].probe, sizeof(probe));
 		if (fs_standins.ival == 2 || !Sys_SteamHasFile(gamepath, sizeof(gamepath), game, probe))
-			FS_Addon_MountMomentumPack(syspath, fs_standin[i].pak);
+			FS_Addon_MountSourcePack(FS_MOMENTUM_BASE_SPEC, syspath, fs_standin[i].pak);
 	}
 	return base;
 }
@@ -11747,6 +11828,9 @@ static void FS_SessionMounts_Forget(void)
 {
 	fs_knife_assets_path[0] = 0;
 	fs_knife_assets_retry = 0;
+	fs_portal_pack[0][0] = fs_portal_pack[1][0] = 0;
+	fs_portal_retry[0] = fs_portal_retry[1] = 0;
+	Cvar_ForceSet(&fs_portal_mounts, "0");
 	fs_css_weapon_assets_path[0] = 0;
 #ifndef SERVERONLY
 	fs_css_weapon_assets_retry = 0;
@@ -12882,7 +12966,8 @@ void FS_AutoUnmountStale(void)
 		}
 
 		if (!Q_strcasecmp(fs_automounted[i], fs_knife_assets_path) ||
-			!Q_strcasecmp(fs_automounted[i], fs_css_weapon_assets_path) || FS_Addon_IsListed(fs_automounted[i]))
+			!Q_strcasecmp(fs_automounted[i], fs_css_weapon_assets_path) ||
+			FS_Addon_IsListed(fs_automounted[i]))
 		{	//Requested viewmodel assets or a listed pack belong to the session now.
 			Con_DPrintf("fs_automount: \"%s\" is retained by this session, leaving it mounted\n", fs_automounted[i]);
 			memmove(fs_automounted[i], fs_automounted[i+1], (fs_numautomounted-i-1)*sizeof(fs_automounted[0]));
@@ -13163,42 +13248,218 @@ qboolean FS_GoldSrc_Ready(const char *name)
 	return FS_GoldSrc_Package(name, path, sizeof(path), &have) && have && FS_GoldSrc_Row(name, &row) &&
 		   FS_GoldSrc_Verified(path, &row);
 }
-//The mounts a GoldSrc map wants, most specific first; 0 when the map has no package here.
-static int FS_GoldSrc_Wants(const char *map, char specs[][MAX_OSPATH])
+// Local imports have their own on-disk index and never satisfy the network catalogue.
+static const char *const fs_gsgames[] = {"steam:Half-Life/cstrike", "steam:Half-Life/czero", "steam:Half-Life/valve"};
+static qboolean FS_GoldSrc_LocalPackage(const char *name, char *path, size_t pathsize, goldsrcrow_t *row)
 {
-	static const char *const games[] = {"steam:Half-Life/cstrike", "steam:Half-Life/czero", "steam:Half-Life/valve"};
+	char id[64], rid[64], display[64], kind[16], sha[65], extra, line[256];
+	unsigned long bytes;
+	int needs, flags, lines;
+	qboolean found = false;
+	vfsfile_t *f;
+
+	if (!FS_GoldSrc_Id(name, id, sizeof(id)) || strncmp(id, "localgs_", 8))
+		return false;
+	f = FS_OpenVFS(FS_GOLDSRC_LOCAL_INDEX, "rb", FS_GAMEDOWNLOADS);
+	if (!f)
+		return false;
+	if (VFS_GETLEN(f) <= 1024*1024 && VFS_GETS(f, line, sizeof(line)) &&
+		!strcmp(line, "FTESURF-GOLDSRC-LOCAL 1"))
+	{
+		for (lines = 0; lines < 4096 && VFS_GETS(f, line, sizeof(line)); lines++)
+		{
+			if (sscanf(line, "local %63s %63s %15s %lu %64s %d %d %c",
+				rid, display, kind, &bytes, sha, &needs, &flags, &extra) != 7 ||
+				strcmp(rid, id) || strlen(sha) != 64 || !FS_GoldSrc_Hex64(sha) ||
+				!bytes || bytes > 1024ul*1024*1024 || needs < 0 || needs > 7)
+				continue;
+			memset(row, 0, sizeof(*row));
+			Q_strncpyz(row->sha, sha, sizeof(row->sha));
+			row->pk3bytes = bytes;
+			row->needs = needs;
+			found = FS_SystemPath(va("goldsrc/imported/%s.pk3", id), FS_GAMEDOWNLOADS, path, pathsize);
+			break;
+		}
+	}
+	VFS_CLOSE(f);
+	return found;
+}
+qboolean FS_GoldSrc_LocalReady(const char *name)
+{
+	char path[MAX_OSPATH];
+	goldsrcrow_t row;
+	return FS_GoldSrc_LocalPackage(name, path, sizeof(path), &row) && FS_GoldSrc_Verified(path, &row);
+}
+
+#ifdef FS_LOCAL_GOLDSRC_IMPORT
+// Both helpers travel in the existing signed scripts/ namespace. Verify the actual
+// bytes before compiling either file, never import a helper via the game's search path.
+static char fs_gsimport_mainpin[] = "GSIMPORT_MAIN:8eb04829c928867a2d00bec7ff940e688169d7f994783a507b307a3a80c8a696";
+static char fs_gsimport_packpin[] = "GSIMPORT_PACK:9cc9477ecfa404595d0cd1661291a9cb9bec23c96eb515c3c54781bdeccc2919";
+static char fs_gsimport_boot[] =
+	"import hashlib, os, pathlib, stat, sys, types\n"
+	"def verified(path, pin):\n"
+	"    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)\n"
+	"    with os.fdopen(fd, 'rb') as src:\n"
+	"        if not stat.S_ISREG(os.fstat(fd).st_mode):\n"
+	"            sys.exit('GoldSrc: importer files must be regular files')\n"
+	"        code = src.read(131073)\n"
+	"    if len(code) > 131072 or hashlib.sha256(code).hexdigest() != pin.split(':', 1)[1]:\n"
+	"        sys.exit('GoldSrc: importer does not match this engine; update or repair the install')\n"
+	"    return compile(code, str(path), 'exec')\n"
+	"root = pathlib.Path(sys.argv[1])\n"
+	"path = root / 'gsrcimport.py'\n"
+	"main = verified(path, sys.argv[2])\n"
+	"pack = types.ModuleType('gsrcpack')\n"
+	"pack.__file__ = str(root / 'gsrcpack.py')\n"
+	"sys.modules[pack.__name__] = pack\n"
+	"exec(verified(pack.__file__, sys.argv[3]), pack.__dict__)\n"
+	"sys.argv = [str(path), *sys.argv[4:]]\n"
+	"exec(main, {'__name__': '__main__', '__file__': str(path)})\n";
+#endif
+
+// Menu-only launcher. No archive name or console text becomes a command or a script path.
+int FS_GoldSrc_Import(qboolean start)
+{
+#ifdef FS_LOCAL_GOLDSRC_IMPORT
+	// sys_linux's SIGCHLD handler reaps children; receive the result over a pipe.
+	static int job = -1, result;
+	static const char *const options[] = {"--stock-cstrike", "--stock-czero", "--stock-valve"};
+	static char python[] = "/usr/bin/python3", isolated[] = "-I", command[] = "-c";
+	char scripts[MAX_OSPATH], root[MAX_OSPATH], stock[countof(options)][MAX_OSPATH], fdarg[24], status;
+	char *argv[13 + 2*countof(options)];
+	int i, argc, inputparam, fds[2], error;
+	ssize_t got;
+	pid_t pid;
+	posix_spawn_file_actions_t actions;
+	extern char **environ;
+
+	if (job >= 0)
+	{
+		got = read(job, &status, 1);
+		if (got < 0 && (errno == EAGAIN || errno == EINTR))
+			return 1;
+		close(job);
+		job = -1;
+		result = got == 1 && status == '1' ? 2 : -2;
+		FS_GoldSrc_Reverify();
+		Con_Printf("GoldSrc import: %s\n", result == 2 ? "scan finished" : "scan failed (see importer output)");
+	}
+	if (!start)
+		return result;
+	if ((strcmp(gamedirfile, "ftesurf") && strcmp(gamedirfile, "worldofsurf")) ||
+		!FS_SystemPath(va("%s/scripts/goldsrc", gamedirfile), FS_ROOT, scripts, sizeof(scripts)) ||
+		!FS_SystemPath("goldsrc", FS_GAMEDOWNLOADS, root, sizeof(root)))
+	{
+		Con_Printf("GoldSrc import is only available in the World of Surf gamedir.\n");
+		return result = -3;
+	}
+	argc = 0;
+	argv[argc++] = python;
+	argv[argc++] = isolated;
+	argv[argc++] = command;
+	argv[argc++] = fs_gsimport_boot;
+	argv[argc++] = scripts;
+	argv[argc++] = fs_gsimport_mainpin;
+	argv[argc++] = fs_gsimport_packpin;
+	argv[argc++] = root;
+	// An isolated preview may read the user's inputs without writing into that install.
+	inputparam = COM_CheckParm("-goldsrcimportinput");
+	if (inputparam && inputparam + 1 < com_argc && com_argv[inputparam + 1][0] == '/')
+	{
+		argv[argc++] = "--inputs";
+		argv[argc++] = (char *)com_argv[inputparam + 1];
+	}
+	for (i = 0; i < countof(options); i++)
+		if (FS_Addon_ResolveEx(fs_gsgames[i], stock[i], sizeof(stock[i]), true))
+		{
+			argv[argc++] = (char *)options[i];
+			argv[argc++] = stock[i];
+		}
+	if (pipe(fds) != 0)
+		return result = -2;
+	if (fcntl(fds[0], F_SETFL, O_NONBLOCK) < 0 || fcntl(fds[0], F_SETFD, FD_CLOEXEC) < 0 ||
+		fcntl(fds[1], F_SETFD, FD_CLOEXEC) < 0)
+	{
+		close(fds[0]); close(fds[1]);
+		return result = -2;
+	}
+	Q_snprintfz(fdarg, sizeof(fdarg), "%d", fds[1]);
+	argv[argc++] = "--status-fd";
+	argv[argc++] = fdarg;
+	argv[argc] = NULL;
+	error = posix_spawn_file_actions_init(&actions);
+	if (!error)
+	{
+		// dup2(fd, fd) as a spawn action keeps this descriptor open across exec.
+		error = posix_spawn_file_actions_adddup2(&actions, fds[1], fds[1]);
+		if (!error)
+			error = posix_spawn(&pid, python, &actions, NULL, argv, environ);
+		posix_spawn_file_actions_destroy(&actions);
+	}
+	close(fds[1]);
+	if (error)
+	{
+		close(fds[0]);
+		Con_Printf("GoldSrc import could not start %s: %s\n", python, strerror(error));
+		return result = -2;
+	}
+	job = fds[0];
+	Con_Printf("GoldSrc import: scanning %s\n", root);
+	return result = 1;
+#else
+	(void)start;
+	return -1;
+#endif
+}
+
+//The mounts a GoldSrc map wants, most specific first; 0 when the map has no package here.
+static int FS_GoldSrc_Wants(const char *map, char specs[][MAX_OSPATH], qboolean local)
+{
 	static const int bits[] = {2, 4, 1};
 	char path[MAX_OSPATH];
 	goldsrcrow_t row;
 	qboolean have, listed;
 	int needs = 0, n = 0, i;
 
-	if (!FS_GoldSrc_Package(map, specs[0], sizeof(specs[0]), &have) || !have)
-		return 0;
-	listed = FS_GoldSrc_Row(map, &row);
-	if (!listed || !FS_GoldSrc_Verified(specs[0], &row))
-	{	//only the catalogue's bytes mount; a stale or foreign file is left alone (the menu offers the download again)
-		Con_Printf(CON_WARNING"goldsrc/%s: %s, not mounted\n", COM_SkipPath(specs[0]),
-				   listed ? "not the catalogue's package" : "not in the GoldSrc catalogue");
-		return 0;
+	if (local)
+	{
+		if (!FS_GoldSrc_LocalPackage(map, specs[0], sizeof(specs[0]), &row) || !FS_GoldSrc_Verified(specs[0], &row))
+			return 0;
+	}
+	else
+	{
+		if (!FS_GoldSrc_Package(map, specs[0], sizeof(specs[0]), &have) || !have)
+			return 0;
+		listed = FS_GoldSrc_Row(map, &row);
+		if (!listed || !FS_GoldSrc_Verified(specs[0], &row))
+		{	//only the catalogue's bytes mount; a stale or foreign file is left alone (the menu offers the download again)
+			Con_Printf(CON_WARNING"goldsrc/%s: %s, not mounted\n", COM_SkipPath(specs[0]),
+				       listed ? "not the catalogue's package" : "not in the GoldSrc catalogue");
+			return 0;
+		}
 	}
 	n = 1;
 	needs = row.needs;
-	for (i = 0; i < countof(games); i++)
+	for (i = 0; i < countof(fs_gsgames); i++)
 	{	//A game the row names is wanted even when absent, so the miss is reported. Half-Life itself is also
 		//taken whenever installed: door, button and breakable sounds are named by number, not in the catalogue.
 		if (!(needs & bits[i]))
 		{
 			if (bits[i] != 1)
 				continue;
-			if (!FS_Addon_ResolveEx(games[i], path, sizeof(path), true))
+			if (!FS_Addon_ResolveEx(fs_gsgames[i], path, sizeof(path), true))
 				continue;
 		}
-		Q_strncpyz(specs[n++], games[i], sizeof(specs[0]));
+		Q_strncpyz(specs[n++], fs_gsgames[i], sizeof(specs[0]));
 	}
 	return n;
 }
 void FS_AutoMountForMap(const char *mapname)
+{
+	FS_AutoMountForMapEx(mapname, false);
+}
+void FS_AutoMountForMapEx(const char *mapname, qboolean localimports)
 {
 	char gsspec[4][MAX_OSPATH];
 	int numgs, firstgs;
@@ -13230,8 +13491,11 @@ void FS_AutoMountForMap(const char *mapname)
 	Cvar_ForceSet(&fs_automount_state, "4");
 	Cvar_ForceSet(&fs_automount_spec, "");
 
-	if (!fs_automount.ival || !mapname || !*mapname)
+	if ((!fs_automount.ival && !localimports) || !mapname || !*mapname)
+	{
+		fs_numautomountwant = 0;
 		return;
+	}
 
 	//`level` reaches us as a bare name almost always, but `map maps/x.bsp` and
 	//the package-qualified `map x#pak` forms are both legal, so normalise
@@ -13244,11 +13508,19 @@ void FS_AutoMountForMap(const char *mapname)
 	if (!*want)
 		return;
 
-	file = FS_LoadTable(FS_MAPDEPS_FILE);
+	numgs = localimports && !strncmp(want, "localgs_", 8) ? FS_GoldSrc_Wants(want, gsspec, true) : 0;
+	localimports = numgs > 0;
+	// Playing a local package explicitly requests its mount, not general map automount.
+	if (!fs_automount.ival && !localimports)
+	{
+		fs_numautomountwant = 0;
+		return;
+	}
+	file = localimports ? NULL : FS_LoadTable(FS_MAPDEPS_FILE);
 	//ftesurf (P1099): the menu writes the Pi's table beside the shipped one, which the
 	//launcher would put back if edited.  The newer stamp wins.  The menu's copy must start
 	//with the table's header; either table may name only FS_MapDepsNetSpec's games.
-	net = FS_LoadTable(FS_MAPDEPS_NET);
+	net = localimports ? NULL : FS_LoadTable(FS_MAPDEPS_NET);
 	if (net && strncmp(net, "FTESURF-MAPDEPS 1", 17))
 	{
 		BZ_Free(net);
@@ -13267,7 +13539,8 @@ void FS_AutoMountForMap(const char *mapname)
 		else
 			BZ_Free(net);
 	}
-	numgs = FS_GoldSrc_Wants(want, gsspec);	//P1656
+	if (!localimports)
+		numgs = FS_GoldSrc_Wants(want, gsspec, false);
 	if (!file && !numgs)
 	{
 		fs_numautomountwant = 0;	//no table: this map wants nothing, so the last GoldSrc map's mounts go
@@ -13618,6 +13891,42 @@ static void FS_KnifeMount_f(void)
 		Sys_UnlockMutex(fs_thread_mutex);
 	if (mounted)
 		Con_Printf("fs_knife_mount: Legacy assets ready (session only, low priority)\n");
+}
+
+// A fixed client asset request, not a general filesystem console command.
+static void FS_PortalMount_f(void)
+{
+	static const char *const specs[] = { "steam:Portal/portal", "steam:Portal 2/portal2" };
+	static const char *const packs[] = { "portal_pak_dir.vpk", "pak01_dir.vpk" };
+	static const char *const models[] = { "models/ftesurf/pg1/v_portalgun.mdl", "models/ftesurf/pg2/v_portalgun.mdl" };
+	char path[MAX_OSPATH];
+	qboolean mounted;
+	int game;
+	double now;
+
+	if (Cmd_Argc() != 1 || fs_puremode >= 2)
+		return;
+	game = !strcmp(Cmd_Argv(0), "fs_portal2_mount");
+	if ((fs_portal_mounts.ival & (1 << game)) && FS_FLocateFile(models[game], FSLF_IFFOUND, NULL))
+		return;
+	now = Sys_DoubleTime();
+	if (Cmd_IsInsecure() && now < fs_portal_retry[game])
+		return;
+	fs_portal_retry[game] = now + 15;
+	if (!Sys_SteamHasFile(path, sizeof(path), specs[game] + 6, packs[game]))
+		return;
+	if (fs_thread_mutex && !Sys_LockMutex(fs_thread_mutex))
+		return;
+	mounted = FS_Addon_MountSourcePack(specs[game], path, packs[game]);
+	if (mounted)
+		Q_snprintfz(fs_portal_pack[game], sizeof(fs_portal_pack[game]), "%s/%s", path, packs[game]);
+	if (fs_thread_mutex)
+		Sys_UnlockMutex(fs_thread_mutex);
+	if (mounted && FS_FLocateFile(models[game], FSLF_IFFOUND, NULL))
+	{
+		Cvar_ForceSet(&fs_portal_mounts, va("%d", fs_portal_mounts.ival | (1 << game)));
+		Con_Printf("Portal gun: %s assets ready for this session\n", game ? "Portal 2" : "Portal");
+	}
 }
 
 // CSQC cannot use fs_load: that accepts arbitrary paths and saves them. This
@@ -14028,6 +14337,9 @@ void COM_InitFilesystem (void)
 	Cmd_AddCommandD("fs_knife_mount", FS_KnifeMount_f, "Request the one installed CS:GO Legacy pack for local viewmodels this session. No paths/arguments; no mount-list write.");
 	Cvar_Register(&fs_knife_texture, "Filesystem");
 	Cvar_Register(&fs_legacy_viewmodels, "Filesystem");
+	Cvar_Register(&fs_portal_mounts, "Filesystem");
+	Cmd_AddCommandD("fs_portal_mount", FS_PortalMount_f, "Mount installed Portal weapon assets for this session.");
+	Cmd_AddCommandD("fs_portal2_mount", FS_PortalMount_f, "Mount installed Portal 2 weapon assets for this session.");
 	Cmd_AddCommandD("fs_css_weapon_mount", FS_CSSWeaponMount_f, "Request the installed Steam CS:S asset pack for this session. No paths/arguments, downloads, or saved mounts.");
 	Cvar_Register(&fs_css_weapon_assets, "Filesystem");
 #endif
@@ -14087,6 +14399,7 @@ void COM_InitFilesystem (void)
 	Cvar_Register(&fs_hdmodels, "Filesystem");	//nettest: Half-Life HD model pack preference
 	Cvar_Register(&fs_sourceloose, "Filesystem");	//FTESurf Patch 875
 	Cvar_Register(&fs_standins, "Filesystem");		//FTESurf Patch 889
+	Cvar_Register(&fs_cssauto, "Filesystem");		//FTESurf Patch 1925
 	Cvar_Register(&fs_hidesyspaths, "Filesystem");
 	Cvar_Register(&fs_gamename, "Filesystem");
 #ifdef PACKAGEMANAGER

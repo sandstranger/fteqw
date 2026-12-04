@@ -83,6 +83,13 @@ static int (*pwl_display_prepare_read)(struct wl_display *display);
 static int (*pwl_display_read_events)(struct wl_display *display);
 static void (*pwl_display_cancel_read)(struct wl_display *display);
 static int (*pwl_display_get_fd)(struct wl_display *display);
+static struct wl_event_queue *(*pwl_display_create_queue)(struct wl_display *display);	//FTESurf Patch 1928: r_latewarp 2
+static void (*pwl_event_queue_destroy)(struct wl_event_queue *queue);
+static void (*pwl_proxy_set_queue)(struct wl_proxy *proxy, struct wl_event_queue *queue);
+static int (*pwl_display_prepare_read_queue)(struct wl_display *display, struct wl_event_queue *queue);
+static int (*pwl_display_dispatch_queue_pending)(struct wl_display *display, struct wl_event_queue *queue);
+static void *(*pwl_proxy_create_wrapper)(void *proxy);
+static void (*pwl_proxy_wrapper_destroy)(void *proxy_wrapper);
 
 static struct wl_proxy *(*pwl_proxy_marshal_constructor)(struct wl_proxy *proxy, uint32_t opcode, const struct wl_interface *interface, ...);
 static struct wl_proxy *(*pwl_proxy_marshal_constructor_versioned)(struct wl_proxy *proxy, uint32_t opcode, const struct wl_interface *interface, uint32_t version, ...);
@@ -122,6 +129,13 @@ static dllfunction_t waylandexports_wl[] =
 	{(void**)&pwl_display_read_events,				"wl_display_read_events"},
 	{(void**)&pwl_display_cancel_read,				"wl_display_cancel_read"},
 	{(void**)&pwl_display_get_fd,					"wl_display_get_fd"},
+	{(void**)&pwl_display_create_queue,				"wl_display_create_queue"},	//FTESurf Patch 1928
+	{(void**)&pwl_event_queue_destroy,				"wl_event_queue_destroy"},
+	{(void**)&pwl_proxy_set_queue,					"wl_proxy_set_queue"},
+	{(void**)&pwl_display_prepare_read_queue,		"wl_display_prepare_read_queue"},
+	{(void**)&pwl_display_dispatch_queue_pending,	"wl_display_dispatch_queue_pending"},
+	{(void**)&pwl_proxy_create_wrapper,				"wl_proxy_create_wrapper"},
+	{(void**)&pwl_proxy_wrapper_destroy,			"wl_proxy_wrapper_destroy"},
 	{(void**)&pwl_proxy_marshal_constructor,			"wl_proxy_marshal_constructor"},
 	{(void**)&pwl_proxy_marshal_constructor_versioned,	"wl_proxy_marshal_constructor_versioned"},
 	{(void**)&pwl_proxy_destroy,						"wl_proxy_destroy"},
@@ -271,6 +285,13 @@ static inline void pwl_surface_set_buffer_scale(struct wl_surface *wl_surface, i
 #define pwl_display_read_events			wl_display_read_events
 #define pwl_display_cancel_read			wl_display_cancel_read
 #define pwl_display_get_fd					wl_display_get_fd
+#define pwl_display_create_queue			wl_display_create_queue	//FTESurf Patch 1928
+#define pwl_event_queue_destroy				wl_event_queue_destroy
+#define pwl_proxy_set_queue					wl_proxy_set_queue
+#define pwl_display_prepare_read_queue		wl_display_prepare_read_queue
+#define pwl_display_dispatch_queue_pending	wl_display_dispatch_queue_pending
+#define pwl_proxy_create_wrapper			wl_proxy_create_wrapper
+#define pwl_proxy_wrapper_destroy			wl_proxy_wrapper_destroy
 
 #define pwl_proxy_marshal					wl_proxy_marshal
 #define pwl_proxy_marshal_constructor		wl_proxy_marshal_constructor
@@ -626,6 +647,10 @@ static float WL_BufferScale(void)
 /*FTESurf Patch 1914 review: a resize dispatched by r_latewarp's read between the frame's drawing and its swap waits for
   the swap (WL_SwapBuffers / WL_SendKeyEvents apply it), so the composite never draws a frame sized for another window.*/
 static qboolean wl_deferapply, wl_applypending;
+//FTESurf Patch 1928: set only while r_latewarp 2 runs (the relative pointer handler then runs on its presenter thread,
+//which also owns the EGL window's size: a resize waits in wl_lw2size, w<<32|h, for its next present)
+static qboolean wl_lw2forward;
+static unsigned long long wl_lw2size;
 static void WL_ApplySize(void)
 {
 	extern cvar_t vid_dpi_x, vid_dpi_y;
@@ -644,6 +669,12 @@ static void WL_ApplySize(void)
 	if (bw == w.bufwidth && bh == w.bufheight && scale == w.bufscale120 && w.truewidth == w.destwidth && w.trueheight == w.destheight)
 		return;
 
+#ifdef VKQUAKE
+	// Keep the drawable and the renderer's pixel dimensions in step. Wayland WSI
+	// can keep presenting the old extent without reporting OUT_OF_DATE.
+	if (qrenderer == QR_VULKAN && vk.swapchain && (bw != (int)vid.pixelwidth || bh != (int)vid.pixelheight))
+		vk.neednewswapchain = true;
+#endif
 	if (w.truewidth != w.destwidth || w.trueheight != w.destheight)
 	{	//P1611: the opaque region follows the size. It was set once, at the 640x480 the window was created at, so a
 		//compositor that honours it saw everything past that corner as translucent (only an XRGB buffer hid it).
@@ -671,7 +702,9 @@ static void WL_ApplySize(void)
 	Con_DPrintf("Wayland: %ix%i logical, scale %g, %ix%i buffer\n", w.truewidth, w.trueheight, scale/120.0, bw, bh);
 
 #if defined(GLQUAKE) && defined(USE_EGL)
-	if (w.enwindow)
+	if (w.enwindow && wl_lw2forward)	//FTESurf Patch 1928: not under the presenter's swap; it resizes before its next draw
+		__atomic_store_n(&wl_lw2size, ((unsigned long long)bw<<32) | (unsigned int)bh, __ATOMIC_RELEASE);
+	else if (w.enwindow)
 		pwl_egl_window_resize(w.enwindow, bw, bh, 0, 0);
 #endif
 	vid.pixelwidth = bw;
@@ -1411,13 +1444,20 @@ struct zwp_relative_pointer_v1;
 #define ZWP_RELATIVE_POINTER_MANAGER_V1_GET_RELATIVE_POINTER 1
 #define ZWP_RELATIVE_POINTER_V1_DESTROY 0
 
+void LW2_ForwardMouse(float dx, float dy);	//FTESurf Patch 1928: gl_latewarp2.c
+static void WL_PresenterQueueFollow(void);
 static void WL_pointer_handle_delta(void *data, struct zwp_relative_pointer_v1 *pointer, uint32_t time_hi, uint32_t time_lo, wl_fixed_t dx_w, wl_fixed_t dy_w, wl_fixed_t dx_raw_w, wl_fixed_t dy_raw_w)
 {
 	if (w.relative_mouse_active)
 	{
 		double xmove = wl_fixed_to_double(dx_raw_w);
 		double ymove = wl_fixed_to_double(dy_raw_w);
-		IN_MouseMove(0, false, xmove, ymove, 0, 0);
+#ifdef GLQUAKE
+		if (wl_lw2forward)
+			LW2_ForwardMouse(xmove, ymove);
+		else
+#endif
+			IN_MouseMove(0, false, xmove, ymove, 0, 0);
 	}
 }
 struct zwp_relative_pointer_v1_listener
@@ -1728,6 +1768,7 @@ static void WL_seat_handle_capabilities(void *data, struct wl_seat *seat, enum w
 		{	//and try and get relative pointer events too. so much fucking boilerplate.
 			w.relative_pointer = (struct zwp_relative_pointer_v1 *)pwl_proxy_marshal_constructor((struct wl_proxy *) w.relative_pointer_manager, ZWP_RELATIVE_POINTER_MANAGER_V1_GET_RELATIVE_POINTER, pzwp_relative_pointer_v1_interface, NULL, w.pointer);
 			pwl_proxy_add_listener((struct wl_proxy *) w.relative_pointer, (void (**)(void)) &relative_pointer_listener, &w);
+			WL_PresenterQueueFollow();	//FTESurf Patch 1928
 		}
 	}
 	else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && s->pointer)
@@ -2227,6 +2268,9 @@ static const struct wl_registry_listener WL_registry_listener = {
 	WL_handle_global_remove
 };
 
+void LW2_DrainForwarded(void);	//FTESurf Patch 1928: gl_latewarp2.c, main thread
+void LW2_InputLock(void);		//FTESurf Patch 1938
+void LW2_InputUnlock(void);
 //P1602: dispatch what arrives within timeoutms. wl_display_dispatch blocks until an event comes, which stalled
 //the whole host (network included) while a hidden surface got no frame callbacks.
 static qboolean WL_PumpEvents(int timeoutms)
@@ -2246,17 +2290,161 @@ static qboolean WL_PumpEvents(int timeoutms)
 	}
 	else
 		pwl_display_cancel_read(w.display);
-	return pwl_display_dispatch_pending(w.display) >= 0;
+#ifdef GLQUAKE
+	if (wl_lw2forward)
+	{	/*FTESurf Patch 1928: the presenter's reports, in order, into the ring. Patch 1938: FIRST, stamped when they
+		  arrived, and under the input lock until this queue's own events are in too -- so the ring's stamps (the
+		  journal's) never run backwards. Only the dispatch is inside it.*/
+		qboolean ok;
+		LW2_InputLock();
+		LW2_DrainForwarded();
+		ok = pwl_display_dispatch_pending(w.display) >= 0;
+		LW2_InputUnlock();
+		return ok;
+	}
+#endif
+	if (pwl_display_dispatch_pending(w.display) < 0)
+		return false;
+	return true;
+}
+/*FTESurf Patch 1928: r_latewarp 2's presenter thread reads the relative pointer and paces its own presents. Both live on
+  an event queue only that thread dispatches (libwayland's reader protocol shares the socket with WL_PumpEvents): the
+  relative pointer proxy moves there, and its frame callbacks are made through a wrapper of the surface that sits there.
+  The pointer handler forwards each report through gl_latewarp2.c to the main thread, whose next pump feeds IN_MouseMove.
+  The presenter's EGL swap never waits (interval 0, as egl_backendpacing): a hidden surface gets no frame callbacks, and
+  a swap waiting for one could not be stopped, so it waits here, with a timeout, as WL_MayRefresh does (P1602).
+  Usable only without engine-drawn decorations (fullscreen, or server side): the presenter draws no caption.*/
+static struct wl_event_queue *wl_lw2queue;
+static struct wl_surface *wl_lw2surface;	//a wrapper of w.surface on wl_lw2queue
+static struct wl_callback *wl_lw2frame;		//presenter thread only
+qboolean WL_PresenterUsable(void)
+{
+	return w.display && w.surface && !w.csdsize && pwl_display_create_queue && pwl_proxy_set_queue &&
+		pwl_display_prepare_read_queue && pwl_display_dispatch_queue_pending && pwl_event_queue_destroy &&
+		pwl_proxy_create_wrapper && pwl_proxy_wrapper_destroy;
+}
+static void WL_PresenterQueueFollow(void)
+{
+	if (wl_lw2queue && w.relative_pointer)
+		pwl_proxy_set_queue((struct wl_proxy *)w.relative_pointer, wl_lw2queue);
+}
+qboolean WL_PresenterInputBegin(void)	//main thread, before the presenter starts
+{
+	if (!WL_PresenterUsable() || wl_lw2queue)
+		return false;
+	wl_lw2queue = pwl_display_create_queue(w.display);
+	if (!wl_lw2queue)
+		return false;
+	wl_lw2surface = pwl_proxy_create_wrapper(w.surface);
+	if (!wl_lw2surface)
+	{
+		pwl_event_queue_destroy(wl_lw2queue);
+		wl_lw2queue = NULL;
+		return false;
+	}
+	pwl_proxy_set_queue((struct wl_proxy *)wl_lw2surface, wl_lw2queue);
+	wl_lw2frame = NULL;
+	wl_lw2forward = true;
+	WL_PresenterQueueFollow();
+	return true;
+}
+static void WL_PresenterApplySize(void);
+void WL_PresenterInputEnd(void)	//main thread, after the presenter has stopped
+{
+	if (!wl_lw2queue)
+		return;
+	if (wl_lw2frame)
+		pwl_proxy_destroy((struct wl_proxy *)wl_lw2frame);	//(its done, if queued, is dropped)
+	wl_lw2frame = NULL;
+	pwl_proxy_wrapper_destroy(wl_lw2surface);
+	wl_lw2surface = NULL;
+	if (w.relative_pointer)
+		pwl_proxy_set_queue((struct wl_proxy *)w.relative_pointer, NULL);
+#ifdef GLQUAKE
+	LW2_DrainForwarded();	//the older reports first
+#endif
+	wl_lw2forward = false;
+	WL_PresenterApplySize();	//a resize the presenter did not get to
+	pwl_display_dispatch_queue_pending(w.display, wl_lw2queue);	//then any still queued, straight to IN_MouseMove
+	pwl_event_queue_destroy(wl_lw2queue);
+	wl_lw2queue = NULL;
+}
+//presenter thread: read and dispatch what the socket holds, waiting up to timeoutms for something to arrive
+static qboolean WL_PresenterRead(int timeoutms)
+{
+	struct pollfd pfd;
+	while (pwl_display_prepare_read_queue(w.display, wl_lw2queue) != 0)
+		if (pwl_display_dispatch_queue_pending(w.display, wl_lw2queue) < 0)
+			return false;
+	pwl_display_flush(w.display);
+	pfd.fd = pwl_display_get_fd(w.display);
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+	if (poll(&pfd, 1, timeoutms) > 0)
+		pwl_display_read_events(w.display);
+	else
+		pwl_display_cancel_read(w.display);
+	return pwl_display_dispatch_queue_pending(w.display, wl_lw2queue) >= 0;
+}
+static void WL_PresenterApplySize(void)	//the thread that owns the EGL window now
+{
+#if defined(GLQUAKE) && defined(USE_EGL)
+	unsigned long long v = __atomic_exchange_n(&wl_lw2size, 0, __ATOMIC_ACQ_REL);
+	if (v && w.enwindow)
+		pwl_egl_window_resize(w.enwindow, (int)(v>>32), (int)(v & 0xffffffffu), 0, 0);
+#endif
+}
+void WL_PresenterPumpInput(void)	//presenter thread, before each draw
+{
+	WL_PresenterApplySize();
+	if (wl_lw2queue)
+		WL_PresenterRead(0);
+}
+static void WL_lw2frame_done(void *data, struct wl_callback *callback, uint32_t time)
+{
+	pwl_proxy_destroy((struct wl_proxy *)callback);
+	if (wl_lw2frame == callback)
+		wl_lw2frame = NULL;
+}
+static const struct wl_callback_listener lw2frame_listener = {
+	.done = WL_lw2frame_done,
+};
+void WL_PresenterFrameRequest(void)	//presenter thread, before the swap that commits it
+{
+	if (wl_lw2surface && !wl_lw2frame)
+	{
+		wl_lw2frame = pwl_surface_frame(wl_lw2surface);
+		if (wl_lw2frame)
+			pwl_callback_add_listener(wl_lw2frame, &lw2frame_listener, NULL);
+	}
+}
+//presenter thread, after the swap: until the compositor wants the next picture, timeoutsecs passes, or *quit is set
+void WL_PresenterFrameWait(double timeoutsecs, volatile int *quit)
+{
+	double until = Sys_DoubleTime() + timeoutsecs;
+	while (wl_lw2frame && !*quit)
+	{
+		double left = until - Sys_DoubleTime();
+		if (left <= 0)
+			break;
+		if (!WL_PresenterRead(bound(1, (int)(left*1000 + 0.999), 10)))
+			break;
+	}
 }
 /*FTESurf Patch 1916: the frame's own read, from Sys_SendKeyEvents as X11's is. With vsync off nothing else read the
   socket between WL_SwapBuffers' dispatch and the next frame's IN_Commands (WL_MayRefresh reads only while it waits on
   a frame callback), so under sys_framepacing's wait a frame drained input up to a refresh old. False unless Wayland is
   the live backend (WL_DeInit clears w). A lost connection is left for the swap's own pump to find and restart.*/
+void LW2_MarkFrameStart(void);	//FTESurf Patch 1928: gl_latewarp2.c
 qboolean WL_SendKeyEvents(void)
 {
 	if (!w.display)
 		return false;
 	WL_PumpEvents(0);
+#ifdef GLQUAKE
+	if (wl_lw2forward)
+		LW2_MarkFrameStart();	//FTESurf Patch 1928: what this frame's IN_Commands is about to consume
+#endif
 	if (wl_applypending)
 	{	//(P1914 review) one the late read deferred, if no swap has applied it yet
 		wl_applypending = false;
@@ -2268,6 +2456,9 @@ qboolean WL_SendKeyEvents(void)
   one swap earlier: motion lands in in_generic.c's ring for the warp to look at (IN_Commands still drains it next frame).
   A lost connection is left for the swap's own pump to find and restart.*/
 extern void (*latewarp_pumpinput)(void);
+qboolean GL_LateWarp2_OwnsSwap(void);	//FTESurf Patch 1928: gl_latewarp2.c
+void GL_LateWarp2_Publish(void);
+void GL_LateWarp2_Shutdown(void);
 static void WL_LateWarpPump(void)
 {
 	if (w.display)
@@ -2348,6 +2539,10 @@ static void WL_SwapBuffers(void)
 		if (R2D_Flush)
 			R2D_Flush();
 
+		if (GL_LateWarp2_OwnsSwap())
+			GL_LateWarp2_Publish();	//FTESurf Patch 1928: the presenter thread swaps; this frame becomes the one it warps
+		else
+		{
 		if (!*vid_vsync.string || vid_vsync.ival > 0)	//P1602: vsync off draws unthrottled, as GLX does; the frame callback capped it at the refresh
 		{
 			if (!w.framecb)	//a hidden surface would otherwise queue one per frame
@@ -2361,6 +2556,7 @@ static void WL_SwapBuffers(void)
 		}
 
 		EGL_SwapBuffers();
+		}
 		//wl_surface_damage(w.surface, 0, 0, vid.pixelwidth, vid.pixelheight);
 		if (!WL_PumpEvents(0))	//read too: with vsync off WL_MayRefresh never waits, so nothing else reads the socket
 		{
@@ -2424,6 +2620,9 @@ static void WL_SwapBuffers(void)
 }
 
 #ifdef VKQUAKE
+#ifdef VK_NO_PROTOTYPES
+static void *wlvk_library;
+#endif
 static qboolean WLVK_SetupSurface(void)
 {
 	VkWaylandSurfaceCreateInfoKHR inf = {VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR};
@@ -2439,13 +2638,12 @@ static qboolean WLVK_SetupSurface(void)
 
 extern qboolean (*VID_SetFullscreenLive)(int fullscreen, int width, int height);	//renderer.c, P1611
 extern int VID_WindowMaximizePolicy(void);
-//P1611: F11 / Alt+Enter / vid_toggle on the live window: Wayland fullscreen is a window state, not a video mode,
-//so the compositor's configure resizes us (WL_ApplySize) and nothing restarts. OpenGL only: the Vulkan path never
-//rebuilds its swapchain on a resize. Why and measurements: ENGINE_PATCHES.md Patch 1611.
+// Wayland fullscreen changes the size of the live surface. GL resizes its native
+// window and Vulkan recreates its swapchain, without restarting the renderer.
 static qboolean WL_SetFullscreenLive(int fullscreen, int width, int height)
 {
 #ifdef XDG_SHELL_NAME
-	if (!w.xdg_toplevel || qrenderer != QR_OPENGL)
+	if (!w.xdg_toplevel)
 		return false;
 	w.winwidth = w.winheight = 0;
 	if (fullscreen)
@@ -2528,9 +2726,11 @@ static qboolean WL_Init (rendererstate_t *info, unsigned char *palette)
 				{NULL,							NULL}
 			};
 
-			if (!Sys_LoadLibrary("libvulkan.so.1", func))
+			wlvk_library = Sys_LoadLibrary("libvulkan.so.1", func);
+			if (!wlvk_library)
 			{
-				if (!Sys_LoadLibrary("libvulkan.so", func))
+				wlvk_library = Sys_LoadLibrary("libvulkan.so", func);
+				if (!wlvk_library)
 				{
 					Con_Printf("Couldn't intialise libvulkan.so\nvulkan loader is not installed\n");
 					return false;
@@ -2583,7 +2783,9 @@ static qboolean WL_Init (rendererstate_t *info, unsigned char *palette)
 	}
 	if (w.viewporter)
 		w.viewport = (struct wp_viewport *) pwl_proxy_marshal_constructor((struct wl_proxy *) w.viewporter, WP_VIEWPORTER_GET_VIEWPORT, pwp_viewport_interface, NULL, w.surface);
-	if (w.tearing_control_manager)
+	// Vulkan WSI owns its presentation hints and may create its own tearing control.
+	// The protocol only allows one tearing control object per wl_surface.
+	if (qrenderer == QR_OPENGL && w.tearing_control_manager)
 		w.tearing_control = (struct wp_tearing_control_v1 *) pwl_proxy_marshal_constructor((struct wl_proxy *) w.tearing_control_manager, WP_TEARING_CONTROL_MANAGER_V1_GET_TEARING_CONTROL, pwp_tearing_control_v1_interface, NULL, w.surface);
 	if (w.data_device_manager && w.seat)
 	{
@@ -2662,8 +2864,8 @@ static qboolean WL_Init (rendererstate_t *info, unsigned char *palette)
 	{
 		if (info->fullscreen)
 			xdg_toplevel_set_fullscreen(w.xdg_toplevel, NULL);
-		else if (qrenderer == QR_OPENGL && VID_WindowMaximizePolicy() == 2)
-			xdg_toplevel_set_maximized(w.xdg_toplevel);	//P1611: vid_winmaximize, as Windows does (it opened at 640x480); not Vulkan, which cannot resize
+		else if (VID_WindowMaximizePolicy() == 2)
+			xdg_toplevel_set_maximized(w.xdg_toplevel);
 	}
 #endif
 #ifdef WL_SHELL_NAME
@@ -2694,6 +2896,23 @@ pwl_display_roundtrip(w.display);
 	case QR_VULKAN:
 		{
 			const char *extnames[] = {VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
+#ifdef XDG_SHELL_NAME
+			if (w.xdg_surface)
+			{
+				// Request and acknowledge the initial configure before WSI can attach a buffer.
+				double deadline = Sys_DoubleTime() + 2.0;
+				w.wait_for_configure = true;
+				pwl_surface_commit(w.surface);
+				while (w.wait_for_configure)
+				{
+					if (Sys_DoubleTime() >= deadline || !WL_PumpEvents(50))
+					{
+						Con_Printf(CON_ERROR "Wayland did not configure the Vulkan window.\n");
+						return false;
+					}
+				}
+			}
+#endif
 			if (VK_Init(info, extnames, countof(extnames), WLVK_SetupSurface, NULL))
 				return WL_NameAndShame();
 			Con_Printf(CON_ERROR "Unable to initialise vulkan-on-wayland.\n");
@@ -2748,7 +2967,25 @@ static void WL_DestroyObject(void *obj, uint32_t destroyop)
 static void WL_DeInit(void)
 {
 	latewarp_pumpinput = NULL;	//FTESurf Patch 1914
+#if defined(GLQUAKE) && defined(USE_EGL)
+	GL_LateWarp2_Shutdown();	//FTESurf Patch 1928: the presenter lets go of the window before EGL goes
+#endif
 	VID_SetFullscreenLive = NULL;	//P1611
+#ifdef VKQUAKE
+	// R_DeInit only frees the renderer resources and swapchain (vid_reload
+	// keeps the device). A full restart must also destroy the device and its
+	// render-pass cache before creating another Wayland surface.
+	if (qrenderer == QR_VULKAN && vk.instance)
+		VK_Shutdown();
+#ifdef VK_NO_PROTOTYPES
+	if (wlvk_library)
+	{
+		Sys_CloseLibrary(wlvk_library);
+		wlvk_library = NULL;
+		vkGetInstanceProcAddr = NULL;
+	}
+#endif
+#endif
 	w.cursorfocus = false;	//a pointer.enter the final roundtrip delivers must not set a cursor again
 #if defined(GLQUAKE) && defined(USE_EGL)
 	EGL_Shutdown();

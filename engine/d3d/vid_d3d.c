@@ -1225,7 +1225,8 @@ static void D3D9_SetupViewPortProjection(void)
 	fovv_x = r_refdef.fovv_x;
 	fovv_y = r_refdef.fovv_y;
 
-	if ((r_refdef.flags & RDF_UNDERWATER) && !(r_refdef.flags & RDF_WATERWARP))
+	if ((r_refdef.flags & RDF_UNDERWATER) && !(r_refdef.flags & RDF_WATERWARP) &&
+		!(cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP)))
 	{
 		fov_x *= 1 + (((sin(cl.time * 4.7) + 1) * 0.015) * r_waterwarp.value);
 		fov_y *= 1 + (((sin(cl.time * 3.0) + 1) * 0.015) * r_waterwarp.value);
@@ -1261,6 +1262,11 @@ static void D3D9_SetupViewPortProjection(void)
 		Matrix4x4_CM_Projection_Inf(r_refdef.m_projection_std, fov_x, fov_y, r_refdef.mindist, false);
 	}
 
+	// Match the real 3D viewport for screen-size tests in subviews.
+	r_refdef.pxrect.x = x;
+	r_refdef.pxrect.y = y;
+	r_refdef.pxrect.width = w;
+	r_refdef.pxrect.height = h;
 	D3D9BE_SetViewport(x, w, y, h);
 }
 
@@ -1289,7 +1295,8 @@ static void	(D3D9_R_RenderView)				(void)
 			else
 				r_refdef.flags &= ~RDF_UNDERWATER;
 		}
-		if (r_refdef.flags & RDF_UNDERWATER)
+		// Source views keep immersion for fog without using Quake warp.
+		if ((r_refdef.flags & RDF_UNDERWATER) && !(cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP)))
 		{
 			extern cvar_t r_projection;
 			if (!r_waterwarp.value || r_projection.ival)
