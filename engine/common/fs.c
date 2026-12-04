@@ -86,6 +86,7 @@ static char *vidfilenames[] =	//list of filenames to check to see if graphics st
 //#define RMQCFG "sv_bigcoords 1\n"
 
 #define HLCFG "plug_load ffmpeg\n"
+#define NZPCFG "//mainconfig nzportable\n"	/*its manifest's (nzp-team.github.io default.fmf)*/
 #define HL2CFG "plug_load ode;plug_load hl2\n"
 #define DKCFG Q2CFG "set com_gamedirnativecode 0\nset r_imageextensions \"tga png jpg pcx wal bmp\"\nset r_fog_linear 1\n"	/*its models' skins are WALs named .bmp; its fog's linear, start to end*/
 
@@ -227,6 +228,9 @@ static const gamemode_info_t gamemode_info[] = {
 	//Counter-Strike as FreeCS (QuakeC, Nuclide) over Rad-Therapy: their valve/ and cstrike/ packages (games/freecs)
 	//go next to the player's own Half-Life and Counter-Strike data, in the home directory. Nothing is downloaded for it.
 	{"-cstrike",	"cstrike",	"FTE-FCS",		{"cstrike/liblist.gam"},	HLCFG,	{"valve", "cstrike"},	"Counter-Strike (FreeCS)",	NULL,	NULL},
+	//Nazi Zombies: Portable, the NZ:P team's last FTE build (games/nzp; 2.0 moved to its own Vril engine): game.pk3
+	//and progs.pk3 in nzp/. Its gamecode expects nzp-team/fteqw's engine changes: FS_GameIsNZP.
+	{"-nzp",		"nzp",		"NZP-REBOOT",	{"nzp/game.pk3"},	NZPCFG,	{"nzp"},	"Nazi Zombies: Portable",	NULL,	NULL},
 	{"-gunman",	"gunman",	"Rad-Therapy",		{"rewolf/liblist.gam"},	HLCFG,	{"rewolf"},	"Gunman Chronicles",	"https://www.gunmanchronicles.com/packages.txt", "rewolf-patch-gunman;fteplug_ffmpeg"},
 	{"-halflife2",	"halflife2",	"Rad-Therapy-II",	{"hl2/gameinfo.txt"},	HL2CFG,	{"hl2", "hl2mp"},	"Rad-Therapy II",						"https://www.frag-net.com/pkgs/halflife2.txt", "hl2-patch-radtherapy2;fteplug_ffmpeg;fteplug_ode;fteplug_hl2"},
 	{"-gmod9",	"halflife2",	"Rad-Therapy-II",	{"gmod9/gameinfo.txt"},	HL2CFG,	{"css", "hl2", "hl2mp", "gmod9"},	"Free Will",		"https://www.frag-net.com/pkgs/halflife2.txt", "hl2mp-mod-gmod9;fteplug_ffmpeg;fteplug_ode;fteplug_hl2"},
@@ -6271,6 +6275,16 @@ const char *FS_GamedirAlias(const char *dir)
 qboolean FS_GamedirIdentityInstall(void)
 {
 	return FS_Manifest_IdentityBase(fs_manifest) != NULL;
+}
+
+/*Nazi Zombies: Portable (-nzp, or any manifest of game nzp): its gamecode was written for nzp-team/fteqw, whose
+  changes it needs are taken in where this says so: dQuake fog values (CL_Fog_f), EF_FULLBRIGHT (CL_LinkPacketEntities),
+  the alpha-tested model shaders its csqc writes to scripts/ (QC_FixFileName), saveconfig from its menu
+  (Cmd_WriteConfig_f), its own default.cfg binds (Cmd_Exec_f) and gfx/charset as the console font
+  (Font_LoadReplacementConchars).*/
+qboolean FS_GameIsNZP(void)
+{
+	return fs_manifest && fs_manifest->installation && !Q_strcasecmp(fs_manifest->installation, "nzp");
 }
 
 //FTESurf P1593: the wire spelling of a local gamedir: `ftesurf` for either name when this install's

@@ -2812,6 +2812,12 @@ qboolean QC_FixFileName(const char *name, const char **result, const char **fall
 		*fallbackread = va("data/%s", name);	//in case the mod was distributed with a data/ subdir.
 		*result = name;
 	}
+	else if (FS_GameIsNZP() && !strnicmp(name, "scripts/", 8))
+	{	//Nazi Zombies: Portable's csqc writes the shaders of its alpha-tested models there (as nzp-team/fteqw lets it):
+		//in data/scripts/ the engine would never read them, and the models would draw without their alpha test
+		*fallbackread = NULL;
+		*result = name;
+	}
 	else
 	{
 		*fallbackread = QC_PathRequiresSandbox(name)?NULL:name;

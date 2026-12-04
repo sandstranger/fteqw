@@ -2469,6 +2469,13 @@ qboolean Font_LoadFreeTypeFont(struct font_s *f, int height, const char *fontfil
 static texid_t Font_LoadReplacementConchars(void)
 {
 	texid_t tex;
+	if (FS_GameIsNZP())
+	{	//Nazi Zombies: Portable names its conchars gfx/charset (nzp-team/fteqw), and has no gfx.wad
+		tex = R_LoadHiResTexture("gfx/charset.lmp", NULL, (r_font_linear.ival?IF_LINEAR:IF_NEAREST)|IF_PREMULTIPLYALPHA|IF_LOADNOW|IF_UIPIC|IF_NOMIPMAP|IF_NOGAMMA|IF_NOPURGE);
+		TEXDOWAIT(tex);
+		if (TEXLOADED(tex))
+			return tex;
+	}
 	//q1 replacement
 	tex = R_LoadHiResTexture("gfx/conchars.lmp", NULL, (r_font_linear.ival?IF_LINEAR:IF_NEAREST)|IF_PREMULTIPLYALPHA|IF_LOADNOW|IF_UIPIC|IF_NOMIPMAP|IF_NOGAMMA|IF_NOPURGE);
 	TEXDOWAIT(tex);

@@ -5824,6 +5824,63 @@ void CL_FTP_f(void)
 }
 #endif
 
+/*Nazi Zombies: Portable's fog (nzp-team/fteqw): its maps and gamecode (zoning_core.qc) give dQuake's values, which
+  the PSP throws into sceGuFog: start and end distances and 0-255 "colours" that are not quite RGB. Its numbers, as
+  that engine turns them into FTE's density and colour; it never locks the fog.*/
+static void CL_Fog_NZP(int ftype)
+{
+	vec3_t rgb;
+	CL_ResetFog(ftype);
+	VectorSet(rgb, 0.3, 0.3, 0.3);
+
+	switch(Cmd_Argc())
+	{
+	case 2:	//<end>
+		cl.fog[ftype].density = atof(Cmd_Argv(1));
+		break;
+	case 3:	//<start> <end>
+		cl.fog[ftype].density = (atof(Cmd_Argv(1)) / atof(Cmd_Argv(2))) / 3;
+		break;
+	case 4:	//<red> <green> <blue>
+		rgb[0] = atof(Cmd_Argv(1));
+		rgb[1] = atof(Cmd_Argv(2));
+		rgb[2] = atof(Cmd_Argv(3));
+		break;
+	case 5:	//<distance> <red> <green> <blue>
+		cl.fog[ftype].density = (1 / atof(Cmd_Argv(1))) / 3;
+		rgb[0] = atof(Cmd_Argv(2));
+		rgb[1] = atof(Cmd_Argv(3));
+		rgb[2] = atof(Cmd_Argv(4));
+		break;
+	case 6:	//<start> <end> <red> <green> <blue>
+	case 7:	//... <fade>, unused
+		cl.fog[ftype].density = (atof(Cmd_Argv(1)) / atof(Cmd_Argv(2))) / 3;
+		rgb[0] = atof(Cmd_Argv(3));
+		rgb[1] = atof(Cmd_Argv(4));
+		rgb[2] = atof(Cmd_Argv(5));
+		break;
+	}
+
+	if (rgb[0] <= 0.99 && rgb[1] <= 0.99 && rgb[2] <= 0.99 && rgb[0] != 0 && rgb[1] != 0 && rgb[2] != 0)
+		cl.fog[ftype].density = 0.1;	//FTE's own 0-1 colours: a density guessed
+	else
+	{
+		int i;
+		if (rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 0)
+			cl.fog[ftype].density *= 3;	//black fog comes out too thin
+		for (i = 0; i < 3; i++)
+			if (rgb[i] != 0)
+				rgb[i] = ((10 * (exp(0.03 * rgb[i]) - 1)) + 20) * 0.01;
+	}
+
+	cl.fog[ftype].colour[0] = SRGBf(rgb[0]);
+	cl.fog[ftype].colour[1] = SRGBf(rgb[1]);
+	cl.fog[ftype].colour[2] = SRGBf(rgb[2]);
+
+	if (cls.state == ca_active)
+		cl.fog[ftype].time += 1;
+}
+
 //fixme: make a cvar
 void CL_Fog_f(void)
 {
@@ -5835,7 +5892,9 @@ void CL_Fog_f(void)
 		ftype = FOGTYPE_SKYROOM;
 	else //fog
 		ftype = FOGTYPE_AIR;
-	if ((cl.fog_locked && !Cmd_FromGamecode() && !cls.allow_cheats) || Cmd_Argc() <= 1)
+	if (FS_GameIsNZP() && Cmd_Argc() > 1 && !(cl.fog_locked && !Cmd_FromGamecode() && !cls.allow_cheats))
+		CL_Fog_NZP(ftype);
+	else if ((cl.fog_locked && !Cmd_FromGamecode() && !cls.allow_cheats) || Cmd_Argc() <= 1)
 	{
 		static const char *fognames[FOGTYPE_COUNT]={"fog","waterfog","skyroomfog"};
 		if (Cmd_ExecLevel != RESTRICT_INSECURE)
