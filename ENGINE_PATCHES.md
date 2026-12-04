@@ -1,5 +1,21 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2126 — Load Source maps faster
+
+**Problem.** Native release builds omitted optimization flags for the HL2 plugin. Lightmap loading also applied the same transfer function independently to millions of RGBExp32 samples.
+
+**Change.** Optimize the release HL2 plugin. Large light lumps reuse a loader-owned channel table across ordinary conversion, face repacking and lighting-page conversion. Small lumps and targets with excess float precision use the scalar path. No map, rendering options, shader policy, mover, protocol or QC Build change.
+
+**Verified.** In matched Linux OpenGL listen runs, Canals loaded in 23.5 instead of 28.8 s, Fairy in 23.1 instead of 29.5 s, Coast in 14.0 instead of 15.8 s, and a Tensor2 cached restart in 5.4 instead of 6.9 s. The first 15 seconds of the Fairy replay triggered no additional shader compiles on either build. Packed lightmap words matched on 117 million samples from seven BSPs and 18.7 million synthetic cases. Linux and Win64 HL2 builds passed, and the dedicated collision fixtures matched with and without optimization. Windows runtime and public lobbies were not timed.
+
+## Patch 2125 — Optional Canals shader preparation on OpenGL
+
+**Problem.** On a first visit to Canals the ordinary OpenGL warm-up leaves many route variants to compile during play, where a cold driver compile hitches.
+
+**Change.** Set `r_mapready_routeprepare 18` locally before loading `bhop_canals` to precompile the known route variants during activation. The default is `0`; normal loading, the learned list and the general shader budget are unchanged. This is a soft deadline from the start of activation; an in-flight driver compile cannot be interrupted. The route list is bounded, checked in full before use and separate from the normal per-map list. Missing or incompatible data falls back to normal priority. The list can only ask for supported permutations of already registered programs, and the ordinary lazy path still handles anything it misses.
+
+**Verified.** This shifts shader stutter from a first visit into loading; it is not a warm-cache or average-FPS optimization. Linux OpenGL on an RTX 2080 SUPER, empty driver and learned caches, same max-effects Canals replay: 144 variants prepared, 61 to 0 in-play compiles, 0.1% low FPS of 12/16/13 to 65/84/83 over the three replay windows, and 312.58 to 312.86 average FPS. Activation took 6.02 vs 7.78 s. Default-off, missing-list and malformed-list controls all used the normal map list. No changes to Vulkan, gameplay, server protocol or asset formats.
+
 ## Patch 2124 — Compare runs from the leaderboard
 
 **Change.** Client QuakeC adds a Compare button beside Line. Only one leaderboard replay can hold the Comparison HUD reference; changing or clearing that reference leaves separately checked lines alone. The default comparison still works with no selected row. This reuses the existing replay endpoints and recording format. No native change, engine repin, protocol change or QC Build bump.
@@ -179,6 +195,39 @@
 **Change.** Format other room messages as `Name: body` without guessing their origin. Preserve the stored body, legacy lobby tags and board announcements. No change to sending, storage, protocol, engine code or qcbuild.
 
 **Verified.** Both QC builds had zero warnings and passed qcframes. Headless Linux, isolated dedicated socket: `p2100-roomchat.cfg` reproduced the false label on the old build and checked eight formatted outputs per build, including stage, bonus, spectator, bracketed text, legacy tags and board announcements. Synthetic relay input; no live deployment or rendered HUD test.
+
+## Patch 2096 - Smoother LateWarp 2 handoffs and optional overscan
+
+Wayland OpenGL `r_latewarp 2` eases the visible handoff after capped fast turns without delaying an ordinary uncapped turn. `r_latewarp_overscan` optionally renders from 0 to 25 percent extra on each edge, then crops to the usual displayed FOV. It defaults to 0 and stands aside with the legacy GL motion blur or an oversized texture. Positional disocclusion and large hitches can still produce artifacts. The existing mode-1 fallback, recorded-run declarations, input and movement policy are unchanged.
+
+The presenter keeps its widened scene targets private. After MSAA resolve, the original named scene color and depth receive a centered copy at the ordinary render-scale dimensions; both exposure paths meter the displayed field rather than the guard band. The production handoff test checks unclipped turns, cap and pitch bounds, and monotonic decay: a clipped turn at 144 Hz stepped 0.638 degrees instead of 4 at frame handoff.
+
+## Patch 2094 - Enable portal Practice in lobbies and stop distant wall flicker (game config, QC and OpenGL materials)
+
+**Problem.** The 0.1.78 portal gun preview required a lobby operator to opt in.
+On OpenGL the visual mesh's fractional world-space lift can round to the same
+buffer depth as its host wall, which overwrites the distant aperture.
+
+**Change.** The standard lobby config enables `sv_portalgun_lobbies`; an operator
+can still override it before loading a map. Reuse the preview engine's server-side
+Practice admission and voluntary, revocable shares without enabling server cheats.
+The gun aperture materials use `depthpush -2`, without changing placement, collision,
+exit clipping or level-authored portals. No new native build or protocol change.
+
+**Verified.** On the 0.1.78 Linux engine, three loopback clients used the normal
+lobby profile. With cheats off only the bystander submitted stage and finish to the
+stub board. A positioning fixture verified accepted traversal, stop and owner-drop
+revocation, and a solid wall for the bystander. The opt-out refused equip at both
+client and server. With `gl_mindist 1` at about 6,400 units in native OpenGL, the
+linked aperture was missing or nearly missing in all five old captures and clear in
+all five new captures; the closed aperture also recovered and the near/exit crops
+matched. Vulkan, Windows and live lobbies were not tested.
+
+## Patch 1954 - Spend less time predicting movement at high ping
+
+Keep multiple entries per prediction-cache bucket and ignore movement counters that are overwritten at the start of each move. Reuse collision bookkeeping only when the ordered collision list and epoch still match. On changes, check the reached geometry as before. Editable or streaming terrain falls back to ordinary movement; edits also invalidate collision state. Moves that executed portal QuakeC are not cached. Server tick rate, network protocol, and QuakeC hooks are unchanged.
+
+The experimental fast bucket selector is not part of this patch.
 
 ## Patch 2093 - Measured upload and download in net_graph
 
