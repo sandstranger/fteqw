@@ -933,7 +933,13 @@ static void CL_SendConnectPacket (netadr_t *to)
 	//fixme: we shouldn't cycle these so much
 	connectinfo.qport = qport.value;
 	if (to->type != NA_LOOPBACK)
-		Cvar_SetValue(&qport, (connectinfo.qport+1)&0xffff);
+	{	//FTESurf P2071: the next connect takes a random qport, not this one plus one
+		qbyte r[2];
+		if (Sys_RandomBytes(r, sizeof(r)))
+			Cvar_SetValue(&qport, (r[0] | (r[1]<<8)) & 0xffff);
+		else
+			Cvar_SetValue(&qport, (connectinfo.qport+1)&0xffff);
+	}
 
 	if (connectinfo.protocol == CP_QUAKE2 && (connectinfo.subprotocol == PROTOCOL_VERSION_R1Q2 || connectinfo.subprotocol == PROTOCOL_VERSION_Q2PRO))
 		connectinfo.qport &= 0xff;
@@ -7676,6 +7682,7 @@ float CL_MaxFPSFloor(float fps)
 }
 
 extern qboolean r_spikes_on;	//cl_screen.c
+qboolean cl_frameuncapped;	//FTESurf Patch 2234: no frame cap this frame (sys_framepacing_uncapped bounds the GPU queue then)
 double Host_Frame (double time)
 {
 	static double		time0 = 0;
@@ -7876,6 +7883,7 @@ double Host_Frame (double time)
 		if (maxfps <= 0 || maxfps > minimizedfps)
 			maxfps = minimizedfps;
 	}
+	cl_frameuncapped = maxfps <= 0;
 
 	predict = maxfps > 0 && maxfpsignoreserver && !vid.isminimized && !cls.timedemo
 #ifdef HAVE_MEDIA_ENCODER

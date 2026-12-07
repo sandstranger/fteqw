@@ -840,6 +840,7 @@ extern	cvar_t	r_shadows_bmodels;	//nettest: 0 = only models + the world cast sha
 extern	cvar_t	r_hidetextures;		//nettest: comma-separated BSP texture names to draw as nothing. Read in Mod_FinishTexture (gl_model.c).
 extern	cvar_t	r_goldsrc_worldmask;//nettest: GoldSrc '{' textures draw opaque on world faces. Read in Mod_MaskedTextureIsWorldOnly (gl_model.c).
 extern	cvar_t	r_texdiag;		//nettest: per-texture load diagnostic (gl_model.c).
+extern	cvar_t	r_hldetail;		//FTESurf Patch 2231: GoldSrc detail textures (gl_model.c).
 extern	cvar_t	r_shadow_realtime_dlight_ambient;
 extern	cvar_t	r_shadow_realtime_dlight_diffuse;
 extern	cvar_t	r_shadow_realtime_dlight_specular;
@@ -897,6 +898,15 @@ extern	cvar_t	r_netgraph;
 extern	cvar_t	net_graph, net_graphpos, net_graphheight;	//FTESurf Patch 1901
 extern	cvar_t	r_pipelinehud;	//FTESurf Patch 2197
 
+typedef enum
+{
+	PIPELINE_VRR_UNKNOWN,
+	PIPELINE_VRR_ACTIVE,
+	PIPELINE_VRR_FIXED,
+	PIPELINE_VRR_ENABLED,
+	PIPELINE_VRR_DISABLED
+} pipelinevrr_t;
+
 /*FTESurf Patch 2197: r_pipelinehud's readings. The window system fills the present path, the renderer the frame
   timings; cl_screen.c averages and draws them. Times are Sys_DoubleTime seconds; -1 = not known on this path.*/
 typedef struct
@@ -910,6 +920,8 @@ typedef struct
 	const char *vkpresent;	//Vulkan: the swapchain's present mode
 	const char *vkdevice;	//FTESurf Patch 2204: Vulkan: the GPU
 	const char *vkdriver;	//and its driver and version
+	pipelinevrr_t vrr;
+	char vrroutput[32];		//connector name, when the driver supplied the state
 } pipelineinfo_t;
 extern pipelineinfo_t pipelineinfo;
 qboolean R_PipelineHud_Active(void);

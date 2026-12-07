@@ -330,11 +330,18 @@ void Netchan_Init (void)
 	int		port;
 
 	// pick a port value that should be nice and random
+	{	//FTESurf P2071: from the OS's random source, so the qport cannot be predicted from the clock or
+		//process id (the client takes a fresh one at each connect too).
+		qbyte r[2];
+		if (Sys_RandomBytes(r, sizeof(r)))
+			port = (r[0] | (r[1]<<8)) & 0xffff;
+		else
 #ifdef _WIN32
-	port = (time(NULL)) & 0xffff;
+		port = (time(NULL)) & 0xffff;
 #else
-	port = ((int)(getpid()+getuid()*1000) * time(NULL)) & 0xffff;
+		port = ((int)(getpid()+getuid()*1000) * time(NULL)) & 0xffff;
 #endif
+	}
 	Q_snprintfz(qportstr, sizeof(qportstr), "%i", port);
 	qport.enginevalue = qportstr;
 
@@ -1341,9 +1348,10 @@ qboolean Netchan_Process (netchan_t *chan)
 			;	//mostly for NP_KEXLAN.
 		else
 		{
-			Con_TPrintf ("%s:Unexpected out-of-band reliable at %i\n"
-				, NET_AdrToString (adr, sizeof(adr), &chan->remote_address)
-				, chan->incoming_sequence);
+			if (showdrop.value)	//FTESurf: any peer can send these, one log line per packet otherwise
+				Con_TPrintf ("%s:Unexpected out-of-band reliable at %i\n"
+					, NET_AdrToString (adr, sizeof(adr), &chan->remote_address)
+					, chan->incoming_sequence);
 			return false;
 		}
 	}
@@ -1358,6 +1366,20 @@ qboolean Netchan_Process (netchan_t *chan)
 					, NET_AdrToString (adr, sizeof(adr), &chan->remote_address)
 					,  sequence
 					, chan->incoming_sequence);
+			return false;
+		}
+
+		//FTESurf P2071 (server end only): a real client acknowledges only packets we sent, never one older than its last
+		//accepted ack (accepted packets arrive in sequence order, and our outgoing sequence never goes back). Refuse
+		//anything else before it changes any state, so a packet from anyone but the real client cannot
+		//change the channel or reach the message reader.
+		if (!(chan->flags&NCF_CLIENT) && chan->remote_address.prot != NP_KEXLAN &&
+			(sequence_ack >= (unsigned)chan->outgoing_sequence || sequence_ack < (unsigned)chan->incoming_acknowledged))
+		{
+			if (showdrop.value)
+				Con_Printf ("%s:Packet %i acknowledges %i, outside %i..%i\n"
+					, NET_AdrToString (adr, sizeof(adr), &chan->remote_address)
+					, sequence, sequence_ack, chan->incoming_acknowledged, chan->outgoing_sequence-1);
 			return false;
 		}
 
