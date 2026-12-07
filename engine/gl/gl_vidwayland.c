@@ -24,6 +24,8 @@ kwin unstable protocools:
 #include <unistd.h>
 #include <sys/mman.h>
 #include <poll.h>
+#include <time.h>	//FTESurf Patch 2197: clock_gettime, for presentation feedback
+#include <pthread.h>	//FTESurf Patch 2204: w.feedback[]'s lock
 #include <errno.h>
 #if defined(__has_include)
 #if __has_include(<sys/random.h>)
@@ -442,6 +444,7 @@ static struct wdisplay_s
 		uint32_t id;
 		int scale;
 		qboolean entered;
+		int refresh;			//P2197: the current mode's, mHz
 	} outputs[8];				//for wl_output.scale, the last fallback
 	int intscale;				//integer scale when there is no fractional scale
 	int bufscale120;			//the scale the buffer was last sized for
@@ -451,6 +454,12 @@ static struct wdisplay_s
 	struct wp_tearing_control_manager_v1 *tearing_control_manager;
 	struct wp_tearing_control_v1 *tearing_control;
 	int tearing_hint;			//last hint sent, -1 = none
+
+	//FTESurf Patch 2197: r_pipelinehud's present path
+	qboolean has_syncobj;		//the compositor offers explicit sync (EGL binds it on its own; this only notes it)
+	struct wp_presentation *presentation;
+	uint32_t presentation_clock;	//its clock_id (CLOCK_MONOTONIC on every compositor seen)
+	struct wp_presentation_feedback *feedback[32];	//outstanding, so a teardown can destroy them
 
 	struct wp_cursor_shape_manager_v1 *cursor_shape_manager;
 	struct wp_cursor_shape_device_v1 *cursor_shape_device;	//belongs to w.pointer; dies with it
@@ -467,6 +476,7 @@ static struct wdisplay_s
 	qboolean wait_for_configure;	//WL is being slow and won't let us redraw yet.
 	qboolean waylandisblocking;
 	struct wl_callback *framecb;	//P1602: at most one outstanding frame callback
+	qboolean vkframepacing;		//FTESurf Patch 2206: Vulkan with vsync waits for frame callbacks too
 	double frameasked;
 
 	//belated sanity stuff
@@ -592,6 +602,138 @@ static void WL_BindTearingControlManager(struct wl_registry *registry, uint32_t 
 	pwp_tearing_control_v1_interface = &wp_tearing_control_v1_interface;
 	w.tearing_control_manager = pwl_registry_bind(registry, id, &wp_tearing_control_manager_v1_interface, 1);
 }
+/*FTESurf Patch 2197: wp_presentation (stable) for r_pipelinehud -- when each frame was really shown, the refresh, and
+  whether it went straight to the display (zero copy) or was replaced unseen (discarded). Asked for only while the
+  HUD is on, one feedback object per swap.*/
+static void WL_presentation_clock_id(void *data, struct wp_presentation *p, uint32_t clk)
+{
+	w.presentation_clock = clk;
+}
+static const struct
+{
+	void (*clock_id)(void *data, struct wp_presentation *p, uint32_t clk);
+} presentation_listener = {WL_presentation_clock_id};
+static const struct wl_interface *pwp_presentation_feedback_interface;
+static void WL_BindPresentation(struct wl_registry *registry, uint32_t id)
+{
+	static const struct wl_interface *types[3];
+	static const struct wl_message wp_presentation_requests[] = {
+		{ "destroy", "", types + 0 },
+		{ "feedback", "on", types + 1 },
+	};
+	static const struct wl_message wp_presentation_events[] = {
+		{ "clock_id", "u", types + 0 },
+	};
+	static const struct wl_interface wp_presentation_interface = {
+		"wp_presentation", 1,
+		2, wp_presentation_requests,
+		1, wp_presentation_events,
+	};
+	static const struct wl_message wp_presentation_feedback_events[] = {
+		{ "sync_output", "o", types + 0 },	//types[0] would be wl_output; NULL is accepted for an object argument
+		{ "presented", "uuuuuuu", types + 0 },
+		{ "discarded", "", types + 0 },
+	};
+	static const struct wl_interface wp_presentation_feedback_interface = {
+		"wp_presentation_feedback", 1,
+		0, NULL,
+		3, wp_presentation_feedback_events,
+	};
+
+	types[1] = pwl_surface_interface;
+	types[2] = &wp_presentation_feedback_interface;
+
+	pwp_presentation_feedback_interface = &wp_presentation_feedback_interface;
+	w.presentation_clock = CLOCK_MONOTONIC;
+	w.presentation = pwl_registry_bind(registry, id, &wp_presentation_interface, 1);
+	if (w.presentation)
+		pwl_proxy_add_listener((struct wl_proxy *) w.presentation, (void (**)(void)) &presentation_listener, NULL);
+}
+//FTESurf Patch 2204: Vulkan asks for feedback from its submission thread (VK_DoPresent), so w.feedback[] is locked
+static pthread_mutex_t wl_feedbacklock = PTHREAD_MUTEX_INITIALIZER;
+static void WL_FeedbackDone(struct wp_presentation_feedback *fb)
+{
+	int i;
+	pthread_mutex_lock(&wl_feedbacklock);
+	for (i = 0; i < countof(w.feedback); i++)
+		if (w.feedback[i] == fb)
+			w.feedback[i] = NULL;
+	pthread_mutex_unlock(&wl_feedbacklock);
+	pwl_proxy_destroy((struct wl_proxy *) fb);	//outside the lock: it takes the display's
+}
+static void WL_feedback_sync_output(void *data, struct wp_presentation_feedback *fb, struct wl_output *output)
+{
+}
+static void WL_feedback_presented(void *data, struct wp_presentation_feedback *fb, uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec, uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
+{
+	struct timespec ts;
+	double shown = (double)(((uint64_t)sec_hi << 32) | sec_lo) + nsec / 1e9, now;
+	if (clock_gettime(w.presentation_clock, &ts) == 0)
+	{	//onto Sys_DoubleTime's clock, whatever clock the compositor used
+		now = ts.tv_sec + ts.tv_nsec / 1e9;
+		R_PipelineHud_Presented((unsigned int)(uintptr_t)data, Sys_DoubleTime() - (now - shown), refresh / 1e9, flags);
+	}
+	WL_FeedbackDone(fb);
+}
+static void WL_feedback_discarded(void *data, struct wp_presentation_feedback *fb)
+{
+	R_PipelineHud_Discarded((unsigned int)(uintptr_t)data);
+	WL_FeedbackDone(fb);
+}
+static const struct
+{
+	void (*sync_output)(void *data, struct wp_presentation_feedback *fb, struct wl_output *output);
+	void (*presented)(void *data, struct wp_presentation_feedback *fb, uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec, uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags);
+	void (*discarded)(void *data, struct wp_presentation_feedback *fb);
+} feedback_listener = {WL_feedback_sync_output, WL_feedback_presented, WL_feedback_discarded};
+//before the swap: the next commit's feedback, tagged with the frame
+static void WL_AskFeedbackFor(unsigned int frame)
+{
+	struct wp_presentation_feedback *fb;
+	int i;
+	if (!w.presentation || !w.surface || !R_PipelineHud_Active())
+		return;
+	pthread_mutex_lock(&wl_feedbacklock);
+	for (i = 0; i < countof(w.feedback) && w.feedback[i]; i++)
+		;
+	if (i < countof(w.feedback))	//else 32 unanswered: the compositor is not presenting this surface (hidden), ask again once it does
+	{
+		fb = (struct wp_presentation_feedback *) pwl_proxy_marshal_constructor((struct wl_proxy *) w.presentation, 1, pwp_presentation_feedback_interface, w.surface, NULL);
+		if (fb)
+		{
+			w.feedback[i] = fb;
+			pwl_proxy_add_listener((struct wl_proxy *) fb, (void (**)(void)) &feedback_listener, (void *)(uintptr_t)frame);
+		}
+	}
+	pthread_mutex_unlock(&wl_feedbacklock);
+}
+static void WL_AskFeedback(void)
+{
+	WL_AskFeedbackFor(R_PipelineHud_Frame());
+}
+/*FTESurf Patch 2204: the Vulkan renderer's (vk_init.c VK_DoPresent), just before vkQueuePresentKHR: the driver's commit
+  on our wl_surface is the next one, so the feedback is that frame's. frame: the HUD's tag stored when it was submitted
+  (the submission thread may present a frame behind the main thread). Its events dispatch on the main thread.*/
+void WL_PipelineHud_VKFeedback(unsigned int frame)
+{
+	if (qrenderer == QR_VULKAN && frame)
+		WL_AskFeedbackFor(frame);
+}
+//what r_pipelinehud says about the present path; once a frame, cheap
+static void WL_PipelineInfo(void)
+{
+	int i;
+	pipelineinfo.winsys = "Wayland";
+	pipelineinfo.syncobj = w.has_syncobj;
+	pipelineinfo.tearing = !w.tearing_control ? 0 : (w.tearing_hint == WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC) ? 2 : 1;
+	pipelineinfo.presentation = !!w.presentation;
+	pipelineinfo.fullscreen = w.fullscreen;
+	pipelineinfo.outputhz = 0;
+	for (i = 0; i < countof(w.outputs); i++)
+		if (w.outputs[i].output && w.outputs[i].entered && w.outputs[i].refresh > 0)
+			pipelineinfo.outputhz = max(pipelineinfo.outputhz, w.outputs[i].refresh / 1000.0f);
+}
+
 //P1602: wp_cursor_shape_v1 (staging) -- the compositor draws its own arrow, at the output's scale
 static void WL_BindCursorShapeManager(struct wl_registry *registry, uint32_t id)
 {
@@ -744,6 +886,9 @@ static void WL_output_handle_geometry(void *data, struct wl_output *output, int3
 }
 static void WL_output_handle_mode(void *data, struct wl_output *output, uint32_t flags, int32_t width, int32_t height, int32_t refresh)
 {
+	struct wloutput_s *o = data;
+	if (flags & 1)	//WL_OUTPUT_MODE_CURRENT
+		o->refresh = refresh;	//FTESurf Patch 2197: r_pipelinehud shows it
 }
 static void WL_output_handle_done(void *data, struct wl_output *output)
 {
@@ -2224,6 +2369,10 @@ Con_DLPrintf(0, "Wayland Interface %s id %u version %u\n", interface, id, versio
 		WL_BindViewporter(registry, id);
 	else if (strcmp(interface, WP_TEARING_CONTROL_MANAGER_NAME) == 0)
 		WL_BindTearingControlManager(registry, id);
+	else if (strcmp(interface, "wp_presentation") == 0)
+		WL_BindPresentation(registry, id);	//FTESurf Patch 2197
+	else if (strcmp(interface, "wp_linux_drm_syncobj_manager_v1") == 0)
+		w.has_syncobj = true;	//FTESurf Patch 2197: noted, not bound
 	else if (strcmp(interface, WP_CURSOR_SHAPE_MANAGER_NAME) == 0)
 		WL_BindCursorShapeManager(registry, id);
 #ifdef XDG_DECORATION_MANAGER_NAME
@@ -2488,14 +2637,35 @@ qboolean WL_MayRefresh(void)
 }
 static void frame_handle_done(void *data, struct wl_callback *callback, uint32_t time)
 {
-	pwl_proxy_destroy((struct wl_proxy *)callback);
+	pthread_mutex_lock(&wl_feedbacklock);	//FTESurf Patch 2206: Vulkan asks for it from its submission thread
 	if (w.framecb == callback)
 		w.framecb = NULL;
+	pthread_mutex_unlock(&wl_feedbacklock);
+	pwl_proxy_destroy((struct wl_proxy *)callback);
 	w.waylandisblocking = false;
 }
 static const struct wl_callback_listener frame_listener = {
 	.done = frame_handle_done,
 };
+/*FTESurf Patch 2206: the Vulkan renderer's half of P1602's vsync pacing. GL asks for a frame callback before its swap
+  and WL_MayRefresh holds the next drawn frame until the compositor says one is due, so its input is fresh. Vulkan never
+  did (and its renderer table had no WL_MayRefresh), so with vsync it drew ahead into every swapchain image: input was
+  3-4 refreshes old when shown (Patch 2204's panel: 47-63 ms against GL's 14). The driver commits our surface inside
+  vkQueuePresentKHR, so VK_DoPresent asks just before it (the next commit is that frame's); WL_SwapBuffers sets the
+  block on the main thread as GL does.*/
+void WL_VKFrameCallback(void)
+{
+	if (qrenderer != QR_VULKAN || !w.surface || !w.vkframepacing)
+		return;
+	pthread_mutex_lock(&wl_feedbacklock);
+	if (!w.framecb)	//a hidden surface would otherwise queue one per frame
+	{
+		w.framecb = pwl_surface_frame(w.surface);
+		if (w.framecb)
+			pwl_callback_add_listener(w.framecb, &frame_listener, NULL);
+	}
+	pthread_mutex_unlock(&wl_feedbacklock);
+}
 
 static void WL_SwapBuffers(void)
 {
@@ -2539,10 +2709,12 @@ static void WL_SwapBuffers(void)
 		if (R2D_Flush)
 			R2D_Flush();
 
+		WL_PipelineInfo();	//FTESurf Patch 2197
 		if (GL_LateWarp2_OwnsSwap())
 			GL_LateWarp2_Publish();	//FTESurf Patch 1928: the presenter thread swaps; this frame becomes the one it warps
 		else
 		{
+		WL_AskFeedback();	//FTESurf Patch 2197: rides on this swap's commit
 		if (!*vid_vsync.string || vid_vsync.ival > 0)	//P1602: vsync off draws unthrottled, as GLX does; the frame callback capped it at the refresh
 		{
 			if (!w.framecb)	//a hidden surface would otherwise queue one per frame
@@ -2586,6 +2758,14 @@ static void WL_SwapBuffers(void)
 		break;
 #endif
 	case QR_VULKAN:
+		WL_PipelineInfo();	//FTESurf Patch 2197; feedback is asked for by VK_DoPresent (Patch 2204)
+		pipelineinfo.tearing = -1;	//FTESurf Patch 2204: not asked here; the swapchain's present mode decides
+		w.vkframepacing = !*vid_vsync.string || vid_vsync.ival > 0;	//FTESurf Patch 2206: GL's P1602 condition
+		if (w.vkframepacing)
+		{	//VK_DoPresent asks for the callback (WL_VKFrameCallback); the next frame waits for it in WL_MayRefresh
+			w.waylandisblocking = true;
+			w.frameasked = Sys_DoubleTime();
+		}
 		if (!WL_PumpEvents(0))
 		{
 			Con_Printf(CON_ERROR "wayland connection was lost. Restarting video\n");
@@ -3007,6 +3187,18 @@ static void WL_DeInit(void)
 	WL_DestroyObject(w.kwin_decoration, 0);	//release
 #endif
 	WL_DestroyObject(w.tearing_control, 1);	//wp_tearing_control_v1.destroy is opcode 1
+	{	//FTESurf Patch 2197: unanswered feedback, then the global
+		int i;
+		pthread_mutex_lock(&wl_feedbacklock);	//FTESurf Patch 2204
+		for (i = 0; i < countof(w.feedback); i++)
+			if (w.feedback[i])
+			{
+				pwl_proxy_destroy((struct wl_proxy *) w.feedback[i]);
+				w.feedback[i] = NULL;
+			}
+		pthread_mutex_unlock(&wl_feedbacklock);
+	}
+	WL_DestroyObject(w.presentation, 0);	//wp_presentation.destroy is opcode 0
 	WL_DestroyObject(w.fractional_scale, 0);
 	WL_DestroyObject(w.viewport, 0);
 #ifdef XDG_SHELL_NAME
@@ -3226,7 +3418,8 @@ rendererinfo_t rendererinfo_wayland_vk =
     "",
 	WL_GetPriority,
 	NULL,
-	WLVK_EnumerateDevices
+	WLVK_EnumerateDevices,
+	WL_MayRefresh	//FTESurf Patch 2206: Vulkan waited for neither the first configure nor (with vsync) frame callbacks
 };
 #endif
 

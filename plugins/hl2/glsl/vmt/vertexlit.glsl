@@ -32,6 +32,8 @@
 
 // envmaps only
 !!samps =REFLECTCUBEMASK reflectmask reflectcube
+// FTESurf Patch 2166: the lamps' specular (gloss in alpha), the texture rtlight.glsl's light pass reads
+!!samps =SPECULAR specular
 !!cvardf r_skipDiffuse
 
 #include "sys/defs.h"
@@ -192,6 +194,28 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 #endif
 
 /* CUBEMAPS ONLY */
+//FTESurf Patch 2166: up to LAMP_PER of the map's unshadowed Strata point lights, summed here instead of in light passes.
+//gl_backend.c GLBE_BindLamps fills them; the terms are rtlight.glsl's #SOURCEGROUP loop, in world space.
+#if __VERSION__ >= 140 && !defined(GL_ES) && !defined(BUMP)	//GLSL ES 3.00 has no samplerBuffer
+	#define LAMPS
+	#define LAMP_PER 16	//gl_backend.c GL_LAMP_PERENT
+	uniform samplerBuffer s_lamptable;	//three texels a light: origin and r^2, colour and channel, Source falloff (Patch 2189)
+	#ifdef INSTANCED	//each prop's count and indices: 1 + LAMP_PER/4 texels from e_instlampbase (GLBE_SubmitInstancedRun)
+		uniform int e_instlampbase;
+		#define LAMP_COUNT (texelFetch(s_instdata, e_instlampbase + INST_ID*(1 + LAMP_PER/4)).x)
+		#define LAMP_IDX(k) (texelFetch(s_instdata, e_instlampbase + INST_ID*(1 + LAMP_PER/4) + 1 + (k)))
+		#define LAMP_ORIGIN inst_origin
+	#else
+		uniform float e_lampcount;
+		uniform vec4 e_lampidx[LAMP_PER/4];
+		#define LAMP_COUNT e_lampcount
+		#define LAMP_IDX(k) (e_lampidx[k])
+		#define LAMP_ORIGIN (m_model[3].xyz)
+	#endif
+	varying vec3 lamp_w, lamp_n;
+	uniform vec4 e_lampfill;	//FTESurf Patch 2171: Strata's specular-only lights, from texel x, y of them; z of those reach the world
+	uniform vec4 e_lampfillbox[2];	//FTESurf Patch 2180: where the rest can reach (gl_backend.c GLBE_FillUniforms)
+#endif
 #ifdef REFLECTCUBEMASK
 	varying vec3 eyevector;
 #endif
@@ -279,6 +303,13 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 		#endif
 	#endif
 		norm = n = normalize(n);
+	#ifdef LAMPS
+		{	//world position, and the normal through the inverse of the prop's scale (rtlight.glsl #SOURCERT)
+			vec3 c0 = m_model[0].xyz, c1 = m_model[1].xyz, c2 = m_model[2].xyz;
+			lamp_w = (m_model * vec4(w, 0.0)).xyz + LAMP_ORIGIN;
+			lamp_n = c0 * (n.x / dot(c0, c0)) + c1 * (n.y / dot(c1, c1)) + c2 * (n.z / dot(c2, c2));
+		}
+	#endif
 	#ifdef MISSPAT
 		mp_pos = w * float(MISSPAT);
 	#endif
@@ -827,6 +858,109 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 #if !defined(NOFOG) && !defined(VMT_LEGACY_FOG_ALPHA)
 	// Keep fully fogged translucent props neutral against a fogged backdrop.
 	outcol.rgb = fog3(outcol.rgb);
+#endif
+#ifdef LAMPS
+	float lcount = LAMP_COUNT;
+	if (lcount > 0.5 || e_lampfill.y > 0.5)
+	{	//added after the fog, as the additive light pass is (fog3additive)
+		vec3 lbase = texture2D(s_diffuse, tex_c).rgb;	//rtlight's bases: no $color2, no colour mod
+		float ln2 = dot(lamp_n, lamp_n);
+		vec3 ln = ln2 > 0.0 ? lamp_n * inversesqrt(ln2) : vec3(0.0);	//never a NaN: it would turn the whole pixel black
+		vec3 leye = normalize((m_model * vec4(e_eyepos, 0.0)).xyz + LAMP_ORIGIN - lamp_w);
+		vec3 lsum = vec3(0.0);
+	#ifdef SPECULAR
+		vec4 lspecs = texture2D(s_specular, tex_c);	//specrgb and gloss as rtlight.glsl's blinn-phong has them
+	#endif
+		for (int i = 0; i < LAMP_PER; ++i)
+		{
+			if (float(i) >= lcount)
+				break;
+			int li = int(LAMP_IDX(i / 4)[i - (i / 4) * 4]);
+			vec4 lp = texelFetch(s_lamptable, li * 3);
+			vec3 delta = lp.xyz - lamp_w;
+			float ld2 = dot(delta, delta);
+			float amt = lp.w > 0.0 ? max(1.0 - ld2 / lp.w, 0.0) : 0.0;
+			if (amt > 0.0)
+			{
+				vec4 lc = texelFetch(s_lamptable, li * 3 + 1);
+				vec4 la = texelFetch(s_lamptable, li * 3 + 2);
+				if (la.x > 0.0)
+				{	//FTESurf Patch 2189: Source's falloff, as rtlight.glsl's l_sourceattn (gl_backend.c GLBE_LampFalloff)
+					float ld = sqrt(ld2);
+					amt = clamp(4.0 - ld * la.w, 0.0, 1.0) / max(la.x + ld * (la.y + ld * la.z), 1e-6);
+				}
+				vec3 nl = normalize(delta);
+				vec3 lit = vec3(0.0);
+				if (lc.w >= 1.0)
+					lit = lbase * max(dot(ln, nl), 0.0);
+				if (lc.w < 1.0)
+				{	//FTESurf Patch 2171: a specular-only light (w = -strength, -0 at 0), as rtlight.glsl draws it
+					float lnl = dot(ln, nl);
+					if (lnl > 0.0)
+					{
+						vec3 lh = leye + nl;
+						float lh2 = dot(lh, lh);
+						float lq = 1.0 - (lh2 > 0.0 ? max(dot(leye, lh), 0.0) * inversesqrt(lh2) : 0.0);
+						float lnv = max(dot(ln, leye), 1e-4);
+						lit = vec3(max(-lc.w, 0.0) * (0.04 + 0.96 * lq * lq * lq * lq * lq) * lnl * 0.5 / (lnl + lnv));
+					}
+				}
+			#ifdef SPECULAR
+				else
+				{
+					float scale = lc.w - 1.0;
+					vec3 lh = leye + nl;
+					float lhd = dot(lh, ln);
+					float spec = (lhd > 0.0 && lspecs.a > 0.0) ? pow(lhd * inversesqrt(dot(lh, lh)), FTE_SPECULAR_EXPONENT * lspecs.a) * float(SPECMUL) : 0.0;
+					lit += scale * spec * lspecs.rgb;
+				}
+			#endif
+				lsum += amt * lc.rgb * lit;
+			}
+		}
+		//FTESurf Patch 2171: Strata's specular-only lights, every one (gl_backend.c GLBE_PrepareLamps): four texels each,
+		//origin and r^2, colour and the spot's 1/tan^2(half cone) (0 a point light), the spot's axis, Source falloff (2189).  Strata gives a material
+		//with no specular map a rough dielectric response: GGX at roughness 1 (pi*D = 1, V = 0.5/(N.L+N.V)) with F0 0.04.
+		float lnv = max(dot(ln, leye), 1e-4);
+		float fcount = e_lampfill.y;
+		if (fcount > e_lampfill.z && (any(lessThan(lamp_w, e_lampfillbox[0].xyz)) || any(greaterThan(lamp_w, e_lampfillbox[1].xyz))))
+			fcount = e_lampfill.z;	//FTESurf Patch 2180: out of reach of the lights past the world's
+		for (int i = 0; i < 256; ++i)
+		{
+			if (float(i) >= fcount)
+				break;
+			int fi = int(e_lampfill.x) + i * 4;
+			vec4 fp = texelFetch(s_lamptable, fi);
+			vec3 fd = fp.xyz - lamp_w;
+			float fd2 = dot(fd, fd);
+			float famt = max(1.0 - fd2 / fp.w, 0.0);
+			if (famt > 0.0 && fd2 > 0.0)
+			{
+				vec4 fc = texelFetch(s_lamptable, fi + 1);
+				vec4 fa = texelFetch(s_lamptable, fi + 3);
+				if (fa.x > 0.0)
+				{	//FTESurf Patch 2189
+					float fdd = sqrt(fd2);
+					famt = clamp(4.0 - fdd * fa.w, 0.0, 1.0) / max(fa.x + fdd * (fa.y + fdd * fa.z), 1e-6);
+				}
+				vec3 fl = fd * inversesqrt(fd2);
+				float fnl = dot(ln, fl);
+				if (fc.w > 0.0)
+				{	//rtlight's #SPOT: 1 - tan^2 of the angle off the axis, over tan^2 of the half cone
+					float c = -dot(fl, texelFetch(s_lamptable, fi + 2).xyz);
+					famt = c > 0.0 ? famt * max(1.0 - (1.0 - c * c) / (c * c) * fc.w, 0.0) : 0.0;
+				}
+				if (fnl > 0.0 && famt > 0.0)
+				{
+					vec3 fh = fl + leye;
+					float fh2 = dot(fh, fh);
+					float fq = 1.0 - (fh2 > 0.0 ? max(dot(leye, fh), 0.0) * inversesqrt(fh2) : 0.0);
+					lsum += fc.rgb * (famt * (0.04 + 0.96 * fq * fq * fq * fq * fq) * fnl * 0.5 / (fnl + lnv));
+				}
+			}
+		}
+		outcol.rgb += fog3additive(lsum);
+	}
 #endif
 	gl_FragColor = outcol;
 	}

@@ -171,6 +171,28 @@ void R_TouchForcedSky(void)
 }
 
 static void R_LoadSky(const char *sky);
+/*FTESurf Patch 2207: skies went missing a few maps into a session (GL drew the missing image, Vulkan black): a sky shader
+  registered for an earlier map is found again by R_RegisterShader, but Image_Purge unloaded its faces when a map in
+  between did not use it (P1548 keeps only the sky in use). The faces are still the same image_t, so the "even one face"
+  test passed, and nothing loaded them again. Image_GetTexture reloads an unloaded image in place.
+  Repro: surf_rampbug (sky_day01_01), surf_sketchy, then surfcatch_collision (its missing GoldSrc sky falls through to
+  sky_day01_01).*/
+static void R_ReloadSkyFaces(shader_t *s)
+{
+	int i, j;
+	if (!s || !s->skydome)
+		return;
+	for (i = 0; i < 6; i++)
+		for (j = 0; j < 2; j++)
+		{
+			texid_t t = j ? s->skydome->nearbox_textures[i] : s->skydome->farbox_textures[i];
+			if (!t || t->status != TEX_NOTLOADED || !*t->ident)
+				continue;
+			t = Image_GetTexture(t->ident, t->subpath, t->flags | IF_LOADNOW, NULL, NULL, 0, 0, TF_INVALID);
+			if (t && t->status == TEX_LOADING)
+				COM_WorkerPartialSync(t, &t->status, TEX_LOADING);
+		}
+}
 //no forced sky, or a six-face one where every face is missing (Shader_ParseSkySides fills
 //each with r_blackimage, so the "even one face" test in R_LoadSky keeps it)
 static qboolean R_ForcedSkyEmpty(void)
@@ -254,7 +276,11 @@ static void R_LoadSky(const char *sky)
 			forcedsky = R_RegisterShader(shadername, 0,
 				"{\n"
 					"sort sky\n"
-					"program defaultsky#EQUI\n"
+					"if $vulkan\n"
+						"program vmt/skyequi\n"
+					"else\n"
+						"program defaultsky#EQUI\n"
+					"endif\n"
 					"{\n"
 						"if !$unmaskedsky\n"	/* Q2/HL require the skybox to not draw over geometry, shouldn't we force it? --eukara */
 							"depthwrite\n"
@@ -281,7 +307,11 @@ static void R_LoadSky(const char *sky)
 				forcedsky = R_RegisterShader(shadername, 0,
 					"{\n"
 						"sort sky\n"
-						"program defaultskybox\n"
+						"if $vulkan\n"
+						"program vmt/skycube\n"
+						"else\n"
+							"program defaultskybox\n"
+						"endif\n"
 						"{\n"
 							"if !$unmaskedsky\n"	/* Q2/HL require the skybox to not draw over geometry, shouldn't we force it? --eukara */
 								"depthwrite\n"
@@ -300,6 +330,7 @@ static void R_LoadSky(const char *sky)
 		//crappy old path that I still need to fix up a bit
 		//unlike cubemaps, this works on gl1.1/gles1, and also works with the different faces as different sizes.
 		forcedsky = R_RegisterShader(shadername, 0, va("{\nsort sky\nskyparms \"%s\" 512 -\nsurfaceparm nodlight\n}", sky));
+		R_ReloadSkyFaces(forcedsky);	//FTESurf Patch 2207: an earlier map's, with its faces purged since
 		//check that we actually got some textures.
 		//we accept the skybox if even 1 face is valid.
 		//we ignore the replacement only request if all are invalid.
@@ -714,6 +745,16 @@ qboolean R_DrawSkyroom(shader_t *skyshader)
 		r_skyroom_boxdrawn = false;
 		Surf_DrawWorld ();
 		R_ViewStatsLeave(r_refdef.recurse, vst0, vsd0, 4);
+		{
+			extern cvar_t r_capturelog;
+			if (r_capturelog.ival && (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN))
+				Con_Printf("[capture] %s skyroom parent=%i kind=%i %ix%i cluster=%i area=%i fog=%s density=%g start=%g alpha=%g rgb=%g,%g,%g\n",
+					qrenderer == QR_VULKAN ? "VK" : "GL", oldrefdef.recurse, oldrefdef.capturekind,
+					(int)r_refdef.pxrect.width, (int)r_refdef.pxrect.height, r_viewcluster, r_viewarea,
+					cl.fog[FOGTYPE_SKYROOM].density ? "authored" : "inherited",
+					r_refdef.globalfog.density, r_refdef.globalfog.depthbias, r_refdef.globalfog.alpha,
+					r_refdef.globalfog.colour[0], r_refdef.globalfog.colour[1], r_refdef.globalfog.colour[2]);
+		}
 	}
 
 	r_viewarea = oldarea;
@@ -1724,9 +1765,11 @@ static void GL_DrawSkyBox (texid_t *texnums, const float *tscale, batch_t *s)
 	skyfacemesh.numindexes = 6;
 	skyfacemesh.numvertexes = 4;
 
+	//FTESurf Patch 2180: tested but not written, as GL's nodepth skybox: written at the program's 0.9999 (about 20,000
+	//units with the infinite projection) it hid farther depth-tested draws, bhop_eazy's sun glow sprite at 59,000.
 	if (!skyboxface && qrenderer == QR_VULKAN)
 		skyboxface = R_RegisterShader("skyboxface_vk", SUF_NONE,
-			"{\n cull disable\n program vmt/skyface\n {\n map $diffuse\n depthfunc lequal\n }\n }\n");
+			"{\n cull disable\n program vmt/skyface\n {\n map $diffuse\n depthfunc lequal\n nodepth\n }\n }\n");
 	if (!skyboxface)
 		skyboxface = R_RegisterShader("skyboxface", SUF_NONE,
 				"{\n"

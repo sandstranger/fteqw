@@ -44,13 +44,58 @@ def compile_shader(name, text, directory, packer):
 def main():
     sources = ROOT / 'vulkan'
     programs = {f'vmt/{p.stem}': p.read_text() for p in sorted((sources / 'vmt').glob('*.glsl'))}
+    for name in ('vmt/lightmapped', 'vmt/transition'):
+        programs[f'{name}_propsun'] = programs[name].replace('!!samps ', '!!samps 1 ', 1).replace(
+            '#include "sys/defs.h"', '#define SOURCE_PROP_SUN\n#define SOURCE_SUN_DEBUG\n#include "sys/defs.h"\n#include "sys/source_propsun.h"', 1)
+    programs['vmt/vertexlit_inst'] = programs['vmt/vertexlit'].replace(
+        '#include "sys/defs.h"', '#define SOURCE_RIGID_INSTANCING\n#include "sys/defs.h"', 1)
+    # A specialization constant alone doesn't remove the shadow sampler's
+    # static use. The unshadowed pipeline has no depth-comparison binding.
+    rtlight = (sources / 'rtlight.glsl').read_text()
+    if rtlight.splitlines()[0].split().count('shadowmap') != 1:
+        raise ValueError('Expected one shadowmap sampler in rtlight')
+    unshadowed = rtlight.replace(' shadowmap ', ' ', 1).replace(
+        '#include "sys/defs.h"', '#define NO_SHADOWMAP\n#include "sys/defs.h"', 1)
+    programs['rtlight_unshadowed'] = unshadowed
+    for name, text in (('rtlight_source', unshadowed),
+                       ('rtlight_group_source', (sources / 'rtlight_group.glsl').read_text())):
+        programs[name] = text.replace('#include "sys/defs.h"',
+                                      '#define SOURCE_RT_WORLD_BASIS\n#include "sys/defs.h"', 1)
+    # refractanim = refract's animated branch over a 2D-array normal map, as GL's vmt/refractanim.
+    refract = programs['vmt/refract']
+    if refract.count(' bump=1 ') != 1 or 'VMT_REFRACT_ANIMATED' not in refract:
+        raise ValueError('Expected one bump=1 sampler and the animated branch in vmt/refract')
+    programs['vmt/refractanim'] = refract.replace(' bump=1 ', ' bump:2DArray=1 ', 1).replace(
+        '#include "sys/defs.h"', '#define VMT_REFRACT_ANIMATED\n#include "sys/defs.h"', 1)
     template = (sources / 'vmt' / 'water.template').read_text()
     for name, animate in (('water', False), ('wateranim', True)):
         bump = 'bumpanim:2DArray=3' if animate else 'normalmap'
         programs[f'vmt/{name}'] = (f'!!samps refr=0 refl=1 depth=2 {bump} reflectcube\n' +
                                  template.replace('/* WATER_VARIANT */', '#define WATER_ANIM' if animate else ''))
-    for name in ('ftesurf_snow', 'sourcealphadepth', 'ftesurf_paint', 'ftesurf_rampwear_v2'):
+    # Match the number of actual 3D LUTs. An inactive sampler cannot take
+    # the usual 2D fallback; do not declare descriptors for absent LUT passes.
+    ccorrect = (sources / 'vmt' / 'ccorrect.template').read_text()
+    for count in range(5):
+        samplers = ' '.join(['screen=0'] + [f'lut{i}:3D={i + 1}' for i in range(count)])
+        programs[f'vmt/ccorrect{count}'] = f'!!samps {samplers}\n' + ccorrect.replace(
+            '#include "sys/defs.h"', f'#define LUT_COUNT {count}\n#include "sys/defs.h"', 1)
+    # Game programs (WOS/ftesurf/glsl has the GL versions). knife_finish reads its slider cvars from the entity
+    # block (VKBE_KnifeUniforms), not pipeline constants, so slider steps and spectating reload no shaders.
+    # milk_* read VF_USERDATA (w_user), which Vulkan does not supply yet: see sys/milk_common.h.
+    # ftesurf_aura_* stand in for cl_inventory.qc's inline glslprogram blocks, which only OpenGL compiles.
+    for name in ('ftesurf_snow', 'sourcealphadepth', 'ftesurf_paint', 'ftesurf_rampwear_v2', 'ftesurf_scenegamma', 'source_sun_debug',
+                 'ftesurf_portal', 'ftesurf_portalgun', 'ftesurf_pg_particle', 'ftesurf_ditherfill', 'ftesurf_ice_v1',
+                 'ftesurf_weather_sky_v3', 'ftesurf_mist', 'ftesurf_snowcover_v3', 'ftesurf_lgcache', 'knife_finish', 'knife_glove',
+                 'milk_blur', 'milk_bright', 'milk_comp', 'milk_dot', 'milk_fractal', 'milk_fsr', 'milk_monolith',
+                 'milk_present', 'milk_resolve', 'milk_scene', 'milk_shafts', 'milk_sky', 'milk_skygen', 'milk_specview',
+                 'milk_vessel', 'milk_warp', 'milk_wave', 'ftesurf_aura_mask', 'ftesurf_aura_comp', 'ftesurf_taa'):
         programs[name] = (sources / f'{name}.glsl').read_text()
+    # r_taa (P2203) under vid_multisample: the same program reading the multisampled scene depth's sample 0.
+    taa = programs['ftesurf_taa']
+    if taa.count(' depth=1 ') != 1:
+        raise ValueError('Expected one depth=1 sampler in ftesurf_taa')
+    programs['ftesurf_taa_ms'] = taa.replace(' depth=1 ', ' depth:2DMS=1 ', 1).replace(
+        '#include "sys/defs.h"', '#define TAA_MSDEPTH\n#include "sys/defs.h"', 1)
     with tempfile.TemporaryDirectory(prefix='vk-vmt-') as tmp:
         directory = Path(tmp)
         packer_source = (ROOT / 'makevulkanblob.c').read_text()

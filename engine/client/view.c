@@ -423,7 +423,7 @@ qboolean V_UseSceneGamma(void)
 {
 	// Source scenes must not depend on OS gamma ramps (or brighten the HUD).
 	return vid_hardwaregamma.ival == 4 ||
-		(qrenderer == QR_OPENGL && (v_shadows.value > 0 || V_WorldIsSource()));
+		((qrenderer == QR_OPENGL || qrenderer == QR_VULKAN) && (v_shadows.value > 0 || V_WorldIsSource()));
 }
 
 qbyte		gammatable[256];	// palette is sent through this
@@ -1849,6 +1849,8 @@ void V_CalcRefdef (playerview_t *pv)
 	VectorMA(r_refdef.vieworg, -viewheight, pv->gravitydir, r_refdef.vieworg);
 	if (!pv->spectator && (pv->portalpmtype == PM_NORMAL || pv->portalpmtype == PM_DEAD))
 		VectorAdd(r_refdef.vieworg, pv->portaloffset, r_refdef.vieworg);
+	if (!practiceview && !(chase_active.ival && cls.allow_cheats))
+		CL_ApplyRotatingBrushView(pv, r_refdef.vieworg);
 
 // set up gun position
 	V_CalcGunPositionAngle (pv, bob);

@@ -98,14 +98,15 @@ cvar_t r_glsl_warm = CVARFD("r_glsl_warm", "1", CVAR_ARCHIVE, "FTESurf Patch 127
 #define GLSLWARM_BYTES (4*1024*1024)		//written and read, at most
 #define GLSLWARM_SEED "glsl/warmseed.txt"	//FTESurf Patch 1282: the release's starter list, read beside this PC's
 #define GLSLWARM_MAX 65536					//permutations kept, all programs together
-cvar_t r_mapready_routeprepare = CVARFD("r_mapready_routeprepare", "0", CVAR_NOTFROMSERVER|CVAR_NOSAVE,
-	"Optional local OpenGL warm-up (0..20 soft seconds from activation). Set 18 before joining bhop_canals to precompile a measured route's shaders. May extend loading; 0 keeps normal loading. One driver compile cannot be interrupted.");
+cvar_t r_mapready_routeprepare = CVARFD("r_mapready_routeprepare", "18", CVAR_NOTFROMSERVER|CVAR_NOSAVE,
+	"Soft seconds (0..20) from activation for a map's shipped OpenGL route list (glsl/maproute/<map>.txt, bhop_canals): its measured shader variants compile behind the loading screen instead of mid-run. Only a driver cache that lacks them (a first visit, a driver or game update) makes this take longer; 0 skips it (not saved: put it in autoexec.cfg to keep it). One driver compile cannot be interrupted. (FTESurf Patch 2141: on by default, was 0 in Patch 2125.)");
 cvar_t r_mapready_budget = CVARFD("r_mapready_budget", "6", CVAR_ARCHIVE, "Soft seconds (0..10) for registered models/images and remembered active GLSL permutations at activation, then every permutation of the small programs (Patch 1574), then where fog can be drawn the other fog variant of the listed ones (Patch 1578). A single upload/driver compile cannot be preempted. Expiry is incomplete, NOT server timer admission; see r_mapready_info. (FTESurf Patch 1442: 6, was 2; the window stays responsive meanwhile.)");
 static struct
 {
 	qboolean observing, warming, invalidated, budgethit, overflow, trace, routepriority;
 	int programs, eligible, available, compiled, failed, pending, unavailable;
 	int priority, prioritymissing, priorityavailable, prioritycompiled, priorityfailed, prioritypending;
+	int routeentries, routecompiled, routepending;	//P2141: the route list's share of the priority counters
 	int whole, wholeeligible, wholeavailable, wholecompiled, wholefailed, wholepending;	//FTESurf Patch 1574: small programs warmed whole, after the list
 	int fogged, fog, fogeligible, fogavailable, fogcompiled, fogfailed, fogpending;	//FTESurf Patch 1578: fog variants where fog can be drawn, last
 	int models, modelpending, modelfailed, modelunrequested;
@@ -660,11 +661,14 @@ qboolean R_HL2WaterScreenSupported(void)
 	}
 	return false;
 }
+static qboolean Shader_HasBuiltin(int qrtype, const char *name);
 qboolean R_HL2WaterBudgetSupported(void)
 {
 	size_t l;
 	const struct sbuiltin_s *progs;
 
+	if (qrenderer == QR_VULKAN && sh_config.progs_supported)
+		return Shader_HasBuiltin(QR_VULKAN, "vmt/waterbudget");	//r_vmtvulkan.h
 	if (qrenderer != QR_OPENGL || !sh_config.progs_supported)
 		return false;
 	for (l = 0; l < materialloader_count; l++)
@@ -3153,6 +3157,14 @@ static struct sbuiltin_s sbuiltins[] =
 #endif
 	{QR_NONE}
 };
+static qboolean Shader_HasBuiltin(int qrtype, const char *name)
+{
+	const struct sbuiltin_s *progs;
+	for (progs = sbuiltins; *progs->name; progs++)
+		if (progs->qrtype == qrtype && !strcmp(progs->name, name))
+			return true;
+	return false;
+}
 void Shader_UnloadProg(program_t *prog)
 {
 	Shader_UnregisterProg(prog);
@@ -3201,6 +3213,11 @@ static void Shader_LoadGeneric(sgeneric_t *g, int qrtype)
 	h = strchr(basicname+1, '#');
 	if (h)
 		*h = '\0';
+
+	//Vulkan's rtlight always binds a depth-compare shadow map. Light programs without #PCF (surface overrides
+	//such as rtlight#NOBUMP or rtlight#MASK) use its variant without that binding.
+	if (qrtype == QR_VULKAN && !strcmp(basicname, "rtlight") && !Com_FloatArgument(g->name, "PCF", 3, 0))
+		Q_strncpyz(basicname, "rtlight_unshadowed", sizeof(basicname));
 
 	if (strchr(basicname, '/') || strchr(basicname, '.'))
 	{	//explicit path
@@ -3326,6 +3343,23 @@ program_t *Shader_FindGeneric(char *name, int qrtype)
 	g->prog.refs++;
 	return &g->prog;
 }
+// A program the renderer cannot load is dropped silently (Shader_FindGeneric returns NULL); list them.
+void Shader_ProgramList_f(void)
+{
+	sgeneric_t *g;
+	qboolean all = !Q_strcasecmp(Cmd_Argv(1), "all");
+	int loaded = 0, failed = 0;
+	for (g = sgenerics; g; g = g->next)
+	{
+		if (g->failed)
+			failed++;
+		else
+			loaded++;
+		if (all || g->failed)
+			Con_Printf("%s %s\n", g->failed ? "unavailable" : "loaded     ", g->name);
+	}
+	Con_Printf("programs: %i loaded, %i unavailable on this renderer\n", loaded, failed);
+}
 static void Shader_ReloadGenerics(void)
 {
 	sgeneric_t *g;
@@ -3438,6 +3472,9 @@ struct shader_field_names_s shader_unif_names[] =
 	{"m_captureshift",		SP_M_CAPTURESHIFT},//FTESurf Patch 1475
 	{"m_captureshiftrefl",		SP_M_CAPTURESHIFTREFL},
 	{"m_capturedepthrefl",		SP_M_CAPTUREDEPTHREFL},
+	{"m_taareproj",			SP_M_TAAREPROJ},	//FTESurf Patch 2183
+	{"e_taaparams",			SP_E_TAAPARAMS},
+	{"m_taareprojfar",		SP_M_TAAREPROJFAR},
 /**///m_modelinv
 
 	/*viewer properties*/
@@ -3495,9 +3532,11 @@ struct shader_field_names_s shader_unif_names[] =
 /**/{"l_lightposition",			SP_LIGHTPOSITION},	//light position in modelspace
 	{"l_lightdirection",		SP_LIGHTDIRECTION},	//light direction in modelspace (ortho lights only, instead of position)
 /**/{"l_lightcolourscale",		SP_LIGHTCOLOURSCALE},//ambient/diffuse/specular scalers
+	{"l_sourceattn",			SP_LIGHTSOURCEATTN},	//FTESurf Patch 2189: Source falloff c, l, q, 4/r (0: none)
 	{"l_sourcegroup_count", SP_SOURCEGROUPCOUNT},
 	{"l_sourcegroup_pos[0]", SP_SOURCEGROUPPOS},
 	{"l_sourcegroup_rgb[0]", SP_SOURCEGROUPRGB},
+	{"l_sourcegroup_attn[0]", SP_SOURCEGROUPATTN},	//FTESurf Patch 2189
 /**/{"l_cubematrix",			SP_LIGHTCUBEMATRIX},//matrix used to control the rtlight's cubemap projection
 /**/{"l_cubeworld",				SP_LIGHTCUBEWORLD},	//FTESurf Patch 1732: the projection alone, world space (INSTANCED props)
 /**/{"l_shadowmapproj",			SP_LIGHTSHADOWMAPPROJ},	//compacted projection matrix for shadowmaps
@@ -6007,7 +6046,8 @@ void R_MapReadyInfo_f(void)
 	Con_Printf("mapready: programs %i unavailable %i eligible %i available %i compiled %i failed %i pending %i\n",
 		mapready.programs, mapready.unavailable, mapready.eligible, mapready.available, mapready.compiled, mapready.failed, mapready.pending);
 	if (mapready.routepriority)
-		Con_Printf("mapready: route preparation entries %u (see priority counters)\n", (unsigned int)mapready.priority);
+		Con_Printf("mapready: route preparation entries %i compiled %i pending %i (included in map priority)\n",
+			mapready.routeentries, mapready.routecompiled, mapready.routepending);
 	if (mapready.priority)
 		Con_Printf("mapready: map priority %i missing %i available %i compiled %i failed %i pending %i\n",
 			mapready.priority, mapready.prioritymissing, mapready.priorityavailable, mapready.prioritycompiled,
@@ -6141,7 +6181,7 @@ static qboolean MapReady_Priority(program_t **programs, unsigned int count, doub
 {
 	struct { unsigned int perm; const char *name; } tried[MAPREADY_PRIORITY_ENTRIES];
 	char stem[MAX_QPATH], path[MAX_QPATH+32], header[128], *buf, *line, *nl, *name, *end;
-	unsigned int i, p;
+	unsigned int i, p, ntried = 0;	// P2141: per list; mapready.priority sums the route and map lists
 	unsigned long value;
 	qofs_t len;
 	vfsfile_t *f;
@@ -6185,7 +6225,7 @@ static qboolean MapReady_Priority(program_t **programs, unsigned int count, doub
 	}
 	else
 		deadline = now + (deadline - now) * 0.6;
-	for (line = buf; mapready.priority < MAPREADY_PRIORITY_ENTRIES && (nl = strchr(line, '\n')); line = nl)
+	for (line = buf; ntried < MAPREADY_PRIORITY_ENTRIES && (nl = strchr(line, '\n')); line = nl)
 	{
 		if (nl > line && nl[-1] == '\r') nl[-1] = 0;
 		*nl++ = 0;
@@ -6201,13 +6241,14 @@ static qboolean MapReady_Priority(program_t **programs, unsigned int count, doub
 			continue;
 		p = value;
 		name = end + 1;
-		for (i = 0; i < (unsigned int)mapready.priority; i++)
+		for (i = 0; i < ntried; i++)
 			if (tried[i].perm == p && !strcmp(tried[i].name, name))
 				break;
-		if (i < (unsigned int)mapready.priority)
+		if (i < ntried)
 			continue;
 		tried[i].perm = p;
 		tried[i].name = name;
+		ntried++;
 		mapready.priority++;
 		prog = MapReady_PriorityLookup(programs, count, name, p);
 		if (!prog)
@@ -6225,7 +6266,7 @@ static qboolean MapReady_Priority(program_t **programs, unsigned int count, doub
 			mapready.priorityfailed++;
 	}
 	BZ_Free(buf);
-	return mapready.priority != 0;
+	return ntried != 0;
 }
 //FTESurf Patch 1578: whether this map can draw PERMUTATION_FOG (one site, gl_backend.c). A Source world always can: its
 //fog controllers switch on later (SetFogController; 26 maps start on a disabled one) and its water fogs the view without
@@ -6292,12 +6333,17 @@ void GLSLWarm_MapActive(void)
 					break;
 			}
 			qsort(programs, count, sizeof(*programs), MapReady_ComparePrograms);
-			// P2125: extra time applies only to the opt-in route list, not the general sweeps.
+			// P2125: extra time applies only to the route list, not the general sweeps. P2141: then the map list as well,
+			// which still holds entries the route lacks; what the route compiled counts as available there.
 			if (r_mapready_routeprepare.value > 0)
+			{
 				mapready.routepriority = MapReady_Priority(programs, count,
 					start + bound(0, r_mapready_routeprepare.value, 20), true);
-			if (!mapready.routepriority)
-				MapReady_Priority(programs, count, deadline, false);
+				mapready.routeentries = mapready.priority;
+				mapready.routecompiled = mapready.prioritycompiled;
+				mapready.routepending = mapready.prioritypending;
+			}
+			MapReady_Priority(programs, count, deadline, false);
 			if (!glslwarm_mem)	//no list: nothing known to close over; set after the walk above, which stops at overflow
 				mapready.overflow = true;
 			for (i = 0; i < (unsigned int)count; i++)

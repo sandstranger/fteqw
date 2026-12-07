@@ -34,10 +34,30 @@ layout(std140, binding=0) uniform entityblock
 #ifdef RAMPWEAR_SETTINGS
 	vec4 rampwear_settings; // dirt, scratch, distance, shine
 	vec4 rampwear_debug; // x: visualise atlas coverage
+#else
+	vec4 rampwear_pad[2]; // the C struct always has them: keeps w_user at its offset
 #endif
+	vec4 w_user[16]; // CSQC VF_USERDATA, GL's uniform of the same name
+	// Appended: blobs built before these stop at w_user.
+	vec4 e_light_ambientcube[6]; // GL's (P268 C): linear, world axes, +x -x +y -y +z -z
+	vec4 e_srclight[22]; // GL's (P1919), SRCLIGHT_VEC4S, layout at entity_t::srclight
+	vec4 e_vlscale; // GL's: sprite light scale
+#ifdef KNIFE_SETTINGS
+	vec4 knife_settings[3]; // cl_knife_ seed/scale/rotation/fade, cl_vm_ same, wear (knife, vm)
+#else
+	vec4 knife_pad[3]; // the C struct always has them: keeps w_fogsource at its offset
+#endif
+	vec4 w_fogsource; // P2181: x 1 = Source's fog blend (GL's w_fog[1].z, P2173)
+	vec4 w_vhvsun; // P2200: r_shadows_vhvsun, linear sun per unit of a Strata .vhv alpha (GL's P1780)
+	mat4 m_taareproj; // P2203: r_taa's pass only (GL's P2183 uniforms of the same names)
+	mat4 m_taareprojfar;
+	vec4 e_taaparams;
+	vec4 e_taasize; // xy: the scene's size in pixels (GL's e_sourcesize there)
 };
+#define W_USER
 #define e_lmscale (e_lmscales[0])
 
+#if !defined(SOURCE_RIGID_INSTANCING) && !defined(SOURCE_LIGHT_GROUP) && !defined(SOURCE_SUN_DEBUG)
 layout(std140, binding=1) uniform lightblock
 {
 	mat4 l_cubematrix;
@@ -46,7 +66,9 @@ layout(std140, binding=1) uniform lightblock
 	vec3 l_lightcolourscale; 	float l_lightradius;
 	vec4 l_shadowmapproj;
 	vec2 l_shadowmapscale;	vec2 lpad3;
+	vec4 l_sourceattn;	// P2201: GL's P2189 Source falloff c, l, q, 4/r (0: 1-d^2/r^2)
 };
+#endif
 
 
 #ifdef VERTEX_SHADER

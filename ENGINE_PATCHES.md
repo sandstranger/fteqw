@@ -1,5 +1,1007 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2219 — Lobby game code: limits on test, chat and vote commands; save replies name the map (server QC only: sv_player.qc, sv_vote.qc, sv_saveloc.qc)
+
+**Problem.** A review of the lobby game code found commands whose cost grows with what the client sends. `cmd timefmt`, Patch 496's formatter test, was open to everyone, and its `sweep` form printed as many lines to the server console as it was asked for. The chat parser (`say`/`say_team` in `SV_ParseClientCommand`) rebuilt a message by joining it word by word, and the all-digits check read the whole tail on every pass, so a long message cost the square of its length; `Vote_Say` joined every word of `!nominate`. The save list's header and the save-write error printed the full save folder path, which the player does not need.
+
+**Change.**
+- `timefmt` runs only with `sv_cheats` on (as `ent_named`), and a sweep asks for 0 to 10000 lines.
+- `say`/`say_team` enter the chat-command parser only with at most 64 tokens and 1024 bytes; a longer message goes to the engine's own chat (mute, flood and length checks) unchanged.
+- `Vote_Say`: `!rtv`, `!extend`, `!timeleft` and `!nextmap` with any extra word are chat, decided without joining. `!nominate` counts its length first: over 64 tokens or 512 bytes it is refused with "that's too long", at most once a second.
+- The save list names the map, and the save-write error says "cannot write a save on <map>"; both paths go to the developer log.
+- Test configs: `p496time.cfg` sets `sv_cheats 1`; `deploy496smoke.cfg` says a lobby no longer answers `cmd timefmt`.
+
+**Verified.** Built with the 0.1.86 fteqcc at 0 warnings; the control build of the base equalled the live lobby qwprogs. A QC VM harness ran the compiled chat, vote and timefmt handlers against the old file as the control (3,844 + 68 cases, 13,669 checks): timefmt silent without `sv_cheats` and over 10000 lines, exactly 10000 lines at the limit; chat and nominate under and over each limit; normal commands identical on both files; no VM error; clean under ASan/UBSan. The save replies were checked separately. A real 0.1.86 client joined, changed map, restarted, reconnected and spectated against it offline. Two independent reviews. Live on all 12 lobbies since 7 Dec 02:53Z UTC (qwprogs `51f5be2f`); the records commit changes no compiled code. Left open in BACKLOG.md: two other `Vote_Say` replies with no rate limit.
+
+## Patch 2217 — Tournaments: rounds load again, buzzer beaters that matter, a race line (game QC, qualifier, surfd)
+
+**Problem.** Lex, 7 Dec: after the draft, the tournament server "would die". It did not crash: each round loaded, `arrive` was refused "wrong zonepin" and the match aborted a second later as "the server lost contact with the tournament service" (lobby 9, 6 Dec 14:23Z, twice). Patch 2194 (in the 0.1.86 lobby QC since 09:59Z) adds a `required <rule>` row per gated checkpoint to `Zone_FullHash`; 1,570 of the Pi's 1,611 zone files set `checkpointsRequired`, so the 20 Nov qualification registry's frozen pins no longer match most maps, with no map or zone file changed. `tournament_qualify_live.py` reused a map's pin while its BSP and zone stamps were unchanged, so a routine incremental re-run would have kept the stale pins. A review of the match flow found more ways to the same "lost contact" no-contest: any one HTTP failure, timeout or `storage` reply set `tq_broken` for good, as did a refused `score` (surfd's duration check allowed one tick of slack against packet-arrival server times); a broken live round held every competitor with `MOVETYPE_NONE` until the abort landed; and buzzer overtime stayed open up to 120 s for any running attempt, the leader's included. Lex also asked for less static presentation, the Tab menu's name plates, a round clock above the timer that flashes red, a notice at the time it takes to finish the map, and a Mario Kart 64-style line of pictures placed by progress.
+
+**Change.**
+- Server QC (`sv_tournament.qc`): an `arrive` refused with `wrong <field>`, `missing frozen qualification` or `zone generation changed` aborts with the existing `unqualified_loaded_table` reason and logs the map to re-qualify. Transport errors, timeouts and `storage` replies start `tq_outage`; the identical request keeps retrying and only an outage over `TQ_OUTAGE_LIMIT` (45 s) gives the match up, except a failed `go`, which stays immediately fatal. A refused `score` is told to its competitor and dropped, and `tq_best` goes back to what surfd holds (`Tour_KnownBest`: the roster plus scores still queued) unless a faster finish is already queued. A broken live round voids timed attempts without a hold. Lex, 7 Dec: the countdown no longer freezes either; `Tour_StartReset` (spectate, save-lock, replay pin, attempt) replaces its `Tour_Hold`, and a competitor whose timer is running when GO is applied is sent to the main start with "False start" (a run started before GO never scored).
+- Buzzer overtime: `Tour_OvertimeScan` reads the roster (backend best, or the fresher local `tq_best`) with each connected competitor's running state and elapsed ticks; `Tour_OvertimeMatters` keeps overtime open only for a run whose finish could change the eliminated set under settle's rule (a runner with a time must be able to tie or pass the slowest other final time and could be slowest now; a runner without one must have another DNF to escape past or be able to tie or beat a finished time; a DNF that cannot finish keeps every finisher safe). Re-decided every 0.25 s. Those runners carry the player key `*tqbuzz`; other competitors and eliminated ghosts not on a run are spectated onto one once per round and released when overtime ends. `tournament_mapcrc` stays set through countdown and live.
+- Client QC: new `cl_tourfx.qc`. Countdown digits pop and recolour 3-2-1 with a ring; GO bursts; TIME slams with a shake; BUZZER BEATER and LAST RUN cards; the results board slides rows in with medal places, pictures, times counting up, gaps and OUT stamps; the final shows CHAMPION with turning rays, confetti in the winners' colours and the 2nd/3rd places. The race strip (`hud_tourrace`, `hud_tourrace_y`) projects each competitor (`Body_Find` bodies are sent to every client regardless of PVS; the viewer's own `pmove_org`) onto the warmup guide's replay line (slot `LN_S_TOUR`, decimated to 384 nodes, teleports kept as gaps), with lanes for close markers, places, live times and a gold ring on `*tqbuzz` runners; without a replay it places by stage. `Scores_GuideActive` keeps that line loaded through countdown and live, drawn only in warmup. The round clock inside the timer panel is larger, red under 30 s with a bright beat each second (two under 10 s), and adds a LAST RUN line (plus a card once a round) when the time left reaches the viewer's round best or the replay's duration. The timer column moves under the strip (`tour_racebot`). F6 standings use `Players_Plate` with pictures and each player's colour; the main-menu room roster draws the same pill (`MT_Plate`) with names in the seat colour.
+- `tournament_qualify_live.py`: reuse also requires the same observer VM and native hashes.
+- surfd (needs a generation): `score` allows 250 ms of arrival jitter (`JITTER_MS`); a round's `start`/`autostart` revalidates only its own map; the `unqualified_loaded_table` note reads "...changed since it was qualified".
+- Live repair, no code: re-run the qualifier without `--previous` against the 0.1.86 lobby source (observer VM 2e937161, 1,902 candidates) and install the registry; `sh_zones.qc` is identical in this patch, so the pins hold after the lobby update.
+
+**Review.** Two independent reviewers (match flow; client draw safety) found, and this patch fixes: a refused score left the refused time as the lobby best, so slower runs were never sent; an overtime finisher could stay spectating; queued unacknowledged scores were invisible to the overtime scan; the outage clock ignored refusals and counted idle time; "wrong " matched non-pin refusals; Observe reported every break as "rules changed"; `tr_frame` silently merged with `cl_trail.qc`'s global (QC has no file scope), freezing the strip for the racer and breaking the trail's once-a-frame dedupe; the champion card drew an opaque board; the timer push ignored overlap; the round could start a replay download mid-run. A second round confirmed each fix and found two small follow-ups (the results board against a mid-height timer; finishers keep their retrying spectate while auto-spectate tries once; an honest false-start line when `!m` refuses), also fixed.
+
+**Verified.** Three VMs at 0 warnings, qcframes 0 globals in a frame. Native server fixture 79/79 (14 new `Tour_OvertimeMatters` cases, which caught one predicate bug and two wrong first-draft expectations; the countdown arm now asserts free movement), both negative controls still fail (no-score 8, no-hold-void 1, its marker moved into `Tour_StartReset`). Menu fixture 59/62, the 3 stale button-colour checks that fail on main. surfd `test_tournaments` 57 (the jitter test fails with `JITTER_MS` 1), `test_tournament_pool` 9, `test_party_lobbies` 51; qualifier unit tests including the code key. Headless two-client round-end playtest 14/14 checks, no VM error in the three logs; its first run caught a CSQC boundcheck (a non-short-circuit `||` reading `xs[-1]`) and its screenshots caught tied racers drawn as one and the strip overlapping the round clock, all fixed. Not exercised: a buzzer round with real runners (the practice partner does not surf), the animations in motion, the strip with players moving, the champion screen. Owner checks in lextest.md.
+## Patch 2216 — GHEY on the less ridden side of a ramp; WASTED / YOU DIED on a hard hit (game QC only: cl_joke.qc, cl_board.qc, cl_hud.qc, cl_main.qc, cl_rampwear.qc, cl_hudedit.qc)
+
+**Problem.** Lex asked for two joke screens. Boarding the side of a ramp most players do not use should say "Ghey" in the middle of the screen, with copies of the word expanding over it like an impact, and a voice that is higher for each wrong-side board in a row; it may work only where demos say which side is popular. Players asked for a GTA "wasted" or Dark Souls "you died" screen when you crash into a ramp hard.
+
+**Change.**
+- Which side is popular comes from the ramp-wear bake (Patch 1278: Momentum replays, the Story/Event roster and more, 250 maps on the media host). Nothing new is published: once per ramp-wear load the client reads the cached atlas with `r_readimage` (2048x4096 on surf_classics: 109 ms, in the same frame as ramp wear's own reload) and sums R (ride) + G (boarding scratch) over every second texel of each chart's block, 16384 samples a frame (4505 charts in under a second). A chart drawn dirty only (its UVs on the empty block) scores 0.
+- On a live graded board (`Board_Compute` ran, not a replay build, a spectated body or a replay), the hull's support corner (origin -16 along the board normal's sign in x and y; feet-origin hull, -36 for GoldSrc profiles) is matched to a chart triangle: plane within 8 u, triangle normal within 0.98 of the board plane, at most 16 u past an edge. Its far face is every steep chart (0.05 < nz < 0.75) whose sphere touches it, facing the other way horizontally (dot < -0.3), each lying 4 u or more behind the other's plane; that excludes ramps facing each other across a gap. Coplanar charts beside it count as the same face. Wrong side: own density (sum per sample) below `hud_ghey_ratio` (0.35) of the far side's, with the far side at least 0.02. GHEY plays `joke_ghey.wav` at 100 * 2^(2(n-1)/12) for the n-th in a row (12 at most); a board on a known face that is not the wrong side resets n; a one-sided ramp counts as right; no chart or an unclear ratio leaves n alone.
+- Crash screen: a graded board with `board_losspct` >= `hud_crash_loss` (0.35) at `board_speedin` >= `hud_crash_speed` (500), or a live frame whose horizontal speed fell that far below the fastest frame of the last 80 ms with a solid face ahead (a box lifted 18 u, traced from that frame along its velocity, plane normal against it past -0.5), the body not moved further than that speed allows (+32 u), and no save hold, pin or pending load event. The 80 ms window is because the drawn velocity spreads one wall hit over frames (260, 130, 0 u/s at 100 fps). A drop straight onto a surf ramp (nz < 0.7) costs at most 29%, so it never reaches the default.
+- `hud_crash` 0 off, 1 WASTED (grey wash, red outlined word), 2 YOU DIED (feathered black band, spaced dark-red word growing slowly), 3 either at random (default). Text is Bebas in its own 128 px slot (the display ladder stops at 80). `hud_ghey`, `hud_crash` are rows 12 and 13 of the HUD editor's Boarding pane. `hud_joke_volume` (0.8), `hud_joke_debug`; `joke_test ghey|wasted|died|reset|status|face <n>|goto <n>`.
+- Ramp wear now loads, and with the online terms accepted downloads, its geometry and atlas when `hud_ghey` is on even with `r_rampwear 0`; it draws only with `r_rampwear` on.
+- Cues from `tools/joke_sounds.py` (stdlib, seeded): a Klatt-style formant "ghey" (LPC reads F1/F2 500/2000 -> 330/2300 Hz across the vowel), a low impact and a slow A-minor swell. Shipped by release.ps1's list.
+
+**Verified.** fteqcc 0 warnings, qcframes clean. Headless rig (the dev install overlaid with this build's three progs, fresh data/) on surf_classics with its v2 ramp wear downloaded: four charts' sums and sample counts printed in game equal an offline numpy read of the same txt + PNG (68.855/550, 62.435/154, 16.208/35, 135.890/792), so the image rows are top-down as the UVs assume. Real boards from `joke_test goto`: three onto chart 3921 (own 0.035, far 0.554) gave GHEY with the run at 3; chart 3336 (0.971 against 0.007), 1271, 1495 and 2894 were right side and reset it; 1235 (0.154 against 0.668) was wrong. A "terrible" board that kept 83.8% raised no crash screen at the defaults; with the loss at 0.1 the same kind of board raised one. With `hud_crash_speed 200`, walking into the start room's wall at 260 u/s printed "wall took 130 of 260" (twice, in two runs) and a second wall "260 of 260"; a 29 u correction with nothing ahead did not. Turning `hud_ghey` off freed the scores; on again rescored. Not tested: the sound by ear, a real display, a lobby, a GoldSrc map, a client older than 0.1.86.
+
+## Patch 2089 — q2e and KEX connections only when the player turns them on
+
+**Problem.** World of Surf never uses the Quake II rerelease LAN transport (q2e, KEX). The client still took it whenever something named it: `connectq2e`, a `q2e://` address given to connect, join, observe or cl_transfer, a redirect or reconnect to such an address, a server answering a connect in that transport's framing, and the probe ordinary Quake II connects send after four tries.
+
+**Change.**
+- New client cvar `cl_q2e_enable`, default 0, saved with the config and `CVAR_NOTFROMSERVER`: servers, maps and gamecode cannot set it. `CL_Q2EAllowed()` (net.h) reads it, and is false in a build without client q2e support.
+- With it 0:
+  - CL_BeginServerConnect refuses `connectq2e` and any target naming `q2e://` before any lookup, route or packet: "q2e connections are off; set cl_q2e_enable 1 to allow". The host is never tried as plain udp instead.
+  - CL_ResolvedServer and CL_CheckForResend stop a q2e address that arrives another way (cl_transfer, reconnect, a proxy setting) with the same line.
+  - A redirect to a q2e address is not followed, and not rewritten to udp; the client keeps trying the server it asked.
+  - Ordinary Quake II connects skip the q2e probe.
+  - NET_KexLobby_CheckInbound no longer moves a pending connection to q2e when the server answers in its framing; the packet is read as any other.
+  - NET_EnsureRoute and NET_KexLobby_Create make no q2e route or peer on the client's sockets, behind the checks above.
+- With it 1, everything is as before. The server's `net_enable_q2e` (default 0) is unchanged, as are ordinary QuakeWorld/FTE connects, DTLS, ICE and NAT-PMP. specs/hosting.txt describes both settings.
+
+**Verified.** Linux, offline: every run in its own loopback-only network namespace, with a fresh synthetic basedir (a manifest and a generated terrain map, no gamecode) and the headless client:
+- Ordinary QuakeWorld connects, client to dedicated server, reach `begin` in all four pairings of patched and unpatched client and server.
+- Default setting: `connect`, `join` and `observe` to `q2e://`, `qw:q2e://` and `Q2E://`, `connectq2e` and `cl_transfer q2e://` each print the line and send nothing to the target. With `cl_q2e_enable 1` each sends exactly what the unpatched client sends.
+- A server answering with a redirect to `q2e://`: refused, nothing sent to that address, the client keeps asking the first server. With 1, and unpatched: followed.
+- A server answering in q2e framing: the client stays on QuakeWorld. With 1, and unpatched: it moves to q2e.
+- Quake II protocol name, server silent: no q2e probe in 30 s. With 1, and unpatched: the probe from about 16 s.
+- The server's `stuffcmd` of `cl_q2e_enable 1`, `set`, `seta` and `toggle` each print "Server tried setting cl_q2e_enable cvar". The value stays 0, and a stuffed `connect q2e://` is refused.
+- Client and server build clean, with the base's warning counts (86 and 51) and none in the changed lines.
+
+## Patch 2207 — Skies no longer go missing a few maps into a session
+
+**Problem.** After several map changes in one session, a map's sky could draw as the missing-texture checker on OpenGL or black on Vulkan, while the same map loaded alone was fine. Lobbies change maps all session, so players saw it. The sky shader was registered on an earlier map and is found again by R_RegisterShader. Image_Purge had unloaded its six face images when a map in between did not use that sky (Patch 1548 keeps only the sky in use). The faces are still the same image_t, so R_LoadSky's "even one face present" test passed, and nothing loaded them again.
+
+**Change.** gl_warp.c R_ReloadSkyFaces: when R_LoadSky gets a skybox shader, any face whose image is unloaded is requested again. Image_GetTexture reloads an unloaded image in place. A fresh sky and the sky in use (kept by R_TouchForcedSky) are unaffected.
+
+**Verified.** Linux, RTX 2080 SUPER, player defaults, OpenGL against Vulkan:
+- Repro: surf_rampbug (sky_day01_01), surf_sketchy, then surfcatch_collision. Its missing GoldSrc sky "morningdew" falls through to sky_day01_01.
+  - Before: the sky region read 87.6/54.3/47.9 on OpenGL (red checker) and 10.8/10.3/7.8 on Vulkan (black); GL against Vulkan 44.62.
+  - After: 148.4/151.5/152.6 on both, exactly the sky of surfcatch_collision loaded alone; GL against Vulkan 0.46.
+- The build is clean.
+
+## Patch 2206 — Vulkan with vsync on Wayland: input as fresh as OpenGL's (frame-callback pacing)
+
+**Problem.** Patch 2204's panel showed Vulkan with vsync taking 47-63 ms from input to screen, against OpenGL's 14 ms. With vsync, OpenGL on Wayland asks for a frame callback before each swap (P1602). WL_MayRefresh then holds the next drawn frame until the compositor says one is due, so that frame's input is fresh. Vulkan never asked, and its Wayland renderer table had no WL_MayRefresh at all. So it drew ahead into every swapchain image and showed input one refresh per image late: 3 images 47 ms, 4 images 63 ms.
+
+**Change.**
+- gl_vidwayland.c: the Vulkan renderer table gains WL_MayRefresh. This also makes Vulkan wait for the first configure, as OpenGL does.
+- With vsync (OpenGL's condition), WL_SwapBuffers sets the same block for Vulkan. VK_DoPresent asks for the frame callback just before vkQueuePresentKHR (WL_VKFrameCallback), because the driver commits our surface inside it. The callback slot takes Patch 2204's lock, since the request comes from the submission thread.
+- Vsync off is untouched. A hidden window still draws at about 10 fps after WL_MayRefresh's 100 ms timeout, as OpenGL's.
+
+**Verified.** Linux, RTX 2080 SUPER, NVIDIA 620.85.02, headless labwc at 60 Hz, surf_kitsune, `r_pipelinehud 2`:
+- vsync on: Vulkan input to shown 47.4 -> 15.9 ms (swap waits 15.2 -> 0.0 ms); OpenGL 14.3 ms. With vid_triplebuffer 0: 47.2 -> 14.0 ms.
+- vsync off: unchanged (Vulkan 2.2 ms, 250 fps, dropped 187/s as before).
+- Swapchain rebuilds in a row (vsync on, triple buffer off, both back) run clean.
+- The build is clean.
+
+## Patch 2204 — Vulkan: r_pipelinehud shows where frames' time goes, as on OpenGL (Patch 2197 on Vulkan)
+
+**Problem.** Patch 2197's panel took its timings from OpenGL's swap and its latency from OpenGL's Wayland swap. On Vulkan it stopped after the fps line: no GPU name, no cpu/gpu/swap figures, no input-to-shown latency.
+
+**Change.**
+- **GPU span.** One timestamp is in a small command buffer submitted when the frame takes its swapchain image, so it runs ahead of the frame's own target passes. Another is at the end of the main buffer. Both are read when the frame's fence has passed. VK_EXT_calibrated_timestamps (new optional device extension, `vk_ext_calibrated_timestamps`, on when available) puts them on the CPU's clock once a second. Without it, no GPU figures, as GL without GL_TIMESTAMP.
+- **Swap waits.** Vulkan blocks where it takes the next image (VK_SCR_GrabBackBuffer), at the frame's start. That wait is reported as the swap's, so `cpu` stays the work done and the latency's parts still add up.
+- **GPU behind.** Earlier frames whose fence has not signalled.
+- **Input to shown.** VK_DoPresent asks Wayland for presentation feedback just before vkQueuePresentKHR. The driver's commit is the next one on our wl_surface, so the feedback is that frame's. It is tagged with the frame's number, stored in `vkframe` at submit, because the submission thread can present a frame behind. gl_vidwayland.c's feedback slots take a lock, since requests now come from that thread.
+- **Lines.** "Vulkan <GPU> via ... present mode ..." as GL's renderer line, and a "Vulkan driver" line at `r_pipelinehud 2`. Tearing shows "n/a": the present mode decides it, and the panel already shows that.
+- Off by default and idle while off, as Patch 2197.
+
+**Verified.** Linux, RTX 2080 SUPER, NVIDIA 620.85.02, headless labwc 60 Hz, surf_kitsune, `r_pipelinehud 2` and `r_pipelinehud_dump`; OpenGL against Vulkan:
+- Follow-up: the frames-in-flight list is cleared when a swapchain rebuild frees its frames. The first push read their destroyed fences, and with the panel on, a vsync or vid_triplebuffer change crashed in NVIDIA's driver. Two rebuilds in a row now run clean.
+- vsync off, submission thread on:
+  - OpenGL: cpu 1.56 / gpu 1.16 / swap waits 0.08 ms; input to shown 3.4 ms; shown 64/s, dropped 187/s.
+  - Vulkan: cpu 0.63 / gpu 0.47 / swap waits 0.00 ms; input to shown 3.7 ms; shown 62/s, dropped 188/s.
+- `vk_submissionthread 0`: swap waits 0.18 ms, input to shown 3.6 ms.
+- vsync on (FIFO): OpenGL input to shown 15.6 ms, swap waits 0.39 ms. Vulkan 32.0 ms, swap waits 15.28 ms: its vsync runs one refresh behind OpenGL's. That is the panel's first finding; nothing here changes it.
+- The build is clean.
+
+## Patch 2203 — Vulkan: r_taa, temporal anti-aliasing, as on OpenGL (Patch 2183 on Vulkan)
+
+**Problem.** Patch 2183 added `r_taa` (off by default) to OpenGL only. On Vulkan the cvar did nothing, so a player who turned it on kept FXAA's or MSAA's edges.
+
+**Change.**
+- vk_init.c ports Patch 2183's frame side unchanged:
+  - the 8-step Halton jitter on the main view's projection (before the noclip copy, so portal and water views share it);
+  - the reprojection matrices built in double from the unjittered cameras, including the far answer for the 3D sky;
+  - the same resets (teleport, map, size, a frame without the pass) and the first-world-view-only rule. It also replaces FXAA.
+- The pass draws into rt/$taa0/1 (RGBA16F) through the CSQC 2D target path (new VKBE_RT2D_BindTexture). It reads the scene target's own depth: its layout is DEPTH_STENCIL_READ_ONLY during the pass and goes back after.
+- With vid_multisample, the derived program ftesurf_taa_ms reads the multisampled depth's sample 0 with texelFetch, as OpenGL's depth blit resolves it, so there is no resolve pass. build-vmt-vulkan.py derives it from ftesurf_taa.glsl.
+- shaders/vulkan/ftesurf_taa.glsl is OpenGL's shader with Vulkan's conventions: rows start at the top, so a pixel's clip y is 1 - 2 tc.y. Its uniforms are appended to the entity block (m_taareproj, m_taareprojfar, e_taaparams, e_taasize; filled only during the pass). VKBE_TAAUniforms rebuilds the current block at once, because 2D draws reuse the last one.
+- VKBE_RT_Gen targets' depth samplers are now raw and nearest, no longer comparing: only water's refraction depth was ever sampled, and it already was raw.
+- r_vmtvulkan.h gains ftesurf_taa and ftesurf_taa_ms; every other entry is unchanged.
+
+**Verified.** Linux, RTX 2080 SUPER, 1280x720, OpenGL against Vulkan; mean absolute difference with r_taa off -> on:
+- surf_kitsune, 4x MSAA: 0.43 -> 0.38.
+- surf_kitsune, no MSAA: 0.35 -> 0.39. Edge energy 3.07 -> 3.02 on OpenGL, 3.01 -> 2.96 on Vulkan.
+- bhop_canals, no MSAA: each region matches as well with r_taa as without (0.3-1.0) and loses the same edge energy (for example 4.48 -> 3.40 against 4.12 -> 3.20). The only regions apart are the game's "4 models did not load" HUD message, which fades a few seconds sooner on OpenGL with r_taa off too.
+- Zoomed stair-stepped edges are smoothed alike with and without MSAA (0.56 and 0.63 on the crop).
+- While the camera pitches, the frames match (0.23), with no ghosting on surf_kitsune's thin lines. This is the test that would show a wrong reprojection; a still camera cannot.
+- r_taa_debug views agree (means 49.4 and 51.1).
+- The build is clean, and both programs pass spirv-val. Not measured: the pass's cost on Vulkan.
+
+## Patch 2201 — Vulkan: NaissanceE's lamps fall off as on OpenGL (Patch 2189 on Vulkan)
+
+**Problem.** Patch 2189 gave imported Strata light_rt with a 50% distance Source's falloff on OpenGL: `clamp(4 - d*4/r, 0, 1) / (c + l*d + q*d^2)`, from `dlight_t.sourceattn`, in place of `1 - d^2/r^2`. Vulkan kept `1 - d^2/r^2` for every light. NaissanceE's lamps then had OpenGL's hot spots near the lamp and darker tail only on OpenGL.
+
+**Change.**
+- `r_source_falloff` moves to client/renderer.c so both renderers register it; gl_backend.c keeps an extern.
+- Vulkan's light block appends `l_sourceattn` (vk_backend.c and sys/defs.h). VKBE_LampFalloff fills it by OpenGL's GLBE_LampFalloff rule: lights with direct light at 1, specular-only too at 2, and only a curve that stays positive out to the light's current radius.
+- Vulkan's rtlight applies the falloff. A light that has it skips the grouped pass (vk_source_light_groups, off by default) and takes the single-light pass.
+- Regenerated: r_bishaders.h's Vulkan rtlight and r_vmtvulkan.h's rtlight_unshadowed and rtlight_source; every other entry is unchanged.
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, bhop_naissancee_act1ab, player defaults (`r_autoexposure_rate 100`), OpenGL against Vulkan, at 7d's lamp poses:
+  - -22529 30737 21144: 5.06 -> 0.85;
+  - -22596 34419 20657 (looking down): 17.25 -> 0.79 (Vulkan 67.5 / OpenGL 83.8 -> 83.5 / 83.8);
+  - the shaft, -24708 36817 14591: 0.80 -> 0.77;
+  - spawn: 0.43 both.
+- `r_source_falloff 0` returns both renderers to 1 - d^2/r^2 together (0.77 at the shaft).
+- Regression lists (11 spawn views, OpenGL against Vulkan): sweep settings and player defaults unchanged within noise (all at or under 1.64; bhop_ancientcanals is OpenGL's red sky panels after other maps).
+
+## Patch 2198 — A refractive prop copies only the part of the screen it can refract (OpenGL)
+
+**Problem.** Round 5's per-shader GPU census (local timers) of surf_pantheon. Its Refract glass props (`models/props/surf_pantheon/glass.vmt`, `$refractamount 0.01`) took 0.49 ms of GPU a frame for under 4 draws: 53% of the map's whole batch GPU time, up to 1.7 ms in its heaviest stretch. Each model pane takes a fresh copy of the screen before it draws, as Source's do (Patch 1268/895). That is a whole-screen MSAA resolve plus a whole-screen copy: 4.3 copies a frame, 9.95 Mpx.
+
+**Change.**
+- The plugin's `vmt/refract` (and `refractanim`) reads the copy at its own screen position plus at most `$refractamount` in each axis (`refract.glsl`: `rc = sc + tn.xy * nrm.a * amount`, `|tn.xy| <= 1`, `nrm.a <= 1`). REFRSINE reads at most its larger end, NOWARP nothing more, and BLUR adds 1.5/512.
+- So `T_Gen_CurrentRender` now resolves and copies, for a model pane drawn with it, only the pane's projected bounds grown by that margin plus 2/512 and 2 px. The amount comes from the program's own `#REFRAMOUNT=` / `#REFRSINE=` / `#NOWARP`.
+- The rest of the copy may hold an earlier picture, which this draw never reads.
+- These keep the whole-screen copy:
+  - world and brush panes (they share one copy per view);
+  - every other `$currentrender` user (water, particles, scripted shaders);
+  - viewmodels, which have their own projection;
+  - a bounds corner at or behind the eye;
+  - a rectangle over 85% of the screen;
+  - the first copy after a size or format change.
+- `r_refract_copyrect 0` restores the whole-screen copy (not saved). r_viewstats' copy megapixels count the rectangles.
+
+**Verified.**
+- Rig: surf_pantheon, max effects, 1920x1200, 4x MSAA, RTX 2080 SUPER, NVIDIA 620.85.02.
+- Paused at 6 replay times, rectangles off / on / off again. On against off differs in 0.49-0.95% of pixels (6.8% at 24 s, where water and particles animate), inside off against off at every pose (0.59-0.87%, 7.5%).
+- During the on periods: 8.29 Mpx for 9 copies at 12 s (20.7 whole), 2.75 for 6 at 24 s (13.8), 0.21 for 1 at 48 s (2.3). Poses where the glass fills the screen copy it whole, as before.
+- Timing: r_refract_copyrect switched 0/1 every second inside one surf_pantheon replay, two runs with the order swapped, route-matched: **+9.9% +- 2.2% FPS** (95%, 68 windows).
+
+## Patch 2197 — r_pipelinehud: how frames reach the screen, and where their time goes (engine)
+
+**Problem.** Lex: "some sort of hud/overlay telling us exactly which rendering/pipeline/mode opengl/vk explicit mode on/off, calculated input latency / refresh delay / sync delay ... anything we could use to diagnose these problems in the future". Round 5 had just found a cause that nothing on screen could show: his labwc ran with `WLR_RENDER_NO_EXPLICIT_SYNC=1`, an old NVIDIA leak workaround. Without explicit sync, NVIDIA's egl-wayland2 waits for the GPU at every swap, and on surf_fairy that cost 23% of the frame rate.
+
+**Change.** `r_pipelinehud 1` (saved, off by default) draws a panel at the top left, below r_budget's panel when that is on; `2` adds detail. `r_pipelinehud_dump` prints the same lines to the console and log, for bug reports.
+- **What draws and where it goes.**
+  - Renderer and GPU string; the window system backend and desktop (XDG_CURRENT_DESKTOP).
+  - Resolution, fullscreen and the output's refresh; MSAA, vsync and the frame cap.
+  - sys_framepacing's mode, what it is doing (planning starts, standing aside because the swap waits, or idle) and the GPU queue bound its drain gives.
+  - On Wayland: whether the compositor offers explicit sync (`wp_linux_drm_syncobj_manager_v1`, noted, not bound: EGL binds its own). On NVIDIA, "off" is flagged red with "the driver waits for the GPU at every swap".
+  - On Wayland: the tearing hint sent, whether presentation feedback is available, and r_latewarp.
+  - On Vulkan: the swapchain's present mode.
+- **Where a frame's time goes.**
+  - fps with the 1% and 0.1% lows (r_frametime's window, as net_graph).
+  - CPU (input read to swap), GPU span (GL timestamps where the frame's GL work starts and just before the swap, read back up to 8 frames later without waiting), how long the swap blocks.
+  - How many frames the GPU is behind: unsignalled fences from earlier swaps.
+- **Input to shown (Wayland, OpenGL).**
+  - Each swap asks `wp_presentation` for feedback, tagged with the frame. The presented time is moved onto Sys_DoubleTime's clock by reading the compositor's clock_id clock at the event.
+  - The delay from the frame's input read to its presentation is split into CPU (input to swap), GPU (swap to GPU done; GPU time put on the CPU clock by a `glGetInteger64v(GL_TIMESTAMP)` reading once a second) and display (GPU done to shown).
+  - Also: frames shown and dropped a second; the refresh interval, "not constant" when the compositor reports 0 (adaptive sync, or a virtual output); the interval between shown frames; how many were shown at a vsync, scanned out directly (zero copy), or timed by the hardware clock.
+  - A frame is folded into the averages once it is 24 frames old, so late feedback still counts. Averages are published twice a second.
+- New: `glGetInteger64v` in the GL loader (with ARB_timer_query); `GL_PipelineHud_Reset` when the context goes; `Sys_FramePacing_Describe` in sys_linux.c and sys_win.c.
+- Nothing runs while it is off. The input stamp is one Sys_DoubleTime a frame and returns at once when off; no queries, fences or feedback are made.
+
+**Verified.**
+- linux64 m-rel: no new warnings. The changed files compiled with the win64 command line (x86_64-w64-mingw32, `make -n FTE_TARGET=win64`). It caught `GL_TIMEOUT_EXPIRED` missing from Windows' gl.h, now defined.
+- Rig: headless labwc 0.20.3 (wlroots 0.20), RTX 2080 SUPER, NVIDIA 620.85.02, surf_fairy paused at 20 s, `r_pipelinehud 2`, screenshot + dump.
+- **As on Lex's desktop** (Vulkan renderer, explicit sync off):
+  - "explicit sync off (the driver waits for the GPU at every swap)"; pacing 5 standing aside because the swap waits.
+  - cpu 2.41 / gpu 2.85 / swap waits 1.61 ms.
+  - Input to shown 6.2 ms (max 9.9); shown 62/s, dropped 182/s at the headless output's 60 Hz.
+- **Explicit sync on:**
+  - "explicit sync on"; pacing planning starts with the GPU queue <= 1.
+  - swap waits 0.06 ms; input to shown 3.6 ms (max 5.2).
+- Those runs added the latency's parts over all frames but the total over the shown ones, so the parts summed past the total. Now all four come from the same shown frames, and the finish time is held between the swap and the showing.
+- Not seen on real hardware yet: what Lex's 360 Hz panel reports for the refresh with adaptive sync on, and the vsync, zero-copy and hardware-clock flags. The headless output reports none of them.
+
+## Patch 2200 — Vulkan: Strata props take their baked sun (bhop_canals)
+
+**Problem.** Lex: on Vulkan, "big patches of bhop_canals were unlit by the sun". The world matched OpenGL once Patches 2169 and 2190 were in, but baked static props on Strata maps were still too dark and too cool. canals' rock cliffs at one view read 46.5 on Vulkan against 60.9 on OpenGL. Strata's VRAD keeps a prop's direct sun out of its .vhv colours and stores its share in the alpha. OpenGL's vertexlit adds `r_shadows_vhvsun` × that alpha in linear light (Patch 1780; the game sets the cvar per Strata map). Vulkan's vertexlit read the bake's RGB and ignored the alpha.
+
+**Change.**
+- The entity block appends `w_vhvsun` (sys/defs.h and vk_backend.c, after `w_fogsource`), filled from `r_shadows_vhvsun` every draw. A uniform, not a `!!cvar`: a specialization constant would keep the value from before the map set it.
+- vmt/vertexlit hands the bake's alpha to the fragment stage, from the vertex colours or from the rigid instancing bake, and adds the sun in linear light at the light's storage scale, after the prop shadow term, as OpenGL does.
+- Vulkan has no cascades for this sun, so all of it lands, as on OpenGL without FAKESHADOWS (`r_shadows` below 2).
+- r_vmtvulkan.h: only the vmt/vertexlit and vmt/vertexlit_inst entries are regenerated (build-vmt-vulkan.py; the other 71 are unchanged).
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, bhop_canals, player defaults (`r_autoexposure_rate 100`), OpenGL against Vulkan:
+  - canals' rocks at the view: 15.09 -> 1.16 (60.9 / 46.5 -> 60.7 / 60.9);
+  - nine views across the map: all at or under 1.7, except one view of an animated smoke volume, which differs as much between two runs of the same renderer (14.6).
+- On the way, ruled out: model LODs (`r_lodscale 0`), the prop colour cache (`vk_prop_cache 0`), instancing, ambient cubes, realtime lights, `r_srclight`, exposure. A debug log showed both renderers bind the same bake bytes and light values; OpenGL/Vulkan per channel was 1.38 / 1.32 / 1.26, the warm `r_shadows_vhvsun` (8.85 7.72 4.70).
+- Against a build near 0.1.84, the same nine views read 3.7-34.9 (Vulkan darker in most), now 0.4-1.7.
+- Regression lists (11 spawn views, OpenGL against Vulkan): sweep settings unchanged within noise (bhop_eazy 1.82, surf_tensor2 1.56, surf_dragonfall 1.2, surf_boreas 1.19, ahop_coast 0.88, bhop_canals 0.84, surf_kitsune 0.57, bhop_naissancee_act1ab 0.43, surf_beginner 0.39). Player defaults: all under 1.6 except surf_tensor2 2.94 (rain particles; one streak near the camera) and bhop_ancientcanals (OpenGL's red sky panels after other maps).
+
+## Patch 2196 — OpenGL auto-exposure never measures the bloomed picture
+
+**Problem.** Found by worldofsurf-97 in Vulkan parity testing: on bhop_eazy's spawn with r_bloom 1 and
+r_autoexposure_rate 100, OpenGL's exposure target bounced between 1.00 and 0.75, so the frame flipped between two
+brightnesses. Patch 1915 reads the exposure just before R_BloomBlend, but only when a read was due at that moment; the
+end-of-view call always ran, and issued its own read on the finished, bloomed view when a read in flight at the bloom
+point was collected there, or when the 0.1 s interval came due during the bloom ("bright 1.000" on those reads).
+
+**Change.** GLR_AutoExposureFrame takes `mayread`. After a bloom that Patch 1915 could have metered before
+(r_autoexposure_prebloom on, the scene texture there), the end-of-view call only collects a read and eases; the next
+frame's pre-bloom call issues it. r_autoexposure_prebloom 0 and views without bloom are unchanged.
+
+**Verified.** bhop_eazy spawn (97's pose), r_bloom 1, r_autoexposure_rate 100, 25 samples of r_autoexposure_current every
+160 ms per arm, uncapped and at 250 and 120 fps: before, 16 of 150 reads saw the bloomed view (target 0.75); after, 0 of
+150, with reads still landing (targets 1.0-1.07). Bloom off: 0 of 25 in both. Independent review.
+
+## Patch 2195 - Enable the HL2 material fallback by default
+
+P2193's `fs_hl2_fallback` now defaults to 1. Stock HL2 or Momentum still wins when available; mount eligibility, priority, and the materials-only filter are unchanged. `fs_hl2_fallback 0` then `fs_restart` disables it. Linux controls cover untouched defaults, explicit off, canonical precedence, incomplete archives, and the existing Steam mounts; Windows client and plugin cross-built. No program, protocol, or dedicated-server policy change.
+
+## Patch 2194 — Map-authored checkpoint requirements (QuakeC)
+
+**Problem.** The zone importer ignored `checkpointsRequired` and `checkpointsOrdered`. `agtricks` had a one-off rule, while `bhop_anomalous` and other maps could finish without their required checkpoints.
+
+**Change.** Track logical checkpoints per attempt and enforce the authored policy at stage and finish boundaries. Ordered routes require the preceding checkpoint; unordered routes accept any sequence. Overlapping regions do not count twice. Save/load and rewind carry progress, the zone editor preserves the policy, and replay verification uses the same checkpoint test. Maps with required gates get a new zone signature. No native engine, engine pin, protocol or qcbuild change. Cook's Assistant's ingredient filter and soft barrier remain the separate P2138 map logic.
+
+**Verified.** Linux `-NoDeploy` compile, standalone server and headless client: ordered and unordered routes, optional splits, stage restart and isolation, overlapping finishes, 36 gates and save/load. The actual Anomalous and agtricks BSPs reject incomplete routes and accept all post-start gates. Cook's Assistant's real BSP rejects a missing Flour, accepts Wheat then Flour with Eggs/Milk, and slows inbound motion only until all four pickups are collected. These are timer/trigger probes, not ranked map playthroughs.
+
+## Patch 2189 — NaissanceE: Strata's lamp falloff, and less CPU at the shaft (OpenGL)
+
+**Problem.** Imported Strata lights (bhop_naissancee_act1ab's 722 lamps) faded as FTE's 1-d^2/r^2 over their 0% distance:
+86% of their brightness at the 50% distance, never brighter than nominal. Lex's Momentum shots show hot spots at the lamps
+(saturated walls with bloom on the arches, small bright pools at slot 2) where ours drew broad flat patches. Lex: "continue on
+the performance and visuals"; this is the only map with Strata realtime lights.
+
+**What Strata does.** Momentum's light_rt keeps Source's falloff keys (momentum.fgd BaseLightFalloff). Its engine.so carries
+Source's LightDesc_t::SetupNewStyleAttenuation (SolveInverseQuadraticMonotonic through 1, 2, 256 at 0, d50, d0, scaled to 2 at
+d50) and its server sets the light's radius to d0 when d50 is set. Ported, this reproduces the c/l/q VRAD compiled into
+NaissanceE's worldlights for all 12 of its 50%/0% pairs. For its 300/800 lamps: 20x the light's brightness at the lamp, 50%
+at 300 units, 8% at 800.
+
+**Change.**
+- **Importer** (gl_rlight.c R_SourceFalloff): a light with a 50% distance gets c/l/q in `dlight_t.sourceattn`; a curve that
+  is not positive out to the radius (tiny lights, d0 past 255 d50) keeps 1-d^2/r^2. GLBE_LampFalloff checks it again
+  against the light's current radius.
+- **Shaders**: 1/(c + l*d + q*d^2), faded out over the last quarter of the radius, in rtlight.glsl's #SOURCERT pass
+  (`l_sourceattn`) and #SOURCEGROUP loop (`l_sourcegroup_attn`), and vmt/vertexlit's lamp and fill loops and
+  vmt/lightmapped's fill loop. Patch 2166's lamp table is now three texels a lamp, Patch 2171's fill table four.
+- **`r_source_falloff`** (OpenGL): 1 (default) lamps only, 2 also specular-only lights, 0 none. The specular-only lights
+  keep 1-d^2/r^2 by default: the spawn corridor, lit by nothing else, keeps Momentum's wall-to-far-floor ratio (linear
+  0.41) at 0.30 with 1-d^2/r^2 and drops to 0.10 with Source's curve.
+- **Shaft CPU** (a perf profile at the shaft, identical pictures): BE_ModelExposure caches its pow (3.7% of the frame); a
+  prop's lamp list is kept across frames while its visedict slot still holds that prop (the hash was 6%); the model
+  batches are sorted by a stable radix sort on Patch 2185's keys, the same order as its qsort (glibc's qsort moved each
+  record with a memcpy call: 7% with the compares).
+
+**Verified.**
+- Against Lex's Momentum shots (calscore.py, matched views): slot 2 error 20.3 -> 13.5, lamp hot spots as in Momentum;
+  spawn unchanged (no lamps within 8,000 units).
+- Alternating runs, before -> after the CPU changes: shaft 14.9 -> 14.1 ms (CPU 14.3 -> 12.7), spawn 3.95 -> 3.7 ms, slot 2
+  equal; pictures identical to run noise.
+- The falloff itself costs nothing measurable (shaft 15.1 vs 15.3 ms, same draws) once grouped passes carry it: a first
+  build that kept falloff lamps out of the groups drew 248 ms at the shaft (NaissanceE's render cfg turns groups on).
+- Radix sort equal to the qsort on 300 random lists with heavy key ties.
+- Two independent reviews (falloff paths and strides; the CPU changes); their findings are fixed: the curve's positivity
+  guard, checked against the live radius.
+
+Vulkan keeps 1-d^2/r^2 (97 told). An .rtlights-saved lamp reloads without the Source flag, so without the falloff.
+
+## Patch 2193 — Optional HL2 material fallback from installed Steam games
+
+**Problem.** A client without mounted Half-Life 2 or Momentum base content could be missing HL2 textures even when another installed Source game had the stock material and texture packs.
+
+**Change.** `fs_hl2_fallback 1` then `fs_restart` tries the known HL2 split VPKs in Portal, CS:S, TF2, and Garry's Mod in that order. `fs_hl2_provider` reports the selected fallback. Default off. A mounted stock or Momentum base keeps precedence. Both fallback archives must have valid indexes and available payload spans. The HL2 plugin only exposes VMT/VTF files under `materials/`, below normal mounts. No maps, models, collisions, weapons, or whole-game aliases; no change to dedicated-server mount policy, protocol, or QC build.
+
+**Verified.** Linux native baseline/candidate: 19 fallback controls and 9 Steam discovery regressions. Real installed VPK reads and SHA-256 checks covered all four providers. In the `surf_beginner` offscreen run, the HL2 material was absent with fallback off and read from GMod with it on. Win64 client and HL2 plugin cross-built; native Windows runtime and broader map/weapon substitution are not qualified by this patch.
+
+## Patch 2192 — Mode-scoped Maps lobby assignments
+
+The dedicated server accepts one validated map-and-mode request from server QC. At spawn it consumes that request and reports the applied identity in `*lobbyrace`. GoldSrc 250fps uses the existing 4 ms AG profile, CS 1.6 uses the existing CS 1.6 profile with air accelerate 100, and Ahop selects Momentum mode 9 independently of the map's default ruleset. The next unassigned map restores ordinary movement. Local movement selection and tournament reservations remain separate. No network protocol or mover changes.
+
+## Patch 2191 — Vulkan: faded brush entities blend as on OpenGL
+
+**Problem.** Patch 1814 blends Source's alpha-blended surfaces as if in linear light. OpenGL chooses that from the material pass's own blend (GLBE_LinearBlend reads `pass->shaderbits`). Vulkan tested the blend after BEF_FORCETRANSPARENT, so a brush entity faded by `renderamt` with an opaque material also took the linear blend on Vulkan. bhop_eazy's glass walls are such entities (func_wall, rendermode 2, renderamt 50-120, a plain LightmappedGeneric DXT1 texture): on Vulkan they read milky cyan where OpenGL shows the room behind tinted. The panel at the spawn view read 31.3 apart.
+
+**Change.** Vulkan's linear-blend permutation reads the pass's own blend bits, as OpenGL does (vk_backend.c only). Whether faded entities should blend in linear light (Source's sRGB blend covers them too) is Patch 1814's question; if OpenGL changes, Vulkan should follow.
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, bhop_eazy spawn view, player defaults (`r_autoexposure_rate 100`), OpenGL against Vulkan: 7.33 -> 0.99; the glass panel 31.3 -> 0.98. With entities hidden both read 1.2-1.4 before and after (the difference was the entities).
+- Ruled out on the way: lighting (fullbright still differed), overbright (`gl_overbright 0` changed nothing), culling (from inside a slab both draw no faces).
+
+## Patch 2180 — Vulkan: the skybox no longer hides far draws (bhop_eazy's sun glow)
+
+**Problem.** bhop_eazy's sun glow (a depth-tested glow sprite about 59,000 units out) drew on OpenGL and not on Vulkan. Vulkan's skybox face shader (`skyboxface_vk`: vmt/skyface at 0.9999 w, `depthfunc lequal`) had depth writes forced on by the shader loader, which gives a depth write to any non-sky shader whose passes write none. It wrote depth at about 20,000 units (the infinite projection's 0.9999) over the sky, and the sprite failed its depth test. OpenGL's skybox face shader is `nodepth`.
+
+**Change.** `skyboxface_vk` is `nodepth` too: depth-tested, not written (gl_warp.c, Vulkan's shader string only; OpenGL unchanged).
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, bhop_eazy spawn view, player defaults: the sun area reads 7.5 -> 0.81 and the whole view 0.99 -> 0.84 (from 7.33 before Patch 2191).
+- Regression lists after both patches (11 spawn views, OpenGL against Vulkan). Sweep settings: bhop_eazy 10.29 -> 1.71, surf_boreas 1.21 -> 0.46, surf_tensor2 1.39, surf_dragonfall 1.3, bhop_canals 0.9, ahop_coast 0.88, surf_kitsune 0.57, bhop_naissancee_act1ab 0.43, surf_beginner 0.39. Player defaults (new SWEEP_DEFAULTS run): all at or under 1.59 (bhop_eazy 1.06), except bhop_ancientcanals 18.2, which is OpenGL's red sky panels after other maps have loaded (both renderers then draw its sky black). Loaded alone at defaults, its sky reads 0.86 with clouds on both.
+
+## Patch 2190 — Vulkan: world surfaces keep auto-exposure after a water or portal view
+
+**Problem.** On Vulkan, a Source HDR map's walls and floors did not follow auto-exposure (nor `r_exposure`) whenever a water, refract or portal capture view was drawn that frame (`hl2_water` 1, 2 or 5, refract glass, portals). The nested view ends on `BE_RotateForEntity(&r_worldentity)` at identity lighting 1. The next world batch has the same entity, so VKBE_PrepareBatch kept that lighting block: every world surface drawn after the capture had `e_lmscale` without the exposure. OpenGL reads identity lighting at each draw. On bhop_ancientcanals (exposure 1.81) exposure brightened OpenGL's walls x1.31 and Vulkan's x1.000; the sky, water and lamps followed it on both.
+
+**Change.** BE_GenerateRefraction and BE_GeneratePortalView restore the outer view's identity lightmap as well as its identity lighting, and clear the current entity, so the next batch rebuilds its lighting block with the outer view's exposure (vk_backend.c only).
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, bhop_ancientcanals sweep camera, sweep settings (`hl2_water 2`, `r_autoexposure_rate 100`), OpenGL against Vulkan with exposure settled: 6.09 -> 1.45 (frame means 66.2 / 60.3 -> 66.2 / 65.0). Walls now brighten x1.31 on both. With `r_autoexposure 0` it reads 1.14, as before.
+- Regression list (11 spawn views, OpenGL against Vulkan): surf_tensor2 4.22 -> 1.58 (water); surf_kitsune 0.92 -> 0.55; bhop_naissancee_act1ab 0.43; surf_beginner 0.39; bhop_canals 0.93; ahop_coast 0.88; surf_dragonfall 1.2; surf_boreas 1.21; bhop_eazy 10.29 (unchanged: the far sun glow). bhop_ancientcanals reads 24.5 in the multi-map sweep: OpenGL draws red sky panels and different water there only after other maps have loaded (OpenGL state, not this change); its walls now match.
+
+## Patch 2170 - Journal reader: late angle operations, counts join tiers and shapes that never read clean (readers only, game 1f23d8b9)
+
+**Problem.** The journal reader called some journals clean that it could not fully join to their counts (a scale or sign
+change around a frame, views past pitch 90, views that moved on frames the counts do not govern, transformed or absolute
+input that fed the view), read a re-sent older angle operation as a fault, and judged fractional count reports with one
+fixed allowance that was both too wide for small frames and too narrow for honest reports of both signs.
+
+**Change.** tools/hidcheck.py; no format change. A late angle operation (an id below one already seen for its nonce)
+binds nothing: its frame is unresolved, never a fault; annotation poses must be in the views' range before they become a
+baseline; relative sets stay held. Counts join: whole reports under 1e6 compare exactly; with fractional reports a frame
+reads clean within what the window's net sum can carry, reads never clean within what %g can have rounded off each printed
+report and the delta, and is broken past that; counts must be in the engine's %g form. The listed shapes set
+identity_blind (every fault still stands); a clamped pitch abstains only on a signed bound on the side the counts push
+toward. Details: game AGENT_NOTES "P2170".
+
+**Verified.** test_hidcheck 1687/0, test_anglecause 47, test_journal_neverclean 31 (new), test_journal_diagnostics 32,
+test_rcptcheck 924/0, receipt suites OK; two independent reviews over five rounds (predicates and evidence; what a forged
+journal gains), clear. Live journals (537): no new fault; 3 read never clean. Live in surfd generation gen2170 (5 Dec).
+
+## Patch 1927b - Every piece of a restored run judged on its own (readers only, game 1f23d8b9; follows Patch 1927)
+
+**Problem.** Patch 1927 judged only the attempt after a recording's last restore; moves before it kept a restored run
+from clearing but were never judged themselves.
+
+**Change.** tools/reccheck.py; no format change. Each stretch before a restore is a piece with its own clock origin,
+commands and abstentions; earlier_attempts() joins it with final_attempt's frame rule on the frames numbered within its
+own commands and drawn before the next restore's landing. A piece whose delay is not established is convicted only by the
+command rule. The journal anchor holds a piece only when no pause row follows it and the recording's own command count
+does not restart after it (both server-written). Piece faults name where they are; the run's anchor word is the worst.
+
+**Verified.** test_reccheck 1504/0 (case_earlier_pieces and review cases); corpus of 583 local recordings: faults
+unchanged (138); live restore receipts (27): no word change; two independent reviews over four rounds, clear. Live in
+surfd generation gen2170 (5 Dec).
+
+## Patch 2183 — Temporal anti-aliasing to try: r_taa (OpenGL)
+
+**Problem.** Lex asked for TXAA "or a version of it" to play with: the game runs fast enough to afford one. TXAA is NVIDIA's own, closed technique (MSAA plus a temporal filter); this is the open, generic form of the same thing.
+
+**Change.**
+- `r_taa 1` (off by default, saved).
+- Each frame the main view's projection is offset by a sub-pixel amount: an 8-step Halton pattern, `r_taa_jitter` pixels. Portal, water and 3D-sky views inherit the offset.
+- A pass right after the scene resolve blends the new frame into the previous output. The output alternates between two RGBA16F targets; program `ftesurf_taa`.
+- **Finding last frame's pixel.** Each pixel's depth is reprojected with last frame's camera. One matrix (this frame's unjittered clip space to last frame's) is built in double from the two cameras, so a map 16k units across reprojects exactly.
+- **The skybox.** Pixels more than 1,024 units away also try the point-at-infinity answer (the camera's turn alone) and keep whichever history matches. The 3D sky and skybox are drawn on sky surfaces much nearer than what they show.
+- **Ghosting.** The history is clipped to this frame's colours around the pixel: 3x3 variance clipping in YCoCg, `r_taa_clip` standard deviations. It is read with a five-tap Catmull-Rom filter, because at hundreds of frames a second a bilinear read would blur it a little more every frame. Luminance-weighted blending, `r_taa_blend` (0.1) for the new frame.
+- **Fast motion.** History fades with screen motion: full up to 1 pixel a frame, none at `r_taa_motion` (8). At surf speed nearby ground moves 10-40 pixels a frame even at 400 fps, and history from that far away smears; MSAA still covers geometry edges there.
+- **The viewmodel.** It is recognised by its depth range (the near third) and assumed not to move on screen. It keeps at least 30% of each new frame, because its bob and sway are in no camera.
+- **Resets.** A teleport (`r_taa_reset`, 64 units in a frame), a new map, a size change or a frame without the pass starts the blend again. The history is never read on such a frame.
+- **Limits.** Only the first world view of a frame. CSQC render-target views, stereo, `r_latewarp` and `r_renderscale` views draw as before. FXAA is off while it is on.
+- `r_taa_sharpen` gives back some of the newest frame's detail (0).
+- `r_taa_debug 1/2` shows the reprojection error and the motion.
+- Two new uniforms: `m_taareproj` / `m_taareprojfar` and `e_taaparams`.
+- New builtin `ftesurf_taa` (generatebuiltinsl list and r_bishaders.h GL entry, in the generator's format). OpenGL only: a Vulkan port is a parity item.
+
+**Verified.**
+- Linux OpenGL, RTX 2080 SUPER, 1920x1200, 4x MSAA, max effects; bhop_canals and surf_fairy replays.
+- **Paused views, on against off:** the same brightness; edge energy 4-11% lower (smoother shading and texture detail; MSAA already handles geometry edges); no black or invalid pixels; no errors.
+- **Moving frames at the same replay moment, off and on.** The first version smeared thin branches and grass (edge energy 71-75% of off). The debug views showed why: real motion of 10-40 px a frame on near ground, and the far answer chosen by chance on grass. With the motion fade and the distance gate: 99% and 93% of off, by eye as crisp as off.
+- **Cost** (switched inside one surf_fairy replay, route-matched): -6.9% ± 9.4% FPS. One full-screen pass plus a depth resolve, about 0.2 ms a frame.
+
+## Patch 2188 — Click to spectate and shared player nameplates
+
+**Problem.** The scoreboard's right-hand player list was display-only. The in-game lobby HUD counted a client as soon as its name arrived, before it had finished loading, and used different styling from the scoreboard and tournament HUD.
+
+**Change.** Hold Tab and right-click to pin the board, then click a player in the right-hand list to use the existing spectate hand-off. A held peek stays non-interactive. The scoreboard, lobby HUD and tournament HUD share rounded nameplates and a persistent highlight for your own row. For the lobby HUD, the server publishes a per-map, per-userid readiness marker after player spawn or spectator signon. Update the client and server QC together; no engine binary or qcbuild change.
+
+**Verified.** Linux no-deploy QC build with zero warnings and clean qcframes. Loopback tests held a named client before QW begin and checked its readiness before and after release, on spectator join, on disconnect and across a map change. Injected mouse events through the CSQC input chain covered pin, hover, release outside and successful spectate entry. Lobby and tournament plates rendered, the latter with fixture standings. Physical mouse and live lobby rollout were not tested.
+
+## Patch 2184 — Vulkan lights NaissanceE as OpenGL does (Patch 2171 on Vulkan)
+
+**Problem.** Patch 2171 lets OpenGL light Strata's specular-only lights per pixel (187 on bhop_naissancee_act1ab). On Vulkan the hl2 plugin still baked them as Patch 2162's flat pink-grey fill, because `r_strata_inpass` existed only on OpenGL. Vulkan also drew Source realtime lights with its own basis (`vk_source_rt_basis 0`), where OpenGL always uses `rtlight#SOURCERT`. NaissanceE's spawn view differed by 25.96 (frame means 91.4 / 74.6).
+
+**Change.**
+- `r_strata_inpass` and `r_source_specularonly` move to client/renderer.c, so every renderer registers them.
+- Vulkan sets `r_strata_inpass` at init and each frame when lights are drawn, by OpenGL's rule (`Sh_LightIgnoreFlags`), and clears it at shutdown. The plugin then leaves these lights to the renderer.
+- Vulkan's light shaders get Patch 2171's term (GGX at roughness 1, F0 0.04), shared in `sys/strataspec.h`:
+  - rtlight.glsl: Source lights without NOBUMP, when the diffuse scale is 0;
+  - rtlight_group.glsl: grouped lights with diffuse 0.
+- A specular-only light's strength is `r_source_specularonly`, not `gl_specular` (OpenGL's GLBE_SpecScale), on single and grouped lights.
+- Materials with no GLSL program never take these lights (OpenGL's GLBE_FillUnlit).
+- `vk_source_rt_basis` defaults to 1: OpenGL's world-space Source light basis, which carries the term.
+- Regenerated: the three rtlight variants in r_vmtvulkan.h, and the Vulkan rtlight and rtlight_group blobs in r_bishaders.h (same entry list, nothing else changed).
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, NaissanceE spawn view (sweep camera): OpenGL against Vulkan 0.40, frame means 91.4 / 91.4, from 25.96.
+- Without the basis default (`vk_source_rt_basis 0`) the same build reads 22.20: the lights drew without the term and spots looked like a bright blob.
+- Both renderers' consoles show "187 Strata specular-only lights left to the renderer".
+- Regression list (11 spawn views, OpenGL against Vulkan): bhop_naissancee_act1ab 0.43; surf_beginner 0.39; bhop_canals 0.84; ahop_coast 0.88; surf_kitsune 0.92; surf_dragonfall 1.2; surf_boreas 1.2; surf_tensor2 4.22; bhop_ancientcanals 27.5 (OpenGL's own red sky panels).
+  - bhop_eazy read 25.4 in this sweep: OpenGL's auto-exposure was caught mid-ease (r_autoexposure_rate 1). With `r_autoexposure_rate 100` both builds' OpenGL frames are identical (0.14) and OpenGL against Vulkan reads 10.06, as before.
+- After rebasing onto Patch 2185/2186: NaissanceE 0.40, surf_kitsune 0.61, bhop_canals 0.83.
+
+## Patch 2187 — Movement sounds on by default
+
+**Problem.** The Audio slider from P2186 exposed the feature but still left it silent on fresh installs and on players' saved off defaults.
+
+**Change.** MenuQC and CSQC share a default of `1` and one archived migration marker. A legacy zero is indistinguishable from the old auto-saved default, so it becomes `1` once. Keep existing nonzero levels and respect an Off choice after migration. Mounted audio and Effects volume still apply. No engine, server QC, protocol or qcbuild change.
+
+**Verified.** Zero-warning QC build, qcframes clean. Linux 0.1.84 engine with a dedicated loopback `surf_beginner`: fresh menu `1`, legacy `0` moves to `1`, custom `0.35` stays, and the new menu with old CSQC queues a wood footstep. New CSQC with the old menu independently migrates `0` and queues a wood step. With both VMs updated, a migrated config at `0` stays silent while the same run moves about 158 units. Dummy audio; listening remains a manual check.
+
+## Patch 2186 — Movement sounds in Audio settings
+
+**Problem.** Material footsteps existed but the archived `cl_game_sfx` level defaulted to `0` and had no menu control. Turning up Effects volume alone could not enable them.
+
+**Change.** Register the same archived level at menu startup so it is available before joining a map. Settings > Audio > Movement sounds adjusts footsteps, landings and water sounds from Off to 100%, and explains the mounted Counter-Strike: Source audio requirement and Effects volume scaling. Keep the opt-in default and existing preferences; no engine, CSQC or server changes are needed.
+
+**Verified.** Released 0.1.84 Linux client on a local dedicated `surf_beginner` server: the same run queued no steps at `0`; at `1` it resolved the wood floor and queued a wood step. The built menu kept the fresh and saved levels, handled +/- and slider drags to both endpoints, archived the chosen level, and enabled a wood step upon joining. Linux headless with dummy audio; audible acceptance is pending.
+
+## Patch 2185 — NaissanceE's new lighting without the frame-time cost at the shaft
+
+**Problem.** After Patch 2171 the bhop_naissancee_act1ab shaft view cost about 1.3 ms more than 0.1.84 (alternating runs 15.0 -> 16.2 ms): props' GPU time 8.1 -> 10.2 ms, opaque draw CPU +0.8 ms, light-pass CPU +0.5 ms. A CPU profile (perf, inside the rig's namespace) put 14% of the frame in GLBE_EntityList, the per-prop lamp and fill list cache, and 13% in sorting draw batches (R_BatchSortCompare chasing ten pointers per comparison).
+
+**Change.**
+- **Per-prop lists.** GLBE_EntityList is hashed once a main view per prop: its answer is kept beside the prop's lamp marks, with its gl_lamp_gen. GLBE_BindLamps takes the list once for lamps and the fill count, and records both in one mark (GLBE_LampMarkSum).
+- **Per-pixel reach.** `e_lampfill` is now a vec4 (first texel, count, how many of those reach the world). A prop whose count goes past the world's also gets `e_lampfillbox`, the box the rest can reach, and vmt/vertexlit sums only the world's lights at a pixel outside it. NaissanceE's facade pixels above the abyss loop 4 lights, not 187. This is exact: the rest's spheres cannot reach those pixels.
+- **Whole-light skip.** The fill light skip now runs at the top of Sh_DrawLights' loop, before any per-light work.
+- **Batch sort.** R_SortModelBatches sorts {64-bit key, batch, sequence}. The key is: blended last in arrival order, then non-alias batches in arrival order, then alias batches grouped by hashed shader, model and the rest. A hash collision can only split a group.
+- **Light kinds.** Lamps and fill lights exclude ortho and crepuscular lights, which keep their own passes.
+
+**Verified.** Linux GL, RTX 2080 SUPER, 1920x1080, Lex's NaissanceE views, alternating runs (0.1.84 / P2173 / this):
+- shaft 15.0 / 16.2 / 14.7 ms, props' GPU 8.1 / 10.2 / 7.8 ms, light-pass CPU 4.1 / 4.6 / 3.6 ms;
+- spawn 3.4 / 3.8 / 3.9 ms, slot 2 2.2 / 2.7 / 2.6 ms, slot 3 1.3 / 1.5 / 1.4 ms (GPU-bound views, where the 4 lights' per-pixel cost stays).
+
+Screenshots are identical to Patch 2173's at all four views, apart from save loads landing at another eye height. Independent review: two lenses, then the ortho/crepuscular follow-up, clean.
+
+## Patch 2177 — Checking gaps rank, marked; admin can Rank a community run
+
+**Problem.** Lex, 6 Dec 2026, on run 89783 (Markbeaton54, surf_subway, "community clean (input mode)"): the player did not cheat, the run disappears at random, "can we accept the runs and just mark them on the back end instead?" and "remove the community board". surfd's `certifiable()` sent every certification hole to the community tier, which no board has listed since Patch 355 (the game's Community chip is gone too). So those runs were on no board a player sees, on no profile, and not counted as completions. Approving one in admin only adds the VERIFIED badge; nothing moved a run between tiers.
+
+**Change.** Lex's ruling: a hole in the checking ranks with its reason shown; banned input does not. Three review rounds narrowed what ranks without a person to the holes a player cannot open.
+- `certifiable()` ranks TF_NORULESET (the server's; no player path on a lobby) and TF_NOMAP (the client's own map checksum, so an out-of-date or a modified file; the lobby owns collision and the zones, so it buys a desynchronised prediction, not faster physics), each marked.
+- Off the ranked board, stored in the community tier with their reasons: TF_NOCLOCK (sampled wall clock, which a lag switch at the start shortens; the replay check refuses it; a lobby should never make one), TF_NOJOURNAL (`rec_hid 0` is one console line that drops the aim evidence; Lex's 20 Nov tournament note "not on the board") and every TF_NOPROFILE reason. Rounds 1-2 showed each input reason that could rank is also a way to inject input the engine's counters cannot tell from an honest alt-tab: `changed`'s guard lapses (injected key releases, UIAccess presses, piped commands), its raw-mouse edge (Build 77's grant bypass) and its key-guard edge (`in_keyguard 0`), `silent` (`cl_nocsqc 1`), `keyguard` (8 injected keys suspend it). `platform`, `scriptguard` and `padcount` fire only where the lobby's own sv_rank_* says not to rank. Also off: TAS and inherited cheats (their own boards), TF_NOCOUNTS, TF_SLOWCLOCK, players with no linked account.
+- runs/replays `marks` (TEXT, '' default; `runs_marks`): every hole as words (`nomap`, `in:changed`, `lapse:s,g,c,m`, ...), filed on every write (`_set_marks` after `_UPSERT_RUN`, whose column list tasindex pins) and from the recording's `inprof`/`prof` verdicts when a post names none; none on TAS rows. `/api/board` rows and the maps list's WR carry them without the lapse counts (`public_marks`); the site and the game board show "unchecked" with the reasons; admin shows everything in words.
+- Admin's **Rank** (`rank_run`, review action `rank`): a person moves one community run (an account's, not rejected, not TAS, slow motion or cursor input, with a PASS from the replay check or the admin's Approve) to ranked through `restand`/`_stage_move`, which keep the faster time. Its stage rows move only when their own holes and input reasons are the run's (a stage row with no recorded reason moves only on the admin's second confirm; parked `community@<runid>` and set-aside `community^<runid>` rows keep their slot kind); each row keeps its marks plus `admin:ranked`; the log names every row moved, kept or dropped behind a faster ranked time, and the admin's note. The run page shows a pre-marks run's reasons from its file before the click (first failure only), and the confirm names them and the replay check. Community rows publish no input reasons; the admin words give both readings of each lapse kind. This replaced a bulk back-fill: old recordings carry only first-match verdict words and no lapse kinds.
+
+**Verified.**
+- test_board: other map and no ruleset rank marked; old clock, no journal, `changed` (guard lapses, key edge, script press, accel edge, no lapse kinds), `platform`, `silent`, `keyguard`, `m_accel`, `prefix`, an unknown word, no word and slow clock stay off, each stored with its marks; the board drops the lapse counts. The older demotion tests now use bits that still demote.
+- test_rank_run: Rank moves a run and its parked and set-aside stage rows, keeps stage rows with a hole or reason of their own (marks kept), keeps one with no recorded reason unless the admin's second confirm says to move it (then `in:? admin:ranked`), reports one dropped behind a faster ranked time, leaves the player's next community run standing, keeps a faster ranked time; refuses ranked, rejected, TAS, slow-motion, unchecked, REFUSE, unapproved-HOLD and non-account runs (a SteamID with no account too), ignores a stale HOLD and refuses on a stale PASS or Approve; the admin route answers ok, then 400 on a repeat.
+- test_ranked, test_tasindex, test_admin and 17 more suites pass. test_plat and test_replays fail identically on unmodified main; test_ranked's one remaining failure is main's.
+- Independent review, three lenses (predicate and control flow, recorded evidence, what a cheater gains): round 1 found banned input ranking through `changed`/`silent`/`keyguard` and an unsafe bulk back-fill; round 2 the remaining injection routes behind `changed` and opener-only reason bits; round 3 no blockers (should-fix items applied); round 4 confirmed the fixes (its nits applied).
+- Not live until the backend generation after gen2170 (a hand ALTER step for the column).
+
+## Patch 2176 — The save/load verifier compares jump_held only where the mover reads it
+
+**Problem.** Since Patch 1827 the sweep held about two in three segmented runs with "snapshot session N: saved native state differs from the retained endpoint": 155 HOLDs, 106 of them Lex's own, and 154 of the 157 runs in admin's review queue.
+
+**Cause.** Every held file differed only in `jump_held`: replay 0, saved 1. The Source mover never reads it. `PMSrc_CheckJumpButton` only latches it true and nothing clears it, so on a lobby it means "this connection has jumped at some point". The recording does not carry the value it had before the run began (the replay seeds it from `oldbuttons`). A surf player who had jumped earlier on the connection, but not between the run's start and the save, was held. Bhop players jump inside the run, so both sides read 1 and passed.
+
+**Change.**
+- `SV_PMSnapshotJumpIsState`: `jump_held` is mover state for the AG mover only, which rewrites it from the held button every tick and reads it.
+- `SV_RecSim_CheckSaveJoin` compares it for AG snapshots only. Every other field and check is unchanged, and the moves after the join are still compared packet by packet. No recorder or QC change.
+
+**Verified.**
+- Local Linux dedicated server, the sweep's exact command line, the Pi's 0.1.84 qwprogs (e232fe85), zone files and maps byte-identical to the Pi's. The unmodified build agrees with the Pi on all 229 files.
+- Fixed build: the 155 held segmented runs PASS; 67 passing segmented runs and 7 ordinary runs still PASS; every PASS replays to the run's own finish tick.
+- Tampered copies of a held run (boardcount in the snapshot, in snapshot and seed, velocity, landticks, rampoff) are still held; only a copy that changes nothing but `jump_held` passes.
+- `pm_snapshot_test`: 216 checks, 0 failures (one new). The verifier refuses AG recordings outright, so the AG branch is covered by the self-test only.
+
+## Patch 2175 — Record why an input-mode run reads `changed`; post its reasons
+
+**Problem.** `changed` (PW_CHANGED) says only that CSQC's `bad` counter moved during the run. It steps on a setting or guard edge, an `in_guard_lapses` rise or an `in_script_lapses` rise, and nothing recorded which, so a demoted player could not be told why and an admin could not tell an honest player from a script user. surfd could not tell `changed` from a banned setting either: both arrive as TF_NOPROFILE.
+
+**Change.**
+- CSQC (`Rec_ProfileReport`) counts `bad`'s steps by kind and sends them as `inlapse` before `inprof`, with the bits of every test failing while the profile is bad (FS_ProfileBits/FS_GuardBits; cleared once sent). The key guard pausing itself after a held key's release while `in_keyguard` reads 1 reports as its own bit, `keytaint` (PW_KEYTAINT 15), apart from `keys`.
+- The server latches the counts beside `bad` (start, resume, load; an arm samples nothing) and ORs the edge bits from that latch, so a reason repeated mid-run is not lost. It keeps every PW_* its latches saw (`run_t_pwmask`); `SV_ProfileMaskNow` tests the reported settings, the guard, the move size and the counter on their own, since SV_ProfileWhy's first match can hide them behind a gap word.
+- Run and stage posts with TF_NOPROFILE carry `inwhy=<words>` (latched and live reasons) and `inlapse=setting,guard,script,edgebits`. A load or resume that brings TF_NOPROFILE from a file posts `prefix` (its reasons are not kept).
+- Flags and the `.rec` are unchanged: reccheck faults a non-ok verdict without the bit, and an unknown body record stops its clock rebuild. `cmd timer` prints `inlapse:` and `inpost:` lines.
+
+**Verified.**
+- fteqcc 0 warnings; qcframes clean.
+- Headless local-game rig (worktree root p2175/rig.py, labwc headless in a private network namespace; server and client VMs built with the rig's missing raw mouse ignored): an `m_filter` toggle before the run, then the start latch (run bits 0), then mid-run `m_filter 1`, `m_accel 1` while still bad, both reverted, and a typed `+jump` -> `inpost "&inwhy=changed&inlapse=1,0,1,12"` (one setting stretch, one script press, filter|accel), the run still recording.
+
+## Patch 2181 — Vulkan blends Source fog as OpenGL now does (Patch 2173)
+
+**Problem.** Patch 2173 made OpenGL blend linear fog on Source maps as Source does: by the fog factor squared, in linear light. Vulkan still used the old blend. On surf_tensor2, looking across the map, the frames differed by 3.17 where they had matched (2.11 with both renderers on the old blend).
+
+**Change.**
+- Vulkan's `sys/fog.h` uses Patch 2173's blend when `w_fogsource.x` is set:
+  - fog3 blends by f² in linear light;
+  - fog3additive, fog4additive and fog4blend keep (1 − f²)^(1/2.2).
+- `w_fogsource` is appended to the entity uniform block, so existing offsets are unchanged and the knife fields reserve their space either way.
+- It is set from GL's rule: Source map, `r_fog_linear 1`, `r_fog_source 1`.
+- `r_fog_source` moves from gl_backend.c to client/renderer.c so Vulkan registers it too.
+- `fixedemu` and `fixedemu_flat` keep the old blend (`FOG_PROGLESS`), because they stand in for OpenGL's fixed-function fog, which Patch 2173 left alone.
+- Regenerated:
+  - r_vmtvulkan.h: 73 programs.
+  - r_bishaders.h: the 14 built-ins that include sys/fog.h, Vulkan blobs only. The entry list is unchanged and no GL/D3D entry changed.
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, fixed camera, surf_tensor2 looking across the map:
+  - OpenGL against Vulkan 1.29, from 3.17;
+  - turning `r_fog_source` off moves OpenGL by 4.92 and Vulkan by 4.11;
+  - with it off on both they differ by 2.11, the old match.
+- The Khronos validation layer reports no messages.
+- bhop_naissancee_act1ab still differs by about 26 between the renderers. Most of that is the GL-only lamp and light work (Patch 2166, Patch 2171), not fog.
+
+**Tool fix (vk-integrate root).** tools/add-bishader-vk.py ended a Vulkan entry at the first `"},\n#endif`. generatebuiltinsl's entries end in `\n},\n#endif`, so for those the match ran on and swallowed the entries after it: D3D11 `fixedemu` and Vulkan `fixedemu_flat` went missing on the first try. It now ends each entry at its own first `#endif`, and refuses to write if the entry list changed beyond the named programs.
+
+## Patch 2173 — Source fog blended as Source blends it
+
+**Problem.** On Source maps with linear fog our GLSL fog mixed by the fog factor in display values. Source mixes by the factor squared, in linear light (common_ps_fxc.h BlendPixelFog). Half way to the fog end ours was 50% fog colour against Source's 25% in linear light, so mid-range scenery washed into the fog colour. On bhop_naissancee_act1ab (fog colour 20,0,0 looking level) everything past a few thousand units turned murky red-brown, where Lex's Momentum shots stay clear.
+
+**Change.** `sys/fog.h`'s fog3 blends by f² in linear light when `w_fog[1].z` is set. fog3additive, fog4additive and fog4blend keep (1 - f²)^(1/2.2) of their light, which is fog3's blend over black. `GLBE_FogSource` sets the flag on a Source map with `r_fog_linear 1` and `r_fog_source 1` (default; 0 restores the old blend). OpenGL GLSL only: passes with no program keep GL fog, and Vulkan, which P2169 matched to the old OpenGL blend, still blends the old way.
+
+**Verified.** Linux GL, Lex's NaissanceE save views: the mid-range red murk is gone and distance reads neutral as in his Momentum shots; looking up the shaft the sky is still the fog colour. bhop_canals, surf_kitsune and bhop_rockthevote4 spawn views: no pixel moves more than 16 levels (their fog is distant). Independent review (two lenses, then re-reviews of each fix round).
+
+## Patch 2171 — Strata specular-only lights summed per pixel (NaissanceE lit as Momentum lights it)
+
+**Problem.** Lex reported NaissanceE's lighting looked wrong in 0.1.84, and it was. Patch 2162 baked the map's 187 specular-only lights (light_rt with direct mode none) into lightmaps and ambient cubes as compressed Lambert fill, which drew every surface the same pink-grey. Strata gives a material with no specular map a rough dielectric response to such lights. A light-pass prototype using GGX at roughness 1 with F0 0.04 reproduced his Momentum screenshots: the spawn floor brightens toward the far end, the right wall is lit against a dark left one, and faces are shaded by direction. As light passes, though, it cost 18 -> 63 ms at the shaft.
+
+**Change.**
+- **Table.** Those lights follow the lamps in Patch 2166's texture buffer, three texels each: origin and r², colour and the spot's 1/tan²(half cone), the spot's axis. vmt/vertexlit and vmt/lightmapped (now GLSL 1.50 where available) sum them in their own pass with that term (`e_lampfill`: first texel, count).
+- **Ordering and counts.** The table is ordered by how far short of the world's lit surfaces each light falls; the world's box takes in drawn mesh vertices, displacements included. A world draw sums the lights that reach those surfaces. A prop sums up to the last light that reaches its box; that count is cached with its lamp list and keyed by model, origin, axes and scale. NaissanceE's props sum 4. Its building facades reach 200k units down to the 183 pink lights under the map, so they sum all 187.
+- **Skipping light passes.** A prop's pass is skipped where its material is marked as for its lamps. A world material's pass is skipped where every main-view draw of it summed the light. A whole light is skipped when some lit draw this view summed it and none failed to. Every base draw reports this through DrawMeshes; a different mode or no program counts as a failure. Without the whole-light skip, the CPU spent ~50 ms walking batches only to skip them.
+- **Shaders and exceptions.** rtlight.glsl gives these lights the same term wherever a pass still draws them; this includes materials with a specular map, where Strata's choice is unknown. Materials drawn with no GLSL program, such as vmt UnlitGeneric's flat colours, never take these lights.
+- **Controls.**
+  - `r_source_specularonly` (default 1) is their strength.
+  - `r_gl_rt_fill 0` turns this off.
+  - `r_strata_inpass` (read-only) is 1 where the renderer sums them: OpenGL 3.3 with realtime lights on.
+  - Where the renderer sums them, the light_rt import keeps the unshadowed ones at any `r_source_rtlights`, also after an .rtlights file.
+  - Elsewhere (Vulkan, older GL, realtime lights off), the hl2 plugin bakes them as before.
+- **Ambient.** The plugin adds `hl2_lt_strata_ambientpx` (0.08) beside the per-pixel path on a map whose own lightmap is black. It reads `r_strata_inpass` at map load, so changing realtime lighting needs a map reload.
+
+**Verified.**
+- **Look.** Linux GL, RTX 2080 SUPER, 1920x1080, Lex's four NaissanceE views against his Momentum shots: the spawn and slot 2 views match his lighting's structure. Region means are within ~10 levels, except the spawn floor at ~20 brighter. The defaults were fitted on those regions.
+- **Speed.** Alternating runs against the 0.1.84 build: spawn equal, slot 2 2.7 -> 3.2 ms, shaft 17 -> 19 ms (the facades' pixels).
+- **Other maps.** bhop_factory is pixel-identical. surf_interloper differs only in its missing-model list and an animated prop.
+- **Settings.** `r_source_rtlights` 1 and 0 keep the 187 lights. Realtime lights off bakes them.
+- **Review.** Independent review with two lenses, then three fix rounds re-reviewed: lights reaching nothing, displacements, the cache key, the bake when lights are not imported, the fog's additive factor, the -0 channel, a NOBUMP guard, the ambient choice, shadowed lights, .rtlights maps, and unlit materials.
+
+## Patch 2179 — Area 0 is where you play on a map with no areas (bhop_anomalous's ladders reach prediction)
+
+**Problem.** Lex: a 300 ms player found the bhop_anomalous ladder "lowering his performance and/or lagging his game", "ensure the ladder is client sided". Measured on a real dedicated server with a remote client and 300 ms of round-trip time: climbing dropped the client from about 440 fps standing beside the ladder to 133-208. Client prediction took 3.2-5.4 ms a frame, and 67-71% of snapshots disagreed with the prediction.
+
+**Cause.**
+- The only brushes on the map with the ladder contents belong to three func_brush entities (*179, *180, *239), left by the HL1 conversion of its func_ladders. None of them is part of the world.
+- vbsp puts solid and outside leaves in area 0 and playable space in areas 1+. So `VBSP_EdictInFatPVS` reads an entity in area 0, seen from area 0, as "fully outside the world, invisible to all".
+- bhop_anomalous was compiled without vis or flooded areas: all 7,559 leaves are in area 0. So no area-tested entity is ever sent to anyone. P2118 forced its func_walls in QC; the ladders, its func_illusionary and its func_rotating models were still never sent.
+- Client prediction therefore had no ladder. Every climbing tick mispredicted, and the server's position sat 0.13-0.30 units further from the rungs. Each snapshot then disagreed (Patch 1742's tolerance is 0.03), so prediction restarted from the server's state. That gave Patch 1720's memo new inputs, and it re-ran every unacknowledged command: about 30 a frame at 300 ms on a 100-tick map.
+
+**Change.**
+- Plugin (mod_vbsp.c): `VBSP_LoadLeafs` notes a map whose every leaf is in area 0, and `VBSP_EdictInFatPVS` skips the area test there. With no second area there is nothing for it to separate. The PVS test stays.
+- Source never culls area 0 when it draws either (`R_CullNode`; Patch 1271 here).
+- Server and client both use the test, so the server sends those entities and the client's own entity culling agrees.
+- Game QC (P2179, src/server/sv_entities.qc + sv_main.qc): `SV_AreaZeroSendAll` sends every brush entity on bhop_anomalous (`PVSF_IGNOREPVS`, as P2118 did for its func_walls). That covers the lobbies until they run an engine with this plugin.
+
+**Verified.**
+- Census of the 84 installed maps with classic leaves: two have every leaf in area 0, bhop_anomalous and ab_baume, and both have no vis lump. No other map changes.
+- Ladder rig: the 0.1.84 game code with this plugin, a real dedicated server (lobby.cfg) and a remote client in an owned loopback-only network namespace, with tc netem adding 300 ms and 0 ms of RTT. Standing, climbing up and climbing down for 4 s each.
+
+| 300 ms | Before | Plugin fix | QC fix (lobby VM) |
+|---|---|---|---|
+| Climbing up | 172-208 fps, prediction 3.2-3.8 ms | 441 fps, 0.57 ms | 417-420 fps, 0.58 ms |
+| Climbing down | 133-153 fps, prediction 4.5-5.4 ms | 481 fps, 0.29 ms | 483-534 fps, 0.24-0.27 ms |
+| Snapshots disagreeing | 67-71% | 0 | 0 |
+
+- At 0 ms the climb disagreed on 84-98% of snapshots before, and on none after.
+- The QC pass logs `area 0: 15 brush entities sent to every client` (3 ladders, 7 func_illusionary, 5 func_rotating).
+
+## Patch 2172 — A map with no vis data still frustum-culls its world
+
+**Problem.** Lex: bhop_anomalous (an HL1 map converted to Source) runs badly and "feels like we're rendering it incorrectly". The map has no visibility lump; 49 library maps ship that way (Patch 209b's census). For those, `VBSP_MarkLeaves` returns NULL and Patch 1271's unvised walk marks the faces of every leaf in a visible area. Nothing else culls them: there is no frustum test, so the whole map behind the camera is drawn too. On bhop_anomalous that is all 9,661 world faces every frame, whichever way you look, because every leaf is in area 0, which is never culled. Source walks the same tree with its frustum (`R_RecursiveWorldNode` culls by node box whatever the PVS says), and so does `VBSP_RecursiveWorldNode` here for a vised map.
+
+**Change.**
+- `VBSP_UnvisedWorldNode` (plugin mod_vbsp.c) is that walk: the same per-node box test against the view's frustum planes as `VBSP_RecursiveWorldNode` (and `hl2_clipflags`). At the leaves it applies Patch 1271's area rule unchanged: area 0, and areas past numareas, are never culled.
+- The faces are only marked, so the caller still emits them in surface order, as Patch 1271's batching note requires.
+- Displacements are tested by their boxes against the same planes.
+- `hl2_unvisedcull 0` restores the old loop.
+- Vised maps are untouched: the walk runs only where Patch 1271's did.
+
+**Verified.**
+- Linux OpenGL, RTX 2080 SUPER, NVIDIA 620.85.02, 1920x1200, max effects. bhop_anomalous, 40 s noclip flight from spawn.
+- GPU time of all world batches, per shader by timestamp queries: 0.280 → 0.218 ms a frame.
+- FPS, with the setting switched inside one run and the run repeated with the order swapped (route-matched): +8.7% ± 13.4% (95%), not significant. The map is only about 10k triangles, so on this GPU drawing all of it costs little; the waste grows with map size and slower hardware.
+- Five fixed views, `hl2_unvisedcull` 1 against 0: the 3D view is pixel-identical. Only the HUD's live counters differ.
+
+## Patch 2174 — Vulkan draws brush-entity glass as OpenGL does
+
+**Problem.** surf_thesteve's start platform is a func_brush with red glass (`patriot/glass/glass004a`, Refract drawn as `vmt/refractflat`). On Vulkan the glass tinted nothing over part of the floor and about three times over the rest. Per pixel, glass shown against glass hidden: OpenGL applies the tint once, (0.92, 0.29, 0.29); Vulkan applied it 0 times or about 0.92³, 0.29³. My earlier notes blamed this map's "envmap 3× on Vulkan" on the reflection; it was this.
+
+**Cause.** `Surf_GenBrushBatches` collapses a brush entity's VBO batch into one mesh spanning all its faces. Only the span's VBO element range is valid; its CPU index list still restarts at 0 for every face. OpenGL draws such a batch from the VBO's own indices. Vulkan draws a shader with `SHADER_NEEDSARRAYS` or deforms (this glass) from the meshes' arrays, so each face drew onto the first face's vertices.
+
+**Change.**
+- On Vulkan, a brush-entity batch whose drawn shader (its `r_remapshader` target) needs arrays keeps its separate face meshes. The array path already packs those correctly.
+- Vulkan's `vmt/refractflat` env pass now discards without REFLECTCUBEMASK, as OpenGL's does. Before, its named `s_reflectcube` sampler bound the batch's cube even with `r_reflectcube 0`.
+- OpenGL is unchanged.
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, MSAA 4, fixed cameras, defaults.
+- surf_thesteve start area, frame difference OpenGL against Vulkan:
+  - low view: 10.0 → 3.46
+  - from above: 9.1 → 1.61
+  - the old floor probe inside the start zone: 12.84 → 1.97
+- How it was isolated:
+  - Hiding the glass made the renderers match (2.65).
+  - So did an opaque red, or a programless red multiply with the same blend (0.48 / 0.77).
+  - Every refractflat variant differed. Variants tried: no tint texture, default culling, `sort additive`, one map and `#NOFOG`.
+  - A per-draw log showed both renderers get the same span meshes: 17 and 27 vertices, CPU indices restarting at 0 per face.
+- The Khronos validation layer on these views reports no messages.
+
+## Patch 2169 — Vulkan draws Source exposure, water fog and underwater overlays as OpenGL does
+
+**Problem.** Three Source paths that OpenGL always draws were behind Vulkan-only switches that were off by default. The checks never caught this because they turned the switches on themselves.
+- `vk_source_autoexposure` (Patch 2109): a Source map with HDR lighting stayed at exposure 1, where OpenGL meters it (Patch 1764). surf_dragonfall's floor averaged 38 on Vulkan and 51 on OpenGL; surf_thesteve and bhop_eazy were darker the same way.
+- `vk_sourcewaterfog` and `vk_sourceoverlay`: with the eye in Source water, Vulkan showed clear water, where OpenGL draws the volume's fog and its `$underwateroverlay` (Patch 1013).
+
+**Change.** All three default to 1. Their help text says what 0 does. No code path changed.
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, MSAA 4. Fixed cameras, OpenGL and Vulkan clients built from this tree (test-bisect.sh).
+- surf_dragonfall floor (bottom half): OpenGL 51.2, Vulkan 50.9, mean difference 1.97 (13.18 before). The exposure samples every 0.1 s and settles at 2.0, OpenGL's value.
+  - With `r_autoexposure 0` both read 38.4 (difference 1.48). Exposure is the whole gap.
+  - Vulkan still meters with MSAA, bloom or r_dither off (floor 50.9 to 51.4).
+  - The lightmap format was ruled out: both renderers store these maps as E5BGR9, and `r_lightmap_format bgrx8` or `e5bgr9` changes nothing.
+- surf_tensor2, eye in its largest water volume, defaults only: bottom-half difference 0.38 against OpenGL (12.15 with the old defaults). `r_underwateroverlay` is `ftesurf/uw/effects/water_warp01`, and Vulkan draws its water-warp pass.
+- The Khronos validation layer on that underwater view with both switches on reports no messages.
+
+**Not changed.** surf_thesteve's `$envmap` still reads brighter on Vulkan with exposure off on both renderers. That is a separate fault.
+
+## Patch 2168 — Strata worldlights version 2: static lights and the sun
+
+**Problem.** 111 of the library's 2,335 maps ship a version-2 worldlights lump (newer Strata compiles). The hl2 plugin skipped it whole apart from Patch 2162's fill lights, so on those maps props had no worldlight lighting (bounce-only) and there was no sun: no sun term on models and no Strata sun page on the world.
+
+**Change.** `VBSP_LoadWorldLights` reads version 2 as version 1 (same 100-byte record), with the light's modes unpacked from the emit type (`emit | specular<<8 | direct<<16 | indirect<<24`). Static lights (direct 1) and lights with no modes (older compiles, about 48,000 of the library's records) are kept as VRAD's lights. Realtime lights (direct 2, drawn by the `light_rt` import) and specular-only lights (Patch 2162's fill) are dropped, so nothing is counted twice; the load line counts them. `hl2_lt_wlv2` 0 restores the old skip; read at map load.
+
+**Verified.** Linux GL, fixed-camera off/on screenshots in separate processes on 8 maps: surf_kitsune, ztricks, bhop_rockthevote4, bhop_naissancee_act1ab (all 909 records realtime or specular-only, so unchanged) and bhop_canals (version 1) match within 0.004% of pixels. surf_interloper's 1.6% is the missing-model list's order and an animated prop. surf_offskill and bhop_factory shift by up to 17 of 255 levels (mean under 0.5) where the sun page now splits the lightmap, as on version-1 maps; the same with `r_shadows 0`; side by side no visible change. Independent review clean.
+
+## Patch 2167 — Source light passes: skip props that lit themselves
+
+**Problem.** After Patch 2166 the grouped light pass (`GLBE_FlushSourceLights`) still tested every receiver prop against every queued lamp (about 9,000 props by hundreds of lamps a frame on bhop_naissancee_act1ab's shaft view) and then dropped almost every hit, because the prop's own pass had already summed it. That bookkeeping was most of the remaining light-pass CPU.
+
+**Change.** `GLBE_LampAllDrawn` skips a receiver before the hit test when every light this frame is a lamp (`gl_lamp_allcovered`) and either no lamp reaches it, or its base pass recorded summing its whole list (marked for this material in this view, no overflow). The list is the same sphere test over every lamp, so such a receiver could have no surviving hit: the output is unchanged.
+
+**Verified.** Linux GL, RTX 2080 SUPER, 1920x1080, Lex's four NaissanceE save views, `r_gl_rt_lamps` 0/1/0/1 in one client (OBS was loading the GPU, so absolute times read high): shaft light-pass CPU 8.2 -> 5.1 ms against Patch 2166 under the same load, frame CPU about 21 -> 17 ms. Off/on screenshots differ no more than two "on" captures. Independent review clean. A world-surface version (a static lamp grid read by vmt/lightmapped) measured no gain on NaissanceE, whose world is a few grey brushes, and was not landed.
+
+## Patch 2166 — Source lamps lit in the props' own pass
+
+**Problem.** bhop_naissancee_act1ab has 722 small unshadowed Strata lamps (`light_rt`). Each cost an additive light pass on every static prop it reached (15,000 draws on the shaft view, about 10 ms CPU and 11 ms GPU), and those passes turned prop instancing off for the whole frame, because they depth-test EQUAL against the props.
+
+**Change.** Each frame `GLBE_PrepareLamps` builds a table of every such light (a texture buffer: origin and r^2, colour and the grouped pass's channel; colours from `Sh_LightFrameColour`, Sh_DrawLights' own code, extracted). Each static prop gets a cached list of up to 16 lamps from the grouped pass's own sphere test, and `vmt/vertexlit` (GLSL 1.40+, not BUMP) sums them after the fog with rtlight.glsl's `#SOURCEGROUP` terms; specular reads the same `s_specular`. The base pass records which materials of each prop summed lamps in this view, and the light passes (per-light and grouped) skip exactly those (light, prop) pairs. Overflow props, world surfaces, nested and secondary views keep their light passes. When every light is a lamp, props whose lamps all fit are instanced again (counts and indices in the run's texture buffer). `r_gl_rt_lamps` 0 turns it off; 2 prints counts. OpenGL 3.3 desktop only.
+
+**Verified.** Lex's four NaissanceE views, ABAB in one client: shaft 30.6 -> 17.2 ms (GPU 24.8 -> 10.9, draws 15,041 -> 1,714), spawn 5.4 -> 3.8 ms, the others 3-10% faster. Off/on screenshots differ no more than two "on" captures (0.15% of pixels by more than 16 levels, no mean shift); Canals, Underground and Factory (no lamps) pixel-identical. Two independent review rounds (a third material lit twice, vid_restart reset, stale instanced texels, no-world views, a full prop cache, the sampler unit, GLES): all fixed and re-reviewed clean.
+
+## Patch 1903 — Developers switch a lobby's movement mode for one map
+
+**Problem.** Lobbies could only run their configured movement. Developers wanted to try the experimental modes (HL2 pre/post, AG 100/250/1000, CS 1.6) on a live lobby with other players, without editing server configs and without those runs counting or being recorded.
+
+**Change.** A new SVQC-only builtin `lobbymode_switch` (`pr_cmds.c`) calls `SV_MovementProfileSwitch` through `SV_LobbyModeSwitch` (`sv_phys.c`). Only the hosting server's game code can call it, after its own check: each request gets a fresh surfd inventory reply for the connection's verified account, and the Developer badge is required (Lex, 5 Dec 2026: every Developer). The mode lasts one map: the engine keeps the bare map name and the chosen mode, and when a different map loads it resets `sv_movementprofile` if the cvar still holds that mode (an operator's own later setting stays). A reload of the same map keeps the mode. The console command and csprogs clear the pin.
+
+The QC side (`sv_lobbymode.qc`):
+- warns in chat 10 s before the reload;
+- allows one switch away from Default per map (switching back to Default is always allowed);
+- keeps a lobby-wide 120 s spacing in a wall-clock cvar, so it survives the reload, and refunds it when a switch does not happen;
+- carries the rotation time left across the reload, so a re-joiner does not get a fresh period;
+- refuses during votes, forced changes and holds, after an extension or the end-of-map vote, with under 90 s of rotation left, during a tournament, and while a retry is restarting the map;
+- waits up to 20 s for a finished run's post or receipt, then cancels rather than lose it;
+- tells the player why on every refusal and logs the switching account to the server console.
+
+Runs in a non-default mode stay unranked. On lobbies they are not recorded either, which by Lex's decision also covers a GoldSrc map's automatic profile until those modes have leaderboards. `fs_lobbyover` shows the override in the picker.
+
+**Verified.**
+- Reviews: five rounds of independent review (control flow, recorded evidence, abuse). None found a way to record, submit or resume a run across movement profiles. The map-holding, vote-reset, finish-loss and repeated-reload findings were fixed, and the fixes were reviewed again.
+- `tools/p1903lobbymode.py`, run on a loopback dedicated server with two headless clients, a fake backend and a zoned course:
+  - denials (unlinked, ordinary, revoked, unknown selector);
+  - a warned switch;
+  - a Default run submitted with its recording;
+  - a Default run parked by the switch;
+  - an hl2-pre run that finishes and is neither recorded nor submitted;
+  - the rotation time carried across the reload;
+  - spacing across the reload;
+  - Default restore, with the parked run resumed, finished and submitted;
+  - a second switch away refused on the same map;
+  - the mode ending when another map loads.
+- `surfd test_inventory`: 20/20.
+- Developed by NiceYak; finished and landed 5 Dec 2026 (worldofsurf-47).
+
+## Patch 2165 — NVIDIA on Wayland: more flush points while the GPU is behind
+
+**Problem.** Patch 2147 flushes after the main view's shadow, opaque and transparent passes, because NVIDIA's egl-wayland2 finishes every frame on the CPU at the swap. The GPU still sat idle inside those passes (surf_fairy: 0.25-0.45 ms a frame of r_budget's "waiting on the CPU") while the swap waited up to 1.3 ms: the opaque pass is one long submission, and a water reflection or refraction, a portal door or the 3D sky is a whole scene drawn from inside it.
+
+**Change.** Two more `r_gl_midframeflush` points in the main view: 8 = after each nested view (water, portal door, 3D sky), 16 = every `r_gl_midframeflush_batches` batches (48) of its passes. Each flush costs the CPU a few microseconds, which a CPU-bound map pays for nothing (surf_tensor2 at ~650 fps: -1.3% with them always on), so the default (-1, still only for NVIDIA's driver through Wayland) adds them only while the swap's smoothed wait is over 0.5 ms, and drops them below 0.35 ms (two clock reads around the swap). `r_gl_midframeflush_stats` prints the smoothed swap and in how many frames the extra points ran. Explicit values 0-31 are masks as before; 7 is Patch 2147.
+
+**Verified.** Linux OpenGL, RTX 2080 SUPER, NVIDIA 620.85.02, labwc, max effects 1920x1200. Timing with the setting switched inside one full warm replay (A B B A windows of 1-2 s, FPS from the profiler's frame counter) and the same replay again with the two swapped, so each window compares the same stretch of route (the machine was loaded by other work all day, so whole-run A/B was not usable). Against 7, both points always on: surf_fairy +4.7% +- 1.9% and +5.2% +- 6.2% (95%), surf_pantheon +4.3% +- 5.8%, bhop_canals -0.4% +- 2.2%, surf_tensor2 -1.3% +- 0.7%. The gated default against 7: surf_fairy +3.9% +- 1.6% (extra points in ~37% of frames), surf_pantheon +4.3% +- 2.6% (~50%), surf_tensor2 +0.2% +- 0.9% (~1%), bhop_canals +0.0% +- 4.9% (~35%). This source (main with P2166 below it): surf_fairy and bhop_canals full warm replays with every default, extra points in 13364 of 13366 and 48744 of 48763 frames (the desktop was recording with OBS, so the GPU was slower than in the pairs above), P2151 culling as before, no errors.
+
+## Patch 2161 — Vulkan: OpenGL's lighting inputs for Source props
+
+**Problem.** On Vulkan, VertexLitGeneric props drawn from a vertex buffer (the normal case) read the buffer's empty colours, i.e. white, instead of their `.vhv` bake, so baked props drew flat at full brightness. Prop ambient cubes (`#BUMPCUBE`, `r_cubelight`), GL's Source model lighting (`e_srclight`, P1919), sprite light scale (`e_vlscale`) and exposure on prop light were also missing, so props sat brighter or flatter than the world around them.
+
+**Change.** Bind the prop's bake, with GL's vertex-colour rule (a prop's colours multiply light only when they are its own bake). Append `e_light_ambientcube`, `e_srclight` and `e_vlscale` to the Vulkan entity block, filled as GL fills them, and port `#BUMPCUBE`, P1919 lighting (per vertex unbumped, per pixel bumped) and `e_vlscale` to the Vulkan programs. Prop ambient and directional light follow `r_exposure` and auto-exposure as on GL. Lightstyled world lightmaps needed nothing: every map World of Surf loads has its styles mixed into one lightmap page on the CPU. Still open: the Strata cascade sun on props with `r_shadows 2`, the `.vhv` baked-sun share, `defaultskin` VC, and the experimental instanced-prop path.
+
+**Verified.** See Patch 2154's shared verification. With world realtime lights and Source light entities on (12 maps), Vulkan-vs-GL fell on surf_botanica 9.26 -> 0.54, surf_borderlands_h 7.28 -> 0.33 and surf_bikini_bottom 3.05 -> 0.19/255; the other nine stayed within 0.1.
+
+## Patch 2160 — Vulkan: realtime lights pick and draw surfaces as OpenGL does
+
+**Problem.** Vulkan ignored each surface's own light-pass shader, so per-surface options (`#NOBUMP` lit sprites, `#VERTEXCOLOURS` rtsmoke, mask overrides) did nothing; it took culling and polygon offset from the stock light shader, never added `#FLAT`, used 5 PCF taps where GL defaults to 9, and switched shadow maps off under MSAA.
+
+**Change.** Use the surface's light shader first (falling back to the stock one when it has no Vulkan program), take culling and polygon offset from the material, generate the stock light shaders with `#FLAT` under `r_lightmap`/`r_drawflat`, port NOBUMP, VERTEXCOLOURS, FLAT, UPPER, LOWER, SOURCERT, SPECEXP and SPECMUL to the Vulkan rtlight program, treat `r_glsl_pcf` like GL with tap spacing from each light's map size, load `rtlight_unshadowed` for shadowless overrides (a colour image was bound to the compare sampler), and allow shadow maps with MSAA. ORTHO lights, PBR/ORM/SG and TESS stay GL-only.
+
+**Verified.** See Patch 2154's shared verification (validation and the 12-map realtime-light sweep above).
+
+## Patch 2156 — Vulkan: knife finish with live inputs; sun rays
+
+**Problem.** The knife/weapon finish program stayed OpenGL-only because its ten slider cvars would have been Vulkan pipeline constants, reloading every shader on each slider step or spectated player. Crepuscular sun rays never ran on Vulkan (gl_shadow.c returned early).
+
+**Change.** `knife_finish` reads its settings from `knife_settings[]` appended to the Vulkan entity block, filled once a frame from the cvars, and is embedded. Vulkan draws sun rays: it pauses the scene pass, renders the sky/occluder mask, resumes and blends the rays with GL's `r_sun_occludedepth` test (top-level view only). World of Surf content does not turn sun rays on by default (`r_sun_colour` 0 0 0).
+
+**Verified.** Builds alone and is validation clean, including a scene with sun rays switched on. That scene drew no rays on either renderer, so the ray pass's image is not compared, and the knife menu was not driven: shown not to break, not shown to match.
+
+## Patch 2155 — Vulkan: portal views and 3D views into render targets
+
+**Problem.** Vulkan filled `$refraction` with an ordinary refraction capture for portal surfaces instead of the view through the linked portal, and a CSQC 3D view into a named render target drew nothing, so the inventory aura could not work on Vulkan.
+
+**Change.** Render the view through the linked portal into a per-recursion target (OpenGL's budget, recursion limit and portal-door fixes: mesh rebuild, far-side areas, portal 3D skies), and skip those portals in the legacy paint-over loop. Implement 3D views into named targets with sampled depth targets and `r_scenedepth` / `r_scenedepth_drawn`; embed the aura programs; report `FTESURF_RENDERTARGETS_3D` (true on Vulkan without MSAA). The game's aura asks for it (WOS commit with this patch).
+
+**Verified.** The aura draws on Vulkan in the player editor's preview, 0.61/255 from GL, validation clean; the 2D render-target sequence still matches GL (HUD cache 534/3980 redraws/pastes against GL's 538/4010). Linked portal doors on surf_kitsune and bhop_canals look as before and as GL at the tested poses (the old paint-over already drew those acceptably); a pose where only the new path differs was not found, so the portal half is shown not to regress rather than shown to fix a scene.
+
+## Patch 2154 — Vulkan: FTE's stock programs at OpenGL parity; wireframe materials
+
+**Problem.** FTE's stock Vulkan programs (GoldSrc/Quake world and models, sprites, skies, 2D, water styles, shadow depth) ignored OpenGL arguments: masked model textures, flowing textures, team and vertex colours, sprite doubling, sky fog/rotation/exposure, `r_waterstyle` 2/3. Source `$wireframe` materials drew filled on Vulkan (surf_666's grid covered the sky in flat grey).
+
+**Change.** Port the missing arguments to defaultskin, defaultwall, depthonly, defaultsprite, defaultsky/defaultskybox, default2d, drawflat_wall, altwater and defaultwarp; only those Vulkan entries of `r_bishaders.h` change. Enable `fillModeNonSolid` and draw `fte_wireframe` materials as lines with depth testing kept (`PERMUTATION_MATERIAL_LINES`), as GL Patch 780 does.
+
+**Verified (shared by Patches 2154-2161, tested as one tree).** Linux, RTX 2080 SUPER, NVIDIA 620.85.02, this tree's client with its own HL2 plugin. Vulkan validation layer: no diagnostics over eight Source maps (surf_tensor2, surf_boreas, bhop_canals, ahop_coast, surf_demise, bhop_naissancee_act1ab, surf_papertown, surf_beginner), four GoldSrc maps, the title menu/HUD render-target sequence, the inventory aura and a sun-ray scene. surf_666's wireframe grid 25.34 -> 0.33/255. Camera-locked sweep of the landing tip, 72 of 100 maps (66 with matching cameras) at landing time: Vulkan-vs-GL mean 3.10/255, median 0.84, 38 within 1.0; the two worst (surf_colin_blaster_69000 62.2, bhop_ancientcanals 27.0) are OpenGL drawing red missing-texture panels in the sky where Vulkan draws the stand-in. Each commit builds alone (Linux, no new warnings); Win64 client and plugin cross-build clean before the rebase onto Patch 2166 (GL-only). Limits: one Linux/NVIDIA machine; Windows runtime untested; Vulkan stays a preview.
+
+## Patch 2162 — NaissanceE's huge fill lights baked at load instead of drawn every frame
+
+**Problem.** bhop_naissancee_act1ab has 909 Strata `light_rt`. 722 are small lamps; 187 are huge lights (50% falloff 30,000+ units) whose modes are `_directmode 0`, `_specularmode 2`: specular only (momentum.fgd BaseClusteredLight). The map's own baked lighting is entirely black (lightmap and ambient cubes are all zero). P2103 imported all 909 as realtime lights. The 187 cost a light pass over nearly every prop in view (shaft view: 37.7 ms GPU light passes, 40 ms CPU submission, 60.5 ms frames) but rendered almost nothing on its matte grey materials, while Momentum shows an even, warm fill. Strata's worldlights lump is version 2, which our loader skipped, so props had no lighting state at all.
+
+**Change.** Strata worldlights v2 are v1's record with the light's modes packed above the emit type (`type = emit | specular<<8 | direct<<16 | indirect<<24`; NaissanceE's lamps are 0x01020201, its huge lights 0x201). The plugin keeps the specular-only lights (`VBSP_LoadStrataFill`) and bakes them at load, unoccluded as Strata draws them: Lambert into models' ambient cubes (both lighting paths) and into world faces' first-style luxels (evaluated every 4 luxels and interpolated). The summed fill is desaturated (`hl2_lt_strata_fillsat`, 0.3) and levelled off as `cap*x/(cap+x)` (`hl2_lt_strata_fillmax`, 0.25), because the lights are hundreds of times brighter near their origins than across the level. A neutral `hl2_lt_strata_ambient` (0.02) is added where the map's own lightmap is black. `hl2_lt_strata_fill` (0.0001) scales it, and 0 restores realtime drawing. The plugin reports the count in `hl2_lt_strata_baked`, and the engine's light_rt import leaves those lights out. Other v2 worldlights stay skipped as before: turning them on changes prop lighting on 14+ maps and wants its own visual pass.
+
+**Verified.** Linux GL, RTX 2080 SUPER, 1920x1080, Lex's NaissanceE save views (`profile.py`): spawn 10.0 -> 5.6 ms, shaft 60.5 -> 29.6 ms (GPU light passes 37.7 -> 3.8 ms), the other two views 4.7 -> 2.8 and 1.9 -> 1.6 ms. Map load 2.87 -> 2.95 s. Strengths were calibrated against Lex's Momentum screenshots over nine settings (`calib.py`/`calscore.py`): with the defaults, walls that were 7-18/255 are within about 20 levels of Momentum's in three views, and the shaft shows its structure where it was black. This does not reproduce Strata's specular. Maps with no Strata v2 specular-only lights are unchanged (none of the 130 local maps but NaissanceE has any).
+
+## Patch 2164 — Lobby takedowns keep runs: the dedicated server quits cleanly on SIGTERM and a lobby restarts on its map
+
+**Problem.** Players lost their runs whenever the lobbies were stopped for an update. systemd stops a lobby with SIGTERM (`surfd/server/ftesurf@.service`), but the dedicated server caught no SIGTERM, SIGINT or SIGHUP (live lobbies 1–3 on 5 Dec 2026: SigCgt `0x1000204e8`, crash signals and SIGCONT only). The default action killed the process before `SV_Shutdown` → `PR_PreShutdown` ran the QC that parks runs for resume (`sv_resume.qc` `SV_MsShutdown`), so only players who disconnected during the warning were parked. A restarted lobby also began on its rotation's first map, and resume slots are per map, so even a parked run was not offered on return.
+
+**Change.** `sv_sys_unix.c` installs a SIGTERM/SIGINT/SIGHUP handler after `SV_Init` that only sets a flag; the main loop then runs `Sys_Quit` exactly like the console `quit` (parks runs, flushes, drops clients). In WorldofSurf, a lobby writes `data/lobby/lastmap.p<port>.txt` at each map load and `surfd/server/run.sh` restarts on that map when the file is fresh (6 h), a plain map name and an installed BSP; otherwise the rotation's first map, as before.
+
+**Verified.** Isolated dedicated server on a generated test map, SIGTERM to the server process itself: the unpatched build died with no shutdown ("Server ended" absent); the patched build printed its handler line, `signal 15: shutting down (runs are parked)` and `Server ended`, and exited 0. Both arms, as lobbies, wrote `data/lobby/lastmap.p<port>.txt` with the loaded map. The QC park path that this now reaches is the same as the console `quit` covered by the Multi-Session `ms1quit` arms. `run.sh` map choice in a scratch copy: no file, fresh valid, bad characters, stale, not installed and an explicit argument each gave the expected map. Not live: the lobby engine is a private lineage that needs this patch, and `run.sh` and the QC ship with the next lobby update.
+
+## Patch 2159 — Faster tournament rooms and a server-timed round clock (game QC and surfd)
+
+**Problem.** Every tournament room click waited for a signed round trip before anything changed on screen, other players' changes arrived only with the 3–6 s signed poll, and the round clock was "seconds left when this line arrived", so a delayed client sat at 0 before GO and going live waited for the GO request's round trip.
+
+**Change.** The menu's pending write and its queue act as a prediction log with rollback on refusal; ban/pick send `value=1` to opt into a revision check so a queued click cannot land on a later turn; the map catalogue and member view use their own connections; launch ports must be 1–65535. surfd issues a 30 s HMAC view ticket; a read-only view POST returns a snapshot or `unchanged=1` with no writes (rate limited per peer and account, membership and key link required, never the launch address); `go` accepts `lead_ms` 0–4000. The server sends GO up to 4 s early, holds the acknowledgement and applies it at the countdown's end, skips state polls during the countdown, polls at once on round close, and sends `tourney_clock <id> <round> <phase> <start> <deadline> <servertime> <hold>` in server time every 0.5 s and on change, plus the old relative line for older clients. The live deadline includes buzzer overtime, and `hold` keeps a buzzer round on LIVE at the cutoff.
+
+**Verified.** Integrated on main with P2158 (QuickDragon's candidate, overtime-clock and blind-draft integration fixes by worldofsurf-47's subagent). QC zero warnings, qcframes clean. surfd `test_party_lobbies` 51, `test_tournaments` 56, `test_tournament_pool` 9, `test_web` 355/0. Native server fixture 64/64 (the new overtime-clock check fails with its fix removed); menu fixture 59/62, the 3 failing button-colour checks fail identically on main (stale since P1900); three two-client headless playtests (turn-based with rejoin, blind with rejoin, round end) 14/14 each. Not exercised: a buzzer cutoff on the synchronized clock, mixed client versions. Needs a surfd generation.
+
+## Patch 2158 — Tournament warmup, blind draft and rejoin (game QC and surfd)
+
+**Problem.** A dropped competitor lost the seat's live state and could not get back into a started room. The draft was turn-based only. Rounds went straight from arrival to the scored countdown with no practice, the round clock sat away from the run timer, and standings hints were cut off.
+
+**Change.** Server: a returning competitor keeps the seat and its best (re-read from the backend roster); eliminated players surf as 25% ghosts; the countdown respawns everyone and holds them until GO; the cutoff ends only the timed attempt; overtime finishers spectate a remaining overtime runner. Warmup after arrival (`tournament_warmup` 180 s, then `tournament_warmup_finish` 30 s after the first full clean finish) with `/ready` and `/unready`; all ready or the timer sends the existing autostart after 3 s; nothing in warmup scores; absent players are no longer forfeited at autostart and the host leaving after launch no longer aborts the match. surfd: optional `draft_mode=blind` (private 30 s ban and pick windows, no revision bump until the reveal, seeded fill from unbanned maps), optional `game_version` per member, buzzer beaters always on at create, an existing member's `join` of a started room returns the current handoff. Menu: draft mode switch, version line, card colours, compact draft layout, rejoin through the signed join; P1850's "Make default" and `cl_tourney_buzzer_default` are removed. Client: a guide line in pooled line slot 70 (slot count 71) from up to 6 board replays whose map, map CRC and full course match, removed at the countdown; the tournament clock inside the run timer panel; standings with backdrop, faces and colours; Home tiles keep refreshing in a room.
+
+**Verified.** See Patch 2159 for the combined integration results; after this commit alone, `test_party_lobbies` 48, `test_tournaments` 56, `test_tournament_pool` 9, QC zero warnings. ZenStorm's guide probe 12/12 (wrong-CRC replay rejected, matching one drew a 64-point line removed at the countdown). Developed by ZenStorm, including RedHawk's rejoin work. Needs a surfd generation.
+
+## Patch 2157 — Web replays: maps load through the map CDN, playback starts before the map (website only)
+
+**Problem.** The website's 3D replay page could not load maps served through the map CDN: the watch page's Content-Security-Policy did not list the redirect's final origin, so the browser blocked the BSP fetch and fell back to a folder prompt (public run 87367 on surf_centipedes). Playback also waited for the whole map, and missing textures were hard to read.
+
+**Change.** The static and Flask watch-page policies allow the map CDN beside the existing download origin and R2 endpoint; other routes keep their policy. The run and its track load alongside the map: the overhead route, speed and HUD readouts and seeking work before the BSP arrives, after a failed BSP or without WebGL, and the time and camera carry over when 3D starts. A viewer can choose a World of Surf install, gamedir or maps folder, or the matching `.bsp`, and optionally Steam texture folders; nothing is uploaded or scanned. Missing materials draw as patterned tiles coloured from the BSP's reflectivity or WOS's `scripts/matcolours.txt`.
+
+**Verified.** Viewer typecheck and build; content check (Steam library paths, WOS override, filename matching, VTF patterns, stand-ins without Steam assets); `surfd/test_web.py` 0 failures; `tools/test_site_routes.py` 9/9; Chromium and Firefox audits against the live map CDN: route playback and seek with the map held, then 3D with 6 zones and the chase camera at the same time. `surfd/test_web.py` rerun on main 5 Dec 2026: 0 failures. Not live: the site needs a backend generation and the authenticated nginx snippet. Developed by ZenWolf on WorldofSurf 6db21104; landed 5 Dec 2026 (worldofsurf-47).
+
+## Patch 2153 — GoldSrc Studio models draw as models; faster Cyberwave
+
+**Problem.** Imported GoldSrc maps place most props, including the ramps on Demise and Cyberwave, as `env_sprite` entities that name a `.mdl` Studio model. CSQC treated them as Source sprite materials and drew none of them (0 of 210 on Demise, 0 of 250 on Cyberwave). Cyberwave's 49 Studio-model `func_train`s were never precached or moved. Studio models were also rebuilt every frame, so Cyberwave's start view spent about 21 ms per frame in opaque draws.
+
+**Change.** On GoldSrc maps only, a `.mdl` `env_sprite` spawns a nonsolid Studio model with GoldSrc target, start-on and use behaviour, keeping origin, angles, skin, body and scale; other sprites are unchanged. A passable `.mdl` `func_train` is precached, starts at its first `path_corner` and follows its path with rotation; brush trains keep their placement and collision. On BSP30 worlds (`MDLF_GOLDSRCBSP`), rigid single-frame Studio models keep persistent vertex and index buffers built by the existing pose and mesh code, culled with pose-correct bounds; other models and shader, skin or pose combinations take the old path. Vulkan's first draw of a new Studio buffer gets a transfer-write to vertex-read barrier. Source maps never take the new path.
+
+**Verified.** QC: three VMs, zero warnings, qcframes clean. A `GS_TEST` build showed all 49 Cyberwave trains at their authored poses with advancing angles, and a named placeholder starting hidden and following use. Matched OpenGL views (960x540, RTX 2080 SUPER, CPU frame refresh, not presented FPS): Cyberwave start 22.45 to 0.98 ms, Demise ramp view 9.98 to 1.06 ms; the Demise screenshots are pixel-identical between the cull-only and static-buffer arms. Both maps and a Source control load, finish and screenshot on OpenGL and Vulkan, including a Vulkan `vid_restart`. The Source control submits the same 16 world batches with no Studio fast path. Developed by VividStorm on engine 146e15bfe. Rebuilt on main 87de0580a (client, HL2 plugin, fteqcc, three VMs at zero warnings) and rerun headless on OpenGL: Demise, Cyberwave and the Source control load and screenshot with no Host_Error, Cyberwave rebuilds its Studio buffers across `vid_restart` (174 rows), the Source control builds none, and the GoldSrc frames match the original verified frames (mean difference 0.05-0.09 of 255). Landed 5 Dec 2026 (worldofsurf-47).
+## Patch 2151 — A portal door's far view culls to the door's rectangle on screen
+
+**Problem.** A portal door's far view (`GLR_DrawPortal`: a CSQC door such as bhop_canals' `linked_portal_door`, or a q1/q3 portal camera) built its frustum from the whole screen around the far eye plus a near plane at the door (upstream's "we can probably scissor a smaller frusum"), so the world walk, the HL2 plugin's leaf and prop culls and the entity culls kept everything the far eye could see. Its image is only ever seen through the door: it is drawn into a screen-sized target the door samples at its own screen position (or straight into the framebuffer behind the door's depth mask), with the outer view's projection. On bhop_canals the frames that draw a door are about half of the slowest 0.1%, and the door's view alone was about 2 ms of each.
+
+**Change.** After the far view's frustum is built, its four side planes are rebuilt through the door's rectangle in the outer view: every vertex of the door's meshes projected, grown by `r_portal_aperturecull` pixels (default 8; 0 = the whole screen, as before). The planes are left alone when a vertex is at or behind the outer eye, the far view's projection is not the outer view's, or the rectangle is the whole screen. Mirrors, water reflections and refractions are unchanged (ripples offset where they sample). `r_portal_aperturestats` prints how many door views were culled, the mean rectangle, and why the rest were not.
+
+**Verified.** Linux OpenGL, RTX 2080 SUPER, NVIDIA 620.85.02, max effects 1920x1200, bhop_canals warm full replay: 1125 door views, 1045 culled (mean rectangle 7.5% of the screen), 55 kept whole with a vertex behind the eye and 25 whose rectangle was the screen. Paused screenshots at t = 25, 70, 90, 150 and 152 s with 8 px and 0.01 px against 0: the differences are within the 0-against-0 repeat and lie in the timing overlays (the door's image at t = 150 is pixel-identical). The cull switched between 0 and 8 every 0.5 s through one profiled replay: frames that drew a door 7.00 -> 5.94 ms and the door's view 2.16 -> 1.67 ms of each (1 kHz samples, 251 and 456 door frames); the replay's average is unchanged (+0.4% +- 2.8%) because a door is on screen in about 1.4% of frames. This source (main with P2150 and P2153 below it), the same replay: 1034 of 1113 door views culled (mean rectangle 7.3%), `r_portal_aperturecull` 8 by default, no errors.
+
+## Patch 2150 — Mover 19: static props collide at the scale the map places them
+
+**Problem.** A static prop the map places at a scale (sprp v11's uniform scale, Strata v12/v13's per-axis one) has been drawn at that scale since Patch 228 and P2103, but collided at scale 1: `bihtransform_s` has no scale, and its BIH leaf is boxed by the unscaled radius. Source (CS:GO) and Strata collide such a prop at its scale. On bhop_naissancee_act1ab 11,032 of 15,363 props are scaled (10,414 of them have a `.phy`), so the floor you saw was often not the floor you stood on. Of the 549 grounded poses in the matching Momentum run, the old collision had no floor within 64 units under 167 and started 72 inside solid. 49 of the server library's 2,335 maps have at least one scaled solid prop (surf_moonkingdom 734, bhop_pandora 549, surf_underground 468, bhop_factory 189 ...).
+
+**Change.** Each scaled solid-6 prop with a readable `.phy` also gets its hull at its scale: the convex pieces `VBSP_PhyBrushesT` builds from the `.phy` points scaled in model space, and a triangle tree of the `.phy` scaled, in `hl2_phywinding`'s order (`Mod_PHY_ConvexPiecesWound`, the order the model's own tree has), for refused pieces and for traces outside the mover. Built once per (model, scale) into the world's memgroup. These go in a second tree, `model_t.scaledtree`, which `com_bih.c` walks after the world's own tree whenever `bih_oldscale` is clear: in a Source mover from 19, and for every trace outside the mover. The prop's scale-1 leaf stays in the world tree with its old box, only retagged `BIH_MODELSCALED`, and is traced only below 19. So the world tree keeps its exact old shape, and older pins replay on it. Growing the leaf boxes instead reshaped the tree and moved 3 of 5,450 mover-18 ticks on NaissanceE (one by 0.05 units, from the order of equal-fraction hits), so that design was dropped. `SV_SourceVersion`: a map with no scaled hulls runs and records mover 18, so its pins stay byte-compatible and readers that know 18 keep vouching for them. `SV_PMSrcVer` reads a 19 pin there as 18. The plugin emits `BIH_MODELSCALED` and writes `scaledprops`/`scaledknown`/`scaledtree` only for an exe answering `FTESurfModelTail/2150`. The server warns when the plugin predates it. `pm_stepsim <in> <out> [chain] [mover N]` runs an older mover for A/B, and the exact-replay verdict notes a pre-19 pin on a scaled map. Cost on NaissanceE: convex pieces 27 MB to 41 MB (both scales are kept) and map load about 0.7 s longer. Maps without scaled props are unchanged.
+
+**Verified.** Linux dedicated server, `pm_stepsim` over the 5,450 Momentum contact seeds on NaissanceE. Unmodified main at mover 18: 167 misses, 72 starts in solid, 185 walkable floors within 2.5 units. This build at mover 19: 0, 3 and 321, the same as WildBear's isolated playtest patch. At `mover 18` this build's mover output (position, velocity, ground, contact) is byte-identical to unmodified main on 9,450 NaissanceE ticks and on 4,000 ticks each of bhop_factory, surf_interloper and surf_underground. Mover 19 changes 1,204, 181, 28 and 1 of those ticks, all near scaled props. bhop_canals (no scaled props) records 18 and its whole output is byte-identical; bhop_ancientcanals (2 scaled props, no `.phy`) records 18. Real client (listen server, GL, headless labwc) at 12 spots where the Momentum run stood: main fell through at 11 (four respawned at the start, others dropped 256 to 2,500 units), mover 19 stood at all 12 within a unit. HL2 parser test 13 PASS. Win64 client, server and HL2 plugin cross-build clean, TLS `.refptr` check clean. Limits: no native Windows run. CS:GO-format maps were checked only where their models are mounted here (one prop on surf_underground). Non-solid props' visual traces stay at scale 1. Old clients predict scaled props at scale 1 on a mover-19 server.
+
+**Review 1** (two independent reviewers: control flow/ABI, evidence/replay). Fixed: `scaledtree` is read only on a Source BSP's own `model_t` (`MDLF_SOURCEBSP`); a pre-2150 plugin's twin models are a shorter struct, and reading them was out of bounds. The twins and the second tree now live in the tree model's own memgroup, freed by `Mod_PurgeModel`, because `BIH_BuildAlias` can pump the loading screen while it builds and so the world's group can't be lent. `BIH_BuildAlias` frees its leaf array, which leaked once per model load on every map. Submodels zero the copied scaled fields. The held air check makes no air claim on a map with a scaled tree. The NULL check sits outside the `Q2BSPS` `#if`. The collision scale filter is now the render's own (0, 64]. Re-verified: identical mover-18 output against unmodified main and unchanged mover-19 output on NaissanceE and bhop_factory; bhop_canals byte-identical; this exe with a pre-2150 HL2 plugin warns, records 18 and matches main. Noted, not changed: `pm_stepsim`'s floor probes and `pm_dettest`'s trace hashes run outside the mover, so on scaled maps they show the scaled hulls. Saves made at mover 18 on scaled maps no longer load at 19. The current backend reader faults some mover-19 files instead of abstaining, so the reader and verifier generation must go live before or with a release on this engine.
+
+## Patch 2149 — Vulkan: CSQC 2D render targets, the menu visualizer and the HUD cache
+
+**Problem.** On Vulkan, `VKBE_RenderToTextureUpdate2d` was empty, so drawing into a named render target drew onto the screen instead. The game therefore switched its 2D-target features off on Vulkan: the title-menu visualizer (milk), the HUD cache and the line-graph cache. The visualizer's 17 programs also had no Vulkan versions, and 12 of them read `w_user` (CSQC VF_USERDATA), which Vulkan did not provide.
+
+**Change.** Vulkan implements CSQC 2D render targets. Render-target textures (RGBA8 or RGBA16F, one mip) are created drawable. Each gets a cached framebuffer around its own image, loaded and never cleared; targets share one depth image. RGBA8 gets its own render-pass and pipeline key (`RP_RGBA8`, `PERMUTATION_BEM_RGBA8`); FP16 uses the existing path; any other format refuses the switch with one warning. The texture's layout follows the target (colour attachment while bound, shader-read after), the 2D projection is sized to the target, and a target left bound is ended before 3D views and at frame end. `VF_RT_SOURCECOLOUR` and `VF_RT_DEPTH` feed the existing source textures. 3D views into a named target draw nothing (still OpenGL-only). The HUD cache's coverage blends exist on Vulkan, so `FTESURF_2D_COVERAGE` is reported there. `w_user[16]` joins the Vulkan entity block at a fixed offset (padded when rampwear is absent) and is refreshed when VF_USERDATA changes. The 17 milk programs are embedded. New extension `FTESURF_RENDERTARGETS_2D` tells QC the renderer has 2D render targets; the game asks for it (game QC `RT2D_Supported`) for the visualizer, HUD cache and line graph, while inline-GLSL and 3D-target features keep their OpenGL check. OpenGL rendering is unchanged.
+
+**Verified.** Linux, RTX 2080 SUPER, NVIDIA 620.85.02, this source's client with the matching game QC. Title menu with the visualizer on: Vulkan draws it (was black), GL vs Vulkan 1.33/255 with equal mean brightness (the residual is animation). surf_beginner HUD through the HUD cache on Vulkan: `hudcache` reports engine 1, valid 3, 534 redraws and 3,980 pastes against GL's 538 and 4,010, frame difference 0.42/255. The same sequence under the Vulkan validation layer: no diagnostics. P2148's checks pass on this source too (validation over eight maps, renderer switching, both sky scenes). A QC operator-precedence slip in the new check (fteqcc binds `=` tighter than `||`) was found by printing the gate's inputs on Vulkan and fixed before landing. Win64 client and HL2 plugin cross-build clean, no new warnings. Limits: the line graph's cache path was not exercised (no recorded run); the in-game milk sky (`r_skybox milk`) and resize/vid_restart with targets live were not run; Windows runtime untested.
+
+## Patch 2148 — Vulkan: convert the remaining OpenGL Source material programs and effects
+
+**Problem.** Vulkan silently drops a program it has no version of (`Shader_FindGeneric` returns nothing, no log) and ignores any material argument its program does not declare (`VK_ShaderReadArgument`). So on Vulkan, world, terrain and prop surfaces had no cubemap reflections, normal-mapped or radiosity lighting, fullbright, mip fade or texture scroll. Mirror water, reflective unlit materials, window imposters, animated refraction and animated budget water had no program at all, water ignored its flow, depth, tint, strength, LOD and fresnel options, and the wide-FOV projections, wireframe and the game's portal gun, hover fade, weather, winter and knife-glove programs were missing.
+
+**Change.** Port those OpenGL programs to Vulkan. `vmt/lightmapped` and `vmt/transition`: envmaps with tint, saturation, contrast and every ENVFROM/ENVSRC mode, normal maps, radiosity normal mapping and SSBUMP, fullbright, MIPFADE, SCROLL, bicubic lightmaps and transition's second normal map. `vmt/vertexlit`: envmaps, normal-mapped light, self-illumination, MISSPAT and scroll. Vertex-lit, refraction, lmreflect and water passes now get the model's real tangents instead of fallback ones. New `lmreflect`, `unlitreflect`, `imposter`, `rt`, `refractanim`, `waterbudgetanim` and `twotextureframes` (used only when a shield's frames really loaded as an array). Water, budget water, two-texture and flat-dither take their remaining arguments. New engine built-ins (panini, LAEA and equirectangular projections, 2D animated images, wireframe, the crepuscular programs) are spliced into `r_bishaders.h` as new Vulkan entries only, every other entry byte-identical. Game programs (portal, portal gun, portal particles, hover dither, ice, weather sky, mist, snow cover, line-graph cache, knife glove) are embedded like `ftesurf_snow`. The shader packer declares 4-component arguments. `r_programlist` lists the programs the renderer could not load (`all` lists every program). The `hl2_water 4` option is offered on Vulkan. OpenGL output is unchanged: its programs are byte-identical and its only edits are the new command and the mode-4 query. Still OpenGL-only: `knife_finish` (its slider cvars would be Vulkan pipeline constants, so each step would reload every shader), sun rays and open portal views (Vulkan runs no pass for them), BUMPCUBE and lightstyled world lightmaps.
+
+**Verified.** Linux, RTX 2080 SUPER, NVIDIA 620.85.02. All 70 Vulkan Source/game programs pack and pass spirv-val; the generated header reproduces byte for byte. Vulkan validation layer over surf_tensor2, surf_boreas, bhop_canals, ahop_coast, surf_demise, bhop_naissancee_act1ab, surf_papertown and surf_beginner: no diagnostics (one view-type error on Tensor2's shield, found by this check, fixed by the array test above). P2144's gates on this source: renderer switching passed (GL vs VK 0.79/255), Demise and Boreas sky 0.30 and 0.70/255 in both orders, validation clean. Paired sweep of the spawn view on 100 maps (58 graded), GL and Vulkan before and after on the same cameras, with the content a real install mounts: mean Vulkan-vs-GL difference 5.64 -> 5.41/255 (median 1.40 -> 1.35); maps with a program Vulkan could not load 91 -> 0 (ftesurf_portal 91, vmt/unlitreflect 70, vmt/imposter 59, vmt/waterbudgetanim 7); largest fixes bhop_futile 46.9 -> 0.25, bhop_overthinker 22.7 -> 0.36, surf_crucible 4.2 -> 0.6, surf_boreas 3.5 -> 1.3. Of the maps that moved away from GL, on bhop_ancientcanals and surf_colin_blaster_69000 the fault is OpenGL's: it draws red missing-texture panels in the sky where Vulkan now draws the stand-in sky. The rest were exposure settling (surf_sourcebroom_starter: 0.08 -> 0.07 with exposure fixed), animation, HUD text or a camera settling 2 units apart. 42 maps were not graded because their spawn cameras differed between runs. Win64 client and HL2 plugin cross-build clean, no new warnings. Limits: one Linux/NVIDIA machine; Windows runtime untested; spawn views only, not routes; Vulkan performance not measured here.
+
+## Patch 2147 — NVIDIA on Wayland: hand the GPU the frame in pieces
+
+**Problem.** NVIDIA's egl-wayland2 finishes every frame on the CPU at the swap (`eplWlSwapChainSyncRendering` calls `Finish()`) unless the compositor offers linux-drm-syncobj or the swapchain is PRIME with a non-NVIDIA sampler. labwc offers no syncobj (checked on the desktop and the nested rig), so the CPU waited at every swap for the GPU's whole frame, and the GPU had most of that frame only once the swap began: the swap was about 0.7x the GPU's own pass time in every 10-second window of a Canals replay, 0.8 ms of a 3.1 ms frame (Fairy 1.2 of 3.1), while the GPU was busy only 1.1-1.6 ms. `__GL_MaxFramesAllowed=3` changed nothing.
+
+**Change.** In the main view, a `glFlush` after the sun shadows, after the opaque pass and after the transparent pass, so the GPU starts on each while the CPU builds the next; less is left when the finish comes. `r_gl_midframeflush` (not saved, never from a server): -1 (default) = on for NVIDIA's driver presenting through Wayland EGL, 0 = off, 1-7 = a mask (1 shadows, 2 opaque, 4 transparent). Every other platform and driver is unchanged. Nothing drawn changes.
+
+**Verified.** Linux OpenGL, RTX 2080 SUPER, NVIDIA 620.85.02, labwc (nested, headless, 1920x1200), max effects, full warm replays, ABBA, all three points vs none: bhop_canals 335.9/333.8 -> 386.2/386.0 FPS (+15%), 0.1% lows by third 130/141/101 and 116/137/122 -> 127/142/119 and 138/144/128, worst frame 14.2/16.5 -> 13.7/12.7 ms; surf_fairy 366.1/371.4 -> 389.9/393.0 (+6%), 0.1% lows 118/123 -> 122/128. Single points on Fairy: shadows alone 388.7, opaque alone 376.0, transparent alone 367.4 (the shadow passes are most of it). This source with every default (P2145-P2147 together): Canals 402.0 FPS mean (330-336 in the same rig before them), 0.1% lows 126/148/114, 0 batches missed over 81,606 listed views. Win64 client and HL2 plugin cross-build clean. Windows and X11 not measured (off there by default).
+
+## Patch 2146 — r_chainlist fixed: a split batch no longer shares its parent's key
+
+**Problem.** Patch 1911's world batch list (`r_chainlist`) was switched off by Patch 1926 after surf_cement drew half its corridor missing and surf_kitsune2 drew other stages through walls; the batch "filled outside the list" was never found. The list de-duplicates by `sortsequence`, and a lightmap split (`Mod_Batches_SplitLightmaps` and its twin in `Mod_Batches_AllocLightmaps`, `*nb = *batch`) copies the parent's into the new batch. When a parent and its child were both filled in one view, only the first was listed; the other kept its meshes past the pop, grew by a view's worth every frame until its emit guard dropped new surfaces, and drew whatever it had accumulated (stale surfaces through walls, current ones missing, many duplicate draws).
+
+**Change.** The list is keyed by `ebobatch`, which the engine now numbers 0..n-1 in walk order at the first listed view (the numbering the temporal scene cache already uses; renumbered after a shader resort). `Surf_ChainNote` (an inline the hl2 plugin compiles) uses the new key and bound; the old bound is kept 0, so a plugin built with the old inline overflows every note and the engine walks every batch, and a new plugin on an older engine sees the load-time `-1` keys and does the same. `r_chainlist_verify 1` walks every batch after each listed reset and counts any it missed; `r_chainlist_stats` prints the counts and how many batches share a `sortsequence`. `r_chainlist` defaults to 1 again.
+
+**Verified.** Linux OpenGL, RTX 2080 SUPER, NVIDIA 620.85.02, max-effects 1920x1200, this source's client and plugin. `r_chainlist_verify` with the list on: bhop_canals warm + full replay 69,953 listed views (7.2 M listed batches), surf_fairy replay 21,611, surf_cement and surf_kitsune2 25 s noclip flights 34,069 and 16,539, **0 batches missed** and no overflows on any (1, 3, 2 and 1 batches there share a `sortsequence`). A plugin built with the old inline overflowed every note and walked every batch, as intended. ABBA on full warm replays, list off vs on: Canals 329.6/332.1 -> 353.8/354.1 FPS (+7%), 0.1% lows by third 108/123/111 and 129/138/116 -> 132/143/123 and 132/131/120; Fairy 361.6/364.0 -> 366.6/365.8 (+1%). Paused screenshots at five Canals poses and the end of both flights: list on vs off within the same-setting repeat.
+
+## Patch 2145 — Portal doors no longer take over the main view's sun shadows
+
+**Problem.** A `portalfbo` door (Strata's linked_portal_door, as on bhop_canals) sorts first, so its far view is a whole scene rendered from inside the main view's opaque pass, after the main view's sun cascades. It drew four cascades of its own around its far eye into the same shadow atlas and left its slot matrices selected, so every main-view surface drawn after it that frame was shaded from the portal's cascades. At Canals' t=152 s doorway the arch's sun shadow on the floor in front of the door was missing in every frame that drew the portal. It also spoiled the main view's kept outer cascades (Patch 1883), so the next frame drew all four again, and the portal's 3D sky redrew the sky room's kept cascades (Patch 1880) around its own sky camera, so the main view's sky room drew them again on its next frame (about 5% of the slowest 1% of Canals frames, which are the portal frames).
+
+**Change.** A view inside a portal draws its sun cascades into a shadow atlas of its own (shadowmap 8), and its 3D sky keeps its own cascades with their own kept state (shadowmap 9). When the portal returns, the main view's slots, atlas and sun are restored (`Sh_NestedViewDone`), as Patch 1882 already does for water captures. `r_shadows_portalatlas 0` restores the old behaviour. Up to two more cascade-sized depth atlases, allocated only when a portal view draws cascades.
+
+**Verified.** Linux OpenGL, RTX 2080 SUPER, NVIDIA 620.85.02, max-effects 1920x1200 Canals replay paused at five portal poses (t = 25, 70, 90, 150, 152 s), each shot with the fix on, off, on again, and with the portal view skipped (`r_portaldebug 1`) as the main view's own reference. At t=152 the floor in front of the door: off drew it without the arch's shadow edge, on matched the reference; elsewhere the world was identical and only HUD timing graphs differed. Full warm Canals replay, cvar 0 vs 1: mean 330.3 vs 329.7 FPS, 0.1% lows 134/130/115 vs 123/134/116 by third: no measurable FPS change (the portal still draws its own four cascades each frame). A shadow-correctness fix, not a speed-up.
+
+## Patch 2144 — Vulkan preview: Source lighting, skies, water and effects closer to OpenGL
+
+**Problem.** The Vulkan preview still drew Source maps visibly differently from OpenGL. Vertex-lit props ignored their `$color` tint (NaissanceE walls far too bright), lightmapped and blended terrain lacked Strata's baked direct-sun recomposition and `#SEAMLESS` triplanar projection, Demise's animated sky smoke read packed colours instead of its vertex colours, translucent Source layers skipped OpenGL's `r_linearblend` approximation, and fog, underwater overlays, bloom luminance and colour correction differed. MSAA cutouts had hard edges. This came from a long Vulkan parity lane that had lived only in local worktrees.
+
+**Change.** Port those OpenGL Source paths to the Vulkan shaders and backend. Vertex-lit `$color` and the half-Lambert prop fold. Strata direct-sun recomposition shared by `vmt/lightmapped` and `vmt/transition`. Triplanar `#SEAMLESS` projection, radial fog and straight alpha under fog for transitions and animated materials. Raw vertex colour for `vmt/animated`. Scoped linear blend for Source lightmapped and vertex-lit colour passes. Sky cube/equirect programs, colour correction and the authored underwater overlay. Alpha-to-coverage for opaque cutouts under MSAA. OpenGL's bloom luminance filter and map scale, and FP16 intermediate passes. On Vulkan `r_dither` now renders through an FP16 scene target with scene gamma, as OpenGL does. MSAA resolves keep the source format, so `$currentrender` (Source Refract without a base texture, mode-5 water) is copied from an FP16 multisampled target instead of the batch being skipped. Vulkan Source auto-exposure accounts for readback latency. Experimental paths are off by default: `vk_source_live_sun`, `vk_source_prop_shadows` (`vk_source_sun_flipcull`), `vk_source_light_groups` and its tuning cvars, `vk_rigid_props`, `vk_source_rt_basis`, `vk_source_sun_debug`. `r_autoexposure_trace` and `r_capturelog` log capture timing. The built-in Vulkan Source programs are regenerated by `engine/shaders/build-vmt-vulkan.py` (36 programs, SPIR-V validated). OpenGL output is unchanged: its edits are capture logging and a behaviour-preserving move of the sun-cascade code into `r_suncascade.h`. No renderer default, gameplay, protocol or QC Build change.
+
+**Verified.** Linux, RTX 2080 SUPER, NVIDIA 620.85.02, paired OpenGL/Wayland-Vulkan captures from the same camera in both renderer orders, with a separate Vulkan validation-layer arm. This exact source's client: renderer switching Vulkan 4x MSAA -> OpenGL -> Vulkan no MSAA -> Vulkan 4x passed (GL vs VK 0.80/255, restore 0.0006/255), and the Demise and Boreas sky scenes gave signed sky response errors 0.31 and 0.70/255 (p99 2 and 12) in both renderer orders, validation clean on both maps. No new compiler warnings; Win64 client and HL2 plugin cross-build and TLS check passed. The lane's per-feature evidence, measured before integration: NaissanceE wall view 7.41 -> 0.42/255, Canals reeds 42.83 -> 9.27/255, Demise sky 2.14 -> 0.31/255, Tensor2 grade 0.34/255. MSAA `$currentrender`: at a Boreas Refract pane with `hl2_refract 1` and 4x MSAA a diagnostic build skipped the copy 113 times in 0.4 s without the fix and copied it with it, validation clean; that pane looked the same either way, so the visible case is not yet shown. Limits: one Linux/NVIDIA fixture; Windows runtime not tested; the water, cutout, cosmetics, Coast shadow, Canals live-sun and NaissanceE checks were not rerun after integration. Vulkan is still slower than OpenGL on every audited map. The Boreas `project_tendies/ice_refracttest` pane still differs (bright on GL, dark on VK), and Source live sun shadows remain opt-in.
+
+## Patch 2143 — Shader route lists for surf_tensor2 and surf_demise
+
+**Problem.** On a cold first visit `surf_tensor2` compiled two shaders mid-run (up to 100 ms) and `surf_demise` compiled five (46-96 ms) as the player spawned. Both maps' activation is budget-bound at 6 s.
+
+**Change.** Data only: the game ships census-built `glsl/maproute/surf_tensor2.txt` (25 variants) and `glsl/maproute/surf_demise.txt` (30), which Patch 2141's default route preparation reads.
+
+**Verified.** Same Linux OpenGL rig as Patch 2141, cold caches, current local map files, one run per arm. Tensor2: 0.1% low 80 to 157 FPS, worst frame 100 to 8 ms, in-play compiles 2 to 0. Demise: the spawn compiles move into activation; 0.1% low 106 vs 113, no in-play compiles either way. Activation (6.0 s) and launch to ready unchanged on both; mean FPS within noise. Only programs registered after activation (perm 0) still compile, during the loading tail.
+
+## Patch 2142 — Shader route lists for surf_pantheon and surf_boreas
+
+**Problem.** On a first visit with an empty driver cache, `surf_pantheon` compiled 4-5 shaders mid-run (up to 144 ms) and about ten more (70-93 ms each) in the first second after loading; its activation is budget-bound at 6 s. `surf_boreas` compiled six (47-94 ms) in the first half second.
+
+**Change.** Data only, using Patch 2141's default route preparation: the game ships `glsl/maproute/surf_pantheon.txt` (40 variants, from a draw-use census of a full board replay) and `glsl/maproute/surf_boreas.txt` (6 variants, from its cold late compiles). Pantheon's list had to be a census: lists built only from late compiles kept displacing other variants out of the shared general budget, so new ones compiled late on each pass. No engine code, defaults or format change.
+
+**Verified.** Same Linux OpenGL rig and candidate binary as Patch 2141, cold caches, cvar 0 vs default. Pantheon, two runs each: 0.1% low FPS 81/75 and 73/45 to 102/176 and 110/226 (by replay segment), worst frame 95 and 144 ms to 14 ms, in-play compiles 4-5 to one 3.9 ms compile of a program registered after activation (cannot be listed); activation 6.0 s and launch to ready about 13.4 s either way. Mean FPS 441 and 410 off vs 409 and 414 on, i.e. within run-to-run noise. Boreas: the six after-load compiles move into activation (3.59 to 4.05 s), no in-play compiles either way.
+
+## Patch 2141 — Canals shader warm-up on by default
+
+**Problem.** Patch 2125's Canals route list only helped players who typed `r_mapready_routeprepare 18` before loading. Everyone else's first visit (or first after a driver or game update) still compiled dozens of shaders mid-run: the normal 6-second activation budget, shared with props, reached 60 of the map list's 144 variants on a cold driver cache. The map list already names nearly all of them; the budget, not the list, was short.
+
+**Change.** `r_mapready_routeprepare` now defaults to 18 (still never from a server and not saved). A map that ships `glsl/maproute/<map>.txt` (only `bhop_canals`) prepares that list first with its own soft deadline, then the normal map list runs under the general budget instead of being skipped, so its extra entries still compile when time allows. Each list's duplicate check is now its own; it was indexed by the shared priority counter, which a second list would have read past. `r_mapready_info` reports the route's own entries, compiled and pending counts. 0 restores the previous loading. Vulkan, other maps and the general budgets are unchanged.
+
+**Verified.** Linux OpenGL, RTX 2080 SUPER, NVIDIA 620.85.02, i9-9900K; the same candidate binary with the cvar forced to 0 vs left at its default; same max-effects 161.5-second Canals replay, 1920x1200, released 0.1.81 VMs. Empty driver and learned caches: 58 to 0 in-play compiles (3.33 s to 0), 0.1% low FPS 12/15/10 to 69/121/104 over the three replay thirds, worst frame 331 to 28 ms, mean 292.7 to 309.2 FPS; activation 6.07 to 8.20 s, launch to ready 25.3 to 26.9 s. Cached return (each arm's own driver cache): activation 6.01 vs 6.00 s, launch to ready 19.9 vs 19.4 s, no in-play compiles either way, mean 313 vs 315 FPS, so the default costs nothing once the shaders are cached. One run per arm. Win64 cross-build clean.
+
+## Patch 2140 — Ease small camera snaps next to rotating Source brushes
+
+**Problem.** A rotating BSP pusher can move the player on the server before the new pose is available on the client. The movement correction is necessary, but snapping the camera by the full amount in one frame is jarring at the `ahop_coast` starting doors.
+
+**Change.** Ease a small horizontal snap over 80 ms if an acknowledged prediction error agrees with the actual visible step and the player's hull is near a recently rotated inline BSP solid. Trace the eased eye against the scene and discard the offset if blocked. This is camera-only: no changes to the simulation, player hull, aim, protocol or raw `cl_prederror` reporting. `cl_pred_mover_view 0` disables it; `2` logs the easing. Large and vertical corrections, view changes and practice/portal offsets are not blended into the door ease.
+
+**Verified.** Linux client on a dedicated server, real `ahop_coast`: at 100 FPS and 115 ms added outbound delay, both arms reported the same 6.28-unit correction and server position. The maximum single-frame camera step fell from 6.281 to 0.786 units. Also exercised contact without added delay, a clean repeat crossing, and the large setup warp (no smoothing). Not a change to mover prediction accuracy; no live lobby or Windows runtime test.
+
+## Patch 2138 — Fix the Cook’s Assistant and agtricks checkpoint routes
+
+**Problem.** `bhop_cooksassistant` uses a collectible filter on the castle’s reset teleports and soft barriers. WoS didn’t support that filter or the barriers. On `agtricks`, the finish lies inside the start room, and the timer didn’t enforce the required checkpoint sequence.
+
+**Change.** Track the cook’s four unique ingredients per player, preserving the map’s Wheat prerequisite for Flour. Keep the castle’s reset teleports and directional braking active only for players missing ingredients. For `agtricks` main, require the four ordered checks after leaving START and let the valid return finish without re-arming. Both compatibility rules are map-scoped. Server and client QuakeC only; no native pin, protocol, or QC Build change.
+
+**Verified.** Linux NoDeploy built all three VMs with zero warnings. Dedicated Linux control/subject probes on both real BSPs and zone exports reproduced the original failures and passed 26 checks with the fix. These included incomplete and duplicate pickups, two-player isolation, both castle barriers, the `agtricks` start-room shortcut and incomplete return, and valid finishes on both maps. No full client playthrough or live rollout.
+
+## Patch 2137 — Draw a soft glow when a light sprite cannot load
+
+**Problem.** On surf_tensor2, a readable glow material with a failed texture could draw a large translucent purple checkerboard instead of light. A material handle or image size does not establish that its texture decoded.
+
+**Change.** Check the original textures for the two stock glow materials. While either is unavailable, draw its sprite with an additive shader using the engine's generated radial texture; skip the decoration if the fallback cannot be registered. A valid original still wins. No supplied Source artwork, map, world-material replacement, native pin, or QC Build change.
+
+**Verified.** On Linux OpenGL using the pinned client and the Tensor2 map, mounted valid assets selected both native materials. Missing assets and synthetic corrupt texture overrides selected the generated shader. A fixed scene crop that contained the shipped control's purple checkerboard contained no checker-coloured pixels with the fallback. All three QuakeC VMs built warning-free; server QuakeC was byte-identical. No Windows or fleet runtime test.
+
+## Patch 2136 — Pace bulk save deletion across the lobby
+
+**Problem.** A bulk-delete command could remove its first two saves during packet processing, outside the shared per-frame scheduler. Synchronous file operations from concurrent sweeps could delay ordinary updates even for players who were not deleting anything.
+
+**Change.** Queue every step in the existing round-robin scheduler. Remove one save per turn across the lobby and leave two ordinary server frames between turns. Keep the same confirmation, per-player/map scope, and in-flight save refusal. The client now tolerates acknowledgement before the first removal and keeps a shrinking list busy even if cleanup takes more than ten seconds. No native pin, protocol, or QC Build change. A single slow filesystem operation can still block a frame.
+
+**Verified.** Linux NoDeploy built all three VMs with zero warnings. On a loopback dedicated lobby, two players each removed 110 saves under a test-only 12 ms delay per save state unlink. The first confirmation removed nothing. Both sweeps completed in about ten seconds, and a subsequent save appeared only under its own player. The worst update gap for a third player was about 35 ms, versus 211 ms on shipped 0.1.83 under the same injected delay. This does not establish the cause or duration of any live lobby hitch.
+
+## Patch 2135 — Open the starting doors on ahop_coast
+
+**Problem.** The two starting `func_door_rotating` leaves accepted the map's `Open` input, but only changed I/O state. Their brushes never moved, so they still blocked the start passage.
+
+**Change.** Admit just the verified map revision's two leaves as angular BSP pushers. Use the authored pivots, directions, speed, angle and return delay. Reverse both leaves if a move is blocked. The same native rotating brush is sent as a solid for client movement prediction; no engine, protocol or QC Build change.
+
+**Verified.** All three QuakeC VMs built warning-free and passed qcframes. Dedicated Linux A/B on the real map reproduced the blocked stock passage and verified both approaches, a repeat crossing after auto-close, explicit mid-swing reversal, player-blocked reversal, and collision restored on close. The `surf_vegetables` sliding gate still passed two full cycles. After excluding the setup teleport, the tested clean approach had no corrections above 0.10 units, including with 115 ms of artificial outgoing delay. Contact with a moving leaf still produced small server corrections (up to 3.87 units in the final instrumented runs). No Windows or live lobby test.
+
+## Patch 2134 — Let the console key type in chat
+
+**Problem.** The physical backtick key can produce `ё` or `Ё` on a Russian layout. Native dispatch reserved the unshifted key before client QuakeC could see the letter, and menu QuakeC queued the letter but also ran `toggleconsole`.
+
+**Change.** An optional client QuakeC callback gives the active chat draft first chance at the reserved key, without changing binds or the Shift+Escape override. Menu chat fields keep SUI's queued text and skip the console bind while focused. Outside chat, or with older client QuakeC that lacks the callback, the native key path is unchanged. Client-only; no server QuakeC, protocol, or QC Build change.
+
+**Verified.** On Linux OpenGL/Wayland, the P2133 control opened the console from both drafts on the Russian-layout key. With the fix, the same physical key inserted `ё` unshifted and `Ё` with Shift in both drafts without opening the console. The console opened again after leaving chat, and Shift+Escape still opened it in-game. Linux native build and all three QuakeC compiles passed; server QuakeC was byte-identical. No Windows runtime or deployment.
+
+## Patch 2133 — Keep the floating console open on backtick release
+
+**Problem.** The X hid the main console but left its close gesture armed. Reopening with backtick could then trigger the X on keyboard release if the pointer was still over it.
+
+**Change.** Only the pointer key that armed the X can complete the click. Consume it before hiding the window, and cancel it on keyboard hide or reopen. No mover, protocol or QC Build change.
+
+**Verified.** The isolated Linux client built. A focused harness reproduced the flash on the old code and passed all eleven checks on the fix, including reopening without moving the pointer, unrelated releases, normal mouse and touch close, and cancellation. The harness does not exercise a real desktop input backend.
+
+## Patch 2132 — Make it clear when F3 sends your report
+
+**Problem.** F3 sent network timing separately from the written report and showed only a brief HUD confirmation. Players could not tell what had been sent or whether to press Send afterward.
+
+**Change.** Offer two ways to send one draft: send immediately, or play for 30 seconds and send automatically with network timing. F3 retains a report number; if none arrives, retry with the same recording or return to the draft. Canceling the recording keeps the text without submitting. Client QuakeC only; no native engine pin, protocol, report service schema or QC Build change.
+
+**Verified.** Three QuakeC VMs compiled without warnings and passed qcframes. Isolated Linux OpenGL/Wayland with real loopback QW and reportd verified ordinary send, cancel, automatic send, refusal and identical retry, and the F3 receipt after the HUD toast faded. Layout inspected at 1280x720 and 320x200 virtual coordinates. No Windows runtime, public submission or deployment.
+
+## Patch 2131 — Find valid Steam content across libraries
+
+**Problem.** A leftover Source game folder could satisfy an automatic Steam mount with only `gameinfo.txt` present. It hid a usable copy in a later library and could report a successful mount while game assets were missing.
+
+**Change.** Check the expected VPK index for known Source dependencies. Prefer Steam's registered AppID and install directory, skip missing or truncated indexes, and retain readable copied installs as fallbacks. An explicit library override still wins when it supplies the pack. The CS:GO beta and separate Legacy app can satisfy the same Source 1 dependency; CS2 alone cannot. No configuration migration, mover, protocol or QC Build change.
+
+**Verified.** The 0.1.83 control could not locate the test asset behind a stale directory. Nine Linux runtime cases passed with the fix, including config-free CS:S and CS:GO Legacy discovery. Linux and Win64 clients built on CachyOS. Under Wine the Win64 client read Steam's registry and selected a registered, renamed CS:S install on D: over a stale folder on C:, then located its VPK asset. A native Windows desktop and the reported map's rendering were not exercised.
+
+## Patch 2129 — Fix pasting into F3 reports
+
+**Problem.** Pasting into either report field doubled every character. QuakeC evaluated the report handler in the newline check even for printable characters, then called it again on the normal paste path.
+
+**Change.** Route newlines to the report from the control-character branch. Printable characters reach the report only through the normal paste path. Client QC only; no native pin, protocol or QC Build change.
+
+**Verified.** The published 0.1.83 Linux/Wayland client turned a 15-character clipboard string into 30 characters in both fields. With the fix, each field contained the original text, including its intentional repeated letters, and normal typing remained unchanged. Linux NoDeploy compiled all three VMs with zero warnings and passed qcframes. Windows was not tested.
+
+## Patch 2128 — Keep torches lit when the flame texture fails
+
+**Problem.** Client QuakeC checked that the Source `env_fire` atlas existed, but started the flame effect without checking that its texture had loaded. A failed upload left the alpha-blended sprites drawing black quads.
+
+**Change.** Query the atlas's nonblocking texture status before using the sheet. While it is unavailable, use the existing built-in fire effect, which does not require Source assets. The normal flame, ember and smoke selection is unchanged when the atlas loads. `emit_list` distinguishes a pending or failed atlas from a missing file. No native, protocol or QC Build change.
+
+**Verified.** In Linux OpenGL at the reported `surf_antagonist` torch, the released client drew black quads with an unreadable atlas override. The patched client drew the built-in fire without black quads. With a valid atlas it drew the animated sheet. Both patched paths survived `vid_reload` and `vid_restart`; restoring the valid atlas and restarting the renderer switched back to the sheet. `vbsp_emit_fire 0` removed the particles in the same view.
+
+## Patch 2127 — Name the required games on Maps cards
+
+**Problem.** Hovering a dependency icon showed the card's generic records tooltip, leaving the game represented by the icon unidentified.
+
+**Change.** Give each drawn dependency icon a mouse-only tooltip within the card's clipping bounds. It uses the full game title and takes precedence over the records tooltip without adding a click target or a keyboard stop. Missing icon art still uses the existing text-only dependency line. Menu QC only; no native pin, protocol or QC Build change.
+
+**Verified.** Linux NoDeploy built all three VMs with zero warnings and passed qcframes. In an offline rendered Linux fixture, the control showed the records tip on both icons; the patch showed the correct full title on each. The gap and a card without icon art retained the records tip, moving away cleared the tooltip, keyboard mode stayed quiet, and clicking the icon still selected the map. Used synthetic icon art on the 0.1.83 engine; live Steam art and Windows manual input were not tested.
+
 ## Patch 2126 — Load Source maps faster
 
 **Problem.** Native release builds omitted optimization flags for the HL2 plugin. Lightmap loading also applied the same transfer function independently to millions of RGBExp32 samples.
@@ -196,11 +1198,27 @@
 
 **Verified.** Both QC builds had zero warnings and passed qcframes. Headless Linux, isolated dedicated socket: `p2100-roomchat.cfg` reproduced the false label on the old build and checked eight formatted outputs per build, including stage, bonus, spectator, bracketed text, legacy tags and board announcements. Synthetic relay input; no live deployment or rendered HUD test.
 
+## Patch 2097 - CS:S times for two verified reference map builds (backend only)
+
+**Problem.** surf_and_subscribe and surf_vertigo are installed byte-identical to the KSF builds but have no local tier or timed zones, so the P2095 inbox held every staged CS:S time for them.
+
+**Change.** `surfd/ksfimport.py --inbox-reference <map>:<sha256>:<course>` admits KSF-only rows for an explicitly sealed map digest and course. A changed or missing BSP, another digest or an unlisted course is still held. No zones or tier are invented, no reference replay is linked, and native ranked rows are untouched.
+
+**Verified.** 15 inbox tests against a fixture database, including both board endpoints, changed BSPs and replay exclusion. Live on the backend since 2 Dec 2026 17:15 UTC: 1,035 And Subscribe main and 455 Vertigo main and bonus times; native rows unchanged. Landed on main 5 Dec 2026 from the live source.
+
 ## Patch 2096 - Smoother LateWarp 2 handoffs and optional overscan
 
 Wayland OpenGL `r_latewarp 2` eases the visible handoff after capped fast turns without delaying an ordinary uncapped turn. `r_latewarp_overscan` optionally renders from 0 to 25 percent extra on each edge, then crops to the usual displayed FOV. It defaults to 0 and stands aside with the legacy GL motion blur or an oversized texture. Positional disocclusion and large hitches can still produce artifacts. The existing mode-1 fallback, recorded-run declarations, input and movement policy are unchanged.
 
 The presenter keeps its widened scene targets private. After MSAA resolve, the original named scene color and depth receive a centered copy at the ordinary render-scale dimensions; both exposure paths meter the displayed field rather than the guard band. The production handoff test checks unclipped turns, cap and pitch bounds, and monotonic decay: a clipped turn at 144 Hz stepped 0.638 degrees instead of 4 at frame handoff.
+
+## Patch 2095 - Publish staged CS:S (KSF) times to the leaderboard (backend only)
+
+**Problem.** CS:S (KSF) times collected through browser staging had no path onto the imported KSF board.
+
+**Change.** `surfd/ksfimport.py` gains an inbox-only mode: it validates stored staged records for eligible exact maps and files bounded batches on the KSF board. Native personal bests and the upstream fetcher stay separate. A KSF inbox worker opens the database read-only for its schema check and never runs surfd's migrations.
+
+**Verified.** Focused inbox tests and a rehearsal on the serving runtime. Live on the backend since 2 Dec 2026: the pilot and backfill added 1,417 KSF personal bests (Hallow, Insomnia, Nightingale), then a five-minute schedule. Landed on main 5 Dec 2026 from the live source.
 
 ## Patch 2094 - Enable portal Practice in lobbies and stop distant wall flicker (game config, QC and OpenGL materials)
 

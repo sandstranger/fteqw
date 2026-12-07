@@ -95,6 +95,7 @@ r_qrenderer_t qrenderer = QR_OPENGL;
 
 static cvar_t *hl2_novis;
 static cvar_t *hl2_clipflags;	//FTESurf Patch 831
+static cvar_t *hl2_unvisedcull;	//FTESurf Patch 2172
 static cvar_t *hl2_visdebug;	//Opt-in area/leaf-walk statistics, not visibility behavior.
 static cvar_t *hl2_pvscache;	//FTESurf Patch 273: memoise the headnode descent
 static cvar_t *hl2_pvsmemo;		//FTESurf Patch 1261: keep each level's prop and displacement PVS verdicts
@@ -207,6 +208,10 @@ qboolean Mod_PHY_ConvexPieces (model_t *mod, plugfsfuncs_t *phy_filefuncs,
                                plugmodfuncs_t *phy_modfuncs, vecV_t **xyz,
                                index_t **idx, size_t **ledgestart, size_t *numledges,
                                int fixed, qboolean *wrapped);	//FTESurf Patch 764, 888
+qboolean Mod_PHY_ConvexPiecesWound (model_t *mod, plugfsfuncs_t *phy_filefuncs,
+                                    plugmodfuncs_t *phy_modfuncs, vecV_t **xyz,
+                                    index_t **idx, size_t **ledgestart, size_t *numledges,
+                                    int fixed, int winding, qboolean *wrapped);	//FTESurf Patch 2150
 qboolean Mod_PHY_SolidPieces (const qbyte *solid, size_t len, vecV_t **xyz, index_t **idx,
                               size_t **ledgestart, size_t *numledges, int **ledgedata);	//FTESurf Patch 1713
 extern volatile int phy_stat_unwrapped;	//FTESurf Patch 888
@@ -563,6 +568,7 @@ typedef struct vbspinfo_s
 	char			(*wateroverlay)[MAX_QPATH+16];	//...per volume: "none" or ftesurf/uw/<overlay> (VBSP_LoadLeafWater)
 	int				numwater;
 	int				numareas;
+	qboolean		area0only;			//FTESurf Patch 2179: no leaf is in any area but 0 (VBSP_LoadLeafs)
 	int				floodvalid;
 	int				lastreportedarea;	//FTESurf Build 8: edge-detects the area print in VBSP_PrepareFrame
 	int				areastatframes;		//...and one-shots the area-cull cost report
@@ -625,6 +631,19 @@ typedef struct vbspinfo_s
 		float	constant_attn, linear_attn, quadratic_attn;
 	} *worldlights;
 	size_t		numworldlights;
+	//FTESurf Patch 2162: Strata light_rt with no direct light and dynamic specular only (worldlights v2, mode bits in
+	//type), kept apart from worldlights[]: Strata draws them unshadowed, so no PVS or occlusion test applies.  Baked as a
+	//broad fill (VBSP_StrataFill*) instead of drawn as realtime passes.
+	struct vstratafill_s
+	{
+		vec3_t	origin, intensity, normal;
+		float	stopdot, stopdot2, constant_attn, linear_attn, quadratic_attn;
+		qboolean spot;
+	} *strfill;
+	size_t		numstrfill;
+	qboolean	strbake;	//FTESurf Patch 2171: baked here, as the renderer does not sum them per pixel (r_strata_inpass)
+	qboolean	strinpass;	//the renderer sums them per pixel
+	qboolean	strblack;	//the map's own lightmap is entirely black (VBSP_StrataFillLightmap): the ambient applies
 	//FTESurf Patch 1722: the map's emit_skylight, kept out of worldlights[]: it reaches a point only by a trace that
 	//ends on sky (VBSP_SunVisible), Source's light-cache rule for it
 	qboolean	sun_have;
@@ -682,6 +701,7 @@ typedef struct vbspinfo_s
 		unsigned int numpvsclusters;
 		qboolean solid;
 		struct bihtransform_s transform;
+		vec3_t	authscale;	//FTESurf Patch 2150: the scale the map places it at, per axis (1 1 1 before sprp v11); collision only
 		vec3_t	lightorg;
 		qboolean authoredlight;	//FTESurf Patch 780: lightorg is the map's own, not the origin fallback
 		//FTESurf Patch 163: the mean of VRAD's own baked per-vertex lighting for
@@ -1125,6 +1145,167 @@ static qboolean VBSP_PhyBrushes(model_t *mod, struct staticprop_s *sp, const str
 }
 
 /*
+FTESurf Patch 2150 (mover 19).  A static prop the map places at a scale -- sprp v11's one
+float, Strata v12/v13's three -- has always been DRAWN at it (Patch 228, P2103) and
+COLLIDED at 1: bihtransform_s has no scale, and a leaf was bounded by the unscaled
+radius.  Source scales a scaled static prop's vcollide (CS:GO), and so does Strata, per
+axis.  On bhop_naissancee_act1ab 11,032 of 15,363 props are scaled: the floor you see
+was not the floor you stood on, and runs fell through it.  49 of the server's 2,335 maps
+have at least one scaled solid prop.
+
+Each such prop becomes a BIH_MODELSCALED leaf that keeps its scale-1 shape for pins
+below 19 (bih_oldscale) and adds its scaled one: the convex pieces built by the same
+VBSP_PhyBrushesT from points scaled in model space, and a triangle tree of the .phy
+scaled, wound as hl2_phywinding winds the model's own (the fallback for refused pieces,
+and what traces outside the mover meet).  Shared per (model, scale).  The twins and the
+second tree live in that tree model's own memgroup, freed with the world (Mod_PurgeModel).  The scale-1 shape is untouched: its pieces,
+model and transform are what they were, and older pins replay on them.
+*/
+struct vbsp_woundhull_s
+{	//one model's .phy triangles in its own trace tree's winding, read once for all its scales
+	model_t *m;
+	qboolean ok, wrapped;
+	struct vbsp_phypieceset_s old, fix;
+};
+struct vbsp_scaledhull_s
+{	//one model at one scale
+	model_t *m;
+	vec3_t scale;
+	struct vbsp_phypieceset_s old, fix;	//xyz scaled and owned here; idx/ledgestart borrowed from the scale-1 pieces
+	model_t *twin;						//the scaled triangle tree; NULL: unreadable, and the prop keeps scale 1
+	vec3_t mins, maxs;					//the scaled triangles, model space
+};
+
+static struct vbsp_woundhull_s *VBSP_WoundHull(struct vbsp_woundhull_s *cache, size_t *count, model_t *m, int winding)
+{
+	size_t j;
+	struct vbsp_woundhull_s *w;
+	for (j = 0; j < *count; j++)
+		if (cache[j].m == m)
+			return &cache[j];
+	w = &cache[(*count)++];
+	memset(w, 0, sizeof(*w));
+	w->m = m;
+	w->ok = Mod_PHY_ConvexPiecesWound(m, filefuncs, modfuncs, &w->old.xyz, &w->old.idx, &w->old.ledgestart,
+	                                  &w->old.numledges, 0, winding, &w->wrapped);
+	if (w->ok && w->wrapped)
+	{	//as mod_hl2.c's phyfixed twin: the hull read again with each point array once, for movers from 9
+		qboolean dummy;
+		if (!Mod_PHY_ConvexPiecesWound(m, filefuncs, modfuncs, &w->fix.xyz, &w->fix.idx, &w->fix.ledgestart,
+		                               &w->fix.numledges, 1, winding, &dummy))
+			memset(&w->fix, 0, sizeof(w->fix));
+	}
+	return w;
+}
+
+static qboolean VBSP_ScalePieces(struct vbsp_phypieceset_s *out, const struct vbsp_phypieceset_s *in, const vec3_t scale)
+{
+	size_t i, n = 0;
+	memset(out, 0, sizeof(*out));
+	if (!in->numledges)
+		return true;
+	for (i = 0; i < in->ledgestart[in->numledges]; i++)
+		n = max(n, (size_t)in->idx[i] + 1);
+	out->xyz = plugfuncs->Malloc(sizeof(*out->xyz) * n);
+	if (!out->xyz)
+		return false;
+	for (i = 0; i < n; i++)
+	{
+		out->xyz[i][0] = in->xyz[i][0] * scale[0];
+		out->xyz[i][1] = in->xyz[i][1] * scale[1];
+		out->xyz[i][2] = in->xyz[i][2] * scale[2];
+	}
+	out->idx = in->idx;
+	out->ledgestart = in->ledgestart;
+	out->numledges = in->numledges;
+	return true;
+}
+
+//The scaled tree's group (`owner`, known to nothing else) is lent to the twin for its build, so the twin's tree goes
+//with it.  BIH_BuildAlias can pump the loading screen, which is why it is not the world's group.
+static void VBSP_ScaledTwinTree(model_t *owner, model_t *twin, const struct vbsp_phypieceset_s *pc, const vec3_t scale,
+                                vec3_t mins, vec3_t maxs)
+{
+	galiasinfo_t mesh;
+	size_t i, nverts = 0, nidx = pc->ledgestart[pc->numledges];
+	for (i = 0; i < nidx; i++)
+		nverts = max(nverts, (size_t)pc->idx[i] + 1);
+	memset(&mesh, 0, sizeof(mesh));
+	twin->memgroup = owner->memgroup;
+	mesh.ofs_skel_xyz = plugfuncs->GMalloc(&twin->memgroup, sizeof(*mesh.ofs_skel_xyz) * nverts);
+	mesh.ofs_indexes = plugfuncs->GMalloc(&twin->memgroup, sizeof(*mesh.ofs_indexes) * nidx);
+	for (i = 0; i < nverts; i++)
+	{
+		mesh.ofs_skel_xyz[i][0] = pc->xyz[i][0] * scale[0];
+		mesh.ofs_skel_xyz[i][1] = pc->xyz[i][1] * scale[1];
+		mesh.ofs_skel_xyz[i][2] = pc->xyz[i][2] * scale[2];
+	}
+	memcpy(mesh.ofs_indexes, pc->idx, sizeof(*mesh.ofs_indexes) * nidx);
+	for (i = 0; i < nidx; i++)
+		AddPointToBounds(mesh.ofs_skel_xyz[mesh.ofs_indexes[i]], mins, maxs);
+	mesh.numverts = nverts;
+	mesh.numindexes = nidx;
+	Q_strlcpy(mesh.surfacename, "phy_hull", sizeof(mesh.surfacename));	//as PHY_MeshOut
+	mesh.contents = FTECONTENTS_BODY;
+	mesh.shares_verts = -1;
+	mesh.shares_bones = -1;
+	modfuncs->BIH_BuildAlias(twin, &mesh);
+	owner->memgroup = twin->memgroup;
+	memset(&twin->memgroup, 0, sizeof(twin->memgroup));
+}
+
+static model_t *VBSP_ScaledTwin(model_t *owner, model_t *m, const struct vbsp_phypieceset_s *pc, const vec3_t scale,
+                                vec3_t mins, vec3_t maxs)
+{
+	int a;
+	model_t *twin = plugfuncs->GMalloc(&owner->memgroup, sizeof(*twin));
+	memset(twin, 0, sizeof(*twin));
+	Q_strlcpy(twin->name, m->name, sizeof(twin->name));
+	twin->type = m->type;
+	twin->loadstate = MLS_LOADED;
+	VBSP_ScaledTwinTree(owner, twin, pc, scale, mins, maxs);
+	for (a = 0; a < 3; a++)
+	{	//the MDL's own bounds, scaled, and whatever of the hull reaches past them
+		twin->mins[a] = min(m->mins[a] * scale[a], mins[a]);
+		twin->maxs[a] = max(m->maxs[a] * scale[a], maxs[a]);
+	}
+	twin->radius = RadiusFromBounds(twin->mins, twin->maxs);
+	return twin;
+}
+
+static struct vbsp_scaledhull_s *VBSP_ScaledHull(model_t *owner, struct vbsp_scaledhull_s *cache, size_t *count,
+                                                 struct vbsp_woundhull_s *wound, size_t *nwound, int winding,
+                                                 const struct vbsp_phypieces_s *pc, const vec3_t scale)
+{
+	size_t j;
+	struct vbsp_scaledhull_s *h;
+	struct vbsp_woundhull_s *w;
+	for (j = 0; j < *count; j++)
+		if (cache[j].m == pc->m && VectorEquals(cache[j].scale, scale))
+			return &cache[j];
+	h = &cache[(*count)++];
+	memset(h, 0, sizeof(*h));
+	h->m = pc->m;
+	VectorCopy(scale, h->scale);
+	if (!VBSP_ScalePieces(&h->old, &pc->old, scale) || !VBSP_ScalePieces(&h->fix, &pc->fix, scale))
+		return h;	//out of memory: no twin, so the prop keeps scale 1
+	w = VBSP_WoundHull(wound, nwound, pc->m, winding);
+	if (!w->ok || !w->old.numledges)
+		return h;
+	ClearBounds(h->mins, h->maxs);
+	h->twin = VBSP_ScaledTwin(owner, pc->m, &w->old, scale, h->mins, h->maxs);
+	if (w->wrapped && w->fix.numledges)
+	{	//mod_hl2.c's phyfixed, scaled (the render mesh it falls back to is not, so a hull with no unwrapped copy has none)
+		vec3_t fmins, fmaxs;
+		ClearBounds(fmins, fmaxs);
+		h->twin->phyfixed = VBSP_ScaledTwin(owner, pc->m, &w->fix, scale, fmins, fmaxs);
+		AddPointToBounds(fmins, h->mins, h->maxs);
+		AddPointToBounds(fmaxs, h->mins, h->maxs);
+	}
+	return h;
+}
+
+/*
 ==================
 FTESurf Patch 1713: brush entities Source collides through their vcollide
 
@@ -1167,6 +1348,7 @@ static qboolean vbsp_tail1748;	//FTESurf Patch 1748: ...plugmodeltail1748_name: 
 static qboolean vbsp_tail1713;	//the exe answers plugmodeltail1713_name: its model_t has vphysalt (com_mesh.h)
 static qboolean vbsp_tail1812;	//FTESurf Patch 1812: ...plugmodeltail1812_name: it sweeps a model's vphysalt only from mover 17
 static qboolean vbsp_tail1919;	//FTESurf Patch 1919: ...plugmodeltail1919_name: model_t has LightPointSource, entity_t srclight
+static qboolean vbsp_tail2150;	//FTESurf Patch 2150: ...plugmodeltail2150_name: model_t has scaledprops/scaledknown, BIH_MODELSCALED
 static unsigned int vbsp_stat_vphysmodels, vbsp_stat_vphysrefused, vbsp_stat_vphyspieces;
 
 typedef struct
@@ -2381,11 +2563,15 @@ static void VBSP_LoadColourCorrection(model_t *loadmodel, const qbyte *entdata, 
 		different on screen with the grade "on".
 		*/
 		Q_snprintfz(cc_script, sizeof(cc_script),
-			"\tprogram \"vmt/ccorrect%s\"\n"
+			"\tif $vulkan\n"
+			"\t\tprogram \"vmt/ccorrect%d%s\"\n"
+			"\telse\n"
+			"\t\tprogram \"vmt/ccorrect%s\"\n"
+			"\tendif\n"
 			"\t{\n\t\tmap $sourcecolour\n\t\tnodepthtest\n\t}\n"
 			"%s"
 			"}\n",
-			args, passes);
+			cc_n, args, args, passes);
 	}
 
 	cvarfuncs->ForceSetString("r_colourcorrection", cc_shader);
@@ -3768,6 +3954,26 @@ static qboolean VBSP_LoadLeafs (model_t *mod, qbyte *mod_base, vlump_t *l, int v
 	}
 	mod->pvsbytes = ((mod->numclusters + 31)>>3)&~3;
 
+	/*FTESurf Patch 2179: A MAP WHOSE EVERY LEAF IS IN AREA 0 HAS NO AREAS, AND AREA 0 IS WHERE YOU PLAY.
+
+	  vbsp puts solid and outside leaves in area 0 and playable space in areas 1+, so VBSP_EdictInFatPVS reads an
+	  entity in area 0 seen from area 0 as "fully outside the world, invisible to all". A map compiled without its
+	  areas flooded (bhop_anomalous, an HL1 conversion with no vis: all 7559 leaves in area 0) then sends NO
+	  area-tested entity to anyone: its func_walls had to be forced by QC (P2118), and its ladders -- func_brush
+	  entities, the only brushes on the map with the ladder contents -- never reached client prediction, so every
+	  climb mispredicted every tick (at 300 ms the corrections forced a full replay each frame: 4-5 ms of prediction,
+	  under 180 fps). Source never culls area 0 when it draws either (R_CullNode; Patch 1271 here). With no second
+	  area there is nothing for an area test to separate, so such a map skips it; the PVS test stays.*/
+	{
+		int k;
+		prv->area0only = true;
+		for (k = 0; k < count; k++)
+			if (mod->leafs[k].area != 0)
+			{
+				prv->area0only = false;
+				break;
+			}
+	}
 	if (badclusters)	//FTESurf Patch 277(b): one line per map, never per leaf
 		Con_Printf(CON_WARNING "%s: %i of %i leafs have a cluster outside 0..%i (first: leaf %i = %i) -- treated as -1 (no cluster)\n",
 			mod->name, badclusters, count, clusterbound - 1, badleaf, badvalue);
@@ -6921,6 +7127,8 @@ static qboolean VBSP_LoadStaticProps(model_t *mod, qbyte *offset, size_t size, i
 		VectorCopy(ent->axis[1], prv->staticprops[i].transform.axis[1]);
 		VectorCopy(ent->axis[2], prv->staticprops[i].transform.axis[2]);
 		VectorCopy(ent->origin, prv->staticprops[i].transform.origin);
+		//FTESurf Patch 2150: what it is drawn at, which mover 19 collides it at; the per-axis case below overrides
+		VectorSet(prv->staticprops[i].authscale, ent->scale, ent->scale, ent->scale);
 
 		if (version >= 13)
 		{
@@ -6939,6 +7147,7 @@ static qboolean VBSP_LoadStaticProps(model_t *mod, qbyte *offset, size_t size, i
 				ent->scale = max(scale[0], max(scale[1], scale[2]));
 				for (j = 0; j < 3; j++)
 					VectorScale(ent->axis[j], scale[j] / ent->scale, ent->axis[j]);
+				VectorCopy(scale, prv->staticprops[i].authscale);	//FTESurf Patch 2150
 				vectorprops++;
 			}
 		}
@@ -8775,7 +8984,7 @@ static qboolean VBSP_EdictInFatPVS(model_t *mod, const pvscache_t *ent, const qb
 	They are still culled by the PVS -- VBSP_HeadnodeVisible below -- and by the
 	frustum test in the caller.  This removes one unsound test, not all of them.
 	*/
-	if (areas && ent->num_leafs != -1)
+	if (areas && ent->num_leafs != -1 && !((vbspinfo_t*)mod->meshinfo)->area0only)	//FTESurf Patch 2179
 	{
 		for (i = 1; ; i++)
 		{
@@ -8918,6 +9127,8 @@ static cvar_t *hl2_lt_baked_dir;	//FTESurf Patch 296
 //for models that have no VRAD bake.  Read in VBSP_LightPointValues and by the
 //static-prop light cache invalidation; registered in VBSP_Init.
 static cvar_t *hl2_lt_worldlight;
+static cvar_t *hl2_lt_strata_fill, *hl2_lt_strata_ambient, *hl2_lt_strata_fillmax, *hl2_lt_strata_fillsat;	//FTESurf Patch 2162
+static cvar_t *hl2_lt_strata_ambientpx;	//FTESurf Patch 2171
 static cvar_t *hl2_lt_sun;	//FTESurf Patch 1722
 static cvar_t *hl2_lt_reusecube;
 #ifdef HAVE_CLIENT
@@ -8927,6 +9138,7 @@ static void VBSP_LightPointValuesCube(struct model_s *model, const vec3_t point,
 //Read at LOAD, inside VBSP_LoadWorldLights, so an A/B needs a map change or a
 //second process -- there is no live arm and the description says so.
 static cvar_t *hl2_lt_wl21;
+static cvar_t *hl2_lt_wlv2;	//FTESurf Patch 2168
 static cvar_t *hl2_lt_wlv25;	//FTESurf Patch 1777
 /*
 FTESurf Patch 304: how the cube is folded into the shader's two slots.
@@ -9464,6 +9676,14 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 	size_t phyprobes = 0;
 	struct vbsp_phypieces_s *phypiece = NULL;	//FTESurf Patch 764
 	size_t phypieces = 0;
+	struct vbsp_scaledhull_s *scaledhull = NULL;	//FTESurf Patch 2150, sized as phyprobe is
+	struct vbsp_woundhull_s *woundhull = NULL;
+	size_t scaledhulls = 0, woundhulls = 0;
+	unsigned int scaledprops = 0, scaledkept = 0;
+	int scaledwinding = 1;
+	struct bihleaf_s *sleaf = NULL;	//FTESurf Patch 2150: the second tree's leaves, one per scaled prop at most
+	size_t sleafs = 0;
+	model_t *stree = NULL;			//...and its model, whose own memgroup holds the twins and the tree
 	model_t **sprpmiss;	//FTESurf Patch 1604, one slot per prop like phyprobe
 	size_t sprpmisses = 0;
 	qboolean vbsp_dispwindtype = cvarfuncs->GetFloat("pm_sourceversion") >= 13;	//FTESurf Patch 1630: the exe knows BIH_TRIANGLE_REWOUND
@@ -9619,6 +9839,33 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 	phyprobe = prv->numstaticprops ? plugfuncs->Malloc(sizeof(*phyprobe)*prv->numstaticprops) : NULL;
 	phypieces = 0;	//FTESurf Patch 764, sized as phyprobe is
 	phypiece = prv->numstaticprops ? plugfuncs->Malloc(sizeof(*phypiece)*prv->numstaticprops) : NULL;
+	//FTESurf Patch 2150: scaled hulls only on an exe that traces BIH_MODELSCALED, and only for .phy hulls (mode 1;
+	//2 and 3 are global overrides that never read the .phy's pieces)
+	if (vbsp_tail2150 && hl2_propcollision->ival == 1 && phypiece)
+	{
+		scaledhull = plugfuncs->Malloc(sizeof(*scaledhull)*prv->numstaticprops);
+		woundhull = plugfuncs->Malloc(sizeof(*woundhull)*prv->numstaticprops);
+		sleaf = plugfuncs->Malloc(sizeof(*sleaf)*prv->numstaticprops);
+		stree = plugfuncs->GMalloc(&mod->memgroup, sizeof(*stree));
+		scaledwinding = hl2_phywinding ? hl2_phywinding->ival : 1;	//as mod_hl2.c reads it for the model's own tree
+		if (!scaledhull || !woundhull || !sleaf || !stree)
+		{
+			plugfuncs->Free(scaledhull);
+			plugfuncs->Free(woundhull);
+			plugfuncs->Free(sleaf);
+			scaledhull = NULL;
+			woundhull = NULL;
+			sleaf = NULL;
+			stree = NULL;
+		}
+		else
+		{
+			memset(stree, 0, sizeof(*stree));
+			Q_snprintfz(stree->name, sizeof(stree->name), "%s:scaledprops", mod->name);
+			stree->type = mod->type;
+			stree->loadstate = MLS_LOADED;
+		}
+	}
 	sprpmiss = prv->numstaticprops ? plugfuncs->Malloc(sizeof(*sprpmiss)*prv->numstaticprops) : NULL;
 	vbsp_stat_phyprops = vbsp_stat_phypieces = vbsp_stat_phyrefused = vbsp_stat_phyplanes = 0;
 	vbsp_stat_phyfixprops = vbsp_stat_phyfixrefused = 0;	//Patch 888
@@ -9794,6 +10041,70 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 				else
 					vbsp_stat_phyfixrefused++;
 			}
+			if (scaledhull)
+			{	//FTESurf Patch 2150: a prop placed at a scale also gets that scale's hull (a solid-6 prop asks for its .phy)
+				const float *s = prv->staticprops[i].authscale;
+				int a;
+				qboolean scaled = prv->staticprops[i].solid == 6;
+				for (a = 0; a < 3 && scaled; a++)
+					scaled = s[a] > 0 && s[a] <= 64;	//what VBSP_LoadStaticProps let the render use
+				if (scaled && !(s[0] == 1 && s[1] == 1 && s[2] == 1))
+				{
+					struct vbsp_scaledhull_s *h = pc->ok ? VBSP_ScaledHull(stree, scaledhull, &scaledhulls, woundhull, &woundhulls,
+					                                                      scaledwinding, pc, s) : NULL;
+					struct bihtransform_s *st = (h && h->twin) ? plugfuncs->GMalloc(&mod->memgroup, sizeof(*st)) : NULL;
+					if (st)
+					{	//this leaf keeps its scale-1 shape and box, retagged; the scaled one goes in the second tree
+						struct bihleaf_s *sl = &sleaf[sleafs++];
+						const vec3_t slab = {4.125f, 4.125f, 4.125f};	//com_bih.c's 4-unit back slab behind a face, and a little
+						unsigned int j;
+						memset(st, 0, sizeof(*st));
+						memcpy(st->axis, trn->axis, sizeof(st->axis));
+						VectorCopy(trn->origin, st->origin);
+						//the scale-1 pieces' statistics count these too: VBSP_PhyBrushesT adds to vbsp_stat_phypieces either way
+						VBSP_PhyBrushesT(mod, st, &h->old, 0, NULL, &st->phybrushes, &st->numphybrushes);
+						if (pc->wrapped)
+						{
+							st->phyfix = true;
+							if (h->fix.numledges)
+								VBSP_PhyBrushesT(mod, st, &h->fix, 0, NULL, &st->phyfixbrushes, &st->numphyfixbrushes);
+						}
+						l->type = BIH_MODELSCALED;
+						sl->type = BIH_MODEL;
+						sl->data.mesh.model = h->twin;
+						sl->data.mesh.tr = st;
+						sl->data.contents = ~0u;	//as the prop leaves below
+						//its box: the scaled triangles' box turned into place and grown by the slab, and every scaled piece's
+						ClearBounds(sl->mins, sl->maxs);
+						for (j = 0; j < 8; j++)
+						{
+							vec3_t pt, w;
+							VectorSet(pt, (j&1) ? h->twin->maxs[0] : h->twin->mins[0],
+							              (j&2) ? h->twin->maxs[1] : h->twin->mins[1],
+							              (j&4) ? h->twin->maxs[2] : h->twin->mins[2]);
+							VBSP_PhyRotate(st, pt, w);
+							VectorAdd(w, st->origin, w);
+							VectorSubtract(w, slab, pt);
+							AddPointToBounds(pt, sl->mins, sl->maxs);
+							VectorAdd(w, slab, pt);
+							AddPointToBounds(pt, sl->mins, sl->maxs);
+						}
+						for (j = 0; j < st->numphybrushes; j++)
+						{
+							AddPointToBounds(st->phybrushes[j].absmins, sl->mins, sl->maxs);
+							AddPointToBounds(st->phybrushes[j].absmaxs, sl->mins, sl->maxs);
+						}
+						for (j = 0; j < st->numphyfixbrushes; j++)
+						{
+							AddPointToBounds(st->phyfixbrushes[j].absmins, sl->mins, sl->maxs);
+							AddPointToBounds(st->phyfixbrushes[j].absmaxs, sl->mins, sl->maxs);
+						}
+						scaledprops++;
+					}
+					else
+						scaledkept++;	//no readable hull at that scale: it collides at 1, as before
+				}
+			}
 		}
 
 		l->data.contents = ~0u; //yuck!
@@ -9809,6 +10120,30 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 	}
 
 	modfuncs->BIH_Build(mod, bihleaf, l-bihleaf);
+	if (vbsp_tail2150)
+	{	//FTESurf Patch 2150: counted here, from this load's own leaves (SV_SourceVersion reads them)
+		mod->scaledprops = scaledprops;
+		mod->scaledknown = true;
+		mod->scaledtree = NULL;
+		if (sleafs)
+		{	//the scaled hulls as a tree of their own, so the world's tree keeps its old shape for older pins
+			ClearBounds(stree->mins, stree->maxs);
+			for (i = 0; i < sleafs; i++)
+			{
+				AddPointToBounds(sleaf[i].mins, stree->mins, stree->maxs);
+				AddPointToBounds(sleaf[i].maxs, stree->mins, stree->maxs);
+			}
+			modfuncs->BIH_Build(stree, sleaf, sleafs);
+			mod->scaledtree = stree;
+		}
+	}
+	if (stree && mod->scaledtree != stree)
+		plugfuncs->GFreeAll(&stree->memgroup);	//nothing to publish: drop any twins built (stree exists only on a 2150 exe)
+	plugfuncs->Free(sleaf);
+	if (scaledprops || scaledkept)
+		Con_Printf("%s: %u static props placed at a scale collide at it from mover 19 (%u model/scale hulls)%s\n",
+			mod->name, scaledprops, (unsigned int)scaledhulls,
+			scaledkept ? va("; %u with no readable hull stay at scale 1", scaledkept) : "");
 	VBSP_PublishStaticMissing(mod, sprpmiss, sprpmisses);	//FTESurf Patch 1604
 	plugfuncs->Free(sprpmiss);
 	VBSP_BuildLightBIH(mod);
@@ -9830,6 +10165,22 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 	}
 	plugfuncs->Free(phypiece);
 	phypiece = NULL;
+	for (i = 0; i < scaledhulls; i++)
+	{	//FTESurf Patch 2150: the scaled points (the indices were the scale-1 pieces', freed above); twins stay with the map
+		plugfuncs->Free(scaledhull[i].old.xyz);
+		plugfuncs->Free(scaledhull[i].fix.xyz);
+	}
+	for (i = 0; i < woundhulls; i++)
+	{
+		plugfuncs->Free(woundhull[i].old.xyz);
+		plugfuncs->Free(woundhull[i].old.idx);
+		plugfuncs->Free(woundhull[i].old.ledgestart);
+		plugfuncs->Free(woundhull[i].fix.xyz);
+		plugfuncs->Free(woundhull[i].fix.idx);
+		plugfuncs->Free(woundhull[i].fix.ledgestart);
+	}
+	plugfuncs->Free(scaledhull);
+	plugfuncs->Free(woundhull);
 
 	/*
 	FTESurf Build 8: what the props are actually colliding against.
@@ -11551,6 +11902,64 @@ static qboolean VBSP_UnvisedPairVisible(const vbspinfo_t *prv, const qbyte *area
 	return pc->num_leafs < 0 || VBSP_UnvisedAreaVisible(prv, areabits, pc->areanum) ||
 		(pc->areanum2 != none && VBSP_UnvisedAreaVisible(prv, areabits, pc->areanum2));
 }
+/*FTESurf Patch 2172: AN UNVISED MAP DREW EVERY FACE IN THE WORLD, EVERY FRAME.
+
+  With no visibility lump (49 of the library's maps; bhop_anomalous is an HL1 map converted without vvis) VBSP_MarkLeaves
+  returns NULL and Patch 1271's loop above marked the faces of every leaf in a visible area -- and nothing else culls
+  them: no frustum test, so the whole map behind the camera was drawn too (bhop_anomalous: 9,661 world faces a frame
+  whichever way you look; every leaf is in area 0, which is never culled). Source does the same walk with its frustum
+  (R_RecursiveWorldNode culls by node box whatever the PVS says), and so does VBSP_RecursiveWorldNode for a vised map.
+
+  So this is that walk: the same per-node box test against the view's frustum planes, at the leaves Patch 1271's area
+  rule (area 0 and areas past numareas never culled), and the faces only MARKED, so the caller still emits them in
+  surface order (Patch 1271's batching note). No vis test: there is no vis. hl2_unvisedcull 0 is the old loop.*/
+static void VBSP_UnvisedWorldNode(const vbspinfo_t *prv, mnode_t *node, unsigned int clipflags)
+{
+	for (;;)
+	{
+		if (node->contents == FTECONTENTS_SOLID)
+			return;
+		if (clipflags)
+		{
+			int i;
+			for (i = 0; i < refdef->frustum_numplanes; i++)
+			{
+				if (!(clipflags & (1u<<i)))
+					continue;
+				switch (BOX_ON_PLANE_SIDE (node->minmaxs, node->minmaxs+3, &refdef->frustum[i]))
+				{
+				case 2:
+					return;
+				case 1:
+					if (hl2_clipflags->ival)
+						clipflags &= ~(1u<<i);
+					break;
+				}
+			}
+		}
+		if (node->contents != -1)
+		{	//a leaf
+			mleaf_t *leaf = (mleaf_t *)node;
+			msurface_t **mark;
+			int k;
+			if (!VBSP_UnvisedAreaVisible(prv, refdef->areabits, leaf->area))
+				return;
+			for (mark = leaf->firstmarksurface, k = leaf->nummarksurfaces; k > 0; k--)
+				(*mark++)->visframe = vbsp_surfsequence;
+			return;
+		}
+		VBSP_UnvisedWorldNode(prv, node->children[0], clipflags);
+		node = node->children[1];
+	}
+}
+static qboolean VBSP_UnvisedBoxInFrustum(vec3_t mins, vec3_t maxs)
+{
+	int i;
+	for (i = 0; i < refdef->frustum_numplanes; i++)
+		if (BOX_ON_PLANE_SIDE (mins, maxs, &refdef->frustum[i]) == 2)
+			return false;
+	return true;
+}
 
 //its verdict for one object, or the test's (kept); vbsp_pvs_why as the test leaves it
 //cl: the object's own cluster list (P1235 props, P1626 displacements), or NULL for the pvscache test
@@ -12023,8 +12432,11 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 		size_t i;
 		int k;
 		msurface_t *surf, **mark;
+		qboolean cull = hl2_unvisedcull->ival != 0;	//FTESurf Patch 2172
 		vbsp_surfsequence++;
-		for (i = 0; i < (size_t)mod->numleafs; i++)
+		if (cull)
+			VBSP_UnvisedWorldNode(prv, mod->nodes, (1u<<refdef->frustum_numplanes)-1);
+		else for (i = 0; i < (size_t)mod->numleafs; i++)
 		{
 			mleaf_t *leaf = &mod->leafs[i];
 			if (leaf->contents == FTECONTENTS_SOLID)
@@ -12037,7 +12449,10 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 		for (i = 0; i < prv->numdisplacements; i++)
 		{
 			dispinfo_t *d = &prv->displacements[i];
-			qboolean vis = !d->pvsclusters && VBSP_UnvisedPairVisible(prv, r_refdef->areabits, &d->pvs, 0);
+			qboolean vis;
+			if (cull && !VBSP_UnvisedBoxInFrustum(d->aamin, d->aamax))
+				continue;	//Patch 2172: off screen
+			vis = !d->pvsclusters && VBSP_UnvisedPairVisible(prv, r_refdef->areabits, &d->pvs, 0);
 			unsigned int a;
 			for (a = 0; !vis && d->pvsclusters && a < d->numpvsareas; a++)	//FTESurf Patch 1626: its own areas, not "overflowed, draw"
 				vis = VBSP_UnvisedAreaVisible(prv, r_refdef->areabits, d->pvsareas[a]);
@@ -13209,14 +13624,269 @@ static const vec3_t vbsp_boxdirections[6] =
 	{ 0, 1, 0}, { 0,-1, 0},
 	{ 0, 0, 1}, { 0, 0,-1}
 };
+/*FTESurf Patch 2162.  Strata's worldlights v2 is v1's 100-byte record with the light's modes packed above the emit type:
+  type = emit | specular<<8 | direct<<16 | indirect<<24 (momentum.fgd BaseClusteredLight: specular 0 none 2 dynamic,
+  direct 0 none 1 static 2 dynamic, indirect 0 none 1 static).  NaissanceE's 722 lamps are 0x01020201; its 187 huge
+  lights (50% falloff 30000 units) are 0x201, specular only.  Those are kept here as the fill.*/
+static void VBSP_LoadStrataFill(model_t *mod, qbyte *mod_base, vlump_t *l)
+{
+	vbspinfo_t *prv = (vbspinfo_t*)mod->meshinfo;
+	size_t i, n;
+	float scale = hl2_lt_strata_fill ? hl2_lt_strata_fill->value : 0;
+	if (sizeof(dworldlight21_t) != 100 || l->filelen % 100)
+		return;
+	//FTESurf Patch 2171: kept for the ambient either way, and baked only where the renderer does not sum them per pixel
+	//(OpenGL 3.3 with r_gl_rt_fill).  r_source_rtlights is not read: the map's render_set arrives after this load.
+	prv->strinpass = cvarfuncs->GetFloat("r_strata_inpass") > 0;
+	prv->strbake = scale > 0 && !prv->strinpass;
+	n = l->filelen / 100;
+	prv->strfill = n ? plugfuncs->GMalloc(&mod->memgroup, sizeof(*prv->strfill) * n) : NULL;
+	for (i = 0; prv->strfill && i < n; i++)
+	{
+		dworldlight_t rec;
+		struct vstratafill_s *f;
+		unsigned int type;
+		int j, emit;
+		VBSP_WorldLight21((const dworldlight21_t*)(mod_base + l->fileofs + i*100), &rec);
+		type = (unsigned int)LittleLong(rec.type);
+		emit = type & 0xff;
+		if ((emit != VWL_POINT && emit != VWL_SPOTLIGHT) || ((type >> 8) & 0xff) != 2 || ((type >> 16) & 0xff) != 0)
+			continue;
+		f = &prv->strfill[prv->numstrfill++];
+		for (j = 0; j < 3; j++)
+		{
+			f->origin[j] = LittleFloat(rec.origin[j]);
+			f->intensity[j] = LittleFloat(rec.intensity[j]) * scale;
+			f->normal[j] = LittleFloat(rec.normal[j]);
+		}
+		f->stopdot = LittleFloat(rec.stopdot);
+		f->stopdot2 = LittleFloat(rec.stopdot2);
+		f->constant_attn = LittleFloat(rec.constant_attn);
+		f->linear_attn = LittleFloat(rec.linear_attn);
+		f->quadratic_attn = LittleFloat(rec.quadratic_attn);
+		f->spot = emit == VWL_SPOTLIGHT;
+	}
+	if (prv->numstrfill && prv->strbake)
+		Con_Printf("%s: %u Strata specular-only lights baked as fill (hl2_lt_strata_fill %g)\n", mod->name,
+			(unsigned int)prv->numstrfill, scale);
+	else if (prv->numstrfill)
+		Con_Printf("%s: %u Strata specular-only lights left to the renderer, which sums them per pixel (r_strata_inpass)\n",
+			mod->name, (unsigned int)prv->numstrfill);
+}
+
+//FTESurf Patch 2162: one fill light's colour at a point, and the unit direction to it; false = none reaches.
+static qboolean VBSP_StrataFillAt(const struct vstratafill_s *f, const vec3_t point, vec3_t colour, vec3_t dir)
+{
+	float d, den, atten;
+	VectorSubtract(f->origin, point, dir);
+	d = VectorNormalize(dir);
+	den = f->constant_attn + f->linear_attn*d + f->quadratic_attn*d*d;
+	if (!(den > 0))
+		return false;
+	atten = 1 / den;
+	if (f->spot)
+	{
+		float dot = -DotProduct(dir, f->normal);
+		if (dot <= f->stopdot2)
+			return false;
+		if (dot < f->stopdot && f->stopdot > f->stopdot2)
+			atten *= (dot - f->stopdot2) / (f->stopdot - f->stopdot2);
+	}
+	VectorScale(f->intensity, atten, colour);
+	return true;
+}
+
+//FTESurf Patch 2162: the summed fill, levelled off toward hl2_lt_strata_fillmax.
+static void VBSP_StrataFillCompress(vec3_t v)
+{
+	float cap = hl2_lt_strata_fillmax ? hl2_lt_strata_fillmax->value : 0;
+	float sat = hl2_lt_strata_fillsat ? bound(0, hl2_lt_strata_fillsat->value, 1) : 1;
+	float lum = 0.2126f*v[0] + 0.7152f*v[1] + 0.0722f*v[2];
+	int c;
+	for (c = 0; c < 3; c++)
+		v[c] = lum + (v[c] - lum) * sat;
+	if (cap > 0)
+		for (c = 0; c < 3; c++)
+			v[c] = cap * v[c] / (cap + v[c]);
+}
+
+//FTESurf Patch 2171: the neutral ambient beside the bake, or beside the renderer's per-pixel lights (fitted apart); neither
+//with neither (hl2_lt_strata_fill 0 where the renderer cannot)
+static float VBSP_StrataAmbient(const vbspinfo_t *prv)
+{
+	cvar_t *c = prv->strbake ? hl2_lt_strata_ambient : prv->strinpass ? hl2_lt_strata_ambientpx : NULL;
+	return c ? max(0, c->value) : 0;
+}
+
+//FTESurf Patch 2162: the fill and ambient into a model's ambient cube (Source's six axes, VBSP_CubeAlongDir).
+static void VBSP_StrataFillCube(const vbspinfo_t *prv, const vec3_t point, vec3_t cube[6])
+{
+	static const vec3_t axes[6] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+	size_t i;
+	int k;
+	vec3_t fill[6] = {{0}};
+	if (!prv->numstrfill)
+		return;
+	for (i = 0; prv->strbake && i < prv->numstrfill; i++)
+	{
+		vec3_t colour, dir;
+		if (!VBSP_StrataFillAt(&prv->strfill[i], point, colour, dir))
+			continue;
+		for (k = 0; k < 6; k++)
+		{
+			float w = DotProduct(dir, axes[k]);
+			if (w > 0)
+				VectorMA(fill[k], w, colour, fill[k]);
+		}
+	}
+	for (k = 0; prv->strbake && k < 6; k++)
+	{
+		VBSP_StrataFillCompress(fill[k]);
+		VectorAdd(cube[k], fill[k], cube[k]);
+	}
+	if (prv->strblack)
+	{
+		float amb = VBSP_StrataAmbient(prv);
+		for (k = 0; amb > 0 && k < 6; k++)
+		{
+			cube[k][0] += amb;
+			cube[k][1] += amb;
+			cube[k][2] += amb;
+		}
+	}
+}
+
+#ifdef HAVE_CLIENT
+//FTESurf Patch 2162: linear RGB as Source's ColorRGBExp32 (value = c * 2^e / 255), for VBSP_ConvertLuxel.
+static void VBSP_LinearToRGBExp(const vec3_t rgb, qbyte out[4])
+{
+	float m = max(rgb[0], max(rgb[1], rgb[2]));
+	int e, c;
+	if (!(m > 0))
+	{
+		memset(out, 0, 4);
+		return;
+	}
+	e = bound(-128, (int)ceil(log2(m)), 127);
+	for (c = 0; c < 3; c++)
+		out[c] = (qbyte)bound(0, (int)(rgb[c] * 255 / ldexp(1, e) + 0.5f), 255);
+	out[3] = (qbyte)(signed char)e;
+}
+
+/*FTESurf Patch 2162: the fill (and the ambient, where the map's own lightmap is black) into world faces' first-style
+  luxels, added to what the lump holds.  Evaluated every 4 luxels across a face and interpolated: it changes slowly.
+  Bumped faces (four luxel sets) are left alone.*/
+static void VBSP_StrataFillLightmap(model_t *mod, const vbsp_luxeltable_t *table)
+{
+	vbspinfo_t *prv = (vbspinfo_t*)mod->meshinfo;
+	size_t i, k;
+	int si;
+	float amb;
+	unsigned int faces = 0;
+	if (!prv->numstrfill || !mod->lightdata || !prv->lightraw)
+		return;
+	prv->strblack = true;
+	for (k = 0; k + 4 <= prv->lightrawsize && prv->strblack; k += 4)
+		if (prv->lightraw[k] | prv->lightraw[k+1] | prv->lightraw[k+2])
+			prv->strblack = false;
+	amb = prv->strblack ? VBSP_StrataAmbient(prv) : 0;
+	if (!prv->strbake && !(amb > 0))
+		return;
+	for (si = 0; si < mod->numsurfaces; si++)
+	{
+		msurface_t *surf = mod->surfaces + si;
+		const struct vbsptexinfo_s *ti;
+		const float *pn;
+		float m[3][3], inv[3][3], det, sgn;
+		int w, h, gw, gh, x, y, gx, gy;
+		vec3_t *grid, nrm;
+		size_t ofs;
+		if (!surf->samples || !surf->plane || !surf->texinfo || surf->styles[0] == INVALID_LIGHTSTYLE)
+			continue;
+		ti = &prv->texinfo[surf->texinfo - mod->texinfo];
+		if (ti->bumped)
+			continue;
+		w = surf->extents[0] + 1;
+		h = surf->extents[1] + 1;
+		ofs = surf->samples - mod->lightdata;
+		if (w <= 0 || h <= 0 || ofs + (size_t)w*h*4 > prv->lightrawsize)
+			continue;
+		pn = surf->plane->normal;
+		sgn = (surf->flags & SURF_PLANEBACK) ? -1 : 1;
+		VectorScale(pn, sgn, nrm);
+		//luxel (s, t) -> world: lmvecs . P + w = s, t;  plane . P = dist
+		for (k = 0; k < 3; k++)
+		{
+			m[0][k] = ti->lmvecs[0][k];
+			m[1][k] = ti->lmvecs[1][k];
+			m[2][k] = pn[k];
+		}
+		det = m[0][0]*(m[1][1]*m[2][2]-m[1][2]*m[2][1]) - m[0][1]*(m[1][0]*m[2][2]-m[1][2]*m[2][0]) + m[0][2]*(m[1][0]*m[2][1]-m[1][1]*m[2][0]);
+		if (!(fabs(det) > 1e-8))
+			continue;
+		inv[0][0] = (m[1][1]*m[2][2]-m[1][2]*m[2][1])/det; inv[0][1] = (m[0][2]*m[2][1]-m[0][1]*m[2][2])/det; inv[0][2] = (m[0][1]*m[1][2]-m[0][2]*m[1][1])/det;
+		inv[1][0] = (m[1][2]*m[2][0]-m[1][0]*m[2][2])/det; inv[1][1] = (m[0][0]*m[2][2]-m[0][2]*m[2][0])/det; inv[1][2] = (m[0][2]*m[1][0]-m[0][0]*m[1][2])/det;
+		inv[2][0] = (m[1][0]*m[2][1]-m[1][1]*m[2][0])/det; inv[2][1] = (m[0][1]*m[2][0]-m[0][0]*m[2][1])/det; inv[2][2] = (m[0][0]*m[1][1]-m[0][1]*m[1][0])/det;
+		gw = (w - 1 + 3) / 4 + 1;
+		gh = (h - 1 + 3) / 4 + 1;
+		grid = plugfuncs->Malloc(sizeof(*grid) * gw * gh);
+		if (!grid)
+			continue;
+		for (gy = 0; gy < gh; gy++)
+			for (gx = 0; gx < gw; gx++)
+			{
+				float rhs[3];
+				vec3_t p, c, dir, acc = {0, 0, 0};
+				rhs[0] = surf->texturemins[0] + min(gx*4, w-1) + 0.5f - ti->lmvecs[0][3];
+				rhs[1] = surf->texturemins[1] + min(gy*4, h-1) + 0.5f - ti->lmvecs[1][3];
+				rhs[2] = surf->plane->dist;
+				for (k = 0; k < 3; k++)
+					p[k] = inv[k][0]*rhs[0] + inv[k][1]*rhs[1] + inv[k][2]*rhs[2];
+				VectorMA(p, 1, nrm, p);	//a unit off the face, as VRAD samples
+				for (i = 0; prv->strbake && i < prv->numstrfill; i++)
+				{
+					float d;
+					if (VBSP_StrataFillAt(&prv->strfill[i], p, c, dir) && (d = DotProduct(dir, nrm)) > 0)
+						VectorMA(acc, d, c, acc);
+				}
+				VBSP_StrataFillCompress(acc);
+				acc[0] += amb; acc[1] += amb; acc[2] += amb;
+				VectorCopy(acc, grid[gy*gw + gx]);
+			}
+		for (y = 0; y < h; y++)
+			for (x = 0; x < w; x++)
+			{
+				int x0 = x/4, y0 = y/4, x1 = min(x0+1, gw-1), y1 = min(y0+1, gh-1);
+				float fx = (x0 == x1) ? 0 : (x - x0*4) / (float)(min(x1*4, w-1) - x0*4);
+				float fy = (y0 == y1) ? 0 : (y - y0*4) / (float)(min(y1*4, h-1) - y0*4);
+				const qbyte *src = prv->lightraw + ofs + 4*(y*w + x);
+				vec3_t v;
+				qbyte enc[4];
+				float scale = ldexp(1, (signed char)src[3]) / 255;
+				for (k = 0; k < 3; k++)
+				{
+					float a = grid[y0*gw+x0][k] + (grid[y0*gw+x1][k] - grid[y0*gw+x0][k]) * fx;
+					float b = grid[y1*gw+x0][k] + (grid[y1*gw+x1][k] - grid[y1*gw+x0][k]) * fx;
+					v[k] = src[k] * scale + a + (b - a) * fy;
+				}
+				VBSP_LinearToRGBExp(v, enc);
+				((unsigned int*)surf->samples)[y*w + x] = VBSP_ConvertLuxel(enc, table);
+			}
+		plugfuncs->Free(grid);
+		faces++;
+	}
+	Con_DPrintf("%s: Strata fill baked into %u faces' lightmaps%s\n", mod->name, faces, prv->strblack ? " (black lightmap: ambient added)" : "");
+}
+#endif
+
 static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, vlump_t *ldr, qboolean usehdr, int bspversion)
 {
 	vbspinfo_t	*prv = (vbspinfo_t*)mod->meshinfo;
 	vlump_t		*l;
 	dworldlight_t *in;
 	size_t		i, count, kept = 0, stride;
-	size_t		drop_sky = 0, drop_style = 0, drop_cube = 0, drop_cluster = 0, drop_v25 = 0;
-	qboolean	v21;
+	size_t		drop_sky = 0, drop_style = 0, drop_cube = 0, drop_cluster = 0, drop_v25 = 0, drop_rt = 0;
+	qboolean	v21, v2;
 	//FTESurf Patch 1777: Strata (BSP v25) keeps a map's local lights off unbaked models -- see hl2_lt_wlv25
 	qboolean	v25drop = bspversion >= 25 && hl2_lt_wlv25 && hl2_lt_wlv25->ival;
 
@@ -13242,7 +13912,12 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 	//Anything else is still refused -- this accepts the two layouts it can name,
 	//it does not accept "whatever stride divides the lump", which is how a wrong
 	//guess would look from here.
-	v21 = (l->version == 1) && hl2_lt_wl21 && hl2_lt_wl21->ival;
+	if (l->version == 2)
+		VBSP_LoadStrataFill(mod, mod_base, l);	//FTESurf Patch 2162: its fill lights
+	//FTESurf Patch 2168: version 2 is version 1's record with the light's modes packed above the emit type
+	//(VBSP_LoadStrataFill); its static lights are read as version 1's are
+	v2 = (l->version == 2) && hl2_lt_wlv2 && hl2_lt_wlv2->ival;
+	v21 = ((l->version == 1) && hl2_lt_wl21 && hl2_lt_wl21->ival) || v2;
 	if (l->version != 0 && !v21)
 	{	//Two different reasons land here and they want different words: a version
 		//nobody has a layout for, versus Strata's version 1 turned off by hand.
@@ -13251,6 +13926,9 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 		if (l->version == 1)
 			Con_DPrintf("%s: worldlights lump is Strata's version 1 -- skipped by hl2_lt_wl21 0"
 				CON_WARNING " (models fall back to bounce-only lighting)\n", mod->name);
+		else if (l->version == 2)
+			Con_DPrintf("%s: worldlights lump is Strata's version 2 -- skipped by hl2_lt_wlv2 0"
+				CON_WARNING " (models fall back to bounce-only lighting, and no sun)\n", mod->name);
 		else
 			Con_DPrintf("%s: worldlights lump is version %i -- skipped" CON_WARNING
 				" (only 0 and Strata's 1 have a known layout; models keep bounce-only lighting)\n",
@@ -13288,6 +13966,17 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 		style = LittleLong(rec.style);
 		flags = LittleLong(rec.flags);
 		cluster = LittleLong(rec.cluster);
+		if (v2)
+		{	//FTESurf Patch 2168: emit | specular<<8 | direct<<16 | indirect<<24.  A static light (direct 1), or one with
+			//no modes at all (an older Strata compile: 48,000 of the library's records), is VRAD's light as in version 1.
+			//Direct 2 is drawn in realtime (the light_rt import) and direct 0 with a mode is specular-only (P2162's
+			//fill): adding either to models' light would count it twice or light what Strata does not.
+			unsigned int t = (unsigned int)type;
+			unsigned int spec = (t >> 8) & 0xff, direct = (t >> 16) & 0xff, indirect = (t >> 24) & 0xff;
+			if (!(direct == 1 || (!spec && !direct && !indirect)))
+				{ drop_rt++; continue; }
+			type = t & 0xff;
+		}
 
 		if (type == VWL_SKYLIGHT && style == 0 && !(flags & DWL_FLAGS_INAMBIENTCUBE) && !prv->sun_have)
 		{	//FTESurf Patch 1722
@@ -13334,11 +14023,11 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 	//FTESurf Patch 308 adds the layout to it, because "v21 accepted" and "v21
 	//still refused" were previously distinguishable only by the ABSENCE of this
 	//line, and an absent line reads as "the map has no worldlights".
-	Con_DPrintf("%s: worldlights %s v%i (%u-byte%s), %u of %u usable (%u sky, %u styled, %u already in cube, %u clusterless, %u Strata v25 hl2_lt_wlv25)%s\n",
+	Con_DPrintf("%s: worldlights %s v%i (%u-byte%s), %u of %u usable (%u sky, %u styled, %u already in cube, %u clusterless, %u Strata v25 hl2_lt_wlv25, %u realtime or specular-only)%s\n",
 		mod->name, (l == hdr) ? "HDR" : "LDR", l->version,
 		(unsigned)stride, v21 ? ", Strata" : "",
 		(unsigned)kept, (unsigned)count, (unsigned)drop_sky, (unsigned)drop_style,
-		(unsigned)drop_cube, (unsigned)drop_cluster, (unsigned)drop_v25,
+		(unsigned)drop_cube, (unsigned)drop_cluster, (unsigned)drop_v25, (unsigned)drop_rt,
 		(kept || drop_v25) ? "" : CON_WARNING" -- hl2_lt_worldlight can do nothing on this map");
 }
 
@@ -14183,6 +14872,7 @@ static void VBSP_LightPointCubeEx(struct model_s *model, const vec3_t point, vec
 		if (prv->numworldlights && hl2_lt_worldlight && hl2_lt_worldlight->ival && !prv->wl_suppress)
 			VBSP_AddWorldLightCube(model, point, leafcube, false, false);	//the LEVEL: suppression stands
 		VBSP_AddSunCube(model, point, leafcube, false);	//FTESurf Patch 1722
+		VBSP_StrataFillCube(prv, point, leafcube);	//FTESurf Patch 2162
 		//Share the raw cube, never its encoded/folded/floored output.
 		if (res_cube)
 			memcpy(res_cube, leafcube, sizeof(leafcube));
@@ -14583,6 +15273,7 @@ static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t poin
 	if (!leaflight->count)
 		return false;
 	VBSP_LeafAmbientCube(model->leafs + leafnum, leaflight, point, cube);
+	VBSP_StrataFillCube(prv, point, cube);	//FTESurf Patch 2162
 	if (report)
 	{
 		const float *mm = model->leafs[leafnum].minmaxs;
@@ -15377,10 +16068,13 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 		//bare, like its two neighbours: a missing or malformed optional lighting
 		//lump must leave props on bounce-only light, never fail the map load.
 		VBSP_LoadWorldLights						(mod, mod_base, &header.lumps[VLUMP_WORLDLIGHTS_HDR], &header.lumps[VLUMP_WORLDLIGHTS_LDR], usehdr, header.version);
+		//FTESurf Patch 2162: the engine's light_rt import leaves out the lights baked here (gl_rlight.c)
+		cvarfuncs->ForceSetString("hl2_lt_strata_baked", va("%u", prv->strbake ? (unsigned int)prv->numstrfill : 0u));
 		{	//FTESurf Patch 1781: the sun the sun page is in units of (lightmapped.glsl); 0 = the shaders keep the bake
 			char sunlm[96] = "0 0 0", sundir[96] = "0 0 -1";
 #ifdef HAVE_CLIENT
 			VBSP_SunPageToIndirect(mod, luxtable);
+			VBSP_StrataFillLightmap(mod, luxtable);	//FTESurf Patch 2162
 #endif
 			if (mod->sunvisdata && prv->sun_have)
 			{
@@ -15604,12 +16298,19 @@ static qboolean VBSP_LoadMap (model_t *mod, void *filein, size_t filelen)
 		mod = modfuncs->BeginSubmodelLoad(name);
 		//FTESurf Patch 1717: only as much of model_t as the exe has (its tails, com_mesh.h); a whole-struct copy
 		//on an older exe ran past this slot into the next model's name
-		memcpy(mod, wmod, vbsp_tail1919 ? sizeof(*mod) : vbsp_tail1748 ? offsetof(model_t, LightPointSource) :
+		memcpy(mod, wmod, vbsp_tail2150 ? sizeof(*mod) : vbsp_tail1919 ? offsetof(model_t, scaledprops) :
+			vbsp_tail1748 ? offsetof(model_t, LightPointSource) :
 			vbsp_tail1717 ? offsetof(model_t, farfixbrushes) :
 			vbsp_tail1713 ? offsetof(model_t, LightPointFold) :
 			hl2_bodyparts ? offsetof(model_t, vphysalt) : offsetof(model_t, geombase));
 		mod->archive = NULL;
 		mod->entities_raw = NULL;
+		if (vbsp_tail2150)
+		{	//FTESurf Patch 2150: the world's, not this submodel's (they are filled in later, but not by this copy)
+			mod->scaledtree = NULL;
+			mod->scaledprops = 0;
+			mod->scaledknown = false;
+		}
 		mod->submodelof = wmod;
 		Q_strncpyz(mod->publicname, name, sizeof(mod->publicname));
 		Q_snprintfz (mod->name, sizeof(mod->name), "*%i:%s", i, wmod->name);
@@ -16003,6 +16704,7 @@ qboolean VBSP_Init(void)
 	vbsp_tail1748 = plugfuncs->GetEngineInterface(plugmodeltail1748_name, sizeof(int)) != NULL;	//FTESurf Patch 1748
 	vbsp_tail1812 = plugfuncs->GetEngineInterface(plugmodeltail1812_name, sizeof(int)) != NULL;	//FTESurf Patch 1812
 	vbsp_tail1919 = plugfuncs->GetEngineInterface(plugmodeltail1919_name, sizeof(int)) != NULL;	//FTESurf Patch 1919
+	vbsp_tail2150 = plugfuncs->GetEngineInterface(plugmodeltail2150_name, sizeof(int)) != NULL;	//FTESurf Patch 2150
 
 	//nettest: a dedicated/headless server has no client Image/renderer interface (the same condition the
 	//"hl2: VTF/VMT/TTH support unavailable" banners report).  Mark qrenderer QR_NONE so the renderer-only
@@ -16050,6 +16752,7 @@ qboolean VBSP_Init(void)
 		hl2_visdebug = cvarfuncs->GetNVFDG("hl2_visdebug", "0", 0, "Print Source area visibility and 300-frame leaf-walk statistics (also requires developer). Does not change visibility.", MAPOPTIONS);
 		hl2_novis = cvarfuncs->GetNVFDG("r_novis", "0", 0, "Draw every leaf, ignoring the PVS. Diagnostic: makes a vis problem visible by removing vis.", MAPOPTIONS);
 		hl2_clipflags = cvarfuncs->GetNVFDG("hl2_clipflags", "1", 0, "FTESurf Patch 831: the world walk stops testing a frustum plane below a node wholly in front of it. 0 tests every plane at every node (the A/B).", MAPOPTIONS);
+		hl2_unvisedcull = cvarfuncs->GetNVFDG("hl2_unvisedcull", "1", 0, "FTESurf Patch 2172: a map with no visibility data still frustum-culls its world faces and displacements (Patch 1271's area rule unchanged). 0 draws every face of every visible area, as before (the A/B).", MAPOPTIONS);
 		hl2_propcand = cvarfuncs->GetNVFDG("hl2_propcand", "256", 0, "FTESurf Patch 1889: each view level keeps the list of static props it could draw while its PVS memo (hl2_pvsmemo) stands and its eye stays within this many units of where the list was made; the frames between walk only that list. Exact: a prop is left off only when its fade distance, the PVS and the sun shadow's reach rule it out for any eye in that ball. 0 walks every prop every frame (the A/B).", MAPOPTIONS);
 		hl2_pvsmemo = cvarfuncs->GetNVFDG("hl2_pvsmemo", "1", 0, "FTESurf Patch 1261: keep each view level's static-prop and displacement PVS verdicts while its clusters, area and area connections are unchanged, instead of testing every one each frame. 0 tests every frame (the A/B).", MAPOPTIONS);
 		hl2_pvscache = cvarfuncs->GetNVFDG("hl2_pvscache", "1", 0, "FTESurf (P273): reuse the answer to the whole-tree entity-visibility descent when the same node is asked about the same PVS. Exact, not approximate -- the test is a pure function of those two. Measured on surf_tensor2 it was 98% of the listen server's per-frame cost. 0 restores the old recompute-every-time behaviour, so a suspected culling bug is a one-command A/B.", MAPOPTIONS);
@@ -16462,12 +17165,19 @@ qboolean VBSP_Init(void)
 		cmdfuncs->AddCommand("hl2_lt_prewarm_info", VBSP_PropLightWarmInfo_f, "FTESurf Patch 1364: what the last hl2_lt_prewarm pass solved.");
 		hl2_lt_reusecube = cvarfuncs->GetNVFDG("hl2_lt_reusecube", "1", 0, "Reuse the exact unbaked static-prop lighting cube instead of tracing it twice. 0 keeps the original two queries. Dynamic/approximate, baked and other lighting functions retain their original paths.", "");
 		hl2_lt_sun = cvarfuncs->GetNVFDG("hl2_lt_sun", "1", 0, "FTESurf Patch 1722: light models with no VRAD bake from the map's sun (emit_skylight) where a trace toward it ends on sky, as Source's light cache does. 0: no sun on models (the pre-1722 picture).", MAPOPTIONS);
+		hl2_lt_strata_fill = cvarfuncs->GetNVFDG("hl2_lt_strata_fill", "0.0001", CVAR_MAPLATCH, "FTESurf Patch 2162: Strata light_rt that have no direct light and dynamic specular only (NaissanceE's huge fill lights) are baked into models' ambient cubes and the world lightmap at load, scaled by this, instead of drawn as realtime light passes. Since Patch 2171 only where the renderer does not sum them per pixel (r_strata_inpass 0: Vulkan, older OpenGL, r_gl_rt_fill 0); there r_source_rtlights 2 draws them. 0: never baked.", MAPOPTIONS);
+		hl2_lt_strata_fillsat = cvarfuncs->GetNVFDG("hl2_lt_strata_fillsat", "0.3", CVAR_MAPLATCH, "FTESurf Patch 2162: the baked fill's colour saturation (0 grey .. 1 as authored). NaissanceE's 183 fill lights are pink and Momentum shows its fill nearly neutral.", MAPOPTIONS);
+		hl2_lt_strata_fillmax = cvarfuncs->GetNVFDG("hl2_lt_strata_fillmax", "0.25", CVAR_MAPLATCH, "FTESurf Patch 2162: the baked fill levels off toward this linear value (cap*x/(cap+x)): the lights are hundreds of times brighter near their origins than across the level, and Momentum shows them compressed.", MAPOPTIONS);
+		cvarfuncs->GetNVFDG("hl2_lt_strata_baked", "0", 0, "FTESurf Patch 2162: read-only report, set at each Source map load: how many Strata light_rt the hl2 plugin baked (hl2_lt_strata_fill); the engine's realtime import leaves those out.", MAPOPTIONS);
+		hl2_lt_strata_ambient = cvarfuncs->GetNVFDG("hl2_lt_strata_ambient", "0.02", CVAR_MAPLATCH, "FTESurf Patch 2162: with that bake, a neutral linear ambient added beside it on a map whose own baked lighting is black (Momentum lights such maps evenly where our cube would be zero).", MAPOPTIONS);
+		hl2_lt_strata_ambientpx = cvarfuncs->GetNVFDG("hl2_lt_strata_ambientpx", "0.08", CVAR_MAPLATCH, "FTESurf Patch 2171: hl2_lt_strata_ambient where the renderer lights the specular-only lights per pixel instead of the bake (r_strata_inpass): fitted with r_source_specularonly 1 to Lex's Momentum screenshots of bhop_naissancee_act1ab, whose shadowed walls are neutral grey.", MAPOPTIONS);
 		hl2_lt_worldlight = cvarfuncs->GetNVFDG("hl2_lt_worldlight", "1", 0, "Light models with no VRAD bake from the map's worldlights as well as the leaf ambient cube, as Source's light cache does.\n0: the leaf ambient cube alone, which VRAD fills with BOUNCE ONLY, so a prop with no .vhv draws at roughly a fifth of its Source brightness. This is the falsifier -- it is bit-for-bit the pre-302 behaviour.\n1: default. Add the direct contribution of every emit_surface/point/spotlight whose cluster is in the sample point's PVS. The sun (emit_skylight) comes in through hl2_lt_sun where a trace reaches sky (Patch 1722); 0 here drops it too. Does nothing to props that DO have a .vhv bake; their direct light is already in it.", MAPOPTIONS);
 		//FTESurf Patch 308.  Registered here, beside the term it feeds, and NOT
 		//latched: VBSP_LoadWorldLights reads it once per map load, so changing it
 		//needs a map change to take effect and the description has to say so.
 		cvarfuncs->GetNVFDG("hl2_bspversion", "0", 0, "FTESurf Patch 1780: set at each Source map load to its BSP version (25: Strata). Read by the game; setting it does nothing.", MAPOPTIONS);
 		hl2_lt_wlv25 = cvarfuncs->GetNVFDG("hl2_lt_wlv25", "0", 0, "FTESurf Patch 1777 (default 0 since Patch 1805): on a Strata (BSP v25) map, light models that have no VRAD bake from the leaf ambient cube and the sun only, not the map's point/spot/surface lights.\n0: default since Patch 1805 -- Momentum does light them: bhop_canals save 39/0025 (the same room as save 28) shows the cans and the rusty barrel lit by the fluorescent and the cyan spot, 0013 the red toolbox; with 1 they drew black.\n1: Patch 1777's rule. Measured on bhop_canals (save 28): Momentum lights the floor under the barrels, jerry cans and crates with the room's fluorescent and an outdoor spot (lightmap 0.9-1.4 linear) but draws those prop_dynamics at roughly the leaf cube alone; adding the two lights drew them 2-18x too bright beside the walls.\nRead at map load.", MAPOPTIONS);
+		hl2_lt_wlv2 = cvarfuncs->GetNVFDG("hl2_lt_wlv2", "1", 0, "FTESurf Patch 2168: read the worldlights lump of a newer Strata map (lump version 2: version 1's record with the light's modes above the emit type; 111 of the library's 2,335 maps).\n1: default. Its static lights (direct mode 1, or no modes at all) light models and give the sun, as on a version-1 map. Realtime (direct 2) and specular-only lights stay out: the light_rt import draws them, or Patch 2162 bakes them.\n0: skip it, the pre-2168 behaviour (models bounce-only, no sun).\nRead at map load.", MAPOPTIONS);
 		hl2_lt_wl21 = cvarfuncs->GetNVFDG("hl2_lt_wl21", "1", 0, "Read the worldlights lump of a v21 (Strata) map, whose record is 100 bytes rather than 88.\n0: refuse it, the pre-308 behaviour. 123 of the 1314 installed maps ship this lump version, so hl2_lt_worldlight -- and with it Patch 304's fold -- silently did nothing on any of them, including surf_fantasy.\n1: default. The layout is a single 12-byte insertion after `normal` (Strata's shadow_cast_offset, zero on all 39,641 lights measured), derived by pairing the CS:S and Momentum builds of surf_fantasy light-for-light rather than guessed: every field that must survive a recompile agrees on 777 of 777, and across all 123 maps every light yields a valid type, a valid style and a unit normal.\nRead at map load -- an A/B needs a map change or a second process.", MAPOPTIONS);
 
 		/*

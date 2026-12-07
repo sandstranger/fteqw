@@ -23,6 +23,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifdef GLQUAKE
 #include "glquake.h"
+#include "gl_draw.h"
 #include "r_latewarp.h"	//FTESurf Patch 1914
 #include "renderque.h"
 #include "shader.h"
@@ -117,6 +118,199 @@ static fbostate_t fbo_postproc_cube;
 // KrimZon - init post processing - called in GL_CheckExtensions, when they're called
 // I put it here so that only this file need be changed when messing with the post
 // processing shaders
+/*FTESurf Patch 2183: temporal anti-aliasing, r_taa (OpenGL).
+
+  Each frame the main view's projection is offset by a sub-pixel amount (an 8-step Halton pattern), and a pass right after
+  the scene resolve blends the new frame into the previous output (two RGBA16F targets, alternated). The previous output is
+  found per pixel by reprojecting its depth with last frame's camera (one matrix: this frame's UNJITTERED clip space to
+  last frame's, built in double from the two cameras), and it is clipped to this frame's colours around the pixel
+  (variance clipping in YCoCg) so moving and uncovered things do not ghost. The viewmodel (drawn in the near third of the
+  depth range) reprojects with no motion: it moves with the camera. A teleport (r_taa_reset), a map, a size change or a
+  frame without the pass starts the blend again. Only the first world view of a frame; render-target views, stereo,
+  r_latewarp and r_renderscale views draw as before. Replaces FXAA while on.*/
+extern cvar_t r_taa, r_taa_blend, r_taa_jitter, r_taa_reset, r_taa_motion;
+float r_taa_reproj[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};	//SP_M_TAAREPROJ
+float r_taa_params[4];											//SP_E_TAAPARAMS
+float r_taa_reprojfar[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};	//SP_M_TAAREPROJFAR
+static struct
+{
+	qboolean jitter;			//the view being set up takes the offset (R_SetupGL)
+	float jx, jy;				//this frame's offset, in clip units
+	double curpv[16];			//this view's unjittered projection * view
+	double curpvfar[16];		//and with the view's translation removed: a point infinitely far away
+	float fardepth;				//window depth 1024 units ahead (the far answer is tried beyond it)
+	double prevpvfar[16];
+	qboolean curpvset;
+	double prevpv[16];			//last frame's
+	vec3_t prevorg;
+	int lastframe;				//host_framecount of the last pass
+	int w, h;
+	const model_t *world;
+	qboolean valid;
+	unsigned int seq, parity;
+	fbostate_t fbo;
+	shader_t *shader[2];		//writes target N, reads the other as its history
+} taa;
+static void R_TAA_MatMul(const double *a, const double *b, double *out)
+{	//column major, as Matrix4_Multiply
+	int i, j, k;
+	for (i = 0; i < 4; i++)
+		for (j = 0; j < 4; j++)
+		{
+			double v = 0;
+			for (k = 0; k < 4; k++)
+				v += a[k*4+j] * b[i*4+k];
+			out[i*4+j] = v;
+		}
+}
+static qboolean R_TAA_MatInvert(const double *m, double *out)
+{
+	double inv[16], det;
+	int i;
+	inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+	inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+	inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+	inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+	inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+	inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+	inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+	inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+	inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6];
+	inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6];
+	inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5];
+	inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5];
+	inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6];
+	inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6];
+	inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5];
+	inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5];
+	det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+	if (!det || !isfinite(det))
+		return false;
+	det = 1.0 / det;
+	for (i = 0; i < 16; i++)
+		out[i] = inv[i] * det;
+	return true;
+}
+static float R_TAA_Halton(unsigned int i, unsigned int base)
+{
+	float f = 1, r = 0;
+	while (i)
+	{
+		f /= base;
+		r += f * (i % base);
+		i /= base;
+	}
+	return r;
+}
+//R_SetupGL, the main view: keep the unjittered camera for the reprojection, then offset the projection
+static void R_TAA_SetupView(void)
+{
+	double p[16], v[16];
+	int i;
+	for (i = 0; i < 16; i++)
+	{
+		p[i] = r_refdef.m_projection_std[i];
+		v[i] = r_refdef.m_view[i];
+	}
+	R_TAA_MatMul(p, v, taa.curpv);
+	{	//the window depth of a point 1024 units ahead, by this projection
+		double cz = p[10] * -1024.0 + p[14], cw = p[11] * -1024.0 + p[15];
+		taa.fardepth = (cw > 0) ? 0.5 * (cz / cw) + 0.5 : 2;
+	}
+	v[12] = v[13] = v[14] = 0;
+	R_TAA_MatMul(p, v, taa.curpvfar);
+	taa.curpvset = true;
+	//column 2 rows 0/1: a constant clip-space shift (sign does not matter for a symmetric pattern)
+	r_refdef.m_projection_std[8] += taa.jx;
+	r_refdef.m_projection_std[9] += taa.jy;
+	r_refdef.m_projection_view[8] += taa.jx;
+	r_refdef.m_projection_view[9] += taa.jy;
+}
+static shader_t *R_TAA_Shader(unsigned int parity)
+{
+	if (!taa.shader[parity])
+		taa.shader[parity] = R_RegisterShader(parity ? "fte_taa1" : "fte_taa0", SUF_NONE, va(
+			"{\n"
+				"program ftesurf_taa\n"
+				"affine\n"
+				"{\n"
+					"map $sourcecolour\n"
+					"nodepthtest\n"
+				"}\n"
+				"{\n"
+					"map $sourcedepth\n"
+				"}\n"
+				"{\n"
+					"map $rt:rt/$taa%u\n"
+				"}\n"
+			"}\n", !parity));
+	return taa.shader[parity];
+}
+//the pass: right after the scene resolve, before any other post-processing. Returns the blended frame (an RGBA16F target).
+static texid_t R_TAA_Pass(texid_t sourcetex, texid_t sourcedepth)
+{
+	unsigned int w = sourcetex->width, h = sourcetex->height, parity = taa.parity & 1;
+	shader_t *sh;
+	texid_t out;
+	vec3_t moved;
+	qboolean reset;
+	double inv[16], r[16];
+	int i;
+	if (!taa.curpvset)
+		return sourcetex;
+	//both targets first: the shader maps the other one by name
+	R2D_RT_Configure(parity ? "rt/$taa0" : "rt/$taa1", w, h, PTI_RGBA16F, RT_IMAGEFLAGS);
+	out = R2D_RT_Configure(parity ? "rt/$taa1" : "rt/$taa0", w, h, PTI_RGBA16F, RT_IMAGEFLAGS);
+	sh = R_TAA_Shader(parity);
+	if (!TEXVALID(out) || !sh || !sh->prog)
+		return sourcetex;
+	VectorSubtract(r_refdef.vieworg, taa.prevorg, moved);
+	reset = !taa.valid || taa.w != (int)w || taa.h != (int)h || taa.world != cl.worldmodel || taa.lastframe != host_framecount - 1 ||
+		DotProduct(moved, moved) > r_taa_reset.value * r_taa_reset.value;
+	if (!reset && R_TAA_MatInvert(taa.curpv, inv))
+	{
+		R_TAA_MatMul(taa.prevpv, inv, r);
+		for (i = 0; i < 16; i++)
+			r_taa_reproj[i] = r[i];
+		//the 3D sky and the skybox are drawn over sky surfaces much nearer than what they show: the shader also
+		//tries the far answer and keeps the history that matches
+		if (R_TAA_MatInvert(taa.curpvfar, inv))
+		{
+			R_TAA_MatMul(taa.prevpvfar, inv, r);
+			for (i = 0; i < 16; i++)
+				r_taa_reprojfar[i] = r[i];
+		}
+		else
+			memcpy(r_taa_reprojfar, r_taa_reproj, sizeof(r_taa_reprojfar));
+	}
+	else
+		reset = true;
+	r_taa_params[0] = reset ? 1 : bound(0.02, r_taa_blend.value, 1);
+	r_taa_params[1] = 0.3333;	//R_SetupGL: the viewmodel draws in window depth 0..1/3
+	r_taa_params[2] = taa.fardepth;
+	r_taa_params[3] = max(0, r_taa_motion.value);
+	if (R2D_Flush)
+		R2D_Flush();
+	GLBE_FBO_Sources(sourcetex, sourcedepth);
+	GLBE_FBO_Update(&taa.fbo, 0, &out, 1, r_nulltex, w, h, 0);
+	qglViewport(0, 0, w, h);
+	R2D_ScalePic(0, 0, vid.fbvwidth, vid.fbvheight, sh);
+	if (R2D_Flush)
+		R2D_Flush();
+	GLBE_RenderToTextureUpdate2d(true);
+
+	memcpy(taa.prevpv, taa.curpv, sizeof(taa.prevpv));
+	memcpy(taa.prevpvfar, taa.curpvfar, sizeof(taa.prevpvfar));
+	VectorCopy(r_refdef.vieworg, taa.prevorg);
+	taa.lastframe = host_framecount;
+	taa.w = w;
+	taa.h = h;
+	taa.world = cl.worldmodel;
+	taa.valid = true;
+	taa.parity ^= 1;
+	return out;
+}
+
 static void GL_InitSceneProcessingShaders_WaterWarp (void)
 {
 	scenepp_waterwarp = NULL;
@@ -149,6 +343,8 @@ void GL_ShutdownPostProcessing(void)
 	GLBE_FBO_Destroy(&fbo_gameview);
 	GLBE_FBO_Destroy(&fbo_postproc);
 	GLBE_FBO_Destroy(&fbo_postproc_cube);
+	GLBE_FBO_Destroy(&taa.fbo);	//FTESurf Patch 2183
+	taa.valid = false;
 	GL_LateWarp2_Shutdown();	//FTESurf Patch 1928: the presenter stops and hands the window back first
 	GLBE_FBO_Destroy(&fbo_lwhud);	//FTESurf Patch 1914 (Destroy hands the window back first)
 	GLBE_FBO_Destroy(&fbo_lwscene);
@@ -162,6 +358,8 @@ void GL_InitSceneProcessingShaders (void)
 		GL_InitSceneProcessingShaders_WaterWarp();
 	}
 
+	taa.shader[0] = taa.shader[1] = NULL;	//FTESurf Patch 2183
+	taa.valid = false;
 	scenepp_gamma = R_RegisterShader("fte_scenegamma", 0, 
 		"{\n"
 			"program defaultgammacb\n"
@@ -676,6 +874,8 @@ static void R_SetupGL (const float eyematrix[12]/*can be null*/, const vec4_t fo
 		r_refdef.m_projection_view[2+4*3] *= 0.333;
 		r_refdef.m_projection_view[14] -= 0.666;
 
+		if (taa.jitter && !projmatrix && r_refdef.useperspective)
+			R_TAA_SetupView();	//FTESurf Patch 2183: before the copy, so portal and water views share the offset
 		memcpy(r_refdef.m_projection_noclip, r_refdef.m_projection_std, sizeof(r_refdef.m_projection_noclip));	//FTESurf Patch 771: portal views inherit it unclipped
 
 		GL_ViewportUpdate();
@@ -1708,6 +1908,100 @@ qboolean R_SourceRefractIntoAir(const refdef_t *outer, const batch_t *batch, int
 		(flags & SHADER_HASREFRACTDEPTH) && !(flags & (SHADER_HASPORTAL|SHADER_HASRIPPLEMAP));
 }
 
+/*FTESurf Patch 2151: a portal door's far view culls to the door's rectangle on screen.
+  The far view drew everything in the far eye's whole frustum (upstream's "we can probably scissor a smaller frusum"),
+  but its image is only ever seen through the aperture: it is drawn into a screen-sized target the door samples at its
+  own screen position (or straight into the framebuffer behind the door's depth mask), with the outer view's projection.
+  So its four side planes are rebuilt through the aperture's screen rectangle (every mesh vertex, grown by
+  r_portal_aperturecull pixels), which the world walk, the HL2 plugin's leaf/prop culls and the entity culls all read.
+  Left alone when a vertex is at or behind the outer eye, the far view has a projection of its own, or the rectangle is
+  the whole screen.*/
+extern cvar_t r_portal_aperturecull;
+extern int SignbitsForPlane (mplane_t *out);
+static struct
+{
+	unsigned int views, culled, off, mesh, proj, behind, whole;
+	double area;	//sum of the culled rectangles' share of the screen
+} r_apstats;
+void R_PortalApertureStats_f(void)
+{
+	Con_Printf("r_portal_aperturecull %g: %u door views, %u culled (mean rectangle %.1f%% of the screen); kept whole: %u off, %u no mesh, %u other projection, %u vertex behind the eye, %u rectangle is the screen\n",
+		r_portal_aperturecull.value, r_apstats.views, r_apstats.culled, r_apstats.culled ? 100 * r_apstats.area / r_apstats.culled : 0,
+		r_apstats.off, r_apstats.mesh, r_apstats.proj, r_apstats.behind, r_apstats.whole);
+	memset(&r_apstats, 0, sizeof(r_apstats));
+}
+static void R_PortalApertureFrustum(batch_t *batch, const refdef_t *outer, float *vmat)
+{
+	float mvp[16], v[4], c[4], k[4], scale, mx, my;
+	float x0 = 1, x1 = -1, y0 = 1, y1 = -1;
+	int m, i, j;
+	mesh_t *mesh;
+	entity_t *e = batch->ent;
+	mplane_t *p;
+
+	r_apstats.views++;
+	if (r_portal_aperturecull.value <= 0 || (r_novis.ival & 4) || r_refdef.frustum_numplanes < 4)
+		{ r_apstats.off++; return; }
+	if (!batch->mesh || batch->meshes <= batch->firstmesh || outer->pxrect.width < 2 || outer->pxrect.height < 2)
+		{ r_apstats.mesh++; return; }
+	if (memcmp(outer->m_projection_std, r_refdef.m_projection_std, sizeof(outer->m_projection_std)))
+		{ r_apstats.proj++; return; }
+	scale = (e && e != &r_worldentity && e->scale > 0) ? e->scale : 1;
+	Matrix4_Multiply(outer->m_projection_std, outer->m_view, mvp);
+	for (m = batch->firstmesh; m < batch->meshes; m++)
+	{
+		mesh = batch->mesh[m];
+		if (!mesh || !mesh->xyz_array || !mesh->numvertexes)
+			{ r_apstats.mesh++; return; }
+		for (i = 0; i < mesh->numvertexes; i++)
+		{
+			if (!e || e == &r_worldentity)
+				VectorCopy(mesh->xyz_array[i], v);
+			else
+				for (j = 0; j < 3; j++)
+					v[j] = e->origin[j] + scale * (mesh->xyz_array[i][0]*e->axis[0][j] + mesh->xyz_array[i][1]*e->axis[1][j] + mesh->xyz_array[i][2]*e->axis[2][j]);
+			v[3] = 1;
+			Matrix4x4_CM_Transform4(mvp, v, c);
+			if (c[3] < 1)
+				{ r_apstats.behind++; return; }	//at or behind the outer eye: the aperture may fill the screen
+			x0 = min(x0, c[0] / c[3]);
+			x1 = max(x1, c[0] / c[3]);
+			y0 = min(y0, c[1] / c[3]);
+			y1 = max(y1, c[1] / c[3]);
+		}
+	}
+	mx = 2 * r_portal_aperturecull.value / outer->pxrect.width;
+	my = 2 * r_portal_aperturecull.value / outer->pxrect.height;
+	x0 = max(-1, x0 - mx);
+	x1 = min(1, x1 + mx);
+	y0 = max(-1, y0 - my);
+	y1 = min(1, y1 + my);
+	if (x0 >= x1 || y0 >= y1 || (x0 <= -1 && x1 >= 1 && y0 <= -1 && y1 >= 1))
+		{ r_apstats.whole++; return; }
+	r_apstats.culled++;
+	r_apstats.area += (x1 - x0) * (y1 - y0) / 4;
+
+	//R_SetFrustum's planes 0-3 (x <= w, x >= -w, y <= w, y >= -w) through the rectangle, for the far view's matrices
+	Matrix4_Multiply(r_refdef.m_projection_std, vmat, mvp);
+	for (i = 0; i < 4; i++)
+	{
+		float b = (i == 0) ? x1 : (i == 1) ? x0 : (i == 2) ? y1 : y0;
+		float sgn = (i & 1) ? -1 : 1;	//right/top: b*w - x;  left/bottom: x - b*w
+		int r = i / 2;
+		for (j = 0; j < 4; j++)
+			k[j] = sgn * (b * mvp[j*4+3] - mvp[j*4+r]);
+		p = &r_refdef.frustum[i];
+		scale = DotProduct(k, k);
+		if (scale <= 0)
+			continue;
+		scale = 1 / sqrt(scale);
+		VectorScale(k, scale, p->normal);
+		p->dist = -k[3] * scale;
+		p->type = PLANE_ANYZ;
+		p->signbits = SignbitsForPlane(p);
+	}
+}
+
 float r_portalproj[16];	//FTESurf Patch 1475: the projection the last portal view rendered with (a mirror's is oblique)
 qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[2], int portaltype)
 {
@@ -1721,6 +2015,7 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 	mesh_t *mesh;
 	pvsbuffer_t newvis;
 	float ivmat[16], trmat[16];
+	qboolean seamless = false;	//FTESurf Patch 2151: a door's far view, seen only through the door
 
 	if (!GLR_PortalPlane(batch, &plane, &mesh))
 		return false;
@@ -1917,6 +2212,7 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 
 				if (Cvar_Get("temp_useplaneclip", "1", 0, "temp")->ival)
 					portaltype = 1;	//make sure the near clipplane is used.
+				seamless = true;
 				break;
 			}
 		}
@@ -1958,6 +2254,7 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 			plane.dist = -oplane.dist + trmat[12]*oplane.normal[0] + trmat[13]*oplane.normal[1] + trmat[14]*oplane.normal[2];
 
 			portaltype = 1;	//make sure the near clipplane is used.
+			seamless = true;
 			break;
 		}
 
@@ -2019,6 +2316,7 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 				plane.dist = -oplane.dist + trmat[12]*oplane.normal[0] + trmat[13]*oplane.normal[1] + trmat[14]*oplane.normal[2];
 				portaltype = 1;
 			}
+			seamless = true;
 			break;
 		}
 		//fixme: q3 gamecode has explicit mirrors. we 'should' just ignore the surface if we've not seen it yet.
@@ -2050,6 +2348,8 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 	}
 */	//fixme: we can probably scissor a smaller frusum
 	R_SetFrustum (r_refdef.m_projection_std, vmat);
+	if (seamless)
+		R_PortalApertureFrustum(batch, &oldrefdef, vmat);	//FTESurf Patch 2151
 	if (r_refdef.frustum_numplanes < MAXFRUSTUMPLANES)
 	{
 		extern int SignbitsForPlane (mplane_t *out);
@@ -2298,6 +2598,13 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 	/*broken stuff*/
 	AngleVectors (r_refdef.viewangles, vpn, vright, vup);
 	VectorCopy (r_refdef.vieworg, r_origin);
+#ifdef RTLIGHTS
+	{
+		extern qboolean r_fakeshadows;
+		if (r_fakeshadows)
+			Sh_NestedViewDone();	//FTESurf Patch 2145: the main view's sun cascades again, not the portal's (needs r_origin/vpn back)
+	}
+#endif
 
 	GLBE_SelectEntity(&r_worldentity);
 
@@ -2885,6 +3192,16 @@ texid_t R_RenderPostProcess (texid_t sourcetex, texid_t sourcedepth, int type, s
 {
 	if (r_refdef.flags & type)
 	{
+		extern cvar_t r_capturelog;
+		if (r_capturelog.ival && !r_refdef.recurse && TEXVALID(sourcetex))
+		{
+			const char *pass = type == RDF_COLOURCORRECT ? "colour-grade" : type == RDF_ANTIALIAS ? "fxaa" :
+				type == RDF_SCENEGAMMA ? "scene-gamma" : type == RDF_WATERWARP ? "water-warp" : "custom";
+			Con_Printf("[capture] GL post %s %ix%i -> %ix%i\n", pass, sourcetex->width, sourcetex->height,
+				(int)((r_refdef.vrect.width * vid.pixelwidth) / vid.width), (int)((r_refdef.vrect.height * vid.pixelheight) / vid.height));
+			if (type == RDF_WATERWARP && shader && !strncmp(shader->name, "ftesurf/uw/", 11) && R2D_ImageReady(shader))
+				Con_Printf("[capture] GL source-overlay %s\n", shader->name);
+		}
 		r_refdef.flags &= ~type;
 
 		if (r_refdef.flags & RDF_ALLPOSTPROC)
@@ -3012,7 +3329,7 @@ static qboolean GLR_AutoExposureReadDue(qboolean rtview)
 		return false;
 	return Sys_DoubleTime() - ae_lastread >= 0.1;
 }
-static void GLR_AutoExposureFrame(qboolean rtview, const float *crop)
+static void GLR_AutoExposureFrame(qboolean rtview, const float *crop, qboolean mayread)
 {
 	extern float r_autoexposure_value;
 	double now = Sys_DoubleTime(), dt;
@@ -3053,7 +3370,7 @@ static void GLR_AutoExposureFrame(qboolean rtview, const float *crop)
 			ae_pending = false;
 		}
 	}
-	if (!ae_pending && now - ae_lastread >= 0.1)
+	if (mayread && !ae_pending && now - ae_lastread >= 0.1)
 	{
 		x = r_refdef.vrect.x * vid.fbpwidth / vid.width;
 		w = r_refdef.vrect.width * vid.fbpwidth / vid.width;
@@ -3213,11 +3530,13 @@ void GLR_RenderView (void)
 	shader_t *ccpostproc = NULL;	//FTESurf Patch 288
 	shader_t *uwpostproc = scenepp_waterwarp;	//FTESurf Patch 1013
 	float renderscale;	//extreme, but whatever
+	qboolean taaview = false;	//FTESurf Patch 2183: r_taa jitters and blends this view
 	int oldfbo = 0;
 	qboolean forcedfb = false;
 	qboolean fbdepth = false;
 	qboolean lwcapture = false;	//FTESurf Patch 1914: r_latewarp takes this view's finished picture
 	qboolean lwguard = false, scene_depth_drawn = false;
+	qboolean aebloomed = false;	//FTESurf Patch 2196: bloom drew over this view where the exposure could read before it
 	unsigned int lwoutw = vid.pixelwidth, lwouth = vid.pixelheight, vieww = 0, viewh = 0;
 	unsigned int rtflags = IF_NOMIPMAP|IF_CLAMP|IF_RENDERTARGET|IF_NOSRGB;
 	vec2_t lwcrop;
@@ -3353,6 +3672,14 @@ void GLR_RenderView (void)
 			r_refdef.heightfog.density = 0;
 	}
 
+	{
+		extern cvar_t r_capturelog;
+		if (r_capturelog.ival && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
+			cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP))
+			Con_Printf("[capture] GL source-water immersed=%i authored-fog=%i density=%g\n",
+				!!(r_refdef.flags & RDF_UNDERWATER), r_refdef.sourcewaterfog, r_refdef.globalfog.density);
+	}
+
 	if (!(r_refdef.flags & RDF_NOWORLDMODEL))
 	{
 		//FTESurf Patch 1459: r_postprocess 0 (the gfx menu's Post-process row) draws the scene as rendered:
@@ -3472,6 +3799,22 @@ void GLR_RenderView (void)
 	lwcapture = !rtview && LateWarp_ViewQualifies();
 	if (lwcapture)
 		fbdepth = forcedfb = true;
+	//FTESurf Patch 2183: r_taa needs the scene and its depth in textures; the first world view of the frame only
+	taaview = r_taa.ival && !rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) && r_refdef.stereomethod == STEREO_OFF &&
+		!lwcapture && renderscale == 1 && r_refdef.useperspective && gl_config.arb_shader_objects &&
+		gl_config.ext_framebuffer_objects && gl_config.maxglslversion >= 130 && taa.lastframe != host_framecount;
+	if (taaview)
+	{
+		unsigned int k = (taa.seq++ % 8) + 1;
+		float pw = max(1, (r_refdef.vrect.width * vid.pixelwidth) / vid.width);
+		float ph = max(1, (r_refdef.vrect.height * vid.pixelheight) / vid.height);
+		fbdepth = forcedfb = true;
+		r_refdef.flags &= ~RDF_ANTIALIAS;	//it replaces FXAA
+		taa.jx = (R_TAA_Halton(k, 2) - 0.5f) * 2.0f / pw * r_taa_jitter.value;
+		taa.jy = (R_TAA_Halton(k, 3) - 0.5f) * 2.0f / ph * r_taa_jitter.value;
+		taa.jitter = true;
+		taa.curpvset = false;
+	}
 
 	//disable stuff if its simply not supported.
 	if (dofbo || !gl_config.arb_shader_objects || !gl_config.ext_framebuffer_objects || !sh_config.texture_non_power_of_two_pic)
@@ -3656,6 +3999,12 @@ void GLR_RenderView (void)
 
 		oldfbo = GLBE_FBO_Update(&fbo_gameview, fboflags, &sourcetex, 1, sourcedepth, vid.fbpwidth, vid.fbpheight, 0);
 		GLBE_SceneMSAA_Begin(sourcetex, sourcedepth, msaakey * 1024 + fmt);
+		{
+			extern cvar_t r_capturelog;
+			if (r_capturelog.ival && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL) && TEXVALID(sourcetex))
+				Con_Printf("[capture] GL scene-target %ux%u precision=%s\n", sourcetex->width, sourcetex->height,
+					sourcetex->format == PTI_RGBA16F ? "fp16" : "non-fp16");
+		}
 		dofbo = true;
 	}
 	else if (vid.framebuffer)
@@ -3721,6 +4070,7 @@ void GLR_RenderView (void)
 		// render normal view
 		GLBudget_Set(GPUB_WAIT);	//FTESurf Patch 782: the world walk is CPU; the first batch ends the wait
 		R_RenderScene (lwguard ? lwcrop : NULL);
+		taa.jitter = false;	//FTESurf Patch 2183
 		if (lwcapture)
 			LateWarp_ViewDrawn();	//FTESurf Patch 1914: the camera it was drawn with
 		//FTESurf Patch 1230: this view's depth is in rt/$lastgameviewdepth -- unless its camera is one a
@@ -3777,6 +4127,9 @@ void GLR_RenderView (void)
 	GLBE_RenderToTextureUpdate2d(false);
 	GL_Set2D (2);
 
+	if (taaview && TEXVALID(sourcetex) && TEXVALID(sourcedepth))
+		sourcetex = R_TAA_Pass(sourcetex, sourcedepth);	//FTESurf Patch 2183: first, on the scene as drawn
+
 	// SCENE POST PROCESSING
 
 	if (forcedfb && !(r_refdef.flags & RDF_ALLPOSTPROC))
@@ -3809,8 +4162,13 @@ void GLR_RenderView (void)
 				R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 1, 1, 0, scenepp_rescaled);	//draws $sourcecolour
 				if (R2D_Flush)
 					R2D_Flush();
-				GLR_AutoExposureFrame(rtview, lwguard ? lwcrop : NULL);
+				GLR_AutoExposureFrame(rtview, lwguard ? lwcrop : NULL, true);
 			}
+			aebloomed = r_autoexposure_prebloom.ival && TEXVALID(sourcetex) && scenepp_rescaled;
+			extern cvar_t r_capturelog;
+			if (r_capturelog.ival && !r_refdef.recurse && TEXVALID(sourcetex))
+				Con_Printf("[capture] GL post bloom %ix%i -> %ix%i\n", sourcetex->width, sourcetex->height,
+					(int)((r_refdef.vrect.width * vid.pixelwidth) / vid.width), (int)((r_refdef.vrect.height * vid.pixelheight) / vid.height));
 			R_BloomBlend(sourcetex, r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height);
 		}
 	}
@@ -3830,7 +4188,11 @@ void GLR_RenderView (void)
 
 	RSpeedEnd(RSPEED_POSTPROC);
 	}
-	GLR_AutoExposureFrame(rtview, lwguard ? lwcrop : NULL);	//FTESurf Patch 1764: the finished view, before CSQC draws its HUD over it
+	//FTESurf Patch 1764: the finished view, before CSQC draws its HUD over it.  FTESurf Patch 2196: after a bloom that
+	//Patch 1915 could meter before, this call only collects a read and eases: one in flight at the bloom, or the 0.1 s
+	//coming due during it, issued a read here on the bloomed view (bhop_eazy, r_bloom 1: 4 reads in 75 saw "bright 1.0"
+	//and pulled the exposure to 0.75)
+	GLR_AutoExposureFrame(rtview, lwguard ? lwcrop : NULL, !aebloomed);
 	if (lwcapture)
 		GL_LateWarp_SceneEnd();	//FTESurf Patch 1914: back to the HUD layer for CSQC's HUD
 

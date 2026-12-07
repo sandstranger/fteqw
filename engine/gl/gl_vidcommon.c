@@ -154,6 +154,7 @@ void (APIENTRY *qglEndQueryARB)(GLenum target);
 void (APIENTRY *qglGetQueryObjectuivARB)(GLuint id, GLenum pname, GLuint *params);
 void (APIENTRY *qglQueryCounter)(GLuint id, GLenum target);	//FTESurf Patch 782
 void (APIENTRY *qglGetQueryObjectui64v)(GLuint id, GLenum pname, unsigned long long *params);
+void (APIENTRY *qglGetInteger64v)(GLenum pname, long long *data);	//FTESurf Patch 2197: GL_TIMESTAMP now, to put GPU times on the CPU's clock
 
 
 //GL_OES_get_program_binary
@@ -1639,11 +1640,13 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 	{
 		qglQueryCounter			= (void *)getglext("glQueryCounter");
 		qglGetQueryObjectui64v	= (void *)getglext("glGetQueryObjectui64v");
+		qglGetInteger64v		= (void *)getglext("glGetInteger64v");
 	}
 	else
 	{
 		qglQueryCounter			= NULL;
 		qglGetQueryObjectui64v	= NULL;
+		qglGetInteger64v		= NULL;
 	}
 
 	if (!gl_config.gles && gl_config_nofixedfunc)
@@ -1892,6 +1895,7 @@ static const char *glsl_hdrs[] =
 				"uniform vec3	l_lightposition;"
 				"uniform vec3	l_lightdirection;"
 				"uniform vec3	l_lightcolourscale;"
+				"uniform vec4	l_sourceattn;"	//FTESurf Patch 2189
 				"uniform mat4	l_cubematrix;"
 				"uniform vec4	l_shadowmapproj;"
 				"uniform vec2	l_shadowmapscale;"
@@ -2175,6 +2179,13 @@ static const char *glsl_hdrs[] =
 							"fac = exp2(-(z * 1.442695));\n"
 						"#endif\n"
 						"fac = (1.0-w_fogalpha) + (clamp(fac, 0.0, 1.0)*w_fogalpha);\n"
+						//FTESurf Patch 2173: on a Source map (w_fog[1].z, GLBE r_fog_source) Source's blend, by the factor squared
+						//in linear light (common_ps_fxc.h BlendPixelFog), not by the factor in display values
+						"if (w_fog[1].z > 0.5)\n"
+						"{\n"
+							"float f = 1.0 - fac;\n"
+							"return hfog3(pow(mix(pow(max(regularcolour, vec3(0.0)), vec3(2.2)), pow(w_fogcolour, vec3(2.2)), f * f), vec3(1.0/2.2)));\n"
+						"}\n"
 						"return hfog3(mix(w_fogcolour, regularcolour, fac));\n"
 					"}\n"
 					"vec3 fog3additive(in vec3 regularcolour)"
@@ -2192,6 +2203,8 @@ static const char *glsl_hdrs[] =
 							"fac = exp2(-(z * 1.442695));\n"
 						"#endif\n"
 						"fac = (1.0-w_fogalpha) + (clamp(fac, 0.0, 1.0)*w_fogalpha);\n"
+						"if (w_fog[1].z > 0.5)\n"
+							"fac = pow(1.0 - (1.0 - fac) * (1.0 - fac), 1.0/2.2);\n"	//FTESurf Patch 2173: fog3's blend over black
 						"return hfog3additive(regularcolour * fac);\n"
 					"}\n"
 					"vec4 fog4(in vec4 regularcolour)"
@@ -2213,6 +2226,8 @@ static const char *glsl_hdrs[] =
 							"fac = exp2(-(z * 1.442695));\n"
 						"#endif\n"
 						"fac = (1.0-w_fogalpha) + (clamp(fac, 0.0, 1.0)*w_fogalpha);\n"
+						"if (w_fog[1].z > 0.5)\n"
+							"fac = pow(1.0 - (1.0 - fac) * (1.0 - fac), 1.0/2.2);\n"	//FTESurf Patch 2173: fog3's blend over black
 						"regularcolour *= vec4(fac, fac, fac, 1.0);\n"
 						"return vec4(hfog3additive(regularcolour.rgb), regularcolour.a);\n"
 					"}\n"
@@ -2231,6 +2246,8 @@ static const char *glsl_hdrs[] =
 							"fac = exp2(-(z * 1.442695));\n"
 						"#endif\n"
 						"fac = (1.0-w_fogalpha) + (clamp(fac, 0.0, 1.0)*w_fogalpha);\n"
+						"if (w_fog[1].z > 0.5)\n"
+							"fac = pow(1.0 - (1.0 - fac) * (1.0 - fac), 1.0/2.2);\n"	//FTESurf Patch 2173: fog3's blend over black
 						"regularcolour *= vec4(1.0, 1.0, 1.0, fac);\n"
 						"return vec4(hfog3(regularcolour.rgb), regularcolour.a);\n"
 					"}\n"
@@ -3663,6 +3680,16 @@ static void GLSlang_ProgAutoFields(program_t *prog, struct programpermu_s *pp, c
 		if (block != GL_INVALID_INDEX)
 			qglUniformBlockBinding(pp->h.glsl.handle, block, GL_INSTUBO_BINDING);
 	}
+	pp->lampuniform[0] = qglGetUniformLocationARB(pp->h.glsl.handle, "s_lamptable");	//FTESurf Patch 2166
+	pp->lampuniform[1] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampcount");
+	pp->lampuniform[2] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampidx");
+	if (pp->lampuniform[2] == -1)
+		pp->lampuniform[2] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampidx[0]");
+	pp->lampuniform[3] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_instlampbase");
+	pp->lampuniform[4] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampfill");	//FTESurf Patch 2171
+	pp->lampuniform[5] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampfillbox");	//FTESurf Patch 2180
+	if (pp->lampuniform[5] == -1)
+		pp->lampuniform[5] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampfillbox[0]");
 	//FTESurf Patch 1262: only a program whose arguments ask for the alpha test (vmt/detail always does) turns its
 	//output alpha into coverage; a driver may report an unused uniform as active
 	pp->a2cuniform = (prog && prog->name && (strstr(prog->name, "#MASKLT") || !strncmp(prog->name, "vmt/detail", 10))) ?
@@ -4077,7 +4104,9 @@ void GL_ForgetPointers(void)
 	qglGetQueryObjectuivARB	= NULL;
 	qglQueryCounter			= NULL;	//FTESurf Patch 782
 	qglGetQueryObjectui64v	= NULL;
+	qglGetInteger64v		= NULL;
 	GLBudget_Reset();
+	GL_PipelineHud_Reset();	//FTESurf Patch 2197: its queries and fences went with the context
 
 	qglGenVertexArrays = NULL;
 	qglBindVertexArray = NULL;

@@ -409,6 +409,7 @@ void GLR_MarkQ2Lights (dlight_t *light, int bit, mnode_t *node);
 void GLQ3_LightGrid(model_t *mod, const vec3_t point, vec3_t res_diffuse, vec3_t res_ambient, vec3_t res_dir);
 qboolean R_LoadRTLights(void);
 qboolean R_ImportRTLights(const char *entlump, int importmode);
+void R_ImportSourceFillLights(const char *entlump);	//FTESurf Patch 2171
 extern cvar_t r_source_rtlights;
 
 //doom
@@ -817,6 +818,8 @@ extern void (APIENTRY *qglGetQueryObjectuivARB)(GLuint id, GLenum pname, GLuint 
 //FTESurf Patch 782: ARB_timer_query (core in GL 3.3), for r_budget's GPU half
 extern void (APIENTRY *qglQueryCounter)(GLuint id, GLenum target);
 extern void (APIENTRY *qglGetQueryObjectui64v)(GLuint id, GLenum pname, unsigned long long *params);
+extern void (APIENTRY *qglGetInteger64v)(GLenum pname, long long *data);	//FTESurf Patch 2197
+void GL_PipelineHud_Reset(void);	//FTESurf Patch 2197 (gl_screen.c)
 #ifndef GL_TIMESTAMP
 #define GL_TIMESTAMP 0x8E28
 #endif

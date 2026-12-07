@@ -1113,6 +1113,20 @@ static void CL_ResolvedServer(void *vctx, void *data, size_t a, size_t b)
 		return;
 	}
 
+	if (!CL_Q2EAllowed())
+	{	//FTESurf Patch 2089: a q2e address or connectq2e that got this far stops here, not as plain udp.
+		qboolean q2e = connectinfo.mode == CIM_Q2EONLY;
+		for (i = 0; i < ctx->found; i++)
+			if (ctx->adr[i].prot == NP_KEXLAN)
+				q2e = true;
+		if (q2e)
+		{
+			connectinfo.resolving = false;
+			CL_ConnectAbort(CL_Q2E_OFF_TEXT);
+			return;
+		}
+	}
+
 #ifdef HAVE_DTLS
 	for (i = 0; i < ctx->found; i++)
 	{
@@ -1565,6 +1579,11 @@ void CL_CheckForResend (void)
 		CL_ConnectAbort ("Illegal server address\n");
 		return;
 	}
+	if ((to->prot == NP_KEXLAN || connectinfo.mode == CIM_Q2EONLY) && !CL_Q2EAllowed())
+	{	//FTESurf Patch 2089: also a reconnect, cl_transfer or retained q2e address: no route, no packet, no other transport.
+		CL_ConnectAbort(CL_Q2E_OFF_TEXT);
+		return;
+	}
 
 	if (!connectinfo.clogged)
 	{
@@ -1621,7 +1640,7 @@ void CL_CheckForResend (void)
 			COM_Parse(com_protocolname.string);
 			if (!strcmp(com_token, "Quake2"))
 			{
-				if (connectinfo.nextadr>3)	//don't create an extra channel until we know our preferred one has failed.
+				if (connectinfo.nextadr>3 && CL_Q2EAllowed())	//don't create an extra channel until we know our preferred one has failed. FTESurf Patch 2089: only with q2e on.
 					contype |= 4; /*q2e's kex lan layer*/
 			}
 			else
@@ -1746,6 +1765,14 @@ static void CL_BeginServerConnect(char *chain, int port, qboolean noproxy, enum 
 	const char *schemeend;
 	char *arglist, *c;
 	size_t presize;
+
+	//FTESurf Patch 2089: connectq2e and any q2e:// target only when the player turned q2e on. Refused here, before any
+	//lookup, route or packet, and never tried as a plain udp connect to the same host instead.
+	if ((mode == CIM_Q2EONLY || Q_strcasestr(chain, "q2e://")) && !CL_Q2EAllowed())
+	{
+		CL_ConnectAbort(CL_Q2E_OFF_TEXT);
+		return;
+	}
 
 	Q_strncpyz(cls.serverurl, chain, sizeof(cls.serverurl));
 
@@ -4530,7 +4557,9 @@ void CL_ConnectionlessPacket (void)
 				if (CL_IsPendingServerAddress(&net_from))
 				{
 					struct dtlspeercred_s cred = {cls.servername}; //FIXME
-					if (!NET_EnsureRoute(cls.sockets, "redir", &cred, data, &adr, true))
+					if ((adr.prot == NP_KEXLAN || Q_strcasestr(data, "q2e://")) && !CL_Q2EAllowed())
+						Con_Printf (CON_ERROR"Unable to redirect to %s: "CL_Q2E_OFF_TEXT"\n", data);	//FTESurf Patch 2089: not followed, not rewritten
+					else if (!NET_EnsureRoute(cls.sockets, "redir", &cred, data, &adr, true))
 						Con_Printf (CON_ERROR"Unable to redirect to %s\n", data);
 					else
 					{
@@ -7946,6 +7975,7 @@ double Host_Frame (double time)
 		extern double r_spikes_inus[3];
 		extern qboolean cmd_spikes;
 		double t0 = Sys_DoubleTime(), t1, t2;
+		R_PipelineHud_FrameInput();	//FTESurf Patch 2197
 		Sys_SendKeyEvents ();	//from windowing system (sys_win.c splits pipe and pump)
 		t1 = Sys_DoubleTime();
 		INS_Move();
@@ -7960,6 +7990,7 @@ double Host_Frame (double time)
 	}
 	else
 	{
+	R_PipelineHud_FrameInput();	//FTESurf Patch 2197: the frame's input read starts now
 	Sys_SendKeyEvents ();	//from windowing system
 	INS_Move();				//from things that need special polling
 

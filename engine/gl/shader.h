@@ -485,6 +485,9 @@ typedef struct {
 		SP_M_CAPTURESHIFT,		//FTESurf Patch 1475: the eye's travel since the reused refraction rendered, in its clip space (0 fresh)
 		SP_M_CAPTURESHIFTREFL,	//and since the reused reflection did
 		SP_M_CAPTUREDEPTHREFL,	//the inverse of the projection the reflection rendered with (oblique), to read its depth
+		SP_M_TAAREPROJ,			//FTESurf Patch 2183: r_taa's unjittered clip space to last frame's
+		SP_E_TAAPARAMS,			//FTESurf Patch 2183: r_taa's x new-frame weight, y viewmodel depth limit
+		SP_M_TAAREPROJFAR,		//FTESurf Patch 2183: the same for a point infinitely far away (the cameras' turn only)
 
 		SP_RENDERTEXTURESCALE,	/*multiplier for currentrender->texcoord*/
 		SP_SOURCESIZE,			/*size of $sourcecolour*/
@@ -495,9 +498,11 @@ typedef struct {
 		SP_LIGHTLINEAR,	//LFLAG_LINEARFALLOFF: 64 (Q2REPRO's DLIGHT_CUTOFF), the falloff is linear; 0 as before
 		SP_LIGHTCOLOUR,
 		SP_LIGHTCOLOURSCALE,
+		SP_LIGHTSOURCEATTN,		//FTESurf Patch 2189: a Strata light's Source falloff (c, l, q, 4/r)
 		SP_SOURCEGROUPCOUNT,
 		SP_SOURCEGROUPPOS,
 		SP_SOURCEGROUPRGB,
+		SP_SOURCEGROUPATTN,		//FTESurf Patch 2189: each grouped light's Source falloff
 		SP_LIGHTPOSITION,
 		SP_LIGHTDIRECTION,
 		SP_LIGHTSCREEN,
@@ -570,6 +575,7 @@ struct programpermu_s
 #ifdef GLQUAKE
 	int factorsuniform;
 	int instuniform[3];	//FTESurf Patch 831: s_instdata, s_instvc, e_instbase
+	int lampuniform[6];	//FTESurf Patch 2166: s_lamptable, e_lampcount, e_lampidx, e_instlampbase; 2171: e_lampfill; 2180: e_lampfillbox (gl_backend.c GLBE_BindLamps)
 	int a2cuniform;		//FTESurf Patch 1262: e_alphacoverage, for an alpha-testing program (GLSlang_ProgAutoFields)
 	int a2cval;			//the value last written to it, -1 none
 	int lmsizeuniform;	//FTESurf Patch 1275: e_lmsize, the batch's lightmap page (w, h, 1/w, 1/h)
@@ -612,6 +618,7 @@ typedef struct programshared_s
 	int shaderver;				//glsl version
 	char *preshade;		//general prefixed #defines
 	char *shadertext;		//the glsl text
+	signed char haslamps;	//FTESurf Patch 2166: 0 not yet known, 1 its non-BUMP permutations sum lamps, -1 none
 	unsigned char failed[(PERMUTATIONS+7)/8];		//so we don't try recompiling endlessly
 	struct programpermu_s *permu[PERMUTATIONS];	//set once compiled.
 
@@ -621,6 +628,8 @@ typedef struct programshared_s
 	qVkPipelineLayout layout;	//all permutations share the same layout. I'm too lazy not to.
 	qVkDescriptorSetLayout desclayout;
 	struct pipeline_s *pipelines;
+	qboolean sourcecutoutcoverage;	// blob supports A2C and this material has an active cutout
+	qboolean sourcelinearblend;	// blob can remap straight alpha for display-space blending
 #endif
 } program_t;
 
@@ -767,6 +776,7 @@ struct shader_s
 	float decalsize[2];		//FTESurf Patch 1721: `decalsize W H` -- a Source decal material's world size (texture x $decalscale). Appended.
 	float waterlodend;		//FTESurf Patch 1729: `fte_waterlod <start> <end>` (stored max(start,end)) or `fte_waterlod map` (-1: r_cheapwaterstart/end); 0 none. GLBE_WaterLodCheap. Appended.
 	qboolean nonameguess;	//FTESurf Patch 1779: `fte_nonameguess` -- the material names every texture it uses: R_BuildDefaultTexnums does not look for <name>_luma/_glow. Appended.
+	unsigned int fillgood, fillbad;	//FTESurf Patch 2171: the main view whose world draws of it summed Strata's specular-only lights / did not (GLBE_FillWorldSkip). Appended.
 
 	//arranged as a series of vec4s
 /*	struct
@@ -1196,6 +1206,7 @@ void Sh_PreGenerateLights(void);
 //Draws lights, called from the backend
 void Sh_DrawLights(qbyte *vis);
 void Sh_GenerateFakeShadows(void);
+void Sh_NestedViewDone(void);	//FTESurf Patch 2145: the main view's sun cascades again after a portal's view
 int Sh_FakeShadowFilter(int visedictindex);	//nettest P110: 1 = this visedict casts into the atlas cell currently being rendered. Always 1 outside the fake-shadow pass.
 #ifdef RTLIGHTS
 void Sh_CheckSettings(void);

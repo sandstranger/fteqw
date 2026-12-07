@@ -76,6 +76,7 @@
 	VKFunc(GetPhysicalDeviceSurfacePresentModesKHR)	\
 	VKFunc(GetPhysicalDeviceSurfaceCapabilitiesKHR)	\
 	VKFunc(GetPhysicalDeviceMemoryProperties)		\
+	VKFunc(GetPhysicalDeviceImageFormatProperties)	\
 	VKFunc(GetPhysicalDeviceFormatProperties)		\
 	VKFunc(GetPhysicalDeviceFeatures)				\
 	VKFunc(DestroySurfaceKHR)						\
@@ -240,6 +241,7 @@ typedef struct vk_image_s
 	VkImageLayout layout;
 
 	VkFormat vkformat;
+	VkImageUsageFlags usage;	//set by VK_CreateTexture2DArray; CSQC 2D targets need COLOR_ATTACHMENT
 	uint32_t width;
 	uint32_t height;
 	uint32_t layers;
@@ -279,6 +281,7 @@ struct vk_rendertarg
 	VkSemaphore presentsemaphore;
 	qboolean firstuse;
 	qboolean externalimage;
+	qboolean sampleddepth;	//depth is a CSQC texture's: DEPTH_STENCIL_READ_ONLY_OPTIMAL outside the pass (VKBE_RT_Begin/End)
 
 	struct vk_rendertarg *prevtarg;
 };
@@ -306,6 +309,7 @@ extern struct vulkaninfo_s
 	qboolean		khr_dedicated_allocation;		//standardised version of the above where the driver decides whether a resource is worth a dedicated allocation.
 	qboolean		khr_push_descriptor;			//more efficient descriptor streaming
 	qboolean		amd_rasterization_order;		//allows primitives to draw in any order
+	qboolean		ext_calibrated_timestamps;		//FTESurf Patch 2204: GPU timestamps on the CPU's clock (r_pipelinehud)
 #ifdef VK_EXT_astc_decode_mode
 	qboolean		ext_astc_decode_mode;			//small perf boost
 #endif
@@ -314,6 +318,7 @@ extern struct vulkaninfo_s
 #endif
 #ifdef VK_KHR_ray_query
 	qboolean		khr_ray_query;
+	qboolean		fillmodenonsolid;	// VK_POLYGON_MODE_LINE allowed (r_wireframe, `fte_wireframe` materials)
 #endif
 #ifdef VK_KHR_acceleration_structure
 	qboolean		khr_acceleration_structure;
@@ -337,6 +342,10 @@ extern struct vulkaninfo_s
 	double profilems, profilescenems;
 	unsigned int profileframes, profilesceneframes;
 	struct { double gpu, cpu; unsigned int samples; } profilewater[2];
+#define VK_PROFILE_SCENE_FIRST 8
+#define VK_PROFILE_SCENE_STAGES 4
+#define VK_PROFILE_QUERY_COUNT (VK_PROFILE_SCENE_FIRST + 2 * VK_PROFILE_SCENE_STAGES)
+	struct { double ms; unsigned int samples; } profilestages[VK_PROFILE_SCENE_STAGES];
 
 	//we have a ringbuffer for acquires
 #define ACQUIRELIMIT 8
@@ -412,9 +421,16 @@ extern struct vulkaninfo_s
 		VkFence finishedfence;
 		VkQueryPool profilepool;
 		qboolean profileactive, profilescenerecorded;
-		unsigned int profilewatermask;
+		unsigned int profilewatermask, profilestagemask;
 		double profilewatercpu[2];
 		struct vk_rendertarg *profiletarget;
+		unsigned int phframe;	//FTESurf Patch 2204: r_pipelinehud's tag for this frame (R_PipelineHud_Frame at submit), 0 none
+		VkQueryPool phpool;		//its GPU timestamps: at the frame's first submit, at the end of the main buffer
+		qboolean phtimed;
+#ifdef RTLIGHTS
+		struct vk_source_sun_atlas *source_sun_atlas;
+		qboolean source_sun_recorded;
+#endif
 		struct vk_frameend {
 			struct vk_frameend *next;
 			void (*FrameEnded) (void*);
@@ -433,8 +449,9 @@ extern struct vulkaninfo_s
 #define RP_PRESENTABLE	(1u<<3)
 #define RP_FP16			(1u<<4)
 #define RP_VR			(1u<<5)	//potentially a different colour format.
-#define RP_ATTACHMENTS_READY (1u<<6)	// full clear after explicit image barriers
-	VkRenderPass renderpass[1u<<7];
+#define RP_ATTACHMENTS_READY (1u<<6)	// clear after explicit image barriers; depth-only also keeps attachment layout
+#define RP_RGBA8		(1u<<7)	// R8G8B8A8_UNORM colour (CSQC render targets), whatever the backbuffer is
+	VkRenderPass renderpass[1u<<8];
 	VkSwapchainKHR swapchain;
 	uint32_t bufferidx;
 
@@ -521,6 +538,9 @@ extern cvar_t vk_prop_cache, vk_world_index_cache, vk_partial_push;
 void VKBE_ResetPushState(void);
 void VKBE_PushStats_f(void);
 extern cvar_t vk_draw_census, vk_compact_ubo;
+#ifdef RTLIGHTS
+extern cvar_t vk_source_sun_debug;
+#endif
 void VKBE_DrawCensus_f(void);
 void VKBE_WorldIndexStats_f(void);
 void VKBE_PropCacheStats_f(void);
@@ -543,6 +563,10 @@ void VKBE_VBO_Finish(vbobctx_t *ctx, void *edata, size_t esize, vboarray_t *earr
 void VKBE_VBO_Destroy(vboarray_t *vearray, void *mem);
 void VKBE_Scissor(srect_t *rect);
 void VKBE_BaseEntTextures(const qbyte *scenepvs, const int *sceneareas);
+void VKBE_SourceLightEntities(dlight_t *light, const vec3_t colour, const qbyte *pvs);
+void VKBE_SourceLightBarrier(void);
+void VKBE_DrawCrepuscularLight(dlight_t *dl, float *colour);
+extern cvar_t vk_source_light_groups, vk_source_light_group_stats;
 
 struct vk_shadowbuffer;
 struct vk_shadowbuffer *VKBE_GenerateShadowBuffer(vecV_t *verts, int numverts, index_t *indicies, int numindicies, qboolean istemp);
@@ -573,7 +597,7 @@ struct stagingbuf
 	size_t size;
 	VkBufferUsageFlags usage;
 };
-vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t layers, uint32_t mips, uploadfmt_t encoding, unsigned int type, const char *debugname);
+vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t layers, uint32_t mips, uploadfmt_t encoding, unsigned int type, VkImageUsageFlags extrausage, const char *debugname);
 void set_image_layout(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspectMask, VkImageLayout old_image_layout, VkAccessFlags srcaccess, VkPipelineStageFlagBits srcstagemask, VkImageLayout new_image_layout, VkAccessFlags dstaccess, VkPipelineStageFlagBits dststagemask);
 void VK_CreateSampler(unsigned int flags, vk_image_t *img);
 void VK_CreateSamplerInfo(VkSamplerCreateInfo *info, vk_image_t *img);
@@ -603,6 +627,14 @@ char	*VKVID_GetRGBInfo			(int *bytestride, int *truevidwidth, int *truevidheight
 qboolean	VK_SCR_UpdateScreen			(void);
 
 void	VKBE_RenderToTextureUpdate2d(qboolean destchanged);
+struct vk_rendertarg *VKBE_RT2D_Bound(void);	//the CSQC 2D target being drawn into, or NULL
+void	VKBE_RT2D_Release(void);			//end a CSQC 2D target QC left bound (frame end)
+qboolean VKBE_RT2D_BindTexture(texid_t tex);	//FTESurf Patch 2203: draw the 2D into an R2D_RT_Configure texture
+void	VKBE_TAAUniforms(const float *reproj, const float *reprojfar, const float *params, const float *size);	//FTESurf Patch 2203
+void	VKBE_RT2D_Forget(texid_t tex);		//tex's image is being replaced or destroyed
+qboolean VKBE_RT3D_Bind(void);			//bind rt_destcolour[0] (+rt_depth) for a 3D view; false: draw none
+VkImageAspectFlags VKBE_DepthAspect(void);	//vk.depthformat's aspects, for layout barriers
+void	VK_Set2D(void);
 VkRenderPass VK_GetRenderPass(int pass);
 
 //improved rgb get that calls the callback when the data is actually available. used for video capture.

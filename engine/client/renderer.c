@@ -409,6 +409,41 @@ cvar_t r_dither							= CVARFD	("r_dither", "1", CVAR_ARCHIVE, "FTESurf Patch 17
 cvar_t r_autoexposure_sky					= CVARFD	("r_autoexposure_sky", "1", CVAR_NOSET|CVAR_NOSAVE, "FTESurf Patch 1764 (internal): what the skybox is multiplied by -- the exposure's 1/2.2 power.");
 float r_autoexposure_value = 1;			//FTESurf Patch 1764: the eased exposure in use (linear)
 cvar_t r_autoexposure_prebloom = CVARD("r_autoexposure_prebloom", "1", "Measure the view before bloom is added (as Source does). 0 = measure the finished view, including bloom.");
+cvar_t r_autoexposure_trace = CVARD("r_autoexposure_trace", "0", "Log Source exposure samples and their application clocks for renderer comparison.");
+
+qboolean R_SourceExposureSampleDue(double now, double lastread, const vec3_t sampledorg)
+{
+	vec3_t delta;
+	if (now - lastread >= .1)
+		return true;
+	// After a teleport, the old view no longer represents what's on screen.
+	// Meter the first available frame of the new view, without waiting out
+	// the steady-state interval or stalling on an outstanding GPU read.
+	VectorSubtract(r_refdef.vieworg, sampledorg, delta);
+	return DotProduct(delta, delta) >= 256.0f * 256.0f;
+}
+
+void R_SourceExposureApply(float *target, float measured, double captured, double integrated)
+{
+	// The exposure has already eased toward the old target through
+	// 'integrated'. Correct only that elapsed interval, so the new sample
+	// starts influencing exposure at capture, not at GPU readback.
+	double age = bound(0.0, integrated - captured, 0.25);
+	r_autoexposure_value += (measured - *target) * (1 - exp(-max(0, r_autoexposure_rate.value) * age));
+	*target = measured;
+}
+
+void R_SourceExposureTrace(const char *renderer, const char *phase, double sampleclock, float sampledexposure, float target)
+{
+	if (r_autoexposure_trace.ival)
+	{
+		extern float demtime;
+		Con_Printf("[ae] %s %s f=%d demo=%.6f realtime=%.6f sample=%.6f sampled=%.6f current=%.6f target=%.6f fixed=%.6f view=%.1f %.1f %.1f\n",
+			renderer, phase, host_framecount, cls.demoplayback ? demtime : -1.0,
+			realtime, sampleclock, sampledexposure, r_autoexposure_value, target, r_exposure.value,
+			r_refdef.vieworg[0], r_refdef.vieworg[1], r_refdef.vieworg[2]);
+	}
+}
 static cvar_t r_fog_exposure = CVARD("r_fog_exposure", "1", "Scale fog colour with Source HDR exposure. 0 = leave the map's fog colour unscaled.");
 
 void R_ExposedFogColour(vec3_t out)
@@ -476,6 +511,7 @@ cvar_t r_menutint							= CVARF	("r_menutint", "0.68 0.4 0.13",
 cvar_t r_netgraph							= CVARD	("r_netgraph", "0", "Displays a graph of packet latency. A value of 2 will give additional info about what sort of data is being received from the server.");
 //FTESurf Patch 1901: the Counter-Strike: Source style overlay (gl_ngraph.c, R_NetGraphOverlay)
 cvar_t net_graph							= CVARFD("net_graph", "0", CVAR_ARCHIVE, "FTESurf Patch 1901. A network and framerate overlay in the style of Counter-Strike: Source's, with no backdrop.\n1: two lines: FPS (the last second) with the 1% and 0.1% lows (over r_frametime_window), then ping, jitter (RFC 3550, from the server's packet time stamps), the server tick, packets sent and received a second, and packet loss.\n2: also a dot for every server packet, its round trip time, moving left one step per packet: cyan steady, yellow off by more than a frame or a quarter tick, orange more than a tick early or late, red off the top; red bars are packets that never arrived, yellow ones the server held back (choke).\n3: also a bar per packet for the slowest frame since the previous packet: green, yellow over 1.5x the typical bar, red over 2.5x (a stutter).");
+cvar_t r_pipelinehud						= CVARFD("r_pipelinehud", "0", CVAR_ARCHIVE, "FTESurf Patch 2197. A panel at the top left that says how frames reach the screen and where their time goes, to diagnose frame-time and latency problems.\n1: the renderer, GPU and window system; resolution, MSAA, vsync, the frame cap and frame pacing; on Wayland whether the compositor offers explicit sync (without it NVIDIA's driver waits for the GPU at every swap) and asks for tearing; fps with the 1% and 0.1% lows; the CPU's part of a frame, the GPU's, how long the swap waits and how many frames the GPU is behind; and, where the compositor reports when frames are shown (Wayland presentation time), the delay from reading your input to the frame being shown, split into CPU, GPU and display, frames shown and dropped a second, the refresh (variable under adaptive sync), and how often frames went straight to the display.\n2: also the GL version and vendor and a few extremes.\nr_pipelinehud_dump prints the same lines to the console.");
 cvar_t net_graphpos							= CVARFD("net_graphpos", "1", CVAR_ARCHIVE, "FTESurf Patch 1901. Where net_graph sits along the bottom: 1 right, 2 centre, 3 left.");
 cvar_t net_graphheight						= CVARFD("net_graphheight", "8", CVAR_ARCHIVE, "FTESurf Patch 1901. How far net_graph's bottom edge is above the bottom of the screen, in virtual pixels.");
 extern cvar_t r_lerpmuzzlehack;
@@ -661,6 +697,14 @@ cvar_t r_stains								= CVARFC("r_stains", IFMINIMAL("0","0"),
 												Cvar_Limiter_ZeroToOne_Callback);
 cvar_t r_renderscale						= CVARFD("r_renderscale", "1", CVAR_ARCHIVE, "Provides a way to enable subsampling or super-sampling");
 cvar_t r_fxaa								= CVARFD("r_fxaa", "0", CVAR_ARCHIVE, "Runs a post-procesing pass to strip the jaggies.");
+//FTESurf Patch 2183: temporal anti-aliasing (OpenGL)
+cvar_t r_taa								= CVARFD("r_taa", "0", CVAR_ARCHIVE, "FTESurf Patch 2183: temporal anti-aliasing (OpenGL). The camera moves by a fraction of a pixel each frame and the frames are blended, found again by depth as you move, so edges, thin lines and shimmering textures smooth out over a few frames. Works with or without vid_multisample (with it, it is like NVIDIA's TXAA). Replaces r_fxaa while on.");
+cvar_t r_taa_blend							= CVARFD("r_taa_blend", "0.1", CVAR_ARCHIVE, "FTESurf Patch 2183: r_taa's weight of the newest frame (0.02-1). Lower is smoother and slower to react; 1 is no blending.");
+cvar_t r_taa_sharpen						= CVARFD("r_taa_sharpen", "0", CVAR_ARCHIVE, "FTESurf Patch 2183: r_taa gives back this much of the newest frame's detail (0-1).");
+cvar_t r_taa_clip							= CVARFD("r_taa_clip", "1.25", CVAR_ARCHIVE, "FTESurf Patch 2183: how far (in standard deviations of the colours around a pixel) the blended history may stray from this frame. Lower ghosts less and flickers more.");
+cvar_t r_taa_jitter							= CVARFD("r_taa_jitter", "1", CVAR_ARCHIVE, "FTESurf Patch 2183: r_taa's camera offset per frame, in pixels of a one-pixel pattern (0 = no offset: only blending).");
+cvar_t r_taa_reset							= CVARFD("r_taa_reset", "64", CVAR_ARCHIVE, "FTESurf Patch 2183: a camera that moves further than this in one frame (a teleport) starts r_taa's blend again.");
+cvar_t r_taa_motion							= CVARFD("r_taa_motion", "8", CVAR_ARCHIVE, "FTESurf Patch 2183: r_taa keeps less history where the picture moves fast: full blending up to 1 pixel of motion a frame, none at this many (fast surfing is mostly motion). 0 blends whatever the motion.");
 cvar_t r_graphics							= CVARFD("r_graphics", "1", CVAR_ARCHIVE, "Turning this off will result in ascii-style rendering.");
 cvar_t r_postprocshader						= CVARD("r_postprocshader", "", "Specifies a custom shader to use as a post-processing shader");
 //FTESurf Patch 1230: machine-set by CSQC while a pass tests against the scene (the aura glow).
@@ -1020,6 +1064,7 @@ cvar_t r_portalmaxviews						= CVARFD ("r_portalmaxviews", "2", CVAR_ARCHIVE, "H
    responsible for a wrong PICTURE is the same as for a crash: remove one stage
    at a time and look.  This found the answer in one launch after four spent
    reading the code, and it is kept for the next time a backend disagrees. */
+cvar_t r_portal_aperturecull				= CVARD  ("r_portal_aperturecull", "8", "FTESurf Patch 2151: a portal door's far view culls to the door's rectangle on screen, grown by this many pixels: only that part of its image is ever seen. 0 = the whole screen, as before Patch 2151.");
 cvar_t r_portaldebug						= CVARD  ("r_portaldebug", "0", "Portal rendering bisect. 0 normal. 1 skip the recursed scene (aperture drawn but empty). 2 skip the depth mask that protects a portal's contents. 3 skip the inner mask that hides other portals from this one's scene. 4 skip Patch 220's rebuild-after-recursion, restoring the pre-220 submit.");
 /* FTESurf Patch 208.  FTE paints a portal's far scene over the whole screen and
    trusts the world to repaint everywhere but the hole; where that repaint fails,
@@ -1144,6 +1189,26 @@ cvar_t r_fog_permutation					= CVARFD ("r_fog_permutation", "1", CVAR_SHADERSYST
 cvar_t r_fog_progless						= CVARFD ("r_fog_progless", "1", CVAR_ARCHIVE, "Fog surfaces whose material has no GLSL program (Source UnlitGeneric, q3 shaders, anything drawn through the fixed-function path) using fixed-function fog. 0 restores the pre-Patch-266 behaviour, in which those surfaces took no distance fog.");
 //FTESurf Patch 1213: Source fogs by distance from the eye (common_fxc.h CalcRangeFogFactorNonFixedFunction:
 //distance(eyePos, worldPos)), FTE by view depth; they part toward the screen edges.
+//FTESurf Patch 2171 (OpenGL), Patch 2184: here so every renderer registers it
+cvar_t r_source_specularonly = CVARFD("r_source_specularonly", "1", CVAR_NOTFROMSERVER,
+	"FTESurf Patch 2171: the strength of a Strata specular-only light. Strata gives a material with no specular map a rough "
+	"dielectric response (GGX at roughness 1, F0 0.04); 1 fits Lex's Momentum screenshots of bhop_naissancee_act1ab with "
+	"hl2_lt_strata_ambient 0.08. Other lights keep gl_specular.");
+//FTESurf Patch 2171 (OpenGL), Patch 2184: here so every renderer registers it (r_strata_inpass); Vulkan draws them in its light passes
+cvar_t r_strata_inpass = CVARFD("r_strata_inpass", "0", CVAR_NOSET,
+	"FTESurf Patch 2171: set by the renderer: 1 when it sums Strata's specular-only lights per pixel (r_gl_rt_fill, realtime "
+	"lights on; on Vulkan, realtime lights on: its light passes draw them), so the hl2 plugin does not bake them and the light_rt import keeps them at any r_source_rtlights. Read at map load.");
+//FTESurf Patch 2189 (OpenGL), Patch 2201: here so every renderer registers it (Vulkan applies it in its light passes)
+cvar_t r_source_falloff = CVARFD("r_source_falloff", "1", CVAR_NOTFROMSERVER,
+	"FTESurf Patch 2189: imported Strata lights with a 50% distance fall off as Source's engine computes it: "
+	"1/(c + l*d + q*d^2) from the 50% and 0% distances (half the light's brightness at the first, many times it close in), "
+	"faded out over the last quarter of the 0% distance. 1: lights with direct light (lamps). 2: specular-only lights too. "
+	"0: FTE's 1-d^2/r^2 for all. OpenGL and Vulkan (Patch 2201).");
+//FTESurf Patch 2173 (OpenGL), Patch 2181: moved here from gl_backend.c so every renderer registers it
+cvar_t r_fog_source = CVARFD("r_fog_source", "1", CVAR_ARCHIVE,
+	"FTESurf Patch 2173: on a Source map with linear fog (r_fog_linear 1), blend the fog as Source does: by the fog factor "
+	"squared, in linear light (common_ps_fxc.h BlendPixelFog). Mid-range fog is lighter: half way to the fog end it is 25%, "
+	"not 50% of display value. 0: the factor itself in display values, the pre-2173 blend. OpenGL and Vulkan (Patch 2181).");
 cvar_t r_fog_radial						= CVARFD ("r_fog_radial", "1", CVAR_ARCHIVE, "Fog distance. 0: view depth (FTE). 1: distance from the eye, as Source, on Source maps only. 2: distance from the eye everywhere. Applies to GL shaders and supported Vulkan material programs.");
 
 extern cvar_t gl_dither;
@@ -1208,6 +1273,13 @@ void GLRenderer_Init(void)
 	Cvar_Register (&r_portalonly, GLRENDEREROPTIONS);
 	Cvar_Register (&r_portalmaxviews, GLRENDEREROPTIONS);
 	Cvar_Register (&r_portaldebug, GLRENDEREROPTIONS);
+	Cvar_Register (&r_portal_aperturecull, GLRENDEREROPTIONS);	//FTESurf Patch 2151
+#ifdef GLQUAKE
+	{
+		extern void R_PortalApertureStats_f(void);
+		Cmd_AddCommand ("r_portal_aperturestats", R_PortalApertureStats_f);
+	}
+#endif
 	Cvar_Register (&r_portalscissor, GLRENDEREROPTIONS);
 	Cvar_Register (&r_portalfbo, GLRENDEREROPTIONS);	//FTESurf Patch 210
 	Cvar_Register (&r_portalareas, GLRENDEREROPTIONS);	//FTESurf Patch 287
@@ -1590,6 +1662,10 @@ void Renderer_Init(void)
 	Cmd_AddCommand("r_remapshader", Shader_RemapShader_f);
 	Cmd_AddCommand("r_showshader", Shader_ShowShader_f);
 	Cmd_AddCommandD("r_shaderlist", Shader_ShaderList_f, "Prints out a list of the currently-loaded shaders.");
+	{
+		extern void Shader_ProgramList_f(void);
+		Cmd_AddCommandD("r_programlist", Shader_ProgramList_f, "Lists shader programs this renderer could not load (\"all\": every program), with a count.");
+	}
 	{	//nettest: the RESOLVED passes (texgen/tcgen) of a shader, for diffing a masked
 		//'{' bsp shader against the ordinary wall beside it.  See Shader_ShaderPasses_f.
 		extern void Shader_ShaderPasses_f(void);
@@ -1728,8 +1804,13 @@ void Renderer_Init(void)
 	Cvar_Register(&r_autoexposure_minavg, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_hdrsat, GRAPHICALNICETIES);	//FTESurf Patch 1775
 	Cvar_Register(&r_autoexposure_prebloom, GRAPHICALNICETIES);
+	Cvar_Register(&r_autoexposure_trace, GRAPHICALNICETIES);
 	Cvar_Register(&r_fog_exposure, GRAPHICALNICETIES);
 	Cvar_Register(&r_fog_radial, GRAPHICALNICETIES);
+	Cvar_Register(&r_fog_source, GRAPHICALNICETIES);	//FTESurf Patch 2173/2181
+	Cvar_Register(&r_strata_inpass, "Realtime Lighting");	//FTESurf Patch 2171/2184
+	Cvar_Register(&r_source_falloff, "Realtime Lighting");	//FTESurf Patch 2189/2201
+	Cvar_Register(&r_source_specularonly, "Realtime Lighting");	//FTESurf Patch 2171/2184
 	Cvar_Register(&r_autoexposure_current, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_sky, GRAPHICALNICETIES);
 	Cvar_Register(&r_dither, GRAPHICALNICETIES);	//FTESurf Patch 1785
@@ -1813,6 +1894,13 @@ void Renderer_Init(void)
 	LateWarp_Init();	//FTESurf Patch 1914: r_latewarp
 	Cvar_Register (&r_underwateroverlay, GRAPHICALNICETIES);	//FTESurf Patch 1013
 	Cvar_Register (&r_fxaa, GRAPHICALNICETIES);
+	Cvar_Register (&r_taa, GRAPHICALNICETIES);	//FTESurf Patch 2183
+	Cvar_Register (&r_taa_blend, GRAPHICALNICETIES);
+	Cvar_Register (&r_taa_sharpen, GRAPHICALNICETIES);
+	Cvar_Register (&r_taa_clip, GRAPHICALNICETIES);
+	Cvar_Register (&r_taa_jitter, GRAPHICALNICETIES);
+	Cvar_Register (&r_taa_reset, GRAPHICALNICETIES);
+	Cvar_Register (&r_taa_motion, GRAPHICALNICETIES);
 	Cvar_Register (&r_graphics, GRAPHICALNICETIES);
 	Cvar_Register (&r_renderscale, GRAPHICALNICETIES);
 	Cvar_Register (&r_stereo_separation, GRAPHICALNICETIES);
@@ -1886,10 +1974,12 @@ void Renderer_Init(void)
 	Cvar_Register (&r_netgraph, SCREENOPTIONS);
 	Cvar_Register (&net_graph, SCREENOPTIONS);	//FTESurf Patch 1901
 	Cvar_Register (&net_graphpos, SCREENOPTIONS);
+	Cvar_Register (&r_pipelinehud, SCREENOPTIONS);	//FTESurf Patch 2197
 	Cvar_Register (&net_graphheight, SCREENOPTIONS);
 
 	Cvar_Register (&r_temporalscenecache, GRAPHICALNICETIES);
 	{ extern cvar_t r_chainlist; Cvar_Register (&r_chainlist, GRAPHICALNICETIES); }	//FTESurf Patch 1911
+	{ extern void Surf_ChainRegister(void); Surf_ChainRegister(); }	//FTESurf Patch 2146
 	Cvar_Register (&r_dynamic, GRAPHICALNICETIES);
 	Cvar_Register (&r_lightmap_saturation, GRAPHICALNICETIES);
 

@@ -61,10 +61,11 @@ cvar_t	sv_wateraccelerate	 = CVAR( "sv_wateraccelerate", "10");
 static int sv_agprofile; //map-spawn authority, never derived from raw pm_physicsmode
 static int sv_profilekind; //Patch 1589: PMPROFILE_* applied at map spawn
 static cvar_t sv_movementprofile = CVARFD("sv_movementprofile", "", CVAR_NOTFROMSERVER|CVAR_MAPLATCH, "Experimental unranked movement, applied only on map spawn: default (or empty); ag-100, ag-250, ag-1000 and cs16 (GoldSrc-style, CS 1.6 with its jump stamina and bhop cap); hl2-pre and hl2-post (Source mover with HL2 settings and its jump boost before/after the limiter; +speed sprints). Every profile but cs16 autohops under pm_autobunny (Patch 1687). Ladder intent uses analog signs; no longjump equipment.");
+static cvar_t sv_lobby_race_next = CVARFD("sv_lobby_race_next", "", CVAR_NOTFROMSERVER, "One-shot public lobby assignment (mode:map), consumed at map spawn.");
 static cvar_t sv_goldsrcprofile = CVARFD("sv_goldsrcprofile", "ag-250", CVAR_NOTFROMSERVER|CVAR_MAPLATCH, "Patch 1659: the movement a GoldSrc (BSP 30) map runs while sv_movementprofile is default: ag-100, ag-250, ag-1000 or cs16 (anything else: ag-250). Never applied on a tournament server.");
 static cvar_t sv_goldsrcview = CVARFD("sv_goldsrcview", "auto", CVAR_NOTFROMSERVER|CVAR_MAPLATCH, "Patch 1665/1687: the eye height on a GoldSrc (BSP 30) map. auto: the mode's own, Counter-Strike's (17 above the body's centre) under cs16 and Half-Life's (28) under ag-*; hl: always 28; cs: always 17. The camera and what aims from the eye (+use) move; movement and the water test keep the profile's eye.");
 
-static cvar_t pm_sourceversion = CVARFD("pm_sourceversion", STRINGIFY(PMSRC_VERSION), CVAR_SERVERINFO|CVAR_NOSET, "Source mover version used by this server (read-only). 3 adds swimming; 4 linked portals; 5 keeps a linked portal landing exact; 6 keeps moving as the hull clears a linked door; 7 traces a static prop's collision hull as its convex pieces; 8 recovers a surfer pinned to the face it is sliding along; 9 traces a prop hull whose indices overflowed as it really is; 10 honours Momentum's limitmovement and slide triggers; 11 adds Source's ceiling eye clearance and water-lip assist; 12 meets a prop hull's pieces where they really are, so a crease between two pieces no longer snags a surfer; 13 collides the displacements Patch 256 re-wound on their visible side, not four units in front of it; 14 reads pm_fixslopes 2 and 3 (Momentum 0.10's RNGFix and ahop); 15 zeroes vertical speed on landing as Source does, so a jump on the tick a teleport sets you down goes at full height; 16 collides brushes more than 32000 units from the origin as they are (Strata maps; a map without any records 15); 17 collides solid Source props (prop_dynamic) through their .phy pieces as brushes, as static props; 18 picks the VBSP box-sweep contact plane before backing off by the collision epsilon. Old clients need updating to predict these collisions correctly.");
+static cvar_t pm_sourceversion = CVARFD("pm_sourceversion", STRINGIFY(PMSRC_VERSION), CVAR_SERVERINFO|CVAR_NOSET, "Source mover version used by this server (read-only). 3 adds swimming; 4 linked portals; 5 keeps a linked portal landing exact; 6 keeps moving as the hull clears a linked door; 7 traces a static prop's collision hull as its convex pieces; 8 recovers a surfer pinned to the face it is sliding along; 9 traces a prop hull whose indices overflowed as it really is; 10 honours Momentum's limitmovement and slide triggers; 11 adds Source's ceiling eye clearance and water-lip assist; 12 meets a prop hull's pieces where they really are, so a crease between two pieces no longer snags a surfer; 13 collides the displacements Patch 256 re-wound on their visible side, not four units in front of it; 14 reads pm_fixslopes 2 and 3 (Momentum 0.10's RNGFix and ahop); 15 zeroes vertical speed on landing as Source does, so a jump on the tick a teleport sets you down goes at full height; 16 collides brushes more than 32000 units from the origin as they are (Strata maps; a map without any records 15); 17 collides solid Source props (prop_dynamic) through their .phy pieces as brushes, as static props; 18 picks the VBSP box-sweep contact plane before backing off by the collision epsilon; 19 collides static props the map places at a scale at that scale (a map without any records 18). Old clients need updating to predict these collisions correctly.");
 cvar_t	sv_friction			 = CVAR( "sv_friction", "4");
 cvar_t	sv_waterfriction	 = CVAR( "sv_waterfriction", "4");
 cvar_t	sv_wallfriction		 = CVARD( "sv_wallfriction", "1", "Additional friction when running into walls");
@@ -147,9 +148,16 @@ cvar_t	pm_lockmovement		 = CVARFD("pm_lockmovement", "0", CVAR_NOTFROMSERVER, "L
 /*
   Patch 1598: switch the movement profile of a game this process hosts, then reload the map.  NULL when it
   switched, else why not.  sv_movementprofile is CVAR_NOTFROMSERVER and every QC localcmd is insecure, so no
-  QC can set it; the two ways in are the console command below and csprogs' movementprofile_switch
-  (pr_csqc.c).  ForceSet also clears a pending latch, so the reload applies it on any build.
+  QC can set it through cvars; the ways in are the console command below, csprogs' movementprofile_switch
+  (pr_csqc.c) and, since Patch 1903, the hosting server's own SVQC through lobbymode_switch (pr_cmds.c), which
+  does its own account check first and lasts one map (SV_LobbyModeSwitch).  ForceSet also clears a pending
+  latch, so the reload applies it on any build.
 */
+// Patch 1903 (Lex, 5 Dec 2026): a lobby's Developer-chosen mode lasts one map. The bare name of the map it was
+// chosen on and the mode chosen; SV_ApplyMovementProfile clears the override when a different map loads, but only if
+// the cvar still holds that mode (an operator's own later setting stays). The console command and csprogs clear the
+// pin first, so only the SVQC lobby path pins.
+static char sv_lobbymode_map[64], sv_lobbymode_sel[32];
 const char *SV_MovementProfileSwitch(const char *sel)
 {
 	if (sv.state != ss_active)
@@ -159,9 +167,27 @@ const char *SV_MovementProfileSwitch(const char *sel)
 	if (!sel || (strcmp(sel, "default") && !PM_ProfileBySelector(sel)))
 		return "unknown mode";
 	Con_Printf("movementprofile: %s, reloading the map\n", sel);
+	*sv_lobbymode_map = 0;
 	Cvar_ForceSet(&sv_movementprofile, strcmp(sel, "default") ? sel : "");
 	Cbuf_AddText("map_restart\n", RESTRICT_LOCAL);
 	return NULL;
+}
+
+static void SV_BareMapName(const char *mapname, char *out, size_t outsize);
+const char *SV_LobbyModeSwitch(const char *sel)
+{
+	const char *why = SV_MovementProfileSwitch(sel);
+	if (!why)
+	{
+		if (strcmp(sel, "default"))
+		{
+			SV_BareMapName(svs.name, sv_lobbymode_map, sizeof(sv_lobbymode_map));
+			Q_strncpyz(sv_lobbymode_sel, sel, sizeof(sv_lobbymode_sel));
+		}
+		else
+			*sv_lobbymode_map = 0;
+	}
+	return why;
 }
 
 /*
@@ -204,6 +230,7 @@ void WPhys_Init(void)
 	Cvar_Register (&sv_wateraccelerate,					cvargroup_serverphysics);
 	Cvar_Register (&sv_movementprofile, cvargroup_serverphysics);
 	Cvar_Register (&sv_goldsrcprofile, cvargroup_serverphysics);
+	Cvar_Register (&sv_lobby_race_next, cvargroup_serverphysics);
 	Cvar_Register (&sv_goldsrcview, cvargroup_serverphysics);
 	Cmd_AddCommandD ("movementprofile", SV_MovementProfile_f, "Patch 1598: set sv_movementprofile for a game you host and reload the map (the hud_gamemode picker). Not hosting: refused.");
 	Cvar_Register (&pm_sourceversion,					cvargroup_serverphysics);
@@ -2991,6 +3018,16 @@ void SV_ReportMoveVars(void)
 //refresh movevars per-command (sv_user.c) can share one definition of what
 //"the Source parameters" are.  Every value here is CVAR_SERVERINFO, so the
 //client parses the same numbers in CL_ParseServerinfo and predicts with them.
+/*FTESurf Patch 2150: the Source mover this map runs.  Mover 19 changes only static props placed at a scale, so on a map
+  the plugin found none in (or an older plugin that did not count) it is mover 18 exactly, and the pins say 18: runs there
+  stay on one board with older 18 runs, and readers that know 18 keep vouching for them.  The world's static props are
+  fixed by the BSP, unlike entity props (mover 17's review 1), so the run and its replay agree on which.*/
+int SV_SourceVersion(void)
+{
+	if (PMSRC_VERSION == 19 && !(sv.world.worldmodel && sv.world.worldmodel->scaledprops))
+		return 18;
+	return PMSRC_VERSION;
+}
 void SV_SetSourceMoveVars(void)
 {
 	movevars.physicsmode		= pm_physicsmode.ival;
@@ -3026,7 +3063,7 @@ void SV_SetSourceMoveVars(void)
 	movevars.fixslopes			= pm_fixslopes.value;
 	movevars.fixedges			= pm_fixedges.value;
 	movevars.fixrampbugs		= pm_fixrampbugs.value;
-	movevars.sourceversion	= movevars.physicsmode == PHYSMODE_AG ? atoi(InfoBuf_ValueForKey(&svs.info, "pm_agversion")) : PMSRC_VERSION;
+	movevars.sourceversion	= movevars.physicsmode == PHYSMODE_AG ? atoi(InfoBuf_ValueForKey(&svs.info, "pm_agversion")) : SV_SourceVersion();
 	movevars.rampretrace		= pm_rampretrace.value;
 	movevars.ladders			= pm_ladders.value;					//Patch 260
 	movevars.ladderdampen		= pm_ladderdampen.value > 0 ? pm_ladderdampen.value : 0.2;
@@ -4122,7 +4159,7 @@ static void SV_BareMapName(const char *in, char *out, size_t sz)
 		out[l-4] = 0;
 }
 
-static void SV_ApplyGamemodeModes(const char *mapname)
+static void SV_ApplyGamemodeModes(const char *mapname, qboolean race_ahop)
 {
 	char name[MAX_QPATH];
 	int mode = 0;
@@ -4176,7 +4213,12 @@ static void SV_ApplyGamemodeModes(const char *mapname)
 			InfoBuf_SetValueForKey(&svs.info, "maptiersrc", meta.tsrc);
 	}
 
-	if (SV_ReadEditorRuleset(mapname, &editor, false))
+	if (race_ahop)
+	{
+		mode = 9; // Momentum Ahop
+		src = "lobby";
+	}
+	else if (SV_ReadEditorRuleset(mapname, &editor, false))
 	{
 		if (editor.mode)
 		{
@@ -4324,11 +4366,46 @@ static qboolean SV_MapIsGoldSrc(const char *name)
 	VFS_CLOSE(f);
 	return LittleLong(ver) == 30;	//bspfile.h BSPVERSIONHL
 }
-static void SV_ApplyMovementProfile(const char *mapname)
+qboolean SV_LobbyRaceChange(const char *race, const char *map)
+{
+	const char *p;
+	cvar_t *lobby = Cvar_FindVar("lobby_enable"), *te = Cvar_FindVar("tournament_enable");
+	cvar_t *tr = Cvar_FindVar("tournament_reserved");
+
+	if (!isDedicated || !lobby || !lobby->value || (te && te->value) || (tr && *tr->string))
+		return false;
+	if (strcmp(race, "goldsrc250") && strcmp(race, "cs16") && strcmp(race, "ahop"))
+		return false;
+	if (!*map || *map == '.' || strlen(map) >= MAX_QPATH)
+		return false;
+	for (p = map; *p; ++p)
+		if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+		      (*p >= '0' && *p <= '9') || *p == '-' || *p == '_' || *p == '.'))
+			return false;
+	// QC's localcmd cannot set protected cvars. Queue the validated operation
+	// here, including cleanup if changelevel fails before the spawn hook.
+	Cbuf_AddText(va("set sv_lobby_race_next %s:%s\nchangelevel %s\nset sv_lobby_race_next \"\"\n",
+	               race, map, map), RESTRICT_LOCAL);
+	return true;
+}
+
+static void SV_ApplyMovementProfile(const char *mapname, const char *race)
 {
 	const pmprofile_t *p;
-	const char *sel = sv_movementprofile.string;
+	const char *sel;
 	char tick[16];
+	if (*sv_lobbymode_map && Q_strcasecmp(mapname, sv_lobbymode_map))
+	{	// Patch 1903: the lobby mode ends with its map (a reload of the same map keeps it)
+		if (!strcmp(sv_movementprofile.string, sv_lobbymode_sel))
+		{
+			Con_Printf("movementprofile: lobby mode %s ended with %s; %s loads in Default\n",
+				sv_movementprofile.string, sv_lobbymode_map, mapname);
+			Cvar_ForceSet(&sv_movementprofile, "");
+		}
+		*sv_lobbymode_map = 0;
+	}
+	sel = !strcmp(race, "goldsrc250") ? "ag-250" : !strcmp(race, "cs16") ? "cs16" :
+		  !strcmp(race, "ahop") ? "" : sv_movementprofile.string;
 	sv_agprofile = 0;
 	sv_profilekind = 0;
 	InfoBuf_SetValueForStarKey(&svs.info, "*movementprofile", "");
@@ -4357,7 +4434,7 @@ static void SV_ApplyMovementProfile(const char *mapname)
 	}
 	Q_snprintfz(tick, sizeof(tick), "%g", p->tick);
 	SV_AGOverride("pm_ticrate", tick); SV_AGOverride("pm_stepheight", "18");
-	SV_AGOverride("sv_friction", "4"); SV_AGOverride("sv_airaccelerate", "10");
+	SV_AGOverride("sv_friction", "4"); SV_AGOverride("sv_airaccelerate", !strcmp(race, "cs16") ? "100" : "10");
 	// Keep the profile's default cap, but let the player follow live sv_maxvelocity.
 	SV_AGOverride("pm_maxvelocity", "0");
 	if (PM_ProfileHL2(p->kind))
@@ -4404,14 +4481,33 @@ static void SV_ApplyMovementProfile(const char *mapname)
 void SV_ApplyGamemode(const char *mapname)
 {
 	char name[MAX_QPATH];
-
-	SV_ApplyGamemodeModes(mapname);
+	const char *race = "", *next = sv_lobby_race_next.string;
+	cvar_t *te = Cvar_FindVar("tournament_enable"), *tr = Cvar_FindVar("tournament_reserved");
+	qboolean goldsrc = false;
 
 	if (!mapname || !*mapname)
 		return;
 	SV_BareMapName(mapname, name, sizeof(name));
+	if (*next && !(te && te->value) && !(tr && *tr->string))
+	{
+		goldsrc = SV_MapIsGoldSrc(name);
+		if (!Q_strcasecmp(next, va("goldsrc250:%s", name)) &&
+			(goldsrc || !Q_strncasecmp(name, "bhop_", 5) || !Q_strcasecmp(name, "agtricks")))
+			race = "goldsrc250";
+		else if (!Q_strcasecmp(next, va("cs16:%s", name)) && goldsrc)
+			race = "cs16";
+		else if (!Q_strcasecmp(next, va("ahop:%s", name)) && !goldsrc)
+			race = "ahop";
+	}
+	// Consume even on a mismatch. Votes, cycle, console maps and restarts
+	// have no assignment of their own and must not inherit this one.
+	Cvar_ForceSet(&sv_lobby_race_next, "");
+	SV_ApplyGamemodeModes(mapname, !strcmp(race, "ahop"));
 	SV_LoadMapRuleset(name);
-	SV_ApplyMovementProfile(name);
+	SV_ApplyMovementProfile(name, race);
+	if (!strcmp(race, "ahop") && strcmp(pms_appliedfile, "cfg/lobby/mode_ahop.cfg"))
+		race = "";
+	InfoBuf_SetValueForStarKey(&svs.info, "*lobbyrace", *race ? race : "default");
 
 	if (pms_mapover)
 		Con_Printf("^5movement^7: %s adds %i cvar%s from %s\n",

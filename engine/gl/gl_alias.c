@@ -45,6 +45,9 @@ extern cvar_t r_noaliasshadows;
 extern cvar_t r_lodscale, r_lodbias;
 extern cvar_t r_model_mincoverage;	//nettest Patch 100: screen-coverage entity cull
 extern cvar_t r_batchsort;	//FTESurf Patch 831
+#if defined(VKQUAKE) && defined(RTLIGHTS)
+extern qboolean VKBE_SourceAliasBatches(unsigned int entindex, entity_t *ent, batch_t **batches);
+#endif
 
 extern cvar_t gl_ati_truform;
 extern cvar_t r_vertexdlights;
@@ -4094,40 +4097,67 @@ meets other entities.
 */
 typedef struct
 {
+	unsigned long long key;	//FTESurf Patch 2185: the order, precomputed: the batches are not touched while sorting
 	batch_t *b;
-	unsigned int seq;
-	unsigned int late;
 } batchsort_t;
-static int QDECL R_BatchSortCompare(const void *va, const void *vb)
+//Patch 831's order: blended (late) last as they came; then non-alias as they came; then alias batches by shader, model,
+//surface and the rest.  A pointer's 64 bits hashed to a field: the fields only have to group equal values (a collision
+//merely splits a group), and comparing the key alone kept the qsort off the batches (13% of NaissanceE's shaft CPU before)
+static unsigned long long R_BatchSortHash(unsigned long long x, int bits)
 {
-	const batchsort_t *sa = va, *sb = vb;
-	const batch_t *a = sa->b, *b = sb->b;
-	int ma = a->buildmeshes == R_GAlias_DrawBatch, mb = b->buildmeshes == R_GAlias_DrawBatch;
-#define BSCMP(x,y) if ((x) != (y)) return ((x) < (y))?-1:1
-	BSCMP(sa->late, sb->late);
-	if (!sa->late)
+	x *= 0x9e3779b97f4a7c15ull;
+	return (x ^ (x >> 29)) >> (64 - bits);
+}
+static unsigned long long R_BatchSortKey(const batch_t *b, qboolean late)
+{
+	unsigned long long rest;
+	if (late)
+		return 1ull << 63;
+	if (b->buildmeshes != R_GAlias_DrawBatch)
+		return 0;
+	rest = (unsigned long long)b->user.alias.surfrefs[0];
+	rest = rest * 0x100000001b3ull ^ (uintptr_t)b->skin;
+	rest = rest * 0x100000001b3ull ^ (uintptr_t)b->envmap;
+	rest = rest * 0x100000001b3ull ^ (uintptr_t)b->fog;
+	rest = rest * 0x100000001b3ull ^ b->flags;
+	return (1ull << 62) | (R_BatchSortHash((uintptr_t)b->shader, 24) << 38) | (R_BatchSortHash((uintptr_t)b->ent->model, 20) << 18) |
+		R_BatchSortHash(rest, 18);
+}
+//FTESurf Patch 2189: a stable radix sort on the key, a byte a pass (passes where every key has the same byte skipped):
+//equal keys keep the order they came in, exactly what Patch 2185's qsort did with its sequence tie-break.  glibc's qsort
+//moved each record with a memcpy call (with its compares, 7% of NaissanceE's shaft CPU)
+static batchsort_t *R_BatchRadixSort(batchsort_t *a, batchsort_t *tmp, size_t n)
+{
+	static size_t count[8][256];
+	batchsort_t *src = a, *dst = tmp, *swap;
+	size_t i, sum, c;
+	int d;
+	memset(count, 0, sizeof(count));
+	for (i = 0; i < n; i++)
+		for (d = 0; d < 8; d++)
+			count[d][(a[i].key >> (d*8)) & 255]++;
+	for (d = 0; d < 8; d++)
 	{
-		BSCMP(ma, mb);
-		if (ma)
+		if (count[d][(a[0].key >> (d*8)) & 255] == n)
+			continue;
+		for (sum = 0, i = 0; i < 256; i++)
 		{
-			BSCMP((uintptr_t)a->shader, (uintptr_t)b->shader);
-			BSCMP((uintptr_t)a->ent->model, (uintptr_t)b->ent->model);
-			BSCMP(a->user.alias.surfrefs[0], b->user.alias.surfrefs[0]);
-			BSCMP((uintptr_t)a->skin, (uintptr_t)b->skin);
-			BSCMP((uintptr_t)a->envmap, (uintptr_t)b->envmap);
-			BSCMP((uintptr_t)a->fog, (uintptr_t)b->fog);
-			BSCMP(a->flags, b->flags);
+			c = count[d][i];
+			count[d][i] = sum;
+			sum += c;
 		}
+		for (i = 0; i < n; i++)
+			dst[count[d][(src[i].key >> (d*8)) & 255]++] = src[i];
+		swap = src, src = dst, dst = swap;
 	}
-	BSCMP(sa->seq, sb->seq);
-#undef BSCMP
-	return 0;
+	return src;
 }
 static int r_batchsort_report = -1;	//host_framecount whose sorts print (r_batchsort 2)
 static void R_SortModelBatches(batch_t **list, const char *what)
 {
-	static batchsort_t *buf;
+	static batchsort_t *buf, *tmp;
 	static size_t bufsize;
+	batchsort_t *sorted;
 	batch_t *b;
 	size_t n = 0, late = 0, i, runs;
 	const shader_t *sh;
@@ -4140,17 +4170,19 @@ static void R_SortModelBatches(batch_t **list, const char *what)
 	{
 		bufsize = n * 2;
 		buf = BZ_Realloc(buf, sizeof(*buf) * bufsize);
+		tmp = BZ_Realloc(tmp, sizeof(*tmp) * bufsize);
 	}
 	for (i = 0, b = *list; b; b = b->next, i++)
 	{
+		qboolean islate;
 		buf[i].b = b;
-		buf[i].seq = i;
 		sh = b->shader->remapto ? b->shader->remapto : b->shader;
 		bits = sh->numpasses ? sh->passes[0].shaderbits : 0;
-		buf[i].late = (b->flags & (BEF_FORCETRANSPARENT|BEF_FORCEADDITIVE|BEF_FORCENODEPTH)) ||
+		islate = (b->flags & (BEF_FORCETRANSPARENT|BEF_FORCEADDITIVE|BEF_FORCENODEPTH)) ||
 			(bits & (SBITS_BLEND_BITS|SBITS_MISC_NODEPTHTEST)) || !(bits & SBITS_MISC_DEPTHWRITE) ||
 			(bits & SBITS_DEPTHFUNC_BITS) == SBITS_DEPTHFUNC_EQUAL;
-		late += buf[i].late;
+		buf[i].key = R_BatchSortKey(b, islate);
+		late += islate;
 	}
 	if (r_batchsort_report == host_framecount)
 	{
@@ -4158,16 +4190,16 @@ static void R_SortModelBatches(batch_t **list, const char *what)
 			runs += buf[i].b->shader != buf[i-1].b->shader;
 		Con_Printf("r_batchsort: %s %u batches (%u blend, kept last), %u shader runs before", what, (unsigned)n, (unsigned)late, (unsigned)runs);
 	}
-	qsort(buf, n, sizeof(*buf), R_BatchSortCompare);
+	sorted = R_BatchRadixSort(buf, tmp, n);
 	for (i = 0; i < n; i++)
-		buf[i].b->next = (i+1 < n) ? buf[i+1].b : NULL;
-	*list = buf[0].b;
+		sorted[i].b->next = (i+1 < n) ? sorted[i+1].b : NULL;
+	*list = sorted[0].b;
 	if (r_batchsort_report == host_framecount)
 	{
 		size_t same;
 		for (runs = 1, same = 1, i = 1; i < n; i++)
 		{
-			const batch_t *x = buf[i].b, *y = buf[i-1].b;
+			const batch_t *x = sorted[i].b, *y = sorted[i-1].b;
 			runs += x->shader != y->shader;
 			same += !(x->shader == y->shader && x->buildmeshes == R_GAlias_DrawBatch && y->buildmeshes == R_GAlias_DrawBatch &&
 				x->ent->model == y->ent->model && x->user.alias.surfrefs[0] == y->user.alias.surfrefs[0] &&
@@ -4312,6 +4344,21 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 	extern int r_entpvs_culled, r_entpvs_norecord, r_entpvs_split, r_entpvs_splitq;
 	extern cvar_t r_entpvs_exact;
 	qboolean recordsonly = false;
+#ifdef HALFLIFEMODELS
+	extern qboolean R_HalfLife_CullStaticModel(const entity_t *rent);
+	extern void R_HalfLife_GenerateMainBatches(entity_t *rent, batch_t **batches);
+	extern cvar_t r_wireframe, r_outline;
+	qboolean goldsrcmain = bemode == BEM_STANDARD && !r_refdef.recurse && !r_secondaryview &&
+		!(r_refdef.flags & RDF_NOWORLDMODEL) && r_refdef.stereomethod == STEREO_OFF &&
+		(qrenderer == QR_OPENGL || qrenderer == QR_VULKAN) && cl.worldmodel &&
+		cl.worldmodel->type == mod_brush && (cl.worldmodel->engineflags & MDLF_GOLDSRCBSP);
+	qboolean cullstudio = goldsrcmain && !(r_novis.ival & 4);
+	qboolean cachestudio = goldsrcmain && !r_lightprepass && !r_wireframe.ival && !r_outline.ival &&
+		!r_refdef.globalfog.density && r_lightmap_scale.value && r_refdef.hdr_value;
+#ifdef RTLIGHTS
+	cachestudio = cachestudio && (!r_shadow_realtime_world.ival || r_shadow_realtime_world_lightmaps.value);
+#endif
+#endif
 
 	if (r_ignoreentpvs.ival)
 	{	//FTESurf Patch 1698: a Source map still culls each entity that has a leaf record (renderer.c r_entpvs_source),
@@ -4525,6 +4572,10 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 			case mod_alias:
 				if (r_drawentities.ival == 3)
 					continue;
+#if defined(VKQUAKE) && defined(RTLIGHTS)
+				if (bemode == BEM_LIGHT && qrenderer == QR_VULKAN && VKBE_SourceAliasBatches(i, ent, batches))
+					break;
+#endif
 				R_GAlias_GenerateBatches(ent, batches);
 				break;
 			case mod_sprite:
@@ -4532,7 +4583,12 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 				break;
 			case mod_halflife:
 #ifdef HALFLIFEMODELS
-				R_HalfLife_GenerateBatches(ent, batches);
+				if (cullstudio && !r_showhitboxes.ival && R_HalfLife_CullStaticModel(ent))
+					break;
+				if (cachestudio)
+					R_HalfLife_GenerateMainBatches(ent, batches);
+				else
+					R_HalfLife_GenerateBatches(ent, batches);
 				//nettest: r_showhitboxes - overlay this model's own per-bone
 				//hitboxes.  HLMDL_DrawHitBoxes already existed and already did
 				//exactly the right thing (it builds the bone matrices from

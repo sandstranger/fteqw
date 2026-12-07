@@ -223,6 +223,7 @@ static float *CSQC_FindCmdContextGlobal(const char *name)
   latched r_latewarp, cleared by the engine at every run edge (r_latewarp.c LateWarp_RunLatch). Only QC writes a QC
   global, and an older csprogs has none, so a recorded run is warped only when its own header said so.*/
 static float *csqc_latewarpack;
+static func_t csqc_consolekeytext;
 float *CSQC_LateWarpAck(void)
 {
 	return csqcprogs ? csqc_latewarpack : NULL;
@@ -396,6 +397,7 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 	csqc_world.g.drawfont = (float*)PR_FindGlobal(csqcprogs, "drawfont", 0, NULL);
 	csqc_world.g.drawfontscale = (float*)PR_FindGlobal(csqcprogs, "drawfontscale", 0, NULL);
 	csqc_latewarpack = (float*)PR_FindGlobal(csqcprogs, "latewarp_runack", 0, NULL);	//FTESurf Patch 1938
+	csqc_consolekeytext = nofuncs ? 0 : PR_FindFunction(csqcprogs, "CSQC_ConsoleKeyText", PR_ANY);
 
 	if (!csqc_world.g.physics_mode)
 	{
@@ -3351,6 +3353,8 @@ void QCBUILTIN PF_R_SetViewFlag(pubprogfuncs_t *prinst, struct globalvars_s *pr_
 			}
 			ptr = (prinst->stringtable + qcptr);
 			memcpy(r_refdef.userdata, ptr, size);
+			if (qrenderer == QR_VULKAN)
+				BE_RenderToTextureUpdate2d(false);	//its w_user is in the entity block; GL sets the uniform per draw
 		}
 		break;
 
@@ -8793,6 +8797,7 @@ void CSQC_Shutdown(void)
 		csqcprogs->Shutdown(csqcprogs);
 		csqc_world.progs = csqcprogs = NULL;
 		csqc_latewarpack = NULL;	//FTESurf Patch 1938
+		csqc_consolekeytext = 0;
 		CL_PortalFieldsReset();	//FTESurf Patch 1905: its field cache points into the freed table
 	}
 	else
@@ -10669,6 +10674,16 @@ qboolean CSQC_Gyroscope(float x, float y, float z, unsigned int devid)
 	G_FLOAT(OFS_PARM4) = z;
 	PR_ExecuteProgram (csqcprogs, csqcg.CSQC_InputEvent);
 	return G_FLOAT(OFS_RETURN);
+}
+
+qboolean CSQC_ConsoleKeyText(void)
+{
+	void *pr_globals;
+	if (!csqcprogs || !csqc_consolekeytext)
+		return false;
+	pr_globals = PR_globals(csqcprogs, PR_CURRENT);
+	PR_ExecuteProgram(csqcprogs, csqc_consolekeytext);
+	return G_FLOAT(OFS_RETURN) == 1;
 }
 
 qboolean CSQC_WeaponMouse(void)
