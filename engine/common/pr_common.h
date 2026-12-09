@@ -310,6 +310,9 @@ void QCBUILTIN PF_setattachment(pubprogfuncs_t *prinst, struct globalvars_s *pr_
 	void QCBUILTIN PF_skel_set_bone_world (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 	void QCBUILTIN PF_skel_mmap(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 	void QCBUILTIN PF_skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+#ifdef RAGDOLL
+	void QCBUILTIN PF_skel_ragedit_scaled(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+#endif
 	void QCBUILTIN PF_skel_create (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 	void QCBUILTIN PF_skel_build (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 	void QCBUILTIN PF_skel_build_ptr (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
@@ -962,6 +965,7 @@ typedef enum
 //#define CSQCRFDP_MODELLIGHT			4096 // CSQC-set model light
 //#define CSQCRFDP_DYNAMICMODELLIGHT	8192 // origin-dependent model light
 #define CSQCRF_FPFADE					16384 //nettest: first-person body — dither the model away above a height band so the owner's own head can't clip the camera. Maps to internal RF_FPFADE, drives e_fpfade in defaultskin.glsl. (4096/8192 deliberately skipped: they are DP-compat slots.)
+#define CSQCRF_SWAPCOLORS				32768 // exchange a player colormap's two ramps without changing userinfo
 
 /*only read+append+write are standard frik_file*/
 #define FRIK_FILE_READ		0 /*read-only*/
@@ -1302,6 +1306,7 @@ enum
 	globalfloat (predinput_sequence_hi)       /*P675: read-only exact sequence high 16 bits*/ \
 	globalfloat (predinput_held)              /*P754: nonzero lets the replay run through PM_NONE*/ \
 	globalfloat (predinput_entgravity)        /*P1211 GRAVITY: this piece's entity gravity, preloaded with the server's*/ \
+	globalfloat (predinput_noclipspeed)       /*P2241: optional target multiplier on a smooth noclip command*/ \
 	globalfloat (predinput_version)           /*P1211: read-only; 1211+ when PMPI_GRAVITY is honoured*/ \
 	\
 	globalfloat (predmove_offset)			/*P924: seconds into this logical input; split continuation, not a new replay (ro)*/ \

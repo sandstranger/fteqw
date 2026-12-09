@@ -772,6 +772,7 @@ struct playerview_s
 	float		maxspeed;
 	vec3_t		simorg;
 	vec3_t		simvel;
+	int		simrampcontact;	// Source prediction: 1 ramp, -1 off ramp, 0 unavailable
 	vec3_t		simangles;
 	float		rollangle;
 	float		hdr_last;
@@ -1355,8 +1356,12 @@ extern unsigned int cl_maxstris;
 //nettest: persistent lit decals (cl_ents.c) — clip once + cache, re-emit cheaply each frame.
 #define PDC_SOURCE	1	//FTESurf Patch 772: also displacements and brush entities, as a Source decal
 #define PDC_SOURCESIZE	2	//FTESurf Patch 1721: the shader's decalsize sets the footprint (side keeps only its direction)
+#define PDC_TEXTURE_READY 4	//don't emit a placeholder while the material texture is loading
+#define PDC_NO_LIGHTMAP 8	//modulate the already-lit wall; no lightmap vertex data or page splits
 void CL_PersistentDecals_PortalView(qboolean otherplace);	//FTESurf Patch 772: a recursive view drew scene tris (r_surf.c); P1698: a portal, not a water capture
 int CL_AddPersistentDecal(const char *shadername, const vec3_t origin, const vec3_t up, const vec3_t side, const vec3_t rgb, float alpha, float aspect, float lifetime, const float *texrange, unsigned int clipflags);
+qboolean CL_PersistentDecalAlive(int handle);
+void CL_KeepPersistentDecal(int handle);
 void CL_RemovePersistentDecal(int handle);
 void CL_UpdatePersistentDecal(int handle, const vec3_t rgb, float alpha);
 void CL_EmitPersistentDecals(const qbyte *vis, const int *areas);	//FTESurf Patch 1698: vis/areas cull on Source maps (NULL: none)	//called from the world draw (r_surf.c) before BE_DrawWorld
@@ -1612,6 +1617,7 @@ void V_SetContentsColor (int contents);
 void V_CalcRefdef (playerview_t *pv);
 void V_ClearRefdef(playerview_t *pv);
 void V_ApplyRefdef(void);
+qboolean V_SurfCameraAllowed(playerview_t *pv);
 void V_CalcGunPositionAngle (playerview_t *pv, float bob);
 float V_CalcBob (playerview_t *pv, qboolean queryold);
 void DropPunchAngle (playerview_t *pv);

@@ -28,6 +28,7 @@ extern	int			sb_lines;
 
 extern	int			clearnotify;	// set to 0 whenever notify text is drawn
 extern	qboolean	scr_disabled_for_loading;
+extern	quint64_t	scr_frame_serial;
 
 extern	cvar_t		scr_fov;
 extern	cvar_t		scr_fov_viewmodel;
@@ -333,6 +334,7 @@ int Font_RegisterTrackerImage(const char *image);	//returns a unicode char value
 qboolean Font_TrackerValid(unsigned int imid);
 struct font_s *Font_LoadFont(const char *fontfilename, float height, float scale, int outline, unsigned int flags);
 #define FONT_MONO 1
+#define FONT_LINEAR 2 // per-face override; does not change the console/HUD sampler
 void Font_Free(struct font_s *f);
 void Font_KernDump_f(void);	//FTESurf Patch 1236
 void Font_BeginString(struct font_s *font, float vx, float vy, int *px, int *py);

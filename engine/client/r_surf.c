@@ -2819,15 +2819,12 @@ void Surf_SetupFrame(void)
 
 	R_AnimateLight();
 
-	if (r_refdef.recurse)
-	{
+	if (r_refdef.recurse || (r_refdef.flags & RDF_SURF_EYEPVS))
 		VectorCopy(r_refdef.pvsorigin, pvsorg);
-	}
 	else
-	{
 		VectorCopy(r_refdef.vieworg, pvsorg);
+	if (!r_refdef.recurse)
 		R_UpdateHDR(r_refdef.vieworg);
-	}
 
 	r_viewarea = 0;
 	viewcontents = 0;
@@ -5380,6 +5377,8 @@ void Surf_BuildLightmaps (void)
 
 
 
+quint64_t r_map_serial;
+
 /*
 ===============
 Surf_NewMap
@@ -5402,6 +5401,7 @@ void Surf_NewMap (model_t *worldmodel)
 	extern void CS_SkySegmentFlush(void);
 #endif
 
+	++r_map_serial;	// A reload can reuse the same worldmodel pointer.
 	R_EntPVSSplitFlush();	//FTESurf Patch 1891: another world's boxes
 	Mod_CubemapMemoFlush();	//FTESurf Patch 1888 (review): another world's cubemaps
 #ifdef CSQC_DAT

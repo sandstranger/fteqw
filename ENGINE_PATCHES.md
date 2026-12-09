@@ -1,5 +1,217 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2268 — Quake avatar height and uniform ragdoll scale
+
+**Problem.** Quake's remaster avatar stood below the Source player's eye line. Scaling only its mesh would separate the skin from the ragdoll's colliders, joints and dropped gear.
+
+**Change.** Add a named CSQC ragdoll creation builtin that latches the entity's uniform scale. Scale the collider dimensions, world-space body offsets and joint anchors without scaling orientation or angular limits. Derive the pose back into model units before rendering, including when the draw origin moves. Existing `skel_ragupdate` callers keep their original unit-scale creation path. Quake avatars use the archived local `cl_quake_player_scale` (default `1.33`, range `0.75`–`1.5`); new local and remote crash bodies and both dropped weapons keep the captured scale. Older engines use `1` for both the avatar and physics. No changes to the movement hull, network format or qcbuild.
+
+**Verified.** Native Linux client and the three QuakeC VMs built; qcframes and the rig/weapon fit test passed. Isolated rendered `surf_kitsune` wall crashes at `0.75`, `1`, `1.33` and `1.5` spawned all three ragdolls at matching scale, moved the detached weapons and settled into the pile. Changing to `1` mid-crash left the body and gear at `1.33`. Two loopback clients exercised the live avatar and remote ragdoll. Windows and public lobbies were not tested.
+
+## Patch 2267 — Tournament playtest follow-up
+
+**Problem.** Room edits reset acceptance, draft turns were easy to miss, race portraits changed the HUD's backdrop height, and lobby previews hid the map. Eliminated players stayed in play, ordinary spectator controls were unreliable, and the client could predict a player hull the server ignored. A named map change could show a blank loading screen while the next map or first frame was prepared.
+
+**Change.** Keep room acceptance separate from readiness, focus the draft on the current choice, fade the race backdrop downward, and show the scheduled or current map under the gold tournament tile. Let eliminated players practice as ghosts in warmup and restrict native tracking to the active roster through countdown and play. Cycle in either direction with the mouse and expose the tracked slot to the HUD. Encode player solidity per recipient using the server's existing collision mask and keep loading status visible across remote map changes. Ship the new engine, QuakeC and tournament backend together; no packet format, mover algorithm or qcbuild change.
+
+**Verified.** Linux OpenGL client, dedicated server and all three QuakeC VMs built; qcframes passed. 129 automated backend and tool tests and the native SSQC fixture (81 checks) passed. All eight added native menu checks passed; three older button-theme assertions and the synthetic round-arrival fixture failed on both baseline and patched QC. Live multiplayer camera, contact, and visual loading checks remain in lextest.md. No release or deployment performed.
+
+## Patch 2266 — Online Players beside Friends
+
+**Problem.** Home only showed the presence of mutual friends.
+
+**Change.** MENU and surfd add a signed directory of opted-in linked accounts, combining fresh menu and lobby presence. The directory shows menu, playing or spectating status and public map/course where present. Existing Friends reads are unchanged; blocks, stale or revoked links, and reserved tournament locations are respected. Sharing is off by default and account-wide when enabled. No engine code or runtime pin change.
+
+**Verified.** 93 isolated social tests and 18 native headless MENU parser/dispatcher checks passed, including an older backend and a hidden sidebar. Visual two-client acceptance is in `lextest.md`; no live deployment.
+
+## Patch 2265 — Hard wall hits, not ramp redirects
+
+**Problem.** The local wall detector rejected genuine hits if the player retained more than 480 u/s, while a graded ramp board could trigger the crash overlay without a wall hit.
+
+**Change.** Only wall impacts trigger the local crash HUD and ragdoll. Verify a near-vertical face at body height and require both a loss into the face and substantial 3D speed loss. Allow speed along the wall to remain, but suppress fast ramp redirects using recent ramp contact and steep upward carry. Client QC only; remote crash events, mover, engine pin, protocol, and qcbuild are unchanged.
+
+**Verified.** All three QuakeC VMs compiled with zero warnings and passed qcframes. Isolated Linux loopback on `surf_kitsune` triggered the Quake crash camera for a head-on hit and a 1000-to-600 u/s angled hit (old detector rejected it), but not a 999-to-984 u/s scrape. The `surf_666` saved ramp redirect retained 1024 u/s upward and triggered neither crash HUD nor camera, including with a lowered HUD loss threshold. No public-lobby or Windows test.
+
+## Patch 2264 — First- and third-person Surf cameras
+
+**Problem.** Players had no direct camera-mode switch on cheats-off lobbies, and the optional Quake crash camera shared the developer chase permission.
+
+**Change.** Add local `thirdperson` and `firstperson` commands. The Surf client VM sweeps a camera hull against solid geometry, draws the local avatar, and keeps visibility anchored at the start of the sweep. The optional Quake crash camera uses the same external-view path online. `firstperson` cancels the crash camera; `cl_surf_camera 0` restores the default automatic crash behavior. The developer chase mode, server cheat policy, mover, wire protocol and qcbuild are unchanged. Ship with the matching client VM.
+
+**Verified.** Linux client and dedicated builds passed, and all three QuakeC VMs compiled with zero warnings and passed qcframes. Dedicated Linux loopback with `sv_cheats 0` verified stock and Quake avatar chase, wall clipping and first-person fallback, chase recovery, and `firstperson` cancelling an active ragdoll camera. No Windows runtime or public-lobby test.
+
+## Patch 2263 — Classic colour ramps for the Quake avatar
+
+**Problem.** The remaster avatar on main did not apply the two profile colours independently. The stock Surf avatar publishes Body and Belt on the opposite channels from the remaster's indexed uniform and waist.
+
+**Change.** Land the P2252 review change: on selected CSQC draws, swap the owning player's two colours before the renderer translates the original indexed skin. Local and peer bodies and crash ragdolls opt in; other entities, userinfo and protocol are unchanged. Online the lobby must serve the matching client VM.
+
+**Verified.** Linux client build succeeded and all three QC VMs compiled with zero warnings and passed qcframes. Isolated two-client OpenGL and Vulkan Wayland tests changed Body, then Belt, and checked both local and peer pixels; pre-fix CSQC failed the independent Belt transition. The render test did not exercise crash poses or Windows runtime.
+
+## Patch 2262 — Map names first in public chat
+
+**Problem.** Public chat stored the sender's map and course at the beginning of the message body, after the name on screen.
+
+**Change.** Both the in-game chat and title-menu chat move the existing location tag before the sender. Stage, bonus, spectating and old lobby labels stay with the map; private and local-only chat, board lines and ordinary room text keep their format. Old bare tags use the public map roster's underscore convention to distinguish them from room text like `[afk]`. No storage, protocol, engine pin, tag or qcbuild change.
+
+**Verified.** Linux NoDeploy builds of all three QuakeC VMs: zero warnings. The exact control and subject client builds each passed 11 acted headless room/PM cases, including stage, bonus, spectating, legacy and untagged lines. The sender-location test passed; menu row layout was compiled and inspected, not visually exercised. Queued for the next rollout; not deployed.
+
+## Patch 2261 — Watch demos without switching to practice
+
+**Problem.** Opening a demo during a run marked the attempt as practice because replay viewing shared the timer freeze used by rewind and save-lock.
+
+**Change.** Keep the body pinned and charge elapsed viewing time without changing the run class. Do not advance timer zones while the viewer owns the body or save stage slices that span a viewing window. Rewind and save-lock still taint the attempt. No engine, protocol, verifier or qcbuild change.
+
+**Verified.** All three Linux QC VMs built with zero warnings and passed qcframes. Dedicated loopback A/B reproduced the old practice flag and verified clean finish and local PB on the same synthetic course after watching. The replay window charged 1.605 s; rewind and save-lock still marked practice. The archived recording passed reccheck, and all 1,504 reader checks passed. Live leaderboard admission and Windows runtime were not tested.
+
+## Patch 2260 — Predicted local ramp and air-strafe audio
+
+**Problem.** Local surf cues used the server's ramp-contact stat, so scrape onset and release followed round-trip latency and the air-strafe warning switched late.
+
+**Change.** Export the final local Source prediction's ramp contact to trusted CSQC alongside its existing velocity and ground state. Distinguish off-ramp from unavailable, so disabled prediction and older clients retain the snapshot fallback. Keep the mixer fades, short ramp-exit grace and nearby players' avatar audio. No mover, protocol, or qcbuild change.
+
+**Verified.** Built the Linux client and dedicated server and all three QC VMs (zero QC warnings; qcframes passed). On a private dedicated `surf_beginner` server with 240 ms simulated latency, scrape started and began fading before the matching ramp-contact snapshots. The 0 ms and prediction-disabled controls, airborne reversal wind and silent noclip passed. Tested with a null audio sink; physical listening and Windows runtime were not tested.
+
+## Patch 2257 — Source surf in CS 1.6 lobbies and shared Maps filters
+
+**Problem.** Alternate rulesets hid Maps filters, held Ahop BSPs could be omitted from the directory, and CS 1.6 lobbies only accepted GoldSrc BSPs. Timing a Source course at the end of a packed CS 1.6 command could miss a start or finish crossing between mover steps.
+
+**Change.** Keep tier, library, favourites, and sorting visible across rulesets and combine Surf, Bhop, Ahop and Climb/KZ into a single Mode slider. Publish held Ahop maps without changing Default pool policy. Dedicated CS 1.6 accepts Source surf courses and runs QC once per 10 ms gameplay step without raising the mover's command budget. Server-timed main-track bests stay separate by BSP, zone and timer rules. GoldSrc button courses remain untimed. No standard or tournament board, wire packet or qcbuild change.
+
+**Verified.** Three QC VMs and the Linux dedicated server compiled; exercised every menu ruleset at 800×600 and 640×480. An isolated server switched an existing Source surf BSP from Default to `cs16-v1` and advertised its timed course. The native mover fixture checked equivalent start/finish crossings for 0–255 ms commands and 0–9 ms carry. A real loopback client on a Source BSP with a fixture main course posted the same nine authoritative ticks with 100 and 50 FPS command batching. Backend join, board, map-pool and both roster writers passed their fixture suites. No production deployment or full-corpus run.
+
+## Patch 2256 — Vulkan sun shadows for authored Source cutouts
+
+**Problem.** Vulkan's Source sun atlas admitted opaque map geometry but missed material cutouts that already cast a masked shadow in OpenGL.
+
+**Change.** Add eligible camera-visible world cutouts to the Vulkan sun atlas without replacing the opaque resident chunk pass. Require an authored depth pass, matched embedded Vulkan color and depth programs, and the actual bound alpha image and cutoff. Missing or unsupported masked depth passes stay out rather than casting a solid rectangle. The existing World shadows control gates normal BSP casting, independently of prop shadows. No game code, protocol, movement or qcbuild change.
+
+**Verified.** Built the Linux x64 client and HL2 plugin; the production-path admission test and depth SPIR-V validation passed. On NVIDIA under Wayland, matched OpenGL and Vulkan renders cast through the same bands at alpha cutoffs 0.30 and 0.50; the unpatched Vulkan baseline missed both casting bands at 0.30. Opaque and empty controls, separate World shadows and opaque-chunk toggles, explicit live-sun off, and beta effects with Shadows Off passed. Nine Vulkan fixture arms on the P2254 base were validation-clean. Without an authored depth pass, Vulkan intentionally skips the solid fallback that OpenGL uses. Off-camera cutouts and a wider machine matrix are not covered.
+
+## Patch 2254 — Separate world shadow control and live shadow mode switching
+
+**Problem.** The in-game Graphics panel predated shadow maps. A master switch forced a full shader reload, and on OpenGL a second reload reconciled the receiver sampler layout. Vulkan beta used `0` as its default instead of hard Off, and turning off BSP casting also suppressed prop shadows on sun-page maps.
+
+**Change.** Add Shadows, World shadows, and OpenGL Model casters under Lighting. `r_shadows -1` follows the renderer default; `0` is explicitly Off. Migrate saved legacy zeroes once, before autoexec and command-line overrides. Keep separate OpenGL receiver variants with bounded map and prop warm-up instead of invalidating all shaders. On Vulkan, gate static BSP casting separately from prop casting. Preserve the authored ambient floor, including black on a map with no split page; only replace baked direct sun on an authored cascade map with actual BSP depth. On page-only maps like Colinblaster shadow maps can occlude the baked direct page without relighting it. Baked lighting, the mover, protocol and qcbuild are unchanged.
+
+**Verified.** Built Linux x64 client/HL2 plugin, cross-built the Win64 client, compiled all three QC VMs, and validated the two changed embedded Vulkan programs. In a nested Wayland run, Colinblaster cast without the bright ring, and Canals' World Off dropped 199 BSP draws while retaining 60 prop draws. A matched 60 FPS OpenGL Colinblaster run on the release baseline and candidate measured 1,216 vs 17 ms worst frame on first 0-to-2, and 36 vs 17 ms on repeat enable; no switch-triggered shader reload remained. First use on other maps can still pay shader/atlas or caster costs. Tested saved legacy and explicit Off profiles separately.
+
+## Patch 2253 — Clearer Half-Life 2 movement modes (QC only)
+
+**Problem.** The movement picker referred to a generic jump limiter without saying what it limited or why Post behaved differently.
+
+**Change.** Label the two Half-Life 2 profiles Pre-Cap and Post-Cap. Explain that forward bunnyhops can build speed in Pre-Cap and that the reverse push in Post-Cap limits forward hops but enables Accelerated Back Hopping. No movement, selector, engine pin or qcbuild change.
+
+**Verified.** All three QuakeC VMs compiled with zero warnings and passed qcframes. In a local Linux A/B test at 800x600 and 640x480, selecting row 3 still reloaded the map with `hl2-post`. Only the two Half-Life 2 rows changed, and neither new description overlapped the current-mode badge.
+
+## Patch 2251 — Optional Quake avatar and client Box3D wall crashes
+
+- Mount only the selected assets from the player's Quake rerelease (and optional CS:S effects). Support the avatar's pose adapters, a local orbit camera, clipped aftermath decals and a separate client physics clock. The stock avatar and player mover remain unchanged.
+- Confirm a substantial loss in actual 3D speed against a near-vertical face. Updated lobbies send nearby opted-in viewers a compact cosmetic crash event; they do not simulate or network the ragdoll bodies.
+- The shipped Linux/Windows x64 multipurpose client loads the pinned built-in Box3D when requested (`plug_load box3d`), not an old standalone binary. Dedicated targets do not link Box3D. See `engine/thirdparty/box3d/UPSTREAM.md` for source and license.
+
+## Patch 2250 — High-speed wind and ramp mix (QC only)
+
+**Problem.** Open Wind was an air-strafe warning variant rather than a speed cue, and the owner preferred less ramp volume.
+
+**Change.** Move Open Wind to the local `sfx_air` channel above 1,500 units/s. Scale its gain and pitch up to 4,000 units/s, fading independently of ramp or air-strafe warning channels and never changing movement. Old strafe variant 2 falls back to Tunnel. Default ramp volume to 0.7 and expose both volume levels in Audio settings. No native pin, mover, protocol or qcbuild change.
+
+**Verified.** All three VMs built with zero warnings and qcframes passed. Linux nested Wayland with production CSQC and offline server-seeded speeds measured silence at 1,200/1,500, gain rising at 1,800/4,000, pitch from 100.6% to 105%, and silence after slowing or muting. A legacy variant arm played Tunnel, not Open Wind. A mixer probe verified phase continuity through updates, three concurrent channels and cleanup. Physical listening remains an owner check.
+
+## Patch 2249 — Full effects by default in Vulkan beta
+
+Renderer-default Source water uses full reflection/refraction, including supported FBO portal views, and renderer-default glass uses live refraction. Bloom uses an 8-bit intermediate to match the display-referred OpenGL path. The eligible `shadow_control` and Strata sun paths run by default, including floor-only maps and opaque off-camera world casters in cascade cell 0. Material and view eligibility still apply. Renderer defaults use the active backend, including on fallback; OpenGL retains flat water, translucent glass and bloom off. Explicit material modes remain available, and `vk_source_effects 0` restores the conservative Vulkan defaults.
+
+Verified on Linux: fresh 4× map smoke on Canals and Pantheon, a live Vulkan portal reflection/refraction fixture with Khronos synchronization/object-lifetime checks, OpenGL flat-water control, and the restored off-camera shadow in a controlled Source room. No blanket visual parity or Windows runtime claim.
+
+## Patch 2248 — Pre-loss strafe warning and smooth ramp default (QC only)
+
+**Problem.** Even the lowest strafe threshold started after speed loss, and small losses made the loop hard to hear. The owner preferred Smooth Concrete for ramps.
+
+**Change.** Grade Source air acceleration around neutral horizontal speed (0.5). Wind onset defaults to 0.35; lower warns earlier, and 0.5 warns only on the speed-loss side. Add an onset slider, raise the initial audible gain and taper slow hops or small input. Use Smooth Concrete by default without overriding an explicit variant. No mover, native code, protocol or qcbuild change.
+
+**Verified.** All three VMs compiled with zero warnings and qcframes passed. A QC probe verified the neutral boundary for full and limited pushes, the default cue during a speed gain where 0.5 stays silent, and the 0.5 cue on loss. Linux nested Wayland exercised a quiet straight jump, positive gain on reversal, and a real ramp ride using the default Smooth Concrete sample. Physical listening remains an owner check.
+
+## Patch 2247 — Surf-audio threshold and variants (QC only)
+
+**Problem.** The strafe cue starts a little late for some players, and both cues use a single sound.
+
+**Change.** Lower the default AirAccelerate loss threshold from 0.04 to 0.015 units/s per tick and expose it as `sfx_strafe_threshold`. Keep the stock sounds as defaults; add Deep and Open wind, plus Smooth and Metal slide. The cvars and Audio settings select mounted clips on the client, falling back to the stock clip when an alternate is absent. The old sound fades before a live switch; lobby slides use the listener's selection. No native, mover, protocol or qcbuild change.
+
+**Verified.** All three VMs built without warnings; qcframes passed. A Linux nested Wayland run played all six clips on actual jumps and ramps, confirmed in the mixer cache. A scratch-only probe verified the old and new thresholds against the same small loss, silence at zero and negative loss, phase continuity within each loop, fade-and-swap, and missing-mount fallback. A two-client loopback lobby used the listener's Metal slide only when opted in. Physical listening remains an owner check.
+
+## Patch 2246 — One decimal for net_graph packet rates
+
+**Problem.** `net_graph` rounded the measured In and Out packets per second to whole numbers, hiding small differences around rates such as the 15 ms surf tick.
+
+**Change.** Show exactly one decimal place on both packet rates. Sampling, colors, missing-value markers and the separate bandwidth row are unchanged.
+
+**Verified.** Native Linux translation unit compiled with the `m-rel` flags and `-Werror=format`. A before/after C check of the production format calls verified fractional and whole rates, zero, missing values and low-In coloring. The existing bandwidth and choke tests passed. In-game visual check pending.
+
+## Patch 2245 — Surf wind and ramp slide (QC only)
+
+**Problem.** The strafe bar was the only continuous feedback for speed lost to oversteering, and surfing contact had no sustained sound.
+
+**Change.** The air-strafe cue projects Source AirAccelerate's horizontal loss, independently of HUD visibility or sensitivity. A separate ramp-contact loop fades and changes pitch with speed. Play both loops from existing Source mounts. Optional spatial lobby slide audio uses a spare bit in the existing avatar pose header, without extra payload or changes to old-client decoding. No native change, engine pin or qcbuild bump.
+
+**Verified.** All three VMs built with zero warnings; qcframes passed. Linux nested Wayland OpenGL: real opposing input after a jump raised the wind and then fell silent; a real slow ramp ride raised the slide cue, and a private two-client lobby played a remote slide only with opt-in. An ALSA null mixer probe verified mounted loop phase across changes, the speed-to-gain/pitch curve, fade-out and the four-voice cap. Physical audio mix and Windows listening remain owner checks.
+
+## Patch 2244 — Vulkan Source detail cutouts and subviewport glass
+
+**Problem.** Vulkan used hard alpha-test edges for masked Source detail props even in multisampled scenes. Direct Source Refract sampled the wrong region of the scene copy when the current view covered only part of the render target.
+
+**Change.** Enable alpha-to-coverage for masked detail in eligible MSAA draws, keeping opacity-only details and distance dithering separate. Map the screen-copy coordinates to the active subviewport and clamp blur taps to its texel centers. Full-target views, authored refract textures, and nested capture admission are unchanged.
+
+**Verified.** Exact Linux client and HL2 plugin built and tested on Wayland/NVIDIA. At 4x MSAA the masked detail draw enabled alpha-to-coverage and produced 89 intermediate edge pixels (0 before; 81 in the matched GL control). No-MSAA, coverage-off and opacity-only checks stayed unchanged. The right-half glass fixture corrected 56,320 pixels; full-view, authored texture, edge isolation, and one-versus-two copy controls passed. No Windows runtime or second-driver result.
+
+## Patch 2242 — Vulkan Source water, glass, shield and shadow fixes
+
+**Problem.** Vulkan copied the entire scene separately for each Source refractive pane. Its flat-water shader blended fog differently from OpenGL, and program selection could apply fog to a material that opted out. Tensor2's animated shield uploaded an array but lost its pass-local binding. At low sun angles, the opt-in Source prop-shadow atlas clipped casts too soon.
+
+**Change.** Reuse a full scene copy across eligible world and brush panes, invalidating it on another copy or view. Skip empty mesh batches before drawing or capturing. Match the flat-water shader's straight-alpha fog blend and honor the material fog flag. Select the shield's array program before sampler metadata rewrites its pass, and require a loaded array view. Match OpenGL's steepness adjustment for ordinary prop shadow reach without changing shadow defaults.
+
+**Verified.** Exact native Wayland Linux client and HL2 plugin atop P2241: Pantheon at 4x MSAA (16 vs 34 copies per view, Khronos synchronization validation clean). Earlier builds of the individual changes passed Canals flat/live water, synthetic fog panels, Tensor2 array binding and two-texture fallback, and Coast low-angle shadow on/off. This is not a Windows driver test or full Source renderer parity.
+
+## Patch 2241 — Predicted smooth noclip
+
+**Problem.** Noclip snaps straight to its new velocity when you turn, stop, sprint, or change speed.
+
+**Change.** Source and AG noclip now ease toward their usual flight velocity by default on World of Surf. `cl_noclipsmooth 0` keeps classic noclip. The server advertises `pm_noclipsmooth`; both movers use the same per-command button and replicated velocity, without extra packet fields. The CSQC pre-move hook applies each wheel notch to its command's target, not to the velocity it carries in. Normal movement and the separate client-side ghost camera are unchanged.
+
+**Verified.** Dedicated Linux tests on Source, AG-100 and AG-1000 under 120 ms of artificial packet delay. Starts, reversals, turns, vertical flight, coast, sprint and wheel notches matched the server to 0.01-unit position resolution. Default and explicit classic settings, and server-disabled fallback, were exercised. No Windows runtime test.
+
+## Patch 2240 — Replay video: 64 motion-blur subframes and speedometer-only HUD
+
+**Problem.** The 1000 Hz capture clock limited Custom blur to 33, 16 or 8 subframes at 30, 60 or 120 FPS. Hiding the replay HUD entirely or drawing it as configured were the only choices, and the engine could draw overlays independently of CSQC.
+
+**Change.** Fixed-step FFmpeg capture can step at up to 7680 Hz. The clock and encoder share one input rate; other drivers retain the 1000 Hz clock cap. The Record window offers 2–64 Custom subframes at all three output rates, with the existing shutter control. Speedometer only draws the replay's speed in the normal position even if the live widget is disabled or set to energy only. Hidden and Speedometer only suppress engine overlays during capture, not in the menu or after recording. PNG fallback still captures without blur. No mover, protocol or QC build bump.
+
+**Verified.** Linux OpenGL/FFmpeg from `p2240-vidrec.cfg`, on a moving synthetic replay. At 640x454, 64/100% and 64/50% used 1920 and 7680 input Hz and encoded 60 frames at 30 FPS and 240 at 120 FPS (2.000 s each; unblurred takes within one 30 FPS frame). A matched frame shows only the speed number in Speedometer only, no HUD in Hidden, and other overlays in Shown. Graph/capture settings restored with the normal speed widget still off. Native client and all three QCs built, qcframes passed. Windows playback/capture and subjective on-map blur are not runtime-tested.
+
+## Patch 2239 — Mirror nonlinear world projections (client renderer)
+
+**Problem.** `r_mirrorworld` (also `leftisright`) flipped each cube face in place before `r_projection` sampled the cube, leaving its faces in the wrong positions for a reflected view. Vulkan also treated the generated cubemap as unloaded and sampled black; directly binding it exposed invalid face layouts and leaked cube resources.
+
+**Change.** Keep cubemap faces unmirrored and reverse the final projection's horizontal texture coordinates, on both renderers. Perspective and HUD rendering are unchanged. Vulkan now clears and transitions each projected cube layer, initializes skipped faces before first sampling, uses the correct image extent and framebuffer format, and frees the cube and its samplers after outstanding draws. Scaled projections fill and close their scene target before post-processing.
+
+**Verified.** Native Linux x64 on nested Wayland. Compared modes 1–6 to software horizontal reflections on OpenGL and Vulkan (under 1/255 mean RGB error); mirror-off OpenGL and perspective controls stayed unchanged. Vulkan core and synchronization validation reported no errors through fresh partial-cube allocation, output resize, change to 0.75 render scale, projection changes and teardown. The scaled panorama also matched its software reflection. Windows and physical-display verification remain owner checks.
+
+## Patch 2238 — Independent presenter FPS cap for LateWarp 2 (Wayland OpenGL)
+
+**Problem.** `cl_maxfps` caps new game frames, not the separate LateWarp 2 presenter. The presenter could wait for compositor callbacks or run unpaced, but neither let players leave a margin below a FreeSync display's refresh ceiling.
+
+**Change.** `r_latewarp_cap` sets the maximum presenter FPS live; `0` (default) preserves the previous pacing choices. With `r_latewarp_vsync 0` the cap works without waiting for compositor frame callbacks; with `1` both limits apply. The presenter pumps its own Wayland queue while waiting and paces before sampling input and drawing. It also keeps swap submissions at least one period apart when draw cost varies, without trying to catch up after a stall. `r_latewarp_stats` reports the cap and measures the application's submission timing, not display scanout.
+
+**Verified.** Native Linux x64 `m-rel` on top of P2237; no warnings in the touched C files. The two Windows client translation units pass MinGW syntax checks. In an offline headless Wayland OpenGL run at ~20 new scene frames/s, live changes from 0 to 340 to 45 to 0 measured ~989, 326, 45 and 987 submissions/s. With a fresh 340 cap, the shortest submission interval rounded to 2.94 ms. Also verified the 1 FPS cap can disengage, the old callback-only mode starts, and 45 FPS caps submissions with callbacks on. Physical FreeSync scanout remains a display check.
+
+## Patch 2237 — TAA with Wayland VSync and LateWarp 2 (client renderer)
+
+**Problem.** When Wayland VSync skipped host ticks, OpenGL and Vulkan treated consecutive rendered views as having a gap in their temporal AA history. OpenGL also bypassed TAA for LateWarp captures, so `r_taa 1` could have no effect with `r_latewarp 2`.
+
+**Change.** Count screen updates that actually begin drawing, not paced-out host ticks. Keep history for consecutive eligible updates and reset after a missed draw, a map reload, a large camera jump or a target change. OpenGL LateWarp 2 resolves TAA over the full captured scene (including overscan) before post-processing and late reprojection. Mode changes reset history; the presenter still uses the current scene depth and draws the HUD separately. Synchronous LateWarp 1 is unchanged.
+
+**Verified.** Linux x64 native client; nested Wayland with VSync enabled. Diagnostic weights showed 58/58 paced draws blending history on OpenGL and 59/59 on Vulkan, with reset/recovery after a camera cut, disabled-TAA gap and same-map reload. Non-instrumented OpenGL compositor captures demonstrated TAA with LateWarp 2 at 0% overscan and at 12% overscan with 4x MSAA and positional reprojection; the baseline omitted the pass. Physical-display motion quality and performance remain an owner check.
+
 ## Patch 2236 — Adaptive Sync status in the render pipeline HUD (engine: cl_screen.c, renderer.c, render.h, gl_vidwayland.c, gl_waylandvrr.h)
 
 **Problem.** The pipeline HUD's explicit sync is GPU buffer synchronization, not FreeSync. The old "not constant" refresh reading could also mean the compositor did not send a refresh interval. Neither answers whether variable refresh rate (VRR) is in use.

@@ -66,6 +66,7 @@ static qboolean csqc_isdarkplaces;
 #endif
 static qboolean csqc_nogameaccess;	/*the module is not trusted by the server, so isn't allowed to access origins+stuffcmds+etc*/
 static qboolean csqc_singlecheats;	/*single player or cheats active, allowing custom addons*/
+static float *csqc_pmove_rampcontact;
 //FTESurf Patch 1576: connected without cheats, no debugger may change the client's game code -- the ranked
 //input report lives there. poke_csqc's own rule, for every other way in (pipe, breakpoints, editor).
 qboolean CSQC_DebugAllowed(void)
@@ -169,6 +170,8 @@ static void CSQC_ChangeLocalPlayer(int seat)
 	if (csqc_nogameaccess)
 		return;	//don't give much info otherwise.
 
+	if (csqc_pmove_rampcontact)
+		*csqc_pmove_rampcontact = csqc_isdarkplaces ? 0 : csqc_playerview->simrampcontact;
 	if (csqcg.view_angles)
 	{
 		csqcg.view_angles[0] = csqc_playerview->viewangles[0];
@@ -208,8 +211,8 @@ static void CSQC_ChangeLocalPlayer(int seat)
 	}
 }
 
-// FTESurf Patch 675: optional exact-identity exports must be float scalars.
-static float *CSQC_FindCmdContextGlobal(const char *name)
+// Optional read-only exports must be float scalars.
+static float *CSQC_FindFloatGlobal(const char *name)
 {
 	etype_t type = ev_void;
 	float *value = (float *)PR_FindGlobal(csqcprogs, name, 0, &type);
@@ -255,8 +258,9 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 #undef globalstring
 #undef globalfunction
 
-	csqcg.predinput_sequence_lo = CSQC_FindCmdContextGlobal("predinput_sequence_lo");
-	csqcg.predinput_sequence_hi = CSQC_FindCmdContextGlobal("predinput_sequence_hi");
+	csqc_pmove_rampcontact = CSQC_FindFloatGlobal("pmove_rampcontact");
+	csqcg.predinput_sequence_lo = CSQC_FindFloatGlobal("predinput_sequence_lo");
+	csqcg.predinput_sequence_hi = CSQC_FindFloatGlobal("predinput_sequence_hi");
 	csqcg.portal_exitclip_normal = (float *)PR_FindGlobal(csqcprogs, "portal_exitclip_normal", 0, &typ);
 	if (csqcg.portal_exitclip_normal && (typ & 0xfff) != ev_vector)
 		csqcg.portal_exitclip_normal = NULL;
@@ -287,12 +291,13 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 		csqcg.physics_mode = NULL;	//no thinks stuff
 		csqcg.pmove_org = NULL;	//can't make aimbots if you don't know where you're aiming from.
 		csqcg.pmove_vel = NULL;	//no dead reckoning please
+		csqc_pmove_rampcontact = NULL;
 		csqcg.pmove_mins = csqcg.pmove_maxs = csqcg.pmove_jump_held = csqcg.pmove_waterjumptime = csqcg.pmove_onground = NULL; //I just want to kill theses
 		csqcg.CSQC_PredictPlayerPreMove = 0;
 		csqcg.predinput_apply = csqcg.predinput_origin = csqcg.predinput_velocity = NULL;
 		csqcg.predinput_onground = csqcg.predinput_pmtype = csqcg.predinput_forceduck = NULL;
 		csqcg.predinput_sequence_lo = csqcg.predinput_sequence_hi = csqcg.predinput_held = NULL;
-		csqcg.predinput_entgravity = csqcg.predinput_version = NULL;
+		csqcg.predinput_entgravity = csqcg.predinput_version = csqcg.predinput_noclipspeed = NULL;
 		csqcg.CSQC_PredictGroundVelocity = 0;
 		csqcg.predground_active = NULL;
 		csqcg.CSQC_PredictPlayerMove = 0;	//FTESurf P335: an untrusted module must not rewrite predicted movement
@@ -967,6 +972,13 @@ static qboolean CopyCSQCEdictToEntity(csqcedict_t *fte_restrict in, entity_t *ft
 		out->playerindex = ival - 1;
 		out->topcolour = cl.players[ival-1].dtopcolor;
 		out->bottomcolour = cl.players[ival-1].dbottomcolor;
+		if (rflags & CSQCRF_SWAPCOLORS)
+		{
+			// Some models (notably the Quake remaster player vs. the
+			// surf avatar) put the same two ramps on opposite regions.
+			out->topcolour = cl.players[ival-1].dbottomcolor;
+			out->bottomcolour = cl.players[ival-1].dtopcolor;
+		}
 	}
 	else if (ival /*>= 1024*/)
 	{
@@ -1261,6 +1273,15 @@ static void QCBUILTIN PF_R_AddDecal(pubprogfuncs_t *prinst, struct globalvars_s 
 		CL_AddDecal(shader, org, up, side, rgb, alpha, aspect);
 }
 
+static void QCBUILTIN PF_R_PrecacheDecal(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char *name = PR_GetStringOfs(prinst, OFS_PARM0);
+	// Match CL_ClipPersistDecal's shader registration (not the 2D pic path).
+	// Wait on the texture here, at feature setup, not on the first impact.
+	shader_t *shader = *name ? R_RegisterShader(name, SUF_NONE, NULL) : NULL;
+	G_FLOAT(OFS_RETURN) = R_GetShaderSizes(shader, NULL, NULL, true) > 0;
+}
+
 //nettest: persistent lit decals — clip once + cache (with lightmap), re-render cheaply each frame.
 //adddecal_static returns a handle for removedecal/updatedecal; -1 = failed (QC falls back to adddecal).
 static void QCBUILTIN PF_R_AddDecalStatic(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
@@ -1302,6 +1323,14 @@ static void QCBUILTIN PF_R_AddDecalStatic(pubprogfuncs_t *prinst, struct globalv
 					shadername, prinst->callargc, alpha, aspect, lifetime,
 					texrange[0], texrange[1], texrange[2], texrange[3]);
 	G_FLOAT(OFS_RETURN) = CL_AddPersistentDecal(shadername, org, up, side, rgb, alpha, aspect, lifetime, texrange, clipflags);
+}
+static void QCBUILTIN PF_R_DecalAlive(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = CL_PersistentDecalAlive((int)G_FLOAT(OFS_PARM0));
+}
+static void QCBUILTIN PF_R_KeepDecal(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	CL_KeepPersistentDecal((int)G_FLOAT(OFS_PARM0));
 }
 static void QCBUILTIN PF_R_RemoveDecal(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {	//void(float handle)
@@ -5283,6 +5312,19 @@ static const char *PF_cs_getplayerkey_internal (unsigned int pnum, const char *k
 	}
 	else if (!*cl.players[pnum].name)
 		ret = "";	//player isn't on the server.
+	else if (!strcmp(keyname, "spectator_target"))
+	{
+		// Like viewentity, this is an edict number, but it also works in wallcam.
+		int seat, target = -1;
+		for (seat = 0; seat < cl.splitclients; ++seat)
+			if (cl.playerview[seat].playernum == pnum && cl.playerview[seat].spectator)
+			{
+				target = Cam_TrackNum(&cl.playerview[seat]);
+				break;
+			}
+		snprintf(buffer, sizeof(buffer), "%d", target + 1);
+		ret = buffer;
+	}
 	else if (!strcmp(keyname, "ping"))
 	{
 		CheckSendPings();
@@ -7675,6 +7717,95 @@ static void QCBUILTIN PF_cs_clipboard_get(pubprogfuncs_t *prinst, struct globalv
 	csqc_realkey_pastes--;
 	CL_PasteAsk(CSQC_PasteGive, csqc_pastevm);
 }
+
+#if defined(USERBE) && defined(RAGDOLL)
+static qboolean csqc_quake_physics;
+static double csqc_quake_remainder;
+#endif
+
+static qboolean csqc_quake_mute;
+static int csqc_quake_audioseat;
+
+qboolean CSQC_QuakeMutesSound(int entnum, const char *name, const float *origin)
+{
+	playerview_t *pv;
+	vec3_t delta;
+	qboolean teleport;
+	if (!csqc_quake_mute || cls.state != ca_active || csqc_quake_audioseat >= cl.splitclients)
+		return false;
+	pv = &cl.playerview[csqc_quake_audioseat];
+	if (*name == '*') name++;
+	teleport = !strnicmp(name, "misc/r_tele", 11) || !strnicmp(name, "misc/tele", 9) ||
+		!strnicmp(name, "player/teleport", 15) || !strnicmp(name, "ambient/machines/teleport", 25);
+	if (entnum > 0 && entnum == pv->playernum+1)
+		return teleport || !strnicmp(name, "player/footsteps/", 17) || !strnicmp(name, "player/land", 11) ||
+			!strnicmp(name, "player/pl_land", 14) || !strnicmp(name, "player/pl_step", 14) ||
+			!strnicmp(name, "player/damage", 13) || !strnicmp(name, "player/pl_fall", 14) ||
+			!strnicmp(name, "player/plyrland", 15) || !strnicmp(name, "player/jump", 11) ||
+			!strnicmp(name, "player/portal_exit", 18);
+	// The stock teleport particle can emit a point sound instead of using
+	// the owner's entity. Do not mute map ambience or other players by name.
+	if (entnum != 0 || !teleport || !origin)
+		return false;
+	VectorSubtract(origin, pv->simorg, delta);
+	return DotProduct(delta, delta) < 56*56;
+}
+
+static void QCBUILTIN PF_quake_camera_audio(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	csqc_quake_audioseat = csqc_playerview ? csqc_playerview - cl.playerview : 0;
+	csqc_quake_mute = csqc_quake_audioseat >= 0 && G_FLOAT(OFS_PARM0) != 0;
+}
+
+static void QCBUILTIN PF_quake_player_physics(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = 0;
+#if defined(USERBE) && defined(RAGDOLL)
+	// A plugin loaded at the console did not exist at CSQC_WorldLoaded.
+	// Start the missing client world only; never reset an existing solver.
+	if (cls.state == ca_active && !cls.demoplayback && csqc_world.worldmodel && csqcmapentitydataloaded)
+	{
+#ifdef STATIC_BOX3D
+		extern cvar_t cl_quake_player;
+		// After a cold restart the preference and mount persist, but a
+		// fresh process has not executed quake_player.cfg's plug_load.
+		if (!cl_quake_player.ival || (!csqc_world.rbe && !Plug_EnsureQuakeBox3D()))
+			return;
+#endif
+		if (!csqc_world.rbe)
+			World_RBE_Start(&csqc_world);
+		if (csqc_world.rbe && !csqc_quake_physics)
+		{
+			csqc_quake_physics = true;
+			csqc_quake_remainder = 0;
+		}
+		G_FLOAT(OFS_RETURN) = csqc_world.rbe != NULL;
+	}
+#endif
+}
+
+static void QCBUILTIN PF_quake_player_chase(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	// Older gamecode does not have the new clipped view path.
+	G_FLOAT(OFS_RETURN) = V_SurfCameraAllowed(csqc_playerview) &&
+		(cls.netchan.remote_address.type == NA_LOOPBACK || cls.allow_cheats);
+}
+
+static void QCBUILTIN PF_surf_camera_view(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	qboolean allowed = V_SurfCameraAllowed(csqc_playerview);
+	G_FLOAT(OFS_RETURN) = allowed;
+	if (!allowed || !prinst->callargc)
+		return; // with no arguments, just query permission
+
+	// Keep visibility at the sweep's start, not at the displaced camera.
+	// For a crash that is the ragdoll near the impact, even after respawn.
+	VectorCopy(G_VECTOR(OFS_PARM0), r_refdef.pvsorigin);
+	r_refdef.flags |= RDF_SURF_EYEPVS;
+	r_refdef.externalview = true;
+	r_refdef.drawcrosshair = false;
+}
+
 static struct {
 	char *name;
 	builtin_t bifunc;
@@ -7977,6 +8108,9 @@ static struct {
 
 	{"touchtriggers",			PF_touchtriggers,		279},//void() touchtriggers = #279;
 	{"skel_ragupdate",			PF_skel_ragedit,		281},// (FTE_QC_RAGDOLL)
+#if defined(SKELETALOBJECTS) && defined(RAGDOLL)
+	{"skel_ragupdate_scaled",	PF_skel_ragedit_scaled,	0},
+#endif
 	{"skel_mmap",				PF_skel_mmap,			282},// (FTE_QC_RAGDOLL)
 	{"skel_set_bone_world",		PF_skel_set_bone_world,	283},
 	{"frametoname",				PF_frametoname,			284},//string(float modidx, float framenum) frametoname
@@ -8149,6 +8283,10 @@ static struct {
 
 	{"serverkey",				PF_cl_serverkey,				354},	// #354 string(string key) serverkey;
 	{"serverkeyfloat",			PF_cl_serverkeyfloat,			0},		// #0 float(string key) serverkeyfloat;
+	{"quake_player_chase",		PF_quake_player_chase,			0},
+	{"surf_camera_view",		PF_surf_camera_view,			0},
+	{"quake_player_physics",	PF_quake_player_physics,		0},
+	{"quake_camera_audio",		PF_quake_camera_audio,			0},
 	{"serverkeyblob",			PF_cl_serverkeyblob,			0},
 	{"getentitytoken",			PF_cs_getentitytoken,			355},	// #355 string() getentitytoken;
 	{"findfont",				PF_CL_findfont,					356},
@@ -8185,7 +8323,10 @@ static struct {
 	{"particleeffectquery",		PF_cs_particleeffectquery,	374},
 	{"adddecal",				PF_R_AddDecal,				375},
 	{"adddecal_static",			PF_R_AddDecalStatic,		0},		//nettest: persistent lit decals
+	{"precache_decal",			PF_R_PrecacheDecal,		0},
 	{"removedecal",				PF_R_RemoveDecal,			0},		//nettest
+	{"decal_alive",				PF_R_DecalAlive,				0},
+	{"keepdecal",				PF_R_KeepDecal,				0},
 	{"updatedecal",				PF_R_UpdateDecal,			0},		//nettest
 	{"setcustomskin",			PF_cs_setcustomskin,		376},
 	{"loadcustomskin",			PF_cs_loadcustomskin,		377},
@@ -8774,6 +8915,7 @@ static plugmaterialloaderfuncs_t csqcmaterialloader = {"csqc", CSQC_GenerateMate
 
 void CSQC_Shutdown(void)
 {
+	csqc_quake_mute = false;
 	int i;
 	r2d_coverage = 0;	/*Patch 871: an aborted VM can leave it set inside its target*/
 	csqc_realkey = false;	/*Patch 625: no VM inherits a key press*/
@@ -9611,6 +9753,11 @@ void CSQC_RendererRestarted(qboolean initing)
 
 void CSQC_WorldLoaded(void)
 {
+	csqc_quake_mute = false;
+#if defined(USERBE) && defined(RAGDOLL)
+	csqc_quake_physics = false;
+	csqc_quake_remainder = 0;
+#endif
 	csqcedict_t *worldent;
 	int tmp;
 	int wmodelindex;
@@ -10051,6 +10198,11 @@ void CSQC_PortalView(playerview_t *pv)
 	}
 }
 
+#if defined(USERBE) && defined(RAGDOLL)
+float csqc_ragdoll_fraction = 1;
+extern void rag_captureinterpolation(world_t *world);
+#endif
+
 qboolean CSQC_DrawView(void)
 {
 	int ticlimit = 10;
@@ -10074,6 +10226,25 @@ qboolean CSQC_DrawView(void)
 		*csqcg.frametime = host_frametime;
 
 	csqc_dp_lastwas3d = false;
+#if defined(USERBE) && defined(RAGDOLL)
+	csqc_ragdoll_fraction = 1;
+	if (csqc_quake_physics && csqc_world.rbe && *csqc_world.g.physics_mode)
+	{
+		// The server snapshot clock can stall (or move back when a packet lands).
+		// Local cosmetic rigid bodies advance on the presentation clock instead.
+		// Do not re-time StartFrame/EndFrame, QC thinks, or any network pose.
+		if (!cl.paused)
+			csqc_quake_remainder += bound(0, clframetime, 0.09);
+		while (csqc_quake_remainder >= mintic)
+		{
+			rag_doallanimations(&csqc_world);
+			rag_captureinterpolation(&csqc_world);
+			csqc_world.rbe->RunFrame(&csqc_world, mintic * max(0, r_ragdoll_timescale.value), 800);
+			csqc_quake_remainder -= mintic;
+		}
+		csqc_ragdoll_fraction = csqc_quake_remainder / mintic;
+	}
+#endif
 
 	RSpeedRemark();
 	if (*csqc_world.g.physics_mode == 0)
@@ -10109,6 +10280,10 @@ qboolean CSQC_DrawView(void)
 				break;
 			if (!--ticlimit)
 			{
+#if defined(USERBE) && defined(RAGDOLL)
+				if (!csqc_quake_physics && csqc_world.rbe)
+					rag_captureinterpolation(&csqc_world);
+#endif
 				csqc_world.physicstime = cl.servertime;
 				break;
 			}
@@ -10125,11 +10300,16 @@ qboolean CSQC_DrawView(void)
 			}
 
 #ifdef USERBE
-			if (csqc_world.rbe)
+			if (csqc_world.rbe
+#ifdef RAGDOLL
+				&& !csqc_quake_physics
+#endif
+			)
 			{
 				double ragdt;
 #ifdef RAGDOLL
 				rag_doallanimations(&csqc_world);
+				rag_captureinterpolation(&csqc_world);
 #endif
 				//nettest: scale the ragdoll sim dt for slow-mo/freeze inspection (r_ragdoll_timescale;
 				//physicstime below still advances by the full host_frametime so the accumulator stays synced).
@@ -10152,6 +10332,10 @@ qboolean CSQC_DrawView(void)
 				PR_ExecuteProgram (csqcprogs, csqcg.EndFrame);
 			}
 		}
+#if defined(USERBE) && defined(RAGDOLL)
+		if (!csqc_quake_physics && csqc_world.rbe && cl.servertime >= csqc_world.physicstime)
+			csqc_ragdoll_fraction = bound(0, (cl.servertime - csqc_world.physicstime) / mintic, 1);
+#endif
 	}
 	RSpeedEnd(RSPEED_CSQCPHYSICS);
 
@@ -11658,7 +11842,9 @@ int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 	if (csqcg.predinput_entgravity)
 		*csqcg.predinput_entgravity = movevars.entgravity;
 	if (csqcg.predinput_version)
-		*csqcg.predinput_version = 1211;
+		*csqcg.predinput_version = 2241;
+	if (csqcg.predinput_noclipspeed)
+		*csqcg.predinput_noclipspeed = 0;
 	pr_globals = PR_globals(csqcprogs, PR_CURRENT);
 	((float *)pr_globals)[OFS_PARM0] = seat;
 	((float *)pr_globals)[OFS_PARM1] = cmd->sequence;
@@ -11716,6 +11902,13 @@ int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 		goto invalid;
 	if (setgravity)
 		movevars.entgravity = gravity;	/* this piece only: cl_pred.c resets it before the next */
+	if (csqcg.predinput_noclipspeed && movevars.noclipsmooth && (cmd->buttons & BUTTON_NOCLIP_SMOOTH) &&
+		(pmove.pm_type == PM_SPECTATOR || pmove.pm_type == PM_OLD_SPECTATOR))
+	{
+		value = *csqcg.predinput_noclipspeed;
+		if (value >= 0.25f && value <= 16.0f)
+			movevars.noclipspeed = value; /* cl_pred.c restores it after this piece */
+	}
 
 	if (input.flags & PMPI_CLEARCARRIER)
 	{

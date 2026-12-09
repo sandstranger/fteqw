@@ -126,6 +126,7 @@ cvar_t	pm_duckspeed		 = CVARFD("pm_duckspeed", "0.34", CVAR_SERVERINFO, "Move-va
 cvar_t	pm_viewheight		 = CVARFD("pm_viewheight", "64", CVAR_SERVERINFO, "Eye height above the feet while standing (Source VEC_VIEW). The eye slides between this and pm_duckviewheight over the crouch, on a SimpleSpline.");
 cvar_t	pm_duckviewheight	 = CVARFD("pm_duckviewheight", "47", CVAR_SERVERINFO, "Eye height above the feet while ducked (Source VEC_DUCK_VIEW). Momentum is 47 (mom_gamerules.cpp:40).");
 cvar_t	pm_viewscale		 = CVARFD("pm_viewscale", "0.5", CVAR_SERVERINFO, "Momentum's IGameMode::GetViewScale(), 0.5 for every CS-based mode. Ducking in MID-AIR moves the origin by this fraction of (pm_standheight - pm_duckheight), so the hull shrinks from the top AND the bottom - 8.5 units each at 62/45 - rather than lifting the feet by the whole 17. 1 is the pre-build-41 behaviour, which lifted the feet by the full difference and left the head where it was. 0 is treated as unset and falls back to 0.5.");
+cvar_t	pm_noclipsmooth		 = CVARFD("pm_noclipsmooth", "0", CVAR_SERVERINFO|CVAR_MAPLATCH, "Allow clients to opt into smooth noclip with cl_noclipsmooth. Normal movement is unchanged.");
 cvar_t	pm_noclipspeed		 = CVARFD("pm_noclipspeed", "4", CVAR_SERVERINFO, "Noclip flies at this multiple of sv_maxspeed, doubled while +speed is held (which needs the client's in_speedbutton set). Direction comes from the move keys but speed does not, so cl_movespeedkey cannot slow it down.");
 cvar_t	pm_stamina			 = CVARFD("pm_stamina", "0", CVAR_SERVERINFO, "Enable CS:S's stamina penalty: jumping and landing throttle maxspeed and jump height for about a second afterwards. This is what makes a landing bleed speed instead of holding it. Air acceleration is NOT affected, so surfing is unchanged.");
 cvar_t	pm_staminajumpcost	 = CVARFD("pm_staminajumpcost", "25", CVAR_SERVERINFO, "Percentage penalty applied on jump (CS:S STAMINA_COST_JUMP). Recovers linearly over cost/pm_staminarecovery seconds. Set to 0 to keep the landing penalty but let repeated jumps reach full height.");
@@ -294,7 +295,7 @@ static void SV_CheckAllEnts (void)
 SV_CheckVelocity
 ================
 */
-void WPhys_CheckVelocity (world_t *w, wedict_t *ent)
+static void WPhys_CheckVelocityInternal (world_t *w, wedict_t *ent, qboolean uncapped)
 {
 	int		i;
 #ifdef HAVE_SERVER
@@ -310,25 +311,28 @@ void WPhys_CheckVelocity (world_t *w, wedict_t *ent)
 	//
 	//Gated on the mode, not changed outright: quakers/nettest share this tree and
 	//run pm_physicsmode 0, where the radial clamp is the long-standing behaviour.
-	if (sv_nqplayerphysics.ival || movevars.physicsmode == PHYSMODE_SOURCE || movevars.physicsmode == PHYSMODE_AG)
+	if (uncapped || sv_nqplayerphysics.ival || movevars.physicsmode == PHYSMODE_SOURCE || movevars.physicsmode == PHYSMODE_AG)
 	{	//bound axially (like vanilla, and like Source)
 		for (i=0 ; i<3 ; i++)
 		{
-			if (IS_NAN(ent->v->velocity[i]))
+			if (uncapped ? !isfinite(ent->v->velocity[i]) : IS_NAN(ent->v->velocity[i]))
 			{
-				Con_DPrintf ("Got a NaN velocity on entity %i (%s)\n", ent->entnum, PR_GetString(w->progs, ent->v->classname));
+				Con_DPrintf ("Got invalid velocity on entity %i (%s)\n", ent->entnum, PR_GetString(w->progs, ent->v->classname));
 				ent->v->velocity[i] = 0;
 			}
-			if (IS_NAN(ent->v->origin[i]))
+			if (uncapped ? !isfinite(ent->v->origin[i]) : IS_NAN(ent->v->origin[i]))
 			{
-				Con_Printf ("Got a NaN origin on entity %i (%s)\n", ent->entnum, PR_GetString(w->progs, ent->v->classname));
+				Con_Printf ("Got invalid origin on entity %i (%s)\n", ent->entnum, PR_GetString(w->progs, ent->v->classname));
 				ent->v->origin[i] = 0;
 			}
 
-			if (ent->v->velocity[i] > sv_maxvelocity.value)
-				ent->v->velocity[i] = sv_maxvelocity.value;
-			else if (ent->v->velocity[i] < -sv_maxvelocity.value)
-				ent->v->velocity[i] = -sv_maxvelocity.value;
+			if (!uncapped)
+			{
+				if (ent->v->velocity[i] > sv_maxvelocity.value)
+					ent->v->velocity[i] = sv_maxvelocity.value;
+				else if (ent->v->velocity[i] < -sv_maxvelocity.value)
+					ent->v->velocity[i] = -sv_maxvelocity.value;
+			}
 		}
 	}
 	else
@@ -354,6 +358,16 @@ void WPhys_CheckVelocity (world_t *w, wedict_t *ent)
 			VectorScale (ent->v->velocity, sv_maxvelocity.value/Length(ent->v->velocity), ent->v->velocity);
 		}
 	}
+}
+
+void WPhys_CheckVelocity (world_t *w, wedict_t *ent)
+{
+	WPhys_CheckVelocityInternal(w, ent, false);
+}
+
+void WPhys_CheckNoclipVelocity (world_t *w, wedict_t *ent)
+{
+	WPhys_CheckVelocityInternal(w, ent, true);
 }
 
 /*
@@ -3048,6 +3062,7 @@ void SV_SetSourceMoveVars(void)
 	movevars.duckviewheight		= pm_duckviewheight.value > 0 ? pm_duckviewheight.value : 47;
 	movevars.viewscale			= pm_viewscale.value > 0 ? pm_viewscale.value : 0.5;
 	movevars.noclipspeed		= pm_noclipspeed.value > 0 ? pm_noclipspeed.value : 4;
+	movevars.noclipsmooth		= pm_noclipsmooth.ival != 0;
 	movevars.stamina			= pm_stamina.value;
 	movevars.staminajumpcost	= pm_staminajumpcost.value;
 	movevars.staminalandcost	= pm_staminalandcost.value;
@@ -4350,8 +4365,8 @@ static void SV_AGOverride(const char *name, const char *value)
 	Cvar_ForceSet(var, value);
 }
 
-//Patch 1659: is the map about to load a GoldSrc BSP? Its package is mounted by now (SV_Map_f's automount).
-static qboolean SV_MapIsGoldSrc(const char *name)
+// SV_Map_f has already mounted the package. Check the very copy the map loader will use.
+static int SV_MapBSPMagic(const char *name)
 {
 	extern char sv_mappreferhint[];
 	int ver = 0;
@@ -4360,11 +4375,15 @@ static qboolean SV_MapIsGoldSrc(const char *name)
 	f = FS_OpenVFS(va("maps/%s.bsp", name), "rb", FS_GAME);
 	FS_ClearPreferHint();
 	if (!f)
-		return false;
+		return 0;
 	if (VFS_READ(f, &ver, sizeof(ver)) != sizeof(ver))
 		ver = 0;
 	VFS_CLOSE(f);
-	return LittleLong(ver) == 30;	//bspfile.h BSPVERSIONHL
+	return LittleLong(ver);
+}
+static qboolean SV_MapIsGoldSrc(const char *name)
+{
+	return SV_MapBSPMagic(name) == 30;	// BSPVERSIONHL
 }
 qboolean SV_LobbyRaceChange(const char *race, const char *map)
 {
@@ -4483,19 +4502,26 @@ void SV_ApplyGamemode(const char *mapname)
 	char name[MAX_QPATH];
 	const char *race = "", *next = sv_lobby_race_next.string;
 	cvar_t *te = Cvar_FindVar("tournament_enable"), *tr = Cvar_FindVar("tournament_reserved");
-	qboolean goldsrc = false;
+	qboolean goldsrc, cs16_source = false;
+	int magic;
 
 	if (!mapname || !*mapname)
 		return;
 	SV_BareMapName(mapname, name, sizeof(name));
 	if (*next && !(te && te->value) && !(tr && *tr->string))
 	{
-		goldsrc = SV_MapIsGoldSrc(name);
+		magic = SV_MapBSPMagic(name);
+		goldsrc = magic == 30;
 		if (!Q_strcasecmp(next, va("goldsrc250:%s", name)) &&
 			(goldsrc || !Q_strncasecmp(name, "bhop_", 5) || !Q_strcasecmp(name, "agtricks")))
 			race = "goldsrc250";
-		else if (!Q_strcasecmp(next, va("cs16:%s", name)) && goldsrc)
-			race = "cs16";
+		else if (!Q_strcasecmp(next, va("cs16:%s", name)))
+		{
+			// The directory checks the surf catalogue; the native loader checks which BSP is actually mounted.
+			cs16_source = magic == ('V' | 'B' << 8 | 'S' << 16 | 'P' << 24);
+			if (goldsrc || cs16_source)
+				race = "cs16";
+		}
 		else if (!Q_strcasecmp(next, va("ahop:%s", name)) && !goldsrc)
 			race = "ahop";
 	}
@@ -4508,6 +4534,11 @@ void SV_ApplyGamemode(const char *mapname)
 	if (!strcmp(race, "ahop") && strcmp(pms_appliedfile, "cfg/lobby/mode_ahop.cfg"))
 		race = "";
 	InfoBuf_SetValueForStarKey(&svs.info, "*lobbyrace", *race ? race : "default");
+	if (isDedicated)
+	{
+		InfoBuf_SetValueForStarKey(&svs.info, "*lobby_source_cs16", "1");
+		InfoBuf_SetValueForStarKey(&svs.info, "*lobby_cs16_source", cs16_source ? "1" : "");
+	}
 
 	if (pms_mapover)
 		Con_Printf("^5movement^7: %s adds %i cvar%s from %s\n",

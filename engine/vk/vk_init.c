@@ -86,9 +86,10 @@ void VK_RegisterVulkanCvars(void)
 #ifdef RTLIGHTS
 	Cvar_Register (&vk_source_sun_debug, VKRENDEREROPTIONS);
 	{
-		extern cvar_t vk_source_prop_shadows, vk_source_sun_flipcull, vk_source_live_sun;
+		extern cvar_t vk_source_prop_shadows, vk_source_sun_flipcull, vk_source_live_sun, vk_source_sun_world_chunks;
 		Cvar_Register(&vk_source_prop_shadows, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_live_sun, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_source_sun_world_chunks, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_sun_flipcull, VKRENDEREROPTIONS);
 	}
 #endif
@@ -1416,12 +1417,17 @@ void VK_CreateSampler(unsigned int flags, vk_image_t *img)
 		ref = Z_Malloc(sizeof(*ref));
 		ref->flags = flags;
 		ref->props = lmsampinfo;
+		if (vkCreateSampler(vk.device, &ref->props, NULL, &ref->samp) != VK_SUCCESS)
+		{
+			Z_Free(ref);
+			img->sampler = VK_NULL_HANDLE;
+			return;
+		}
 		ref->next = vk.samplers;
 		ref->link = &vk.samplers;
 		if (vk.samplers)
 			vk.samplers->link = &ref->next;
 		vk.samplers = ref;
-		VkAssert(vkCreateSampler(vk.device, &ref->props, NULL, &ref->samp));
 	}
 	ref->usages++;
 	img->sampler = ref->samp;
@@ -1910,7 +1916,8 @@ vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t lay
 	viewInfo.subresourceRange.levelCount = mips;
 	viewInfo.subresourceRange.baseArrayLayer = 0;
 	viewInfo.subresourceRange.layerCount = ici.arrayLayers;
-	VkAssert(vkCreateImageView(vk.device, &viewInfo, NULL, &ret.view));
+	if (vkCreateImageView(vk.device, &viewInfo, NULL, &ret.view) != VK_SUCCESS)
+		ret.view = VK_NULL_HANDLE;
 
 	return ret;
 }
@@ -2357,10 +2364,10 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 		// carrying IF_RENDERTARGET (for example a renderable UI image).
 		target = VK_CreateTexture2DArray(mips->mip[0].width, mips->mip[0].height, layers, mipcount, encoding, mips->type, rtusage, tex->ident);
 
-		if (target.mem.memory == VK_NULL_HANDLE)
+		if (target.mem.memory == VK_NULL_HANDLE || target.view == VK_NULL_HANDLE)
 		{
 			VK_DestroyVkTexture(&target);
-			return false;	//the alloc failed? can't copy to that which does not exist.
+			return false;	// Don't publish a texture without allocated storage or a view.
 		}
 
 		{
@@ -2561,7 +2568,9 @@ static struct
 	qboolean curpvset;
 	double prevpv[16];			//last frame's
 	vec3_t prevorg;
-	int lastframe;				//host_framecount of the last pass
+	quint64_t view_frame;		// first eligible view claimed this screen update
+	quint64_t history_frame;	// last screen update that wrote history
+	quint64_t map_serial;
 	int w, h;
 	const model_t *world;
 	qboolean valid;
@@ -2699,7 +2708,8 @@ static struct vk_rendertarg *VK_TAA_Pass(struct vk_rendertarg *scene)
 	if (!TEXVALID(out) || !out->vkimage || !sh || !sh->prog)
 		return scene;
 	VectorSubtract(r_refdef.vieworg, vktaa.prevorg, moved);
-	reset = !vktaa.valid || vktaa.w != (int)w || vktaa.h != (int)h || vktaa.world != cl.worldmodel || vktaa.lastframe != host_framecount - 1 ||
+	reset = !vktaa.valid || vktaa.w != (int)w || vktaa.h != (int)h || vktaa.world != cl.worldmodel ||
+		vktaa.map_serial != r_map_serial || vktaa.history_frame != scr_frame_serial - 1 ||
 		DotProduct(moved, moved) > r_taa_reset.value * r_taa_reset.value;
 	for (i = 0; i < 16; i++)
 		reproj[i] = reprojfar[i] = (i % 5) ? 0 : 1;
@@ -2745,7 +2755,8 @@ static struct vk_rendertarg *VK_TAA_Pass(struct vk_rendertarg *scene)
 	memcpy(vktaa.prevpv, vktaa.curpv, sizeof(vktaa.prevpv));
 	memcpy(vktaa.prevpvfar, vktaa.curpvfar, sizeof(vktaa.prevpvfar));
 	VectorCopy(r_refdef.vieworg, vktaa.prevorg);
-	vktaa.lastframe = host_framecount;
+	vktaa.history_frame = scr_frame_serial;
+	vktaa.map_serial = r_map_serial;
 	vktaa.w = w;
 	vktaa.h = h;
 	vktaa.world = cl.worldmodel;
@@ -2861,7 +2872,7 @@ void VK_SetupViewPortProjection(qboolean flipy, const float eyematrix[12], const
 			fov_u = fov_y / 2;
 		}
 
-		if (r_xflip.ival)
+		if (r_xflip.ival && !(r_refdef.flags & RDF_FISHEYE))
 		{
 			float t = fov_l;
 			fov_l = fov_r;
@@ -2883,9 +2894,8 @@ void VK_SetupViewPortProjection(qboolean flipy, const float eyematrix[12], const
 	r_refdef.m_projection_view[2+4*3] *= 0.333;
 }
 
-void VK_Set2D(void)
+static void VK_Set2D_Target(const struct vk_rendertarg *t2d)
 {
-	const struct vk_rendertarg *t2d = VKBE_RT2D_Bound();
 	if (t2d)
 	{	// GL_Set2D's fbo case (gl_draw.c), without its flip: Vulkan's framebuffer and texture rows both start at the top
 		vid.fbvwidth = vid.fbpwidth = t2d->width;
@@ -2965,6 +2975,11 @@ void VK_Set2D(void)
 	Matrix4x4_Identity(r_refdef.m_view);
 
 	BE_SelectEntity(&r_worldentity);
+}
+
+void VK_Set2D(void)
+{
+	VK_Set2D_Target(VKBE_RT2D_Bound());
 }
 
 static void VK_Shutdown_PostProc(void)
@@ -3122,6 +3137,8 @@ static qboolean VK_R_RenderScene_Cubemap(struct vk_rendertarg *fb)
 	extern cvar_t r_projection;
 	int osm;
 	struct vk_rendertarg_cube *rtc = &vk_rt_cubemap;
+	qboolean initfaces;
+	const qboolean offscreen = fb != vk.rendertarg;
 
 	if (!*ffov.string || !strcmp(ffov.string, "0"))
 	{
@@ -3288,7 +3305,8 @@ static qboolean VK_R_RenderScene_Cubemap(struct vk_rendertarg *fb)
 	osm = r_refdef.stereomethod;
 	r_refdef.stereomethod = STEREO_OFF;
 
-	VKBE_RT_Gen_Cube(rtc, cmapsize, r_clear.ival?true:false);
+	initfaces = rtc->size != cmapsize;
+	VKBE_RT_Gen_Cube(rtc, cmapsize);
 
 	vrect = r_refdef.vrect;	//save off the old vrect
 
@@ -3311,10 +3329,16 @@ static qboolean VK_R_RenderScene_Cubemap(struct vk_rendertarg *fb)
 	//it would at least reduce cpu load quite a bit.
 	for (i = 0; i < 6; i++)
 	{
-		if (!(facemask & (1<<i)))
+		if (!(facemask & (1<<i)) && !initfaces)
 			continue;
 
 		VKBE_RT_Begin(&rtc->face[i]);
+		// The sampler's view covers every layer, including faces this mode omits.
+		if (!(facemask & (1<<i)))
+		{
+			VKBE_RT_End(&rtc->face[i]);
+			continue;
+		}
 
 		r_refdef.fov_x = 90;
 		r_refdef.fov_y = 90;
@@ -3368,38 +3392,24 @@ static qboolean VK_R_RenderScene_Cubemap(struct vk_rendertarg *fb)
 	VectorCopy(saveorg, r_refdef.vieworg);
 	r_refdef.stereomethod = osm;
 
-	VKBE_RT_Begin(fb);
-
-	r_refdef.flipcull = 0;
-	VK_Set2D();
+	if (offscreen)
+		VKBE_RT_Begin(fb);
+	VK_Set2D_Target(offscreen ? fb : NULL);
 
 	shader->defaulttextures->reflectcube = &rtc->q_colour;
 
-	// draw it through the shader
-	if (r_projection.ival == PROJ_EQUIRECTANGULAR)
-	{
-		//note vr screenshots have requirements here
-		R2D_Image(vrect.x, vrect.y, vrect.width, vrect.height, 0, 1, 1, 0, shader);
-	}
-	else if (r_projection.ival == PROJ_PANORAMA)
-	{
-		float saspect = .5;
-		float taspect = vrect.height / vrect.width * ffov.value / 90;//(0.5 * vrect.width) / vrect.height;
-		R2D_Image(vrect.x, vrect.y, vrect.width, vrect.height, -saspect, taspect, saspect, -taspect, shader);
-	}
-	else if (vrect.width > vrect.height)
-	{
-		float aspect = (0.5 * vrect.height) / vrect.width;
-		R2D_Image(vrect.x, vrect.y, vrect.width, vrect.height, -0.5, aspect, 0.5, -aspect, shader);
-	}
+	if (offscreen)
+		R2D_ProjectionImage(0, 0, vid.fbvwidth, vid.fbvheight, vrect.width, vrect.height, shader);
 	else
-	{
-		float aspect = (0.5 * vrect.width) / vrect.height;
-		R2D_Image(vrect.x, vrect.y, vrect.width, vrect.height, -aspect, 0.5, aspect, -0.5, shader);
-	}
+		R2D_ProjectionImage(vrect.x, vrect.y, vrect.width, vrect.height, vrect.width, vrect.height, shader);
 
 	if (R2D_Flush)
 		R2D_Flush();
+	if (offscreen)
+	{
+		VKBE_RT_End(fb);
+		VK_Set2D();
+	}
 
 	return true;
 }
@@ -3926,14 +3936,16 @@ void	VK_R_RenderView				(void)
 //		r_refdef.flags &= ~(RDF_CUSTOMPOSTPROC|RDF_ANTIALIAS|RDF_BLOOM);
 
 	//FTESurf Patch 2203: r_taa (GL's taaview) needs the scene and its depth in a target; the first world view only
-	taaview = r_taa.ival && !rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) && r_refdef.stereomethod == STEREO_OFF &&
-		renderscale == 1 && r_refdef.useperspective && !vid.vr && vktaa.lastframe != host_framecount;
+	taaview = r_taa.ival && !scr_disabled_for_loading && !rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
+		r_refdef.stereomethod == STEREO_OFF &&
+		renderscale == 1 && r_refdef.useperspective && !vid.vr && vktaa.view_frame != scr_frame_serial;
 	if (taaview)
 	{
 		unsigned int k = (vktaa.seq++ % 8) + 1;
 		float pw = max(1, (r_refdef.vrect.width * vid.pixelwidth) / vid.width);
 		float ph = max(1, (r_refdef.vrect.height * vid.pixelheight) / vid.height);
 		r_refdef.flags &= ~RDF_ANTIALIAS;	//it replaces FXAA
+		vktaa.view_frame = scr_frame_serial;
 		vktaa.jx = (VK_TAA_Halton(k, 2) - 0.5f) * 2.0f / pw * r_taa_jitter.value;
 		vktaa.jy = (VK_TAA_Halton(k, 3) - 0.5f) * 2.0f / ph * r_taa_jitter.value;
 		vktaa.jitter = true;
@@ -4025,6 +4037,8 @@ void	VK_R_RenderView				(void)
 
 	if (!rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) && VK_R_RenderScene_Cubemap(rt))
 	{
+		r_refdef.flags &= ~RDF_FISHEYE;
+		taaview = false;	//not one perspective camera
 	}
 	else
 	{
@@ -5259,6 +5273,7 @@ qboolean	VK_SCR_UpdateScreen			(void)
 	if (vk.frame || !VK_SCR_GrabBackBuffer())
 		return false;
 
+	++scr_frame_serial;
 	VKBE_Set2D(true);
 	VKBE_SelectDLight(NULL, vec3_origin, NULL, 0);
 
@@ -7007,11 +7022,12 @@ void VK_Shutdown(void)
 {
 	uint32_t i;
 
+	// Queue cube destruction before the swapchain drains frame-end jobs.
+	VKBE_RT_Gen_Cube(&vk_rt_cubemap, 0);
 	VK_DestroySwapChain();
 
 	for (i = 0; i < countof(postproc); i++)
 		VKBE_RT_Gen(&postproc[i], NULL, 0, 0, false, RT_IMAGEFLAGS);
-	VKBE_RT_Gen_Cube(&vk_rt_cubemap, 0, false);
 	VK_R_BloomShutdown();
 
 	if (vk.cmdpool)

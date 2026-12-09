@@ -68,11 +68,14 @@ file-scope caches (pr_cmds.c:1028-1029) on every progs load.  Ours simply were
 not on that list.  Every other evalc_t in the tree is a local, zeroed per use.
 */
 evalc_t	evalc_bnorm, evalc_bvel, evalc_bcount, evalc_rcontact, evalc_rnorm;
+static evalc_t evalc_qpcrash[4];
 static evalc_t evalc_tascontactinfo, evalc_tascontactplane, evalc_tascontactpoint;
 evalc_t	evalc_forceduck;	//FTESurf Patch 142
 evalc_t	evalc_basevel;		//FTESurf Patch 240
 evalc_t	evalc_mtick, evalc_mtickrate, evalc_mcarry;	//FTESurf Patch 325
 evalc_t	evalc_mstamina;	//Patch 1589
+static evalc_t evalc_cs16_lastbatch, evalc_cs16_nativepost;
+static void SV_PostRunCmdImpl(void);
 evalc_t	evalc_pmepoch, evalc_physcrc, evalc_portalx, evalc_portalorg, evalc_portalvel;	//FTESurf Patch 346
 static evalc_t evalc_gunportalx;
 evalc_t	evalc_pmhold;		//FTESurf Patch 380
@@ -243,6 +246,7 @@ void SV_FS_ResetFieldCaches(void)
 	memset(&evalc_bnorm,     0, sizeof(evalc_bnorm));
 	memset(&evalc_bvel,      0, sizeof(evalc_bvel));
 	memset(&evalc_bcount,    0, sizeof(evalc_bcount));
+	memset(evalc_qpcrash, 0, sizeof(evalc_qpcrash));
 	memset(&evalc_rcontact,  0, sizeof(evalc_rcontact));
 	memset(&evalc_rnorm,     0, sizeof(evalc_rnorm));
 	memset(&evalc_tascontactinfo, 0, sizeof(evalc_tascontactinfo));
@@ -255,6 +259,8 @@ void SV_FS_ResetFieldCaches(void)
 	memset(&evalc_mtickrate, 0, sizeof(evalc_mtickrate));	//FTESurf Patch 325
 	memset(&evalc_mcarry,    0, sizeof(evalc_mcarry));		//FTESurf Patch 325
 	memset(&evalc_mstamina,  0, sizeof(evalc_mstamina));	//Patch 1589
+	memset(&evalc_cs16_lastbatch, 0, sizeof(evalc_cs16_lastbatch));
+	memset(&evalc_cs16_nativepost, 0, sizeof(evalc_cs16_nativepost));
 	memset(&evalc_pmhold,    0, sizeof(evalc_pmhold));		//FTESurf Patch 380
 	memset(&evalc_momlimit,  0, sizeof(evalc_momlimit));	//FTESurf Patch 882
 	memset(&evalc_momcool,   0, sizeof(evalc_momcool));
@@ -5868,6 +5874,8 @@ void SV_PTrack_f (void)
 
 	if (Cmd_Argc() != 2)
 	{
+		if (SV_TourneyTrackOnly(host_client))
+			return;
 		// turn off tracking
 		host_client->spec_track = 0;
 		ent = EDICT_NUM_PB(svprogfuncs, host_client - svs.clients + 1);
@@ -5893,6 +5901,8 @@ void SV_PTrack_f (void)
 
 	if (!SV_CanTrack(host_client, i+1))
 	{
+		if (SV_TourneyTrackOnly(host_client))
+			return;
 		if (i < 0 || i >= sv.allocated_client_slots)
 			SV_ClientTPrintf (host_client, PRINT_HIGH, "invalid player to track\n");
 		else if (svs.clients[i].spectator)
@@ -9210,6 +9220,8 @@ void SV_SetQWClientMoveVars(client_t *client)
 void SV_PreRunCmd(void)
 {
 	size_t max = (sv.world.num_edicts+512+7)&~7;
+	if (host_client)
+		host_client->cs16_postran = false;
 	if (max > playertouchmax)
 	{
 		playertouchmax = max;
@@ -9379,6 +9391,8 @@ static void SV_RunCmdPart (usercmd_t *ucmd, qboolean recurse, int kind, float to
 	qboolean jumpable;
 	qboolean held = false;	//FTESurf Patch 380
 	qboolean tas_step = false, tas_replay = false, tas_planned = false;
+	qboolean cs16_move = false;
+	eval_t *cs16_post = NULL;
 	usercmd_t tas_cmd;
 	sv_tas_input_t tas_input;
 	eval_t *tas[TAS_FIELDS];
@@ -9539,6 +9553,32 @@ static void SV_RunCmdPart (usercmd_t *ucmd, qboolean recurse, int kind, float to
 		}
 	}
 
+	// The Source CS16 lobby times zone crossings at the native step, not the packet.
+	// Keep the AG mover's whole-command budget and sub-tick remainder policy.
+	if (!tas_step && !host_client->spectator && movevars.physicsmode == PHYSMODE_AG &&
+		movevars.ticrate == 0.01f && sv.gamespeed == 1 && svprogfuncs &&
+		*InfoBuf_ValueForKey(&svs.info, "*lobby_cs16_source"))
+		cs16_post = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_cs16_nativepost", ev_float, &evalc_cs16_nativepost);
+	if (cs16_post && !later && PR_FindGlobal(svprogfuncs, "input_cmd_later", 0, NULL))
+	{
+		float parts[8];
+		int n = PMAg_CS16CommandParts(host_client->pmsrc.msec_carry, ucmd->msec, parts);
+		if (n >= 2)
+		{
+			usercmd_t part = *ucmd;
+			float off = offsetmsec;
+			int k;
+			for (k = 0; k < n; ++k)
+			{
+				part.msec = parts[k];
+				SV_RunCmdPart(&part, true, kind, totalmsec, off, k > 0);
+				part.impulse = 0;
+				off += parts[k];
+			}
+			return;
+		}
+	}
+
 	// AG owns the whole-command eight-step budget; generic recursive halves
 	// would multiply it and make prediction/server discard different time.
 	if (cmd.msec > 50 && !later && movevars.physicsmode != PHYSMODE_AG)
@@ -9694,7 +9734,14 @@ static void SV_RunCmdPart (usercmd_t *ucmd, qboolean recurse, int kind, float to
 		sv_player->xv->movement[2] = ucmd->upmove;
 	}
 
-	WPhys_CheckVelocity(&sv.world, (wedict_t*)sv_player);
+	// Smooth flight carries the last velocity, unlike classic noclip. A
+	// server-only clamp here would make prediction disagree above sv_maxvelocity.
+	if (!SV_PlayerPhysicsQC && ISQWCLIENT(host_client) && sv_player->v->movetype == MOVETYPE_NOCLIP &&
+		movevars.noclipsmooth && (ucmd->buttons & BUTTON_NOCLIP_SMOOTH) &&
+		(movevars.physicsmode == PHYSMODE_SOURCE || movevars.physicsmode == PHYSMODE_AG))
+		WPhys_CheckNoclipVelocity(&sv.world, (wedict_t*)sv_player);
+	else
+		WPhys_CheckVelocity(&sv.world, (wedict_t*)sv_player);
 
 //
 // angles
@@ -10045,7 +10092,7 @@ if (sv_player->v->health > 0 && before && !after )
 }
 #else
 	{
-		eval_t *meta, *plane, *hit;
+		eval_t *meta, *plane, *hit, *crash;
 		vec3_t normal, point;
 		float distance;
 		int kind, j;
@@ -10060,10 +10107,30 @@ if (sv_player->v->health > 0 && before && !after )
 		capable = meta && plane && hit && movevars.physicsmode == PHYSMODE_SOURCE;
 		observe = capable && !held;
 		PMSrc_TASContactBegin(observe);
+		crash = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "qp_crash_loss", ev_float, &evalc_qpcrash[0]);
+		pmove.qp_crash_track = crash && !held && !host_client->spectator && movevars.physicsmode == PHYSMODE_SOURCE;
+		pmove.qp_crash_loss = 0;
 		SV_HeldSourceBoundary(host_client, HELD_MOVER_ENTER);
 		PMSrc_BankGravityBegin(!held && movevars.physicsmode == PHYSMODE_SOURCE && SV_BankGravityEnabled());
 		PM_PlayerMove (sv.gamespeed);
 		SV_HeldSourceBoundary(host_client, HELD_MOVER_EXIT);
+		if (pmove.qp_crash_track && pmove.qp_crash_loss > 0 && !pmove.portalcrossings && pmove.pm_type == PM_NORMAL &&
+			PMSrc_QuakeCrashStopped(pmove.qp_crash_vel, pmove.velocity))
+		{
+			// Preserve an impact across later commands in this packet/fail touches.
+			// QC consumes the snapshot once; none of it feeds back into movement.
+			eval_t *org = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "qp_crash_org", ev_vector, &evalc_qpcrash[1]);
+			eval_t *n = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "qp_crash_normal", ev_vector, &evalc_qpcrash[2]);
+			eval_t *v = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "qp_crash_vel", ev_vector, &evalc_qpcrash[3]);
+			if (org && n && v && crash->_float < pmove.qp_crash_loss)
+			{
+				crash->_float = pmove.qp_crash_loss;
+				VectorCopy(pmove.qp_crash_org, org->_vector);
+				VectorCopy(pmove.qp_crash_normal, n->_vector);
+				VectorCopy(pmove.qp_crash_vel, v->_vector);
+			}
+		}
+		pmove.qp_crash_track = false;
 		if (PMSrc_BankGravityEnd())
 			SV_BankGravityUsed(host_client);
 		kind = PMSrc_TASContactEnd(normal, &distance, point);
@@ -10245,6 +10312,13 @@ if (sv_player->v->health > 0 && before && !after )
 			  does not declare these fields gets NULL and nothing is written.
 			*/
 			host_client->movetickcount += pmove.ticksrun;
+			cs16_move = cs16_post && pmove.ticksrun == 1 && !held;
+			if (pmove.ticksrun > 1 && movevars.physicsmode == PHYSMODE_AG &&
+				*InfoBuf_ValueForKey(&svs.info, "*lobby_cs16_source"))
+			{
+				ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_cs16_lastbatch", ev_float, &evalc_cs16_lastbatch);
+				if (ev) ev->_float = host_client->movetickcount;
+			}
 			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_movetick", ev_float, &evalc_mtick);
 			if (ev)
 				ev->_float = host_client->movetickcount;
@@ -10450,6 +10524,18 @@ if (sv_player->v->health > 0 && before && !after )
 	if (tas_planned) SV_TASPlanComplete(host_client, sv_player);
 	if ((tas_replay || tas_planned) && !sv_player->v->fixangle)
 		SV_SendFixAngle(host_client, NULL, FIXANGLE_FIXED, true);
+
+	// QW runs its normal PostThink after the packet (including loss recovery),
+	// not after these parts. In CS16 Source lobbies scan here, after native
+	// movement and touches but before any next step changes the origin.
+	if (cs16_move)
+	{
+		// 1 is the first part (or an unpacked command), 2 a later native part.
+		cs16_post->_float = later ? 2 : 1;
+		SV_PostRunCmdImpl();
+		cs16_post->_float = 0;
+		host_client->cs16_postran = true;
+	}
 }
 
 /*
@@ -10470,6 +10556,16 @@ static void SV_RunCmdNetwork(usercmd_t *ucmd, int kind)
 }
 
 void SV_PostRunCmd(void)
+{
+	if (host_client && host_client->cs16_postran)
+	{
+		host_client->cs16_postran = false;
+		return;
+	}
+	SV_PostRunCmdImpl();
+}
+
+static void SV_PostRunCmdImpl(void)
 {
 	// run post-think
 
@@ -11789,7 +11885,7 @@ void SVNQ_ReadClientMove (qboolean forceangle16, qboolean quakeex)
 	{
 		qboolean tracknext = false;
 		unsigned int pressed = cmd.buttons & ~from->buttons;
-		if (pressed & BUTTON_ATTACK)
+		if ((pressed & BUTTON_ATTACK) && !SV_TourneyTrackOnly(host_client))
 		{	//enable/disable tracking
 			if (host_client->spec_track)
 			{	//disable tracking

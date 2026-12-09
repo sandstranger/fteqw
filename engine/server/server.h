@@ -806,6 +806,7 @@ typedef struct client_s
 	  would step 0,2,4 and bias every run by a tick or so, silently, which is
 	  strictly worse than stopping.  Hence the per-map reset in SV_SpawnServer. */
 	double			movetickcount;
+	qboolean		cs16_postran;	// This command group already ran PostThink at native step boundaries.
 
 	/* FTESurf Patch 346: what the mover was handed on this client's last move, for
 	   the recorder (see SV_PMPinFill in sv_user.c).  pmepoch is 0 until the first
@@ -1530,6 +1531,7 @@ void VoteFlushAll(void);
 void SV_SetUpClientEdict (client_t *cl, edict_t *ent);
 void SV_UpdateToReliableMessages (void);
 void SV_FlushBroadcasts (void);
+qboolean SV_TourneyTrackOnly(client_t *client);
 qboolean SV_CanTrack(client_t *client, int entity);
 
 #ifdef HAVE_LEGACY

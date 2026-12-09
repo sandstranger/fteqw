@@ -1578,6 +1578,7 @@ static void CL_PredictMemoStats_f(void)
 static void CL_PredictUsercmdPart (int pnum, int entnum, player_state_t *from, player_state_t *to, usercmd_t *u, float offsetmsec, qboolean *carrier_cleared, qboolean later)
 {
 	int preflags = 0;
+	const float ncbase = movevars.noclipspeed;
 	vec3_t preorigin;
 	qboolean preground;
 
@@ -1720,6 +1721,7 @@ static void CL_PredictUsercmdPart (int pnum, int entnum, player_state_t *from, p
 			}
 		}
 	}
+	movevars.noclipspeed = ncbase; // P2241: a pending notch may only change this piece's target
 	if (cl_pred_localchain)
 	{
 		cl_pred_diag_parts++;
@@ -3074,6 +3076,7 @@ void CL_PredictMovePNum (int seat)
 	qboolean rotatingview = CL_RotatingBrushViewContext(pv);
 	vec3_t rotatingerror = {0, 0, 0};
 
+	pv->simrampcontact = 0;
 	if (!rotatingview || pv->rotatingbrushview.player != pv->playernum ||
 		pv->rotatingbrushview.servercount != cl.servercount ||
 		pv->rotatingbrushview.saveseq != pv->statsf[STAT_FS_SLSEQ] ||
@@ -3673,6 +3676,15 @@ void CL_PredictMovePNum (int seat)
 		}
 		pv->onground = pmove.onground;
 		pv->pmovetype = to.state->pm_type;
+
+		// The newest local prediction, not an earlier replay or another player's pmove.
+		if (!pv->spectator && !cls.demoplayback && movevars.physicsmode == PHYSMODE_SOURCE && pv->pmovetype == PM_NORMAL)
+		{
+			if (pt_replays || pt_extrap)
+				pv->simrampcontact = to.state->pmsrc.rampcontact ? 1 : -1;
+			else if (pv->prop.sequence && pv->prop.sequence == to.frame)
+				pv->simrampcontact = pv->prop.pmsrc.rampcontact ? 1 : -1;
+		}
 
 		//FTESurf Patch 132b: take the PREDICTED eye height rather than the stat.
 		//pmove.viewheight is derived once per PM_PlayerMove (pm_source.c:1789) and

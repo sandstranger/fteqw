@@ -194,6 +194,24 @@ cvar_t	rate		= CVARAFD("rate", "200000", "_cl_rate"/*dp*/, CVAR_ARCHIVE | CVAR_U
 #ifndef QUAKETC
 static cvar_t cl_rate_migrated = CVARFD("cl_rate_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER, "Whether the old World of Surf default rate has been migrated.");
 static qboolean cl_rate_migration_pending;
+static cvar_t cl_shadow_default_migrated = CVARFD("cl_shadow_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Whether the old World of Surf renderer-default shadow value has been migrated.");
+static qboolean cl_shadow_default_migration_pending;
+cvar_t cl_quake_player = CVARFD("cl_quake_player", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Use the local Quake remaster player assets (console: quake [on|off]).");
+
+static void CL_QuakeAvatar_f(void)
+{
+	// This is a local preference and a local Steam mount, never a server command.
+	if (Cmd_IsInsecure())
+		return;
+	if (Cmd_Argc() == 2 && !strcmp(Cmd_Argv(1), "off"))
+		Cbuf_InsertText("seta cl_quake_player 0\n", RESTRICT_LOCAL, false);
+	else if (Cmd_Argc() == 1 || (Cmd_Argc() == 2 && !strcmp(Cmd_Argv(1), "on")))
+		Cbuf_InsertText("exec quake_player.cfg\n", RESTRICT_LOCAL, false);
+	else
+		Con_Printf("usage: quake [on|off]\n");
+}
 
 static void CL_MigrateRateDefault_f(void)
 {
@@ -204,6 +222,18 @@ static void CL_MigrateRateDefault_f(void)
 	if (!strcmp(rate.string, "30000"))
 		Cvar_Set(&rate, rate.enginevalue);
 	cl_rate_migration_pending = true;
+}
+
+static void CL_MigrateShadowDefault_f(void)
+{
+	extern cvar_t r_shadows;
+	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_shadow_default_migrated.ival ||
+	    cl_shadow_default_migration_pending || Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+		return;
+	// Configs saved 0 even if untouched. It meant default (not hard Off) on Vulkan.
+	if (r_shadows.value == 0)
+		Cvar_Set(&r_shadows, "-1");
+	cl_shadow_default_migration_pending = true;
 }
 #endif
 static cvar_t	drate		= CVARFD("drate",		"3000000",	CVAR_ARCHIVE | CVAR_USERINFO, "A rough measure of the bandwidth to try to use while downloading (in bytes per second).");		// :)
@@ -495,6 +525,7 @@ void CL_UpdateWindowTitle(void)
 void CL_MakeActive(char *gamename)
 {
 	extern int fs_finds;
+	extern qboolean SCR_GamecodeLoadingActive(void);
 	const char *maxvel;
 	if (fs_finds)
 	{
@@ -508,6 +539,10 @@ void CL_MakeActive(char *gamename)
 
 	//this might be expensive, don't count any of this as time spent *playing* the demo. this avoids skipping the first $LOADDURATION seconds.
 	cl.stillloading = true;
+
+	// Keep the loading card visible through first-frame preparation, not just content loading.
+	if (SCR_GamecodeLoadingActive())
+		SCR_SetLoadingFileNow("preparing the first frame");
 
 	//kill sounds left over from the last map.
 	SCR_LoadTimesStage("purge sounds");
@@ -3514,6 +3549,7 @@ void CL_CheckServerInfo(void)
 		movevars.viewscale = (*s && Q_atof(s) > 0)?Q_atof(s):0.5;
 		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_noclipspeed");
 		movevars.noclipspeed = *s?Q_atof(s):4;
+		movevars.noclipsmooth = Q_atoi(InfoBuf_ValueForKey(&cl.serverinfo, "pm_noclipsmooth")) != 0;
 		movevars.stamina = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_stamina"));
 		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_staminajumpcost");
 		movevars.staminajumpcost = *s?Q_atof(s):25;
@@ -4221,11 +4257,18 @@ void CL_Changing_f (void)
 
 	cls.demoseeking = DEMOSEEK_NOT;	//don't seek over it
 
+	SCR_LoadTimesBegin("server changing map");
+	// A named change used to put up a plaque without a loading stage, so the
+	// menu VM could show a blank screen while the remote server built the map.
+	if (cls.state >= ca_connected)
+	{
+		SCR_SetLoadingStage(LS_CLIENT);
+		SCR_SetLoadingFile("waiting for server map");
+	}
 	if (*mapname)
 		SCR_ImageName(mapname);
 	else
 		SCR_BeginLoadingPlaque();
-	SCR_LoadTimesBegin("server changing map");
 
 	S_StopAllSounds (true);
 	cl.intermissionmode = IM_NONE;
@@ -6304,6 +6347,10 @@ void CL_Init (void)
 	Cvar_Register (&cl_sidespeed, cl_inputgroup);
 	Cvar_Register (&cl_movespeedkey, cl_inputgroup);
 	Cvar_Register (&in_speedbutton, cl_inputgroup);	//FTESurf
+	{
+		extern cvar_t cl_noclipsmooth;
+		Cvar_Register(&cl_noclipsmooth, cl_inputgroup);
+	}
 	Cvar_Register (&cl_yawspeed, cl_inputgroup);
 	Cvar_Register (&cl_pitchspeed, cl_inputgroup);
 	Cvar_Register (&cl_anglespeedkey, cl_inputgroup);
@@ -6401,6 +6448,8 @@ void CL_Init (void)
 #ifndef QUAKETC
 	Cvar_Register (&cl_rate_migrated,			cl_controlgroup);
 	Cmd_AddCommand ("cl_migrateratedefault", CL_MigrateRateDefault_f);
+	Cvar_Register(&cl_shadow_default_migrated, "client console variables");
+	Cmd_AddCommand ("cl_migrateshadowdefault", CL_MigrateShadowDefault_f);
 #endif
 	Cvar_Register (&drate,						cl_controlgroup);
 	Cvar_Register (&msg,						cl_controlgroup);
@@ -6576,6 +6625,8 @@ void CL_Init (void)
 #endif
 #ifdef HAVE_LEGACY
 	Cmd_AddCommandAD("qwurl", CL_Connect_f, CL_Connect_c, "For compat with ezquake.");
+	Cvar_Register(&cl_quake_player, "client settings");
+	Cmd_AddCommandD("quake", CL_QuakeAvatar_f, "Enable the mounted Quake remaster player, or use quake off.");
 #endif
 	Cmd_AddCommand ("reconnect", CL_Reconnect_f);
 	Cmd_AddCommandD ("retry", CL_Retry_f, "Source-style retry: reloads the current map when we are hosting it, otherwise reconnects to the server.");	//ftesurf P167
@@ -8558,7 +8609,7 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 		// After the saved profile; autoexec and final +set overrides win.
 		// Custom quake.rc/hexen.rc paths keep control of their own config order.
 		if (!Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
-			Cbuf_AddText ("cl_migrateratedefault\n", RESTRICT_LOCAL);
+			Cbuf_AddText ("cl_migrateratedefault\ncl_migrateshadowdefault\n", RESTRICT_LOCAL);
 		if ((def != FDEPTH_MISSING || cfgdef != FDEPTH_MISSING) && !FS_FileIsAddonOnly("autoexec.cfg"))
 			Cbuf_AddText ("exec autoexec.cfg\n", RESTRICT_LOCAL);
 	}
@@ -8607,6 +8658,11 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 		// Mark the archive after startup's dirty-state reset, for normal autosave.
 		Cvar_Set(&cl_rate_migrated, "1");
 		cl_rate_migration_pending = false;
+	}
+	if (cl_shadow_default_migration_pending)
+	{
+		Cvar_Set(&cl_shadow_default_migrated, "1");
+		cl_shadow_default_migration_pending = false;
 	}
 #endif
 

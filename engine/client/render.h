@@ -458,6 +458,7 @@ void R_Clutter_Emit(struct batch_s **batches);
 void R_Clutter_Purge(void);
 
 //r_surf.c
+extern quint64_t r_map_serial;
 void Surf_NewMap (struct model_s *worldmodel);
 void Surf_PreNewMap(void);
 void Surf_SetupFrame(void);	//determine pvs+viewcontents
@@ -742,6 +743,7 @@ void Media_CaptureDemoEnd(void);
 void Media_RecordFrame (void);
 qboolean Media_PausedDemo (qboolean fortiming);
 int Media_Capturing (void);
+qboolean Media_CaptureHideHud(void);
 double Media_TweekCaptureFrameTime(double oldtime, double time);
 void Media_WriteCurrentTrack(sizebuf_t *buf);
 void Media_VideoRestarting(void);

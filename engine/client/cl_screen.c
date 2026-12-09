@@ -2087,6 +2087,9 @@ cvar_t			scr_neticontimeout = CVAR("scr_neticontimeout", "0.3");
 cvar_t			scr_diskicontimeout = CVAR("scr_diskicontimeout", "0.3");
 
 qboolean        scr_initialized;                // ready to draw
+// Advances when GL/Vulkan begin drawing a screen update, even a loading-only one.
+// Host ticks skipped by VID_MayRefresh (e.g. Wayland vsync) do not count.
+quint64_t scr_frame_serial;
 
 mpic_t          *scr_net;
 mpic_t          *scr_turtle;
@@ -5798,6 +5801,16 @@ void SCR_DrawTwoDimensional(qboolean nohud)
 	RSpeedMark();
 
 	R2D_ImageColours(1, 1, 1, 1);
+
+	if (Media_CaptureHideHud())
+	{
+		// The closed menu still drives the recording. The game-code HUD has already drawn.
+		Menu_Draw();
+		if (R2D_Flush)
+			R2D_Flush();
+		RSpeedEnd(RSPEED_2D);
+		return;
+	}
 
 	//
 	// draw any areas not covered by the refresh
