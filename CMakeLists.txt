@@ -121,9 +121,6 @@ if (ANDROID)
     include_directories(${OGG_INCLUDE_DIR})
 	#optimised for size, with LTO (above), as other platforms are: it was all off here (no llvm passes at all),
 	#because of crashes that were undefined behaviour in the code, which is what's been fixed instead
-	IF(NOT CMAKE_BUILD_TYPE MATCHES "Debug")
-		add_compile_options(-Os)
-	ENDIF()
 	#char's signed as on x86, which the quake (and daikatana) code assumes in places (comparisons with EOF, -1,
 	#negative chars): arm's is unsigned. And no strict aliasing: the code type-puns all over (floats/ints through pointers),
 	#which -Os and LTO would otherwise be free to miscompile
