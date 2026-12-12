@@ -97,7 +97,7 @@ HRESULT (WINAPI *pDirectInputCreate)(HINSTANCE hinst, DWORD dwVersion,
 #define DINPUT_VERSION_DX7 0x0700
 
 // mouse variables
-static cvar_t	in_dinput = CVARFD("in_dinput","0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Enables the use of dinput for mouse movements. Runs with it on do not rank (Patch 1576).");
+static cvar_t	in_dinput = CVARFD("in_dinput","0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Enables the use of dinput for mouse movements.");
 static cvar_t	in_xinput = CVARFD("in_xinput","1", CVAR_ARCHIVE, "Enables the use of xinput for controllers.\nNote that if you have a headset plugged in, that headset will be used for audio playback if no specific audio device is configured.");
 static cvar_t	in_builtinkeymap = CVARF("in_builtinkeymap", "0", CVAR_ARCHIVE);
 static cvar_t in_simulatemultitouch = CVAR("in_simulatemultitouch", "0");
@@ -136,6 +136,9 @@ typedef struct {
 	char sysname[MAX_OSPATH];
 
 	int qdeviceid;
+	qboolean gone;		/*FTESurf Patch 2289: left mid-session; the slot keeps its name and devid for its return*/
+	double gonetime;
+	unsigned char held[(K_MAX+7)/8];	/*FTESurf Patch 2289: keys this device pressed and has not released*/
 } keyboard_t;
 
 typedef struct {
@@ -147,6 +150,14 @@ typedef struct {
 	int numbuttons;
 	int oldbuttons;
 	int qdeviceid;	/*the device id controls which player slot it controls, if splitscreen splits it that way*/
+	qboolean gone;	/*FTESurf Patch 2289: as keyboard_t*/
+	double gonetime;
+	int held;		/*FTESurf Patch 2289: buttons this device pressed and has not released (bits 0-4 buttons 1-5,
+					  bit j an extra button K_MOUSE1+j), as dispatched: presses only while active, cleared when
+					  ClearAllStates releases everything (RAWKBD_CLEARHELD)*/
+	int rawdown;	/*FTESurf Patch 2289: buttons 1-5 raw reported down and not yet up, focused or not: this
+					  device's share of rawbuttondown[], undone when it leaves*/
+	qboolean moved;	/*FTESurf Patch 2289: an enumerated mouse that has sent motion since it arrived (rawmouse_moved)*/
 } mouse_t;
 
 static mouse_t sysmouse;
@@ -280,8 +291,14 @@ static JOYINFOEX	ji;
 // raw input specific defines
 #ifdef USINGRAWINPUT
 // defines
-#define MAX_RI_DEVICE_SIZE 128
+#define MAX_RI_DEVICE_SIZE 512	//FTESurf Patch 2289: was 128, which left a longer device path unnamed (and unmatchable on its return)
 #define INIT_RIBUFFER_SIZE (sizeof(RAWINPUTHEADER)+sizeof(RAWMOUSE))
+/*FTESurf Patch 2289: the device tables are allocated at this size at init and never move while raw input runs,
+  so a device that arrives later is appended in place (see INS_RawInput_AddDevice).*/
+#define RAW_MAXMICE 32
+#define RAW_MAXKBDS 16
+#define RAW_MOUSEIDLIMIT 8	//in_generic.c's MAXPOINTERS: a mouse devid at or past it moves nothing
+#define RAW_KBDIDLIMIT 32	//keys.c keeps held keys as a 32-bit mask per devid
 
 #define RI_RAWBUTTON_MASK 0x000003E0
 #define RI_INVALID_POS    0x80000000
@@ -299,8 +316,18 @@ static pRegisterRawInputDevices _RRID;
 
 static keyboard_t *rawkbd;
 static mouse_t *rawmice;
-static int rawmicecount;
-static int rawkbdcount;
+/*FTESurf Patch 2289: slots in use, gone ones included.  The window thread appends a filled slot and then
+  raises the count (INS_RawInput_AddDevice); the main thread reads the tables (INS_EnumerateDevices,
+  INS_Accumulate) and only resizes or frees them between QUIESCE and RESUME (Patch 1452).*/
+static volatile int rawmicecount;
+static volatile int rawkbdcount;
+/*FTESurf Patch 2289: what INS_RawInput_InitQuiesced accepted, so a device that arrives later is held to the
+  same tests as one found at startup, and refused handles so their reports are not re-checked one by one.
+  Window thread, apart from init.*/
+static qboolean rawhot_mice, rawhot_kbd, rawhot_rdp;
+static HANDLE rawrefused[16];
+static int rawrefusedcount;
+static qboolean rawmouse_registered;	//the mouse usage is registered (so DeInit removes it)
 static RAWINPUT *raw;
 static int ribuffersize;
 /*FTESurf Patch 468: a Windows precision touchpad.  Its RIM_TYPEMOUSE collection is
@@ -331,6 +358,15 @@ static int rawpadcount;
 static double rawpad_lasttime = -1;	/*-1 until a digitizer report: 0 is a real time on a process-relative clock*/
 static qboolean rawpad_registered;
 static mouse_t padmouse;
+/*FTESurf Patch 2289: INS_RawInput_NoHandle's device.  numbuttons 0 = not set up; qdeviceid is unset before numbuttons is
+  raised (with a fence), so INS_EnumerateDevices never lists it as devid 0.*/
+static mouse_t nohandlemouse = {{NULL}, "", 0, 0, (int)DEVID_UNSET};
+/*FTESurf Patch 2289: handle-less raw keyboard reports with in_rawinput_keyboard 1 (INS_RawInput_KeyboardRead); listed once
+  it has a devid.*/
+static keyboard_t nohandlekbd = {{NULL}, "", (int)DEVID_UNSET};
+/*FTESurf Patch 2289: a present enumerated mouse has sent motion (its `moved`).  Set by INS_RawInput_MouseRead; cleared
+  when the last such mouse leaves (INS_RawInput_RemoveDevice) and at DeInit.  Window thread.*/
+static qboolean rawmouse_moved;
 static qboolean padbuttondown[5];	/*buttons an ACCEPTED pad report pressed: only their releases pass outside the window*/
 static const unsigned short padbtn_down[5] = {RI_MOUSE_BUTTON_1_DOWN, RI_MOUSE_BUTTON_2_DOWN, RI_MOUSE_BUTTON_3_DOWN, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_5_DOWN};
 static const unsigned short padbtn_up[5] = {RI_MOUSE_BUTTON_1_UP, RI_MOUSE_BUTTON_2_UP, RI_MOUSE_BUTTON_3_UP, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_UP};
@@ -487,14 +523,14 @@ static qboolean rawmouse_nolegacy;
   getting overwritten -- backwards.*/
 static cvar_t in_rawinput_mice = CVARAFD("in_rawinput", "1", "m_rawinput", CVAR_ARCHIVE, "Enables rawinput support for mice in XP onwards. Rawinput permits independant device identification (ie: splitscreen clients can each have their own mouse), and reports mouse motion as the device sends it rather than as an OS-summed and OS-accelerated cursor delta.");
 static cvar_t in_rawinput_keyboard = CVARD("in_rawinput_keyboard", "0", "Enables rawinput support for keyboards in XP onwards as well as just mice.");
-static cvar_t in_rawinput_rdp = CVARFD("in_rawinput_rdp", "0", CVAR_NOTFROMSERVER, "Activate Remote Desktop Protocol devices too. Runs with it on do not rank (Patch 1576).");
-/*FTESurf Patch 307, defaults since Patch 1576: on, and touchpads off (the owner's 16 Nov
-  ranked rule; Patch 468 gave touchpad clicks a raw path).  NOTFROMSERVER: a map's
+static cvar_t in_rawinput_rdp = CVARFD("in_rawinput_rdp", "0", CVAR_NOTFROMSERVER, "Activate Remote Desktop Protocol devices too.");
+/*FTESurf Patch 307 (on by default since Patch 1576) and Patch 468 (on by default since Patch
+  2289; it gave touchpad motion and taps a raw path).  NOTFROMSERVER: a map's
   worldspawn `cvar_` key or a server stuffcmd must not hold these apart from what the
   player set (Patch 1573's open case).  Applied only while the mouse is grabbed -- see
   INS_RawInput_MouseSetLegacy.*/
-static cvar_t in_rawinput_nolegacy = CVARFD("in_rawinput_nolegacy", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Suppresses legacy mouse messages while the mouse is grabbed, so a synthesized (injected) click cannot reach the game through the legacy path. A precision touchpad's clicks arrive through raw input while a finger is on the pad (Patch 468). On by default; 0 lets injected clicks through and runs do not rank.");
-static cvar_t in_rawinput_touchpad = CVARFD("in_rawinput_touchpad", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Accept raw mouse reports that carry no device handle while a Windows precision touchpad has reported contact within the last half second. The OS synthesises a touchpad's cursor motion with no handle, which is otherwise rejected as injected input (Patch 306) and never turns the view. Off by default (Patch 1576); runs with it on do not rank.");	//FTESurf Patch 468
+static cvar_t in_rawinput_nolegacy = CVARFD("in_rawinput_nolegacy", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "While the mouse is grabbed, mouse buttons and the wheel are read from raw input only (legacy mouse messages are suppressed). On by default.");
+static cvar_t in_rawinput_touchpad = CVARFD("in_rawinput_touchpad", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Use a Windows precision touchpad's pointer motion and taps (with raw input on) and touch screen input. On by default.");	//FTESurf Patch 468
 
 void INS_RawInput_MouseDeRegister(void);
 int INS_RawInput_MouseRegister(void);
@@ -745,10 +781,13 @@ void INS_SetTriggerFX(int id, const void *data, size_t size)
 }
 
 #ifdef USINGRAWINPUT
+/*FTESurf Patch 2289: a gone slot keeps its devid, so a device that leaves and comes back has the same one and
+  no other device is ever handed it.  Only past the engine's limit (eight different mice in one session) is the
+  devid of the device that left first given out again; the journal's 'dev+'/'dev-' records say when.*/
 static int Mouse_AllocateDevID(void)
 {
 	extern cvar_t cl_splitscreen;
-	int id = 0, j;
+	int id = 0, j, oldest = -1;
 	for (id = 0; ; id++)
 	{
 		for (j = 0; j < rawmicecount; j++)
@@ -756,18 +795,30 @@ static int Mouse_AllocateDevID(void)
 			if (rawmice[j].qdeviceid == id)
 				break;
 		}
-		if (j == rawmicecount && !(rawpadcount > 0 && padmouse.qdeviceid == id))	//FTESurf Patch 468: padmouse is not in the table
+		if (j == rawmicecount && !(rawpadcount > 0 && padmouse.qdeviceid == id)	//FTESurf Patch 468: padmouse is not in the table
+			&& !(nohandlemouse.numbuttons && nohandlemouse.qdeviceid == id))	//...nor is Patch 2289's nohandlemouse
+			break;
+	}
+	if (id >= RAW_MOUSEIDLIMIT)
+	{
+		for (j = 0; j < rawmicecount; j++)
+			if (rawmice[j].gone && rawmice[j].qdeviceid != DEVID_UNSET && rawmice[j].qdeviceid < RAW_MOUSEIDLIMIT &&
+				(oldest < 0 || rawmice[j].gonetime < rawmice[oldest].gonetime))
+				oldest = j;
+		if (oldest >= 0)
 		{
-			if (id > cl_splitscreen.ival && !*cl_splitscreen.string)
-				cl_splitscreen.ival = id;
-			return id;
+			id = rawmice[oldest].qdeviceid;
+			rawmice[oldest].qdeviceid = DEVID_UNSET;
 		}
 	}
+	if (id > cl_splitscreen.ival && !*cl_splitscreen.string)
+		cl_splitscreen.ival = id;
+	return id;
 }
 static int Keyboard_AllocateDevID(void)
 {
 	extern cvar_t cl_splitscreen;
-	int id = 0, j;
+	int id = 0, j, oldest = -1;
 	for (id = 0; ; id++)
 	{
 		for (j = 0; j < rawkbdcount; j++)
@@ -775,13 +826,24 @@ static int Keyboard_AllocateDevID(void)
 			if (rawkbd[j].qdeviceid == id)
 				break;
 		}
-		if (j == rawkbdcount)
+		if (j == rawkbdcount && nohandlekbd.qdeviceid != id)	//Patch 2289: nohandlekbd is not in the table
+			break;
+	}
+	if (id >= RAW_KBDIDLIMIT)
+	{	//Patch 2289: as Mouse_AllocateDevID
+		for (j = 0; j < rawkbdcount; j++)
+			if (rawkbd[j].gone && rawkbd[j].qdeviceid != DEVID_UNSET && rawkbd[j].qdeviceid < RAW_KBDIDLIMIT &&
+				(oldest < 0 || rawkbd[j].gonetime < rawkbd[oldest].gonetime))
+				oldest = j;
+		if (oldest >= 0)
 		{
-			if (id > cl_splitscreen.ival && !*cl_splitscreen.string)
-				cl_splitscreen.ival = id;
-			return id;
+			id = rawkbd[oldest].qdeviceid;
+			rawkbd[oldest].qdeviceid = DEVID_UNSET;
 		}
 	}
+	if (id > cl_splitscreen.ival && !*cl_splitscreen.string)
+		cl_splitscreen.ival = id;
+	return id;
 }
 #endif
 
@@ -1235,6 +1297,7 @@ void INS_RawInput_MouseDeRegister(void)
 	Rid.hwndTarget = NULL;
 
 	(*_RRID)(&Rid, 1, sizeof(Rid));
+	rawmouse_registered = false;	//FTESurf Patch 2289
 }
 
 void INS_RawInput_KeyboardDeRegister(void)
@@ -1282,13 +1345,18 @@ static void INS_RawInput_DeInitQuiesced(void)
 	  ReInit retries removal before allocating any replacement resources.*/
 	if (INS_RawInput_KeyboardRequest(RAWKBD_REMOVE) && (rawkbd_nolegacy || rawkbd_observe))
 		return;
-	if (rawmicecount > 0)
+	if (rawmouse_registered)	//FTESurf Patch 2289: registered with no mouse too, so one can arrive
 		INS_RawInput_MouseDeRegister();
 	INS_RawInput_PadDeRegister();	//FTESurf Patch 468
 	rawpadcount = 0;
 	in_rawpads_live = 0;
 	padmouse.qdeviceid = DEVID_UNSET;
 	memset(padbuttondown, 0, sizeof(padbuttondown));
+	memset(&nohandlemouse, 0, sizeof(nohandlemouse));	//FTESurf Patch 2289: set up again on its next report
+	nohandlemouse.qdeviceid = DEVID_UNSET;
+	memset(&nohandlekbd, 0, sizeof(nohandlekbd));
+	nohandlekbd.qdeviceid = DEVID_UNSET;
+	rawmouse_moved = false;	//FTESurf Patch 2289: no mouse is present once the table goes
 	rawmicecount = 0;
 	rawkbdcount = 0;
 	in_rawmice_live = 0;	//FTESurf Patch 301: kept in step with the two above
@@ -1336,10 +1404,23 @@ static int INS_RawInput_MouseRegisterFlags(DWORD flags)
 	Rid.dwFlags = flags;//RIDEV_NOLEGACY adds HID mouse and also ignores legacy mouse messages
 	Rid.hwndTarget = NULL;
 
+	/*FTESurf Patch 2289: RIDEV_DEVNOTIFY asks for WM_INPUT_DEVICE_CHANGE, so a mouse that arrives after this
+	  (a re-plug, a USB KVM switch, a Bluetooth reconnect) is added and one that leaves lets go of its buttons.
+	  Windows before Vista refuses the flag; the first report from a new handle still adds it there.  Every
+	  registration asks for it first and falls back without it, so one refusal is not remembered.*/
+	Rid.dwFlags = flags | RIDEV_DEVNOTIFY;
+	if ((*_RRID)(&Rid, 1, sizeof(Rid)))
+	{
+		rawmouse_registered = true;
+		return 0;
+	}
+	Rid.dwFlags = flags;
+
 	// Register to receive the WM_INPUT message for any change in mouse (buttons, wheel, and movement will all generate the same message)
 	if (!(*_RRID)(&Rid, 1, sizeof(Rid)))
 		return 1;
 
+	rawmouse_registered = true;
 	return 0;
 }
 
@@ -1366,13 +1447,13 @@ int INS_RawInput_MouseRegister(void)
   never delivered.  That closes the hole outright rather than merely recording
   it.
 
-  IT IS NOT FREE, AND THE COST IS ALREADY MEASURED IN THIS FILE.  A Windows
-  precision touchpad is a HID digitizer rather than a RIM_TYPEMOUSE: it emits no
-  RI_MOUSE_BUTTON_* flags whatever, so the legacy message is the ONLY press it
-  has and this setting takes every mouse button away from those users -- taps and
-  press-and-hold alike.  See the essay in INS_MouseEvent, which was written when
-  that bug was found the hard way.  So the default is 0 and this is a profile
-  decision, not a fix to apply blindly.
+  A Windows precision touchpad is a HID digitizer rather than a RIM_TYPEMOUSE: it
+  emits no RI_MOUSE_BUTTON_* flags, so before Patch 468 the legacy message was the
+  ONLY press it had and this setting took every mouse button away from those users
+  (the essay in INS_MouseEvent).  Patch 468's raw path carries the pad's taps with
+  in_rawinput_touchpad 1, the default since Patch 2289; this setting has been on by
+  default since Patch 1576.  Another program's clicks then arrive as handle-less
+  raw reports (INS_RawInput_NoHandle).
 
   SCOPED TO THE GRAB because NOLEGACY also suppresses NON-CLIENT legacy messages,
   which is how a windowed player drags, resizes and closes the window.  Applying
@@ -1452,6 +1533,19 @@ int INS_RawInput_KeyboardControl(rawkbdop_t op)
 		for (i = 0; i < (int)countof(rawkey_uptime); i++)	//Patch 1594: a focus change ends the release pairings unjudged
 			rawkey_uptime[i] = rawkey_uppending[i] = -1;
 		rawkey_nuppending = 0;
+		/*FTESurf Patch 2289: ClearAllStates has just released every key and button, so a device that leaves
+		  later must not release them again (a release with no press).  rawdown is kept: rawbuttondown[] is.
+		  padmouse and nohandlemouse never leave; INS_RawInput_NoHandle still needs nohandlemouse.held.
+		  nohandlekbd never leaves either, and its held keys only stop repeats counting as presses: cleared, so
+		  a key held across the focus change counts on its next press.*/
+		if (!rawinput_quiesced && raw)
+		{
+			for (i = 0; i < rawmicecount; i++)
+				rawmice[i].held = 0;
+			for (i = 0; i < rawkbdcount; i++)
+				memset(rawkbd[i].held, 0, sizeof(rawkbd[i].held));
+			memset(nohandlekbd.held, 0, sizeof(nohandlekbd.held));
+		}
 		return 0;
 	}
 	if (op != RAWKBD_REMOVE && op != RAWKBD_OPTIN && op != RAWKBD_OBSERVE)
@@ -1466,10 +1560,16 @@ int INS_RawInput_KeyboardControl(rawkbdop_t op)
 	Rid.usUsagePage = 0x01;
 	Rid.usUsage = 0x06;
 	Rid.dwFlags = op == RAWKBD_REMOVE ? RIDEV_REMOVE : op == RAWKBD_OPTIN ?
-		RIDEV_NOLEGACY | RIDEV_APPKEYS | RIDEV_NOHOTKEYS : 0;
+		RIDEV_NOLEGACY | RIDEV_APPKEYS | RIDEV_NOHOTKEYS | RIDEV_DEVNOTIFY : 0;	//Patch 2289: as the mouse
 	Rid.hwndTarget = NULL;
 	if (!(*_RRID)(&Rid, 1, sizeof(Rid)))
-		return 1;
+	{
+		if (!(Rid.dwFlags & RIDEV_DEVNOTIFY))
+			return 1;
+		Rid.dwFlags &= ~RIDEV_DEVNOTIFY;	//Patch 2289: refused (before Vista): the first report adds a keyboard there
+		if (!(*_RRID)(&Rid, 1, sizeof(Rid)))
+			return 1;
+	}
 
 	observe = op == RAWKBD_OBSERVE;
 	if (observe)
@@ -1707,6 +1807,11 @@ static void INS_RawInput_InitQuiesced(void)
 	rawmice = NULL;
 	raw = NULL;
 	ribuffersize = 0;
+	rawhot_mice = !!in_rawinput_mice.ival;	//FTESurf Patch 2289: the tests a later arrival is held to
+	rawhot_kbd = !!in_rawinput_keyboard.ival;
+	rawhot_rdp = !!in_rawinput_rdp.value;
+	rawrefusedcount = 0;
+	memset(rawrefused, 0, sizeof(rawrefused));	//refused under the old settings; in_restart applies the new ones
 	memset(rawbuttondown, 0, sizeof(rawbuttondown));	//nettest: see INS_RawInput_DeInit
 	memset(rawbuttontime, 0, sizeof(rawbuttontime));
 
@@ -1782,17 +1887,15 @@ static void INS_RawInput_InitQuiesced(void)
 		}
 	}
 
-	// exit out if no devices found
+	/*FTESurf Patch 2289: no longer an exit.  Raw input still starts with empty tables, so a mouse plugged in
+	  later (a KVM switched to another machine at launch, a dongle not in yet) is added when it arrives; until
+	  then the cursor path in INS_Accumulate carries the motion, as before.*/
 	if (!mtemp && !ktemp)
-	{
-		Con_SafePrintf("Raw input: no usable device found\n");
-		rawpadcount = 0;	//FTESurf Patch 468: nothing gets registered on this path
-		return;
-	}
+		Con_DPrintf("Raw input: no usable device found\n");	//Patch 2289: developer only
 
 	// Loop again and bind devices
-	rawmice = (mouse_t *)Z_Malloc(sizeof(mouse_t) * mtemp);
-	rawkbd = (keyboard_t *)Z_Malloc(sizeof(keyboard_t) * ktemp);
+	rawmice = (mouse_t *)Z_Malloc(sizeof(mouse_t) * RAW_MAXMICE);	//Patch 2289: room for later arrivals
+	rawkbd = (keyboard_t *)Z_Malloc(sizeof(keyboard_t) * RAW_MAXKBDS);
 	for (i = 0; i < inputdevices; i++)
 	{
 		j = MAX_RI_DEVICE_SIZE;
@@ -1809,7 +1912,7 @@ static void INS_RawInput_InitQuiesced(void)
 		switch (pRawInputDeviceList[i].dwType)
 		{
 		case RIM_TYPEMOUSE:
-			if (!in_rawinput_mice.ival)
+			if (!in_rawinput_mice.ival || rawmicecount >= RAW_MAXMICE)
 				continue;
 
 			// set handle
@@ -1821,7 +1924,7 @@ static void INS_RawInput_InitQuiesced(void)
 			rawmicecount++;
 			break;
 		case RIM_TYPEKEYBOARD:
-			if (!in_rawinput_keyboard.ival)
+			if (!in_rawinput_keyboard.ival || rawkbdcount >= RAW_MAXKBDS)
 				continue;
 
 			rawkbd[rawkbdcount].handles.rawinputhandle = pRawInputDeviceList[i].hDevice;
@@ -1858,6 +1961,7 @@ static void INS_RawInput_InitQuiesced(void)
 
 	//FTESurf Patch 301: the only place these become non-zero.  This is the success
 	//return, so anything that took an earlier one keeps the 0 set at entry.
+	//(Patch 2289: and INS_RawInput_AddDevice, which raises them when a device arrives.)
 	in_rawmice_live = rawmicecount;
 	in_rawkbd_live = rawkbdcount;
 
@@ -1879,6 +1983,8 @@ static void INS_RawInput_InitQuiesced(void)
 		in_raw_padreports = 0;
 	if (in_raw_padrelease < 0)
 		in_raw_padrelease = 0;
+	if (in_raw_padoff < 0)
+		in_raw_padoff = 0;	//FTESurf Patch 2289, same rule
 	//in_rawpads_live is published by INS_RawInput_PadRegister: bound, not merely enumerated
 
 	return; // success
@@ -1979,7 +2085,8 @@ void INS_ReInit (void)
 
 #ifdef USINGRAWINPUT
 	//mouse rawinput is always enabled, because its too messy otherwise.
-	if (rawmicecount > 0)
+	//FTESurf Patch 2289: with no mouse present too, so one that arrives later is seen
+	if (raw && rawhot_mice)
 	{
 		if (INS_RawInput_MouseRegister())
 		{
@@ -1992,155 +2099,221 @@ void INS_ReInit (void)
 #endif
 }
 
-/*FTESurf Patch 1576: input other programs make is dropped.  Windows 8+ says where the input
-  message being dispatched came from (GetCurrentInputMessageSource); only IMO_HARDWARE passes, so
-  SendInput from ordinary programs (IMO_INJECTED), system-injected input (IMO_SYSTEM), posted
-  messages (IMO_UNAVAILABLE) and messages sent from another thread are dropped.  Windows reports
-  SendInput from a UIAccess program (signed and installed under Program Files, such as the
-  on-screen keyboard) as hardware; P1424's observer still counts those.  An in-process hook or a
-  device that presents itself as a keyboard or mouse is not seen here.  Each check runs on the
-  window thread inside the message's own dispatch, the only place the answer is current.
+/*FTESurf Patch 1576, a count since Patch 2289: Windows 8+ says where the input message being dispatched came
+  from (GetCurrentInputMessageSource).  Keys, clicks, wheel turns and app commands it does not report as
+  hardware (SendInput from ordinary programs, system-injected input, posted messages, messages sent from another
+  thread) are taken like any other and counted by kind and source, for in_guard_lapses and the journal's 'src'
+  record.  Each check runs on the window thread inside the message's own dispatch, the only place the answer is
+  current.
 
-  The window thread enforces guard_applied, which only INS_GuardPublish (main thread, once a
-  frame) changes: a guard switched on applies at once, one switched off keeps applying for
-  GUARD_WEAKEN_DELAY after in_guard_live has said so, so a setting turned off and back on between
-  two reports, or just before a finish, still reaches the server first.*/
-static cvar_t in_keyguard = CVARFD("in_keyguard", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Drop keyboard messages that Windows does not report as coming from a keyboard: keys sent by other programs, such as macro tools, remappers and remote-play software. 0 accepts them; runs then do not rank.");
-static cvar_t in_guard_live = CVARFD("in_guard_live", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Set by the engine: which input guards apply. 1 clicks and wheel from other programs dropped, 2 touchpad and touch input off, 4 keys from other programs dropped, 8 the key guard cannot run here.");
+  guard_applied says which checks run, and GUARD_TOUCH in it that touch input is off (in_rawinput_touchpad 0);
+  only INS_GuardPublish (main thread, once a frame) changes it.  A bit switched on applies at once, one switched
+  off keeps applying for GUARD_WEAKEN_DELAY after in_guard_live has said so.*/
+static cvar_t in_keyguard = CVARFD("in_keyguard", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Checks whether keyboard messages come from a keyboard or from another program, such as a remapper or remote-play software. On by default.");
+static cvar_t in_guard_live = CVARFD("in_guard_live", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Set by the engine: which input checks run. 1 click and wheel sources, 2 always set (touch input is counted), 4 key sources, 8 the key source check cannot run here.");
 static cvar_t in_guard_rev = CVARFD("in_guard_rev", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Which one-time move of the input guard settings this config has had.");
 #define GUARD_CLICKS 1
 #define GUARD_TOUCH  2
 #define GUARD_KEYS   4
 #define GUARD_KEYSNA 8
 #define GUARD_WEAKEN_DELAY 1.0
-#define GUARD_TAINT_TIME 1.5	//an injected release let through keeps bit 4 off this long, so a run reads `changed`
-#define KEYGUARD_SUSPEND_AFTER 8	//drops with no hardware key yet: every key is coming from another program
-static cvar_t in_guard_lapses = CVARFD("in_guard_lapses", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Set by the engine: counts every moment an input guard was not in force or other software reached the game anyway (a guard switched off, a key no keyboard vouched for, a held key's release let through, a console command from another program). The ranked check reads a change during a run as `changed`.");
-int in_extcommands;	//console commands from another program (stdin, WM_COPYDATA): each is a lapse
+#define GUARD_SRC_EVERY 0.5	//Patch 2289: taken input raises in_guard_lapses at once, then at most this often while it goes on
+static cvar_t in_guard_lapses = CVARFD("in_guard_lapses", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Set by the engine: rises when an input check stops running, or when the game takes input that no enumerated device reported (another program, a touchpad or touch screen, a console command from another program).");
+int in_extcommands;	//console commands from another program (stdin, WM_COPYDATA but the game's own file/URL handoff): each is a lapse
 int in_qcdebugged;	//the -plugin pipe drove the QC debugger (it can write game-code globals): cannot run
 typedef struct {int devicetype, originid;} fs_inputsource_t;	//INPUT_MESSAGE_SOURCE
 #define FS_IMO_HARDWARE 1
+#define FS_IMO_INJECTED 2
+#define FS_IMO_SYSTEM   4
+//Patch 2289: the journal's 'src' kinds (in_generic.c's in_raw_src) and <from> bits (its format block)
+enum {SRCK_KEYS, SRCK_POINTER, SRCK_RAWBTN, SRCK_RAWMOVE, SRCK_TOUCH, SRCK_COUNT};
+#define SRC_POSTED   1	//no source: a posted message (IMO_UNAVAILABLE)
+#define SRC_INJECTED 2	//another program (IMO_INJECTED)
+#define SRC_SYSTEM   4	//the system (IMO_SYSTEM)
+#define SRC_SENT     8	//sent from another thread
+#define SRC_HOOK     16	//the low-level keyboard hook's injected flags
+#define SRC_NOHANDLE 32	//a raw report with no device handle
+#define SRC_OTHER    64	//another origin value
 static int guard_lastlive;	//main thread
 static BOOL (WINAPI *pGetCurrentInputMessageSource)(fs_inputsource_t *src);
 static volatile LONG guard_applied = GUARD_CLICKS|GUARD_TOUCH|GUARD_KEYS;
-//window thread writes, INS_GuardPublish reads
-static volatile LONG keyguard_blocked, keyguard_heldrelease, keyguard_hwseen, keyguard_apifail;
-static volatile LONG pointer_blocked, pad_rejected, keyguard_lastorigin = -1;
-static qboolean keyguard_dropheld[256];	//window thread: a press dropped and not yet released, so repeats count once
-extern int in_raw_keydropped;	//in_generic.c: the .hid's 'kd' record
+//the window thread (and the keyboard hook) writes, INS_GuardPublish reads
+static volatile LONG keyguard_apifail, keyguard_lastorigin = -1;
+static volatile LONG src_count[SRCK_COUNT], src_from;
+static qboolean keysrc_held[256];	//window thread: a press counted and not yet released, so repeats count once
+extern int in_raw_src[];	//in_generic.c, IN_SRC_KINDS (== SRCK_COUNT) long: the journal's copy (main thread)
+extern int in_raw_srcfrom;
 
-//0 a hardware device's, 1 another program's, -1 cannot tell (passed, and the guard reports itself off).
+//0 a hardware device's, -1 cannot tell, else the SRC_* bit for where it came from.
 static int INS_MessageSource(void)
 {
 	fs_inputsource_t src;
 	if (InSendMessage())
-		src.originid = -2;
-	else if (!pGetCurrentInputMessageSource(&src))
+	{
+		keyguard_lastorigin = -2;
+		return SRC_SENT;
+	}
+	if (!pGetCurrentInputMessageSource(&src))
 	{
 		InterlockedExchange(&keyguard_apifail, 1);
 		return -1;
 	}
-	else if (src.originid == FS_IMO_HARDWARE)
+	if (src.originid == FS_IMO_HARDWARE)
 		return 0;
 	keyguard_lastorigin = src.originid;
-	return 1;
+	if (src.originid == 0)
+		return SRC_POSTED;
+	if (src.originid == FS_IMO_INJECTED)
+		return SRC_INJECTED;
+	if (src.originid == FS_IMO_SYSTEM)
+		return SRC_SYSTEM;
+	return SRC_OTHER;
+}
+//...while the check `guard` runs; 0 otherwise.
+static int INS_CheckedSource(LONG guard)
+{
+	if (!(guard_applied & guard) || !pGetCurrentInputMessageSource)
+		return 0;
+	return INS_MessageSource();
+}
+//The bit first, so a count INS_GuardPublish reads always has its source with it.
+static void INS_SourceTaken(int kind, int from)
+{
+	if (from)
+		InterlockedOr(&src_from, from);
+	InterlockedIncrement(&src_count[kind]);
 }
 
-static qboolean INS_KeyGuardBlocks(qboolean down, int qcode, LPARAM lParam, qboolean journal)
+//The window procedures' keys (the raw opt-in path checks handles instead).
+static void INS_KeySource(qboolean down, LPARAM lParam)
 {
 	int from, sc = (lParam >> 16) & 0xff;
-	if (!(guard_applied & GUARD_KEYS) || !pGetCurrentInputMessageSource)
-		return false;
-	from = INS_MessageSource();
-	if (from == 0)
-		InterlockedExchange(&keyguard_hwseen, 1);
-	if (from != 1)
-		return false;
-	if (!down && qcode > 0 && qcode < K_MAX && keydown[qcode])
-	{	//never strand a held key: the release passes, and the run reads `changed`
-		InterlockedIncrement(&keyguard_heldrelease);
-		return false;
-	}
-	InterlockedIncrement(&keyguard_blocked);
-	if (!journal)
-		return true;
-#ifdef USINGRAWINPUT
-	if (down && rawkey_pending[sc] >= 0)
-	{	//P1576: an earlier press of this scancode still waiting goes with the blocked one, whose handle-less
-		//report could otherwise read as its injection.  P1594: the observer runs after this, so it never sees a
-		//dropped message ('y' and keytimes are what reached the game).
-		rawkey_pending[sc] = -1;
-		rawkey_npending--;
-	}
-#endif
+	qboolean held = keysrc_held[sc];
 	if (!down)
-		keyguard_dropheld[sc] = false;
-	else if (!keyguard_dropheld[sc])
+		keysrc_held[sc] = false;
+	from = INS_CheckedSource(GUARD_KEYS);
+	if (from <= 0)
+		return;
+	if (down)
 	{
-		keyguard_dropheld[sc] = true;
-		in_raw_keydropped++;
+		if (held)
+			return;	//a held key's repeat
+		keysrc_held[sc] = true;
 	}
-	return true;
+	INS_SourceTaken(SRCK_KEYS, from);
 }
 
 //The low-level hook's own keys (sys_win.c: Print Screen, and the Windows/menu keys under
 //sys_disableWinKeys) never become window messages; the hook's flags say who sent them.
-qboolean INS_HookKeyBlocks(unsigned int llflags, qboolean down, int qkey)
+void INS_HookKeySource(unsigned int llflags)
 {
-	if (!(guard_applied & GUARD_KEYS) || !(llflags & (LLKHF_INJECTED|LLKHF_LOWER_IL_INJECTED)))
-		return false;
-	if (!down && qkey > 0 && qkey < K_MAX && keydown[qkey])
+	if ((guard_applied & GUARD_KEYS) && (llflags & (LLKHF_INJECTED|LLKHF_LOWER_IL_INJECTED)))
+		INS_SourceTaken(SRCK_KEYS, SRC_HOOK);
+}
+
+//The window procedures' clicks and wheel.  changed: a button moved (a move Windows made itself, SetCursorPos
+//or activation, is not a click).
+void INS_PointerSource(int changed)
+{
+	int from;
+	if (changed && (from = INS_CheckedSource(GUARD_CLICKS)) > 0)
+		INS_SourceTaken(SRCK_POINTER, from);
+}
+/*FTESurf Patch 2289: one wheel turn, two copies.  INS_RawInput_NoHandle takes a handle-less raw wheel report while
+  legacy mouse messages are suppressed; if Windows still sends the legacy WM_MOUSEWHEEL for the same turn, or a
+  touchpad's scroll arrives both ways after its window, the second copy of each turn is dropped.  Each side keeps
+  the turns it took that the other has not matched yet, oldest first (at most WHEEL_PENDING), so two raw turns that
+  arrive before their two legacy copies pair one for one; a copy from the other side consumes the oldest one still
+  within WHEEL_DEDUPE, and older ones expire unmatched.  Window thread.*/
+#define WHEEL_DEDUPE 0.05
+#define WHEEL_PENDING 8
+typedef struct
+{
+	double when[WHEEL_PENDING];
+	int n;
+} wheelpending_t;
+static wheelpending_t wheel_rawtaken, wheel_legacy;
+//A copy of a turn: true if it pairs with one `side` took (which is consumed).  Expires side's old ones first.
+static qboolean INS_WheelPair(wheelpending_t *side, double now)
+{
+	int i = 0, used;
+	while (i < side->n && now - side->when[i] > WHEEL_DEDUPE)
+		i++;	//expired unmatched
+	used = (i < side->n);	//the oldest one left pairs with this copy
+	i += used;
+	if (i)
 	{
-		InterlockedIncrement(&keyguard_heldrelease);
-		return false;
+		memmove(side->when, side->when + i, (side->n - i) * sizeof(side->when[0]));
+		side->n -= i;
 	}
-	InterlockedIncrement(&keyguard_blocked);
-	return true;
+	return used;
 }
-
-//The window procedures' clicks, wheel and app commands.
-qboolean INS_PointerGuardBlocks(int changed)
+//A turn `side` took, for the other side's copy to pair with.
+static void INS_WheelTaken(wheelpending_t *side, double now)
 {
-	if (!(guard_applied & GUARD_CLICKS) || !pGetCurrentInputMessageSource || INS_MessageSource() != 1)
+	if (side->n == WHEEL_PENDING)
+	{	//full: the oldest goes unmatched
+		memmove(side->when, side->when + 1, (WHEEL_PENDING - 1) * sizeof(side->when[0]));
+		side->n--;
+	}
+	side->when[side->n++] = now;
+}
+//The window procedures' WM_MOUSEWHEEL: false = the raw copy already turned it.
+qboolean INS_LegacyWheel(void)
+{
+	double now = Sys_DoubleTime();
+	if (INS_WheelPair(&wheel_rawtaken, now))
 		return false;
-	if (changed)	//a move Windows made itself (SetCursorPos, activation) is not a click
-		InterlockedIncrement(&pointer_blocked);
+	INS_WheelTaken(&wheel_legacy, now);
 	return true;
 }
-qboolean INS_TouchAllowed(void)
+/*FTESurf Patch 2289: WM_TOUCH, counted with its source.  0: touch is off (in_rawinput_touchpad 0).  1: its taps
+  only, because a present enumerated mouse has moved (rawmouse_moved, as the touchpad rule in
+  INS_RawInput_MouseRead).  2: its taps and its motion.  Window thread.*/
+int INS_TouchAllowed(void)
 {
-	return !(guard_applied & GUARD_TOUCH);
+	int from;
+	if (guard_applied & GUARD_TOUCH)
+		return 0;
+	from = INS_CheckedSource(GUARD_CLICKS);
+	INS_SourceTaken(SRCK_TOUCH, (from > 0) ? from : 0);
+#ifdef USINGRAWINPUT
+	if (rawmouse_moved)
+		return 1;
+#endif
+	return 2;
 }
 
-/*Once per config, after a server connection (the config has run by then): the P1573 move for
-  configs written before it, which pin the old values.  The game code's copy cannot set these
-  any more (NOTFROMSERVER refuses localcmd).  A value changed back after this stays.*/
+/*Once per config, after a server connection (the config has run by then): moves for configs
+  written before them, which pin the old values (every archived setting is saved).  The game
+  code's copy cannot set these any more (NOTFROMSERVER refuses localcmd).  A value changed back
+  after this stays.  1573: in_rawinput_nolegacy 1.  2289: in_rawinput_touchpad 1, its new default
+  (the old one, 0, is pinned in every config).*/
 static void INS_GuardMigrate(void)
 {
-	if (in_guard_rev.ival >= 1573)
+	if (in_guard_rev.ival >= 2289)
 		return;
 #ifdef USINGRAWINPUT
-	if (strcmp(in_rawinput_nolegacy.string, "1"))
+	if (in_guard_rev.ival < 1573 && strcmp(in_rawinput_nolegacy.string, "1"))
 	{
 		Cvar_Set(&in_rawinput_nolegacy, "1");
-		Con_Printf("Input: clicks no mouse sent are blocked in game now (in_rawinput_nolegacy 1)\n");
+		Con_DPrintf("Input: in_rawinput_nolegacy 1 (settings move %i)\n", 1573);
 	}
-	if (strcmp(in_rawinput_touchpad.string, "0"))
+	if (strcmp(in_rawinput_touchpad.string, "1"))
 	{
-		Cvar_Set(&in_rawinput_touchpad, "0");
-		Con_Printf("Input: touchpads no longer move the view or click in game, and runs on one do not rank (in_rawinput_touchpad 1 brings it back, unranked)\n");
+		Cvar_Set(&in_rawinput_touchpad, "1");
+		Con_DPrintf("Input: in_rawinput_touchpad 1 (settings move %i)\n", 2289);
 	}
 #endif
-	Cvar_Set(&in_guard_rev, "1576");
+	Cvar_Set(&in_guard_rev, "2289");
 }
 
 //Main thread, once a frame: what the settings ask for, what applies, what in_guard_live says.
 static void INS_GuardPublish(void)
 {
-	static qboolean first = true, migrated, suspended, padsaid;
-	static LONG blockreported, heldreported, pointerreported, lapsereported;
-	static int extreported, legkeyreported, lapses;
-	static double offsince[3] = {-1, -1, -1}, taintuntil;
+	static qboolean first = true, migrated, srcpending;
+	static int extreported, srcreported, lapses;
+	static double offsince[3] = {-1, -1, -1}, srclast = -1;
 	double now = Sys_DoubleTime();
 	int want = 0, cannot = 0, live, applied, b, n;
 	char livestr[16];
@@ -2150,22 +2323,17 @@ static void INS_GuardPublish(void)
 		migrated = true;
 		INS_GuardMigrate();
 	}
-	if (!suspended && !keyguard_hwseen && keyguard_blocked >= KEYGUARD_SUSPEND_AFTER)
-	{
-		suspended = true;
-		Con_Printf("Input: every key so far came from another program (remote play?), so keys are no longer dropped this session. Runs do not rank until the game is restarted with a keyboard.\n");
-	}
 #ifdef USINGRAWINPUT
 	if (in_rawinput_nolegacy.ival)
 		want |= GUARD_CLICKS;
 	if (!in_rawinput_touchpad.ival)
 		want |= GUARD_TOUCH;
-	//the key guard is the source check plus P1424's observer (or the raw opt-in path's handle test)
-	if (in_keyguard.ival && (rawkbd_observe || rawkbd_nolegacy) && !suspended)
-		want |= GUARD_KEYS;	//suspended: stop dropping, or a remote-play player has no keyboard
+	//the key check is the source check plus P1424's observer (or the raw opt-in path's handle test)
+	if (in_keyguard.ival && (rawkbd_observe || rawkbd_nolegacy))
+		want |= GUARD_KEYS;
 #endif
 	//what defeats them is read from what is running, not from settings that apply at in_restart
-	if (!pGetCurrentInputMessageSource || keyguard_apifail || suspended || in_qcdebugged || GetSystemMetrics(SM_REMOTESESSION))
+	if (!pGetCurrentInputMessageSource || keyguard_apifail || in_qcdebugged || GetSystemMetrics(SM_REMOTESESSION))
 		cannot = GUARD_CLICKS|GUARD_KEYS;
 #ifdef AVAIL_DINPUT
 	if (dinput)
@@ -2195,67 +2363,49 @@ static void INS_GuardPublish(void)
 	InterlockedExchange(&guard_applied, applied);
 	first = false;
 
-	//Lapses: a published bit leaving, a held release let through, a key no keyboard vouched for
-	//(Windows passes a UIAccess program's SendInput as hardware; P1424 still sees no device behind it),
-	//a console command from another program. CSQC steps `bad` on any change.
-	live = want & ~cannot;
+	//Lapses: a published bit leaving, a console command from another program, and input taken that no
+	//enumerated device reported (Patch 2289, paced by GUARD_SRC_EVERY). CSQC steps `bad` on any change.
+	//Bit 2 is always published (Patch 2289): touch input is taken or refused by in_rawinput_touchpad, and
+	//touchpad reports and touch messages taken count here like other sources.
+	live = (want & ~cannot & ~GUARD_TOUCH) | GUARD_TOUCH;
 	if (in_keyguard.ival && ((cannot & GUARD_KEYS) || !(want & GUARD_KEYS)))
 		live |= GUARD_KEYSNA;	//asked for and not running: no setting the player can change helps
 	for (b = 0; b < 3; b++)
 		if ((guard_lastlive & (1<<b)) && !(live & (1<<b)))
 			lapses++;
 	guard_lastlive = live;
-	n = keyguard_heldrelease;	//once: two threads increment it
-	if (n != lapsereported)
-	{
-		lapses += n - lapsereported;
-		lapsereported = n;
-	}
-	n = in_raw_injectedkey;
-	if (n != legkeyreported)
-	{
-		if (n > legkeyreported)
-			lapses += n - legkeyreported;
-		legkeyreported = n;
-	}
 	n = in_extcommands;
 	if (n != extreported)
 	{
 		lapses += n - extreported;
 		extreported = n;
 	}
+	//the counts before the bits (INS_SourceTaken sets the bit first)
+	n = in_raw_injectedkey + (in_raw_touchpad > 0 ? in_raw_touchpad : 0);
+	for (b = 0; b < SRCK_COUNT; b++)
+	{
+		in_raw_src[b] = src_count[b];
+		n += in_raw_src[b];
+	}
+	in_raw_srcfrom |= InterlockedExchange(&src_from, 0);
+	if (n != srcreported)
+	{
+		srcreported = n;
+		srcpending = true;
+	}
+	if (srcpending && (srclast < 0 || now - srclast >= GUARD_SRC_EVERY))
+	{
+		lapses++;
+		srclast = now;
+		srcpending = false;
+		Con_DPrintf("input: taken from another source (%i so far, last origin %ld)\n", n, (long)keyguard_lastorigin);
+	}
 	Q_snprintfz(livestr, sizeof(livestr), "%i", lapses);
 	if (strcmp(in_guard_lapses.string, livestr))
 		Cvar_ForceSet(&in_guard_lapses, livestr);
-	if (keyguard_heldrelease != heldreported)
-	{
-		heldreported = keyguard_heldrelease;
-		taintuntil = now + GUARD_TAINT_TIME;
-	}
-	if (now < taintuntil)
-		live &= ~GUARD_KEYS;
 	Q_snprintfz(livestr, sizeof(livestr), "%i", live);
 	if (strcmp(in_guard_live.string, livestr))	//by string: a launch +set can leave an odd one behind
 		Cvar_ForceSet(&in_guard_live, livestr);
-
-	if (keyguard_blocked != blockreported)
-	{
-		if (!blockreported)
-			Con_Printf("Input: dropped a key another program sent (in_keyguard 1). Remappers, macro tools and remote-play software send keys this way; in_keyguard 0 accepts them, and runs then do not rank.\n");
-		Con_DPrintf("in_keyguard: %ld dropped, last origin %ld\n", (long)keyguard_blocked, (long)keyguard_lastorigin);
-		blockreported = keyguard_blocked;
-	}
-	if (pointer_blocked != pointerreported)
-	{
-		if (!pointerreported)
-			Con_Printf("Input: dropped a click or wheel turn another program sent (in_rawinput_nolegacy 1).\n");
-		pointerreported = pointer_blocked;
-	}
-	if (pad_rejected && !padsaid)
-	{
-		padsaid = true;
-		Con_Printf("Input: the touchpad is off in game (in_rawinput_touchpad 0). in_rawinput_touchpad 1 turns it on; runs on it do not rank.\n");
-	}
 }
 
 void INS_Init (void)
@@ -2317,8 +2467,6 @@ void INS_Init (void)
 	Cvar_Register (&in_guard_lapses, "Input Controls");
 	Cvar_ForceSet(&in_guard_lapses, "0");
 	pGetCurrentInputMessageSource = (void*)GetProcAddress(GetModuleHandleA("user32.dll"), "GetCurrentInputMessageSource");
-	if (pGetCurrentInputMessageSource && in_raw_keydropped < 0)
-		in_raw_keydropped = 0;	//before any message can be dropped
 
 	INS_ScreenSaver_Init();
 }
@@ -2368,11 +2516,7 @@ void INS_MouseEvent (int mstate)
 {
 	int		i;
 
-	if (INS_PointerGuardBlocks(mstate != sysmouse.oldbuttons))
-	{	//FTESurf Patch 1576; and a button it pressed stays up until released (P1410's latch)
-		legacyactivateclick |= mstate & ~sysmouse.oldbuttons;
-		return;
-	}
+	INS_PointerSource(mstate != sysmouse.oldbuttons);	//FTESurf Patch 1576: counted, never dropped (Patch 2289)
 
 	legacyactivateclick &= mstate;	//FTESurf Patch 1410: held at its old state until released
 	mstate = (mstate & ~legacyactivateclick) | (sysmouse.oldbuttons & legacyactivateclick);
@@ -2669,6 +2813,430 @@ static qboolean INS_RawInput_PadReleases(void)
 	return false;
 }
 
+/*FTESurf Patch 2289: MICE AND KEYBOARDS THAT ARRIVE OR LEAVE WHILE THE GAME RUNS.
+
+  The tables used to be filled once, at INS_RawInput_InitQuiesced.  A re-plugged dongle, a USB KVM switch
+  or a Bluetooth reconnect gives the device a new handle, every report from it then missed the table and
+  was dropped, and the cursor path stays off while any mouse is in the table: no look and no clicks until
+  in_restart.  A button held as the device went stayed held.
+
+  Now a device is added when Windows says it arrived (WM_INPUT_DEVICE_CHANGE, asked for with
+  RIDEV_DEVNOTIFY) and, as a backstop, on the first report from a handle the table does not know.  It has to
+  pass the tests startup applies (its type is one raw input is on for, and a Remote Desktop device only with
+  in_rawinput_rdp 1, both as they were at init; one whose name cannot be read waits for its next report);
+  a refused handle is remembered so its reports are not re-checked one by one, and they still count in
+  in_raw_unenum.  A device that leaves (the notification, or its handle failing the check WM_DEVICECHANGE
+  runs) releases every key and button it held since the last focus change, and its share of rawbuttondown[].
+  Its slot stays, marked gone, so a device with the same path gets its old devid back and no other device is
+  handed that devid.  Each arrival and removal is journalled ('dev+'/'dev-', in_generic.c).  A touchpad's
+  digitizer is bound the same way while its collection is registered (INS_RawInput_AddPad).
+
+  All of this runs on the thread that owns the window, the only writer of these tables while raw input
+  runs.  Slots are filled before rawmicecount/rawkbdcount count them and are never moved or freed until
+  DeInit, which runs between QUIESCE and RESUME.  Nothing here runs while quiesced or before init.*/
+static int INS_RawInput_PresentMice(void)
+{
+	int i, n = 0;
+	for (i = 0; i < rawmicecount; i++)
+		n += !rawmice[i].gone;
+	return n;
+}
+static int INS_RawInput_PresentKeyboards(void)
+{
+	int i, n = 0;
+	for (i = 0; i < rawkbdcount; i++)
+		n += !rawkbd[i].gone;
+	return n;
+}
+static qboolean INS_RawInput_HandleValid(HANDLE h)
+{
+	RID_DEVICE_INFO info;
+	int isz = sizeof(info);
+	memset(&info, 0, sizeof(info));
+	info.cbSize = sizeof(info);
+	return (*_GRIDIA)(h, RIDI_DEVICEINFO, &info, &isz) > 0;
+}
+static void INS_RawInput_Refuse(HANDLE h)
+{
+	rawrefused[rawrefusedcount++ % countof(rawrefused)] = h;
+}
+static void INS_RawInput_Unrefuse(HANDLE h)
+{
+	int i;
+	for (i = 0; i < (int)countof(rawrefused); i++)
+		if (rawrefused[i] == h)
+			rawrefused[i] = NULL;
+}
+static void INS_RawInput_RemoveDevice(HANDLE h);
+/*A full fence (in_generic.c's IN_DEVCHG_BARRIER is the same).  RAW_PUBLISH: a slot is filled before it is counted
+  or marked present.  RAW_ACQUIRE: the main thread reads a count or a present mark before the slot behind it, which
+  x86 orders by itself and ARM64 does not (MSVC there treats volatile as plain).*/
+#ifdef __GNUC__
+#define RAW_PUBLISH() __sync_synchronize()
+#else
+#define RAW_PUBLISH() MemoryBarrier()
+#endif
+#define RAW_ACQUIRE() RAW_PUBLISH()
+/*Which slot a device with this path takes: its own old one (the same path is the same device back again),
+  else a new one, else (table full) a gone one, one that never had a devid before one that did, oldest
+  first.  *fresh: the slot is not this device's, so it starts with no name and no devid.*/
+#define RAW_PICKSLOT(tab, count, max, dname, fresh, out)											\
+	do {																							\
+		int i_, s_ = -1;																			\
+		out = NULL;																					\
+		fresh = true;																				\
+		for (i_ = 0; *(dname) && i_ < (count); i_++)												\
+		{																							\
+			if (strcmp((tab)[i_].sysname, (dname)))													\
+				continue;																			\
+			if (!(tab)[i_].gone)																	\
+			{	/*its old handle went without a word (no notification reaches an unfocused window)*/	\
+				if (INS_RawInput_HandleValid((tab)[i_].handles.rawinputhandle))						\
+					continue;																		\
+				INS_RawInput_RemoveDevice((tab)[i_].handles.rawinputhandle);						\
+			}																						\
+			out = &(tab)[i_];																		\
+			fresh = false;																			\
+			break;																					\
+		}																							\
+		if (!out && (count) < (max))																\
+			out = &(tab)[(count)];																	\
+		for (i_ = 0; !out && i_ < (count); i_++)													\
+		{																							\
+			if (!(tab)[i_].gone)																	\
+				continue;																			\
+			if (s_ < 0 || ((tab)[i_].qdeviceid == DEVID_UNSET) > ((tab)[s_].qdeviceid == DEVID_UNSET) ||	\
+				(((tab)[i_].qdeviceid == DEVID_UNSET) == ((tab)[s_].qdeviceid == DEVID_UNSET) &&		\
+				 (tab)[i_].gonetime < (tab)[s_].gonetime))											\
+				s_ = i_;																			\
+		}																							\
+		if (!out && s_ >= 0)																		\
+			out = &(tab)[s_];																		\
+	} while (0)
+//The slot now serving h, or NULL if h is refused or not of type `want` (RIM_TYPEMOUSE, RIM_TYPEKEYBOARD, or
+//RAW_ANYTYPE from a notification).  Window thread.
+#define RAW_ANYTYPE 0xffffffffu
+static void *INS_RawInput_AddDevice(HANDLE h, DWORD want)
+{
+	RID_DEVICE_INFO info;
+	int isz = sizeof(info), j, i;
+	char dname[MAX_RI_DEVICE_SIZE];
+	qboolean rdp, fresh;
+
+	if (!h || rawinput_quiesced || !raw || !_GRIDIA)
+		return NULL;
+	for (i = 0; i < rawmicecount; i++)
+		if (!rawmice[i].gone && rawmice[i].handles.rawinputhandle == h)
+			return (want == RAW_ANYTYPE || want == RIM_TYPEMOUSE) ? (void*)&rawmice[i] : NULL;
+	for (i = 0; i < rawkbdcount; i++)
+		if (!rawkbd[i].gone && rawkbd[i].handles.rawinputhandle == h)
+			return (want == RAW_ANYTYPE || want == RIM_TYPEKEYBOARD) ? (void*)&rawkbd[i] : NULL;
+	for (i = 0; i < (int)countof(rawrefused); i++)
+		if (rawrefused[i] == h)
+			return NULL;
+
+	memset(&info, 0, sizeof(info));
+	info.cbSize = sizeof(info);
+	if ((*_GRIDIA)(h, RIDI_DEVICEINFO, &info, &isz) <= 0)
+		return NULL;	//already gone again; not remembered, the handle may be handed out anew
+	if (want != RAW_ANYTYPE && info.dwType != want)
+		return NULL;
+	j = MAX_RI_DEVICE_SIZE;
+	if ((*_GRIDIA)(h, RIDI_DEVICENAME, dname, &j) <= 0 || !dname[0])
+	{	/*no name, so the Remote Desktop test cannot be applied: not added.  Not remembered either (the next report
+		  asks again), unless the name is longer than the buffer, which no later report changes.*/
+		if (j > MAX_RI_DEVICE_SIZE)
+			INS_RawInput_Refuse(h);
+		return NULL;
+	}
+	dname[MAX_RI_DEVICE_SIZE - 1] = 0;
+	rdp = INS_RawInput_IsRDPDevice(dname);
+	if ((rdp && !rawhot_rdp) || (info.dwType == RIM_TYPEMOUSE && !rawhot_mice) ||
+		(info.dwType == RIM_TYPEKEYBOARD && !rawhot_kbd))
+	{
+		INS_RawInput_Refuse(h);
+		return NULL;
+	}
+
+	if (info.dwType == RIM_TYPEMOUSE)
+	{
+		mouse_t *m;
+		RAW_PICKSLOT(rawmice, rawmicecount, RAW_MAXMICE, dname, fresh, m);
+		if (!m)
+		{
+			INS_RawInput_Refuse(h);
+			return NULL;
+		}
+		if (fresh)
+		{
+			Q_strncpyz(m->sysname, dname, sizeof(m->sysname));
+			m->qdeviceid = DEVID_UNSET;
+		}
+		m->handles.rawinputhandle = h;
+		m->numbuttons = 16;
+		m->oldbuttons = 0;
+		m->held = 0;
+		m->rawdown = 0;
+		m->moved = false;	//back again, it sets rawmouse_moved when it next moves
+		RAW_PUBLISH();
+		if (m == &rawmice[rawmicecount])
+			rawmicecount++;
+		else
+			m->gone = false;
+		if (rdp)
+			rawrdp_bound = true;	//Patch 1576: INS_GuardPublish
+		j = INS_RawInput_PresentMice();
+		if (in_rawmice_live < j)
+			in_rawmice_live = j;	//raised, never lowered: a removal must not read as a change of input
+		Con_DPrintf("Raw input: mouse arrived, devid %i: %s\n", (m->qdeviceid == DEVID_UNSET) ? -1 : m->qdeviceid, dname);
+		IN_DeviceChange(true, "mouse", m->qdeviceid, j, m->sysname);
+		return m;
+	}
+	if (info.dwType == RIM_TYPEKEYBOARD)
+	{
+		keyboard_t *k;
+		RAW_PICKSLOT(rawkbd, rawkbdcount, RAW_MAXKBDS, dname, fresh, k);
+		if (!k)
+		{
+			INS_RawInput_Refuse(h);
+			return NULL;
+		}
+		if (fresh)
+		{
+			Q_strncpyz(k->sysname, dname, sizeof(k->sysname));
+			k->qdeviceid = DEVID_UNSET;
+		}
+		k->handles.rawinputhandle = h;
+		memset(k->held, 0, sizeof(k->held));
+		RAW_PUBLISH();
+		if (k == &rawkbd[rawkbdcount])
+			rawkbdcount++;
+		else
+			k->gone = false;
+		if (rdp)
+			rawrdp_bound = true;
+		j = INS_RawInput_PresentKeyboards();
+		if (in_rawkbd_live < j)
+			in_rawkbd_live = j;
+		Con_DPrintf("Raw input: keyboard arrived, devid %i: %s\n", (k->qdeviceid == DEVID_UNSET) ? -1 : k->qdeviceid, dname);
+		IN_DeviceChange(true, "keyboard", k->qdeviceid, j, k->sysname);
+		return k;
+	}
+	return NULL;	//HID collections: a touchpad's digitizer is bound from its reports (INS_RawInput_AddPad)
+}
+//Window thread.  The device behind h has left: let go of what it held, keep its slot for its return.
+static void INS_RawInput_RemoveDevice(HANDLE h)
+{
+	int i, b, other;
+
+	INS_RawInput_Unrefuse(h);	//Windows may hand the value to another device later
+	if (!h || !raw)
+		return;
+	for (i = 0; i < rawmicecount; i++)
+	{
+		mouse_t *m = &rawmice[i];
+		if (m->gone || m->handles.rawinputhandle != h)
+			continue;
+		m->gone = true;
+		m->gonetime = Sys_DoubleTime();
+		m->handles.rawinputhandle = NULL;
+		if (m->qdeviceid != DEVID_UNSET)
+		{
+			for (b = 0; b < 5; b++)
+				if (m->held & (1<<b))
+					IN_KeyEvent(m->qdeviceid, false, K_MOUSE1 + b, 0);
+			for (b = 6; b < m->numbuttons; b++)	//the extra buttons, as INS_RawInput_MouseRead reads them
+				if (m->held & RI_RAWBUTTON_MASK & (1<<b))
+					IN_KeyEvent(m->qdeviceid, false, K_MOUSE1 + b, 0);
+		}
+		/*rawdown, not held: a down raw saw while the window was inactive (the activating click) set
+		  rawbuttondown[] without dispatching a press, and its UP will not come either*/
+		other = nohandlemouse.rawdown | (rawpadcount > 0 ? padmouse.rawdown : 0);
+		for (b = 0; b < rawmicecount; b++)
+			if (!rawmice[b].gone)	//m is marked gone above
+				other |= rawmice[b].rawdown;
+		for (b = 0; b < (int)countof(rawbuttondown); b++)
+			if ((m->rawdown & (1<<b)) && !(other & (1<<b)))
+				rawbuttondown[b] = false;	//no raw UP will come; INS_MouseEvent must not keep eating this button
+		m->held = 0;
+		m->rawdown = 0;
+		m->oldbuttons = 0;
+		if (m->moved)
+		{	/*rawmouse_moved holds only while a present mouse that has moved remains, so unplugging a laptop's USB
+			  mouse gives the touchpad (and touch) its motion back*/
+			m->moved = false;
+			rawmouse_moved = false;
+			for (b = 0; b < rawmicecount; b++)
+				if (!rawmice[b].gone && rawmice[b].moved)
+					rawmouse_moved = true;
+		}
+		Con_DPrintf("Raw input: mouse left, devid %i: %s\n", (m->qdeviceid == DEVID_UNSET) ? -1 : m->qdeviceid, m->sysname);
+		IN_DeviceChange(false, "mouse", m->qdeviceid, INS_RawInput_PresentMice(), m->sysname);
+		return;
+	}
+	for (i = 0; i < rawkbdcount; i++)
+	{
+		keyboard_t *k = &rawkbd[i];
+		if (k->gone || k->handles.rawinputhandle != h)
+			continue;
+		k->gone = true;
+		k->gonetime = Sys_DoubleTime();
+		k->handles.rawinputhandle = NULL;
+		if (k->qdeviceid != DEVID_UNSET)
+			for (b = 1; b < K_MAX; b++)
+				if (k->held[b>>3] & (1<<(b&7)))
+					IN_KeyEvent(k->qdeviceid, false, b, 0);
+		memset(k->held, 0, sizeof(k->held));
+		Con_DPrintf("Raw input: keyboard left, devid %i: %s\n", (k->qdeviceid == DEVID_UNSET) ? -1 : k->qdeviceid, k->sysname);
+		IN_DeviceChange(false, "keyboard", k->qdeviceid, INS_RawInput_PresentKeyboards(), k->sysname);
+		return;
+	}
+}
+//WM_INPUT_DEVICE_CHANGE (RIDEV_DEVNOTIFY), on the window's thread.  Windows also sends an arrival for every
+//device already present when the registration is made; those find their slot and change nothing.
+void INS_RawInput_DeviceChange(WPARAM wParam, HANDLE device)
+{
+	if (rawinput_quiesced || !raw || rawinput_readdepth)
+		return;
+	rawinput_readdepth++;
+	if (wParam == GIDC_ARRIVAL)
+		INS_RawInput_AddDevice(device, RAW_ANYTYPE);
+	else if (wParam == GIDC_REMOVAL)
+		INS_RawInput_RemoveDevice(device);
+	rawinput_readdepth--;
+}
+//WM_DEVICECHANGE, on the window's thread: every window hears it, focused or not, so a device that left while
+//the notification above could not reach us is let go here (its handle no longer answers).
+void INS_RawInput_DevicesChanged(void)
+{
+	int i;
+	if (rawinput_quiesced || !raw || rawinput_readdepth || !_GRIDIA)
+		return;
+	rawinput_readdepth++;
+	for (i = 0; i < rawmicecount; i++)
+		if (!rawmice[i].gone && !INS_RawInput_HandleValid(rawmice[i].handles.rawinputhandle))
+			INS_RawInput_RemoveDevice(rawmice[i].handles.rawinputhandle);
+	for (i = 0; i < rawkbdcount; i++)
+		if (!rawkbd[i].gone && !INS_RawInput_HandleValid(rawkbd[i].handles.rawinputhandle))
+			INS_RawInput_RemoveDevice(rawkbd[i].handles.rawinputhandle);
+	rawinput_readdepth--;
+}
+/*A precision touchpad's digitizer collection reporting from a handle init did not bind (one plugged in mid-session,
+  or the same one back with a new handle).  Its reports only reach us while the collection is registered, which
+  needs a touchpad at init (INS_RawInput_MouseRegister).  Held to init's tests (raw mice on, usage page 0x0D usage
+  0x05, a Remote Desktop device only with in_rawinput_rdp 1, all as at init); it takes the slot of a handle that
+  no longer answers, else a free one.  Its motion lands on padmouse like the first touchpad's.  The rawpad index,
+  or -1.  Window thread.*/
+static int INS_RawInput_AddPad(HANDLE h)
+{
+	RID_DEVICE_INFO info;
+	int isz = sizeof(info), i, slot = -1;
+	char dname[MAX_RI_DEVICE_SIZE];
+
+	if (!h || !rawpad_registered || !rawhot_mice || rawinput_quiesced || !_GRIDIA)
+		return -1;
+	for (i = 0; i < (int)countof(rawrefused); i++)
+		if (rawrefused[i] == h)
+			return -1;
+	memset(&info, 0, sizeof(info));
+	info.cbSize = sizeof(info);
+	if ((*_GRIDIA)(h, RIDI_DEVICEINFO, &info, &isz) <= 0)
+		return -1;
+	if (info.dwType != RIM_TYPEHID || info.hid.usUsagePage != 0x0D || info.hid.usUsage != 0x05)
+	{
+		INS_RawInput_Refuse(h);
+		return -1;
+	}
+	isz = MAX_RI_DEVICE_SIZE;
+	if ((*_GRIDIA)(h, RIDI_DEVICENAME, dname, &isz) <= 0 || !dname[0])
+	{	//as INS_RawInput_AddDevice
+		if (isz > MAX_RI_DEVICE_SIZE)
+			INS_RawInput_Refuse(h);
+		return -1;
+	}
+	dname[MAX_RI_DEVICE_SIZE - 1] = 0;
+	if (INS_RawInput_IsRDPDevice(dname) && !rawhot_rdp)
+	{
+		INS_RawInput_Refuse(h);
+		return -1;
+	}
+	for (i = 0; slot < 0 && i < rawpadcount; i++)
+		if (!rawpad[i] || !INS_RawInput_HandleValid(rawpad[i]))
+			slot = i;
+	if (slot < 0 && rawpadcount < (int)countof(rawpad))
+		slot = rawpadcount;
+	if (slot < 0)
+	{
+		INS_RawInput_Refuse(h);
+		return -1;
+	}
+	rawpad[slot] = h;
+	if (slot == rawpadcount)
+		rawpadcount++;
+	if (INS_RawInput_IsRDPDevice(dname))
+		rawrdp_bound = true;	//Patch 1576: INS_GuardPublish
+	Con_DPrintf("Raw input: precision touchpad arrived [%i] %s\n", slot, dname);
+	return slot;
+}
+
+/*FTESurf Patch 2289: a raw mouse report with no device handle that the touchpad rules did not take (input
+  another program made: remote play, a remapper, a software KVM).  Its buttons and wheel are taken while legacy
+  mouse messages are suppressed (otherwise the legacy message carries them, see INS_MouseEvent), and a release
+  of a button it pressed always is.  Its relative motion is taken only as tested below; motion refused counts in
+  in_raw_injected.  What is taken lands on nohandlemouse, a device of its own (listed in the journal's tables once it has a devid), and is
+  counted for INS_GuardPublish.  Window thread.*/
+static mouse_t *INS_RawInput_NoHandle(void)
+{
+	static const unsigned short takebits = RI_MOUSE_BUTTON_1_DOWN|RI_MOUSE_BUTTON_1_UP|RI_MOUSE_BUTTON_2_DOWN|RI_MOUSE_BUTTON_2_UP|
+		RI_MOUSE_BUTTON_3_DOWN|RI_MOUSE_BUTTON_3_UP|RI_MOUSE_BUTTON_4_DOWN|RI_MOUSE_BUTTON_4_UP|
+		RI_MOUSE_BUTTON_5_DOWN|RI_MOUSE_BUTTON_5_UP|RI_MOUSE_WHEEL;
+	qboolean takebtn = rawmouse_nolegacy;
+	qboolean moved = raw->data.mouse.lLastX || raw->data.mouse.lLastY;
+	qboolean takemove = moved && !rawmouse_moved && rawmicecount > 0 && !(raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE);
+	unsigned short keep = 0;
+	ULONG extra;
+	int b;
+
+	if (!nohandlemouse.numbuttons)
+	{
+		nohandlemouse.qdeviceid = DEVID_UNSET;
+		RAW_PUBLISH();
+		nohandlemouse.numbuttons = 16;
+	}
+	if (takebtn)
+		keep = raw->data.mouse.usButtonFlags & takebits;
+	else
+	{
+		for (b = 0; b < (int)countof(padbtn_up); b++)
+			if (nohandlemouse.held & (1<<b))
+				keep |= raw->data.mouse.usButtonFlags & padbtn_up[b];
+		raw->data.mouse.ulRawButtons = nohandlemouse.oldbuttons & RI_RAWBUTTON_MASK;
+	}
+	if (keep & RI_MOUSE_WHEEL)
+	{	//INS_LegacyWheel
+		double now = Sys_DoubleTime();
+		if (INS_WheelPair(&wheel_legacy, now))
+			keep &= ~RI_MOUSE_WHEEL;
+		else
+			INS_WheelTaken(&wheel_rawtaken, now);
+	}
+	raw->data.mouse.usButtonFlags = keep;
+	if (moved && !takemove)
+	{
+		raw->data.mouse.usFlags = 0;
+		raw->data.mouse.lLastX = raw->data.mouse.lLastY = 0;
+		in_raw_injected++;
+	}
+	extra = (raw->data.mouse.ulRawButtons ^ nohandlemouse.oldbuttons) & RI_RAWBUTTON_MASK & ~0x3f;	//buttons 7+ (MouseRead)
+	if (!keep && !extra && !takemove)
+		return NULL;
+	if (keep || extra)
+		INS_SourceTaken(SRCK_RAWBTN, SRC_NOHANDLE);
+	if (takemove)
+		INS_SourceTaken(SRCK_RAWMOVE, SRC_NOHANDLE);
+	return &nohandlemouse;
+}
+
 void INS_RawInput_MouseRead(void)
 {
 	int i, tbuttons, j;
@@ -2677,11 +3245,20 @@ void INS_RawInput_MouseRead(void)
 	// find mouse in our mouse list
 	for (i = 0; i < rawmicecount; i++)
 	{
-		if (rawmice[i].handles.rawinputhandle == raw->header.hDevice)
+		if (!rawmice[i].gone && rawmice[i].handles.rawinputhandle == raw->header.hDevice)	//FTESurf Patch 2289: gone
 			break;
 	}
 
 	mouse = (i < rawmicecount) ? &rawmice[i] : NULL;
+	if (!mouse && raw->header.dwType == RIM_TYPEMOUSE && raw->header.hDevice)
+		mouse = INS_RawInput_AddDevice(raw->header.hDevice, RIM_TYPEMOUSE);	//FTESurf Patch 2289: arrived since init, if it passes
+	if (mouse && (raw->data.mouse.lLastX || raw->data.mouse.lLastY) && !(raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE))
+	{	//FTESurf Patch 2289: see INS_RawInput_NoHandle, the touchpad branch below and INS_TouchAllowed.  Relative motion
+		//only: a click, an absolute pointer (tablet, virtual machine, a touch screen's own mouse collection), or the
+		//mouse collection of a keyboard or a touchpad that only enumerates, does not set it.
+		mouse->moved = true;
+		rawmouse_moved = true;
+	}
 	if (!mouse) // we're not tracking this device
 	{
 		/*FTESurf Patch 306: count what we are about to throw away.  The dwType test
@@ -2696,9 +3273,25 @@ void INS_RawInput_MouseRead(void)
 				  inside the window -- the OS synthesised this report from that contact.
 				  Accepted onto padmouse and counted apart from the rejections.*/
 				double now = Sys_DoubleTime();
-				qboolean inwindow = rawpadcount > 0 && !(guard_applied & GUARD_TOUCH) && rawpad_lasttime >= 0
-					&& now - rawpad_lasttime <= RAWPAD_WINDOW;
-				qboolean release = !inwindow && rawpadcount > 0 && INS_RawInput_PadReleases();
+				qboolean padtouched = rawpadcount > 0 && rawpad_lasttime >= 0 && now - rawpad_lasttime <= RAWPAD_WINDOW;
+				qboolean inwindow = padtouched && !(guard_applied & GUARD_TOUCH);
+				qboolean release, refused = false;
+				if (inwindow && rawmouse_moved && (raw->data.mouse.lLastX || raw->data.mouse.lLastY))
+				{	/*FTESurf Patch 2289: while a present enumerated mouse has moved, motion is not taken as the
+					  touchpad's; counted with the touchpad's refused reports (in_raw_padoff), not as injected.
+					  Its taps and clicks still are.*/
+					raw->data.mouse.usFlags = 0;
+					raw->data.mouse.lLastX = raw->data.mouse.lLastY = 0;
+					if (in_raw_padoff >= 0)
+						in_raw_padoff++;
+					if (!(raw->data.mouse.usButtonFlags & ~RI_MOUSE_WHEEL) &&
+						!((raw->data.mouse.ulRawButtons ^ padmouse.oldbuttons) & RI_RAWBUTTON_MASK & ~0x3f))
+					{	//nothing else in it (the pad's scroll is the legacy WM_MOUSEWHEEL's, see below)
+						inwindow = false;
+						refused = true;
+					}
+				}
+				release = !inwindow && rawpadcount > 0 && INS_RawInput_PadReleases();
 				if (inwindow || release)
 				{
 					int b;
@@ -2737,11 +3330,19 @@ void INS_RawInput_MouseRead(void)
 					  a second notch.  Dropped here, so scrolling on the pad is unchanged.*/
 					raw->data.mouse.usButtonFlags &= ~RI_MOUSE_WHEEL;
 				}
+				else if (refused)
+					;	//counted above
+				else if (padtouched)
+				{	/*FTESurf Patch 2289: a handle-less report inside the touchpad window with the touchpad off
+					  (in_rawinput_touchpad 0).  Refused as before; counted apart from injected.*/
+					if (in_raw_padoff >= 0)
+						in_raw_padoff++;
+				}
 				else
-					in_raw_injected++;
+					mouse = INS_RawInput_NoHandle();	//FTESurf Patch 2289
 			}
 			else
-				in_raw_unenum++;
+				in_raw_unenum++;	//Patch 2289: a real device raw input still refuses (INS_RawInput_AddDevice)
 		}
 		if (!mouse)
 			return;
@@ -2785,6 +3386,11 @@ void INS_RawInput_MouseRead(void)
 				rawbuttondown[b] = true;
 			if (raw->data.mouse.usButtonFlags & btnup[b])
 				rawbuttondown[b] = false;
+			//FTESurf Patch 2289: the same, per device, for its removal
+			if (raw->data.mouse.usButtonFlags & btndown[b])
+				mouse->rawdown |= 1<<b;
+			if (raw->data.mouse.usButtonFlags & btnup[b])
+				mouse->rawdown &= ~(1<<b);
 			//FTESurf Patch 1410: a down raw sees is a new press; an up with no down is the activating click's
 			if (raw->data.mouse.usButtonFlags & btndown[b])
 				rawactivateclick &= ~(1<<b);
@@ -2793,6 +3399,11 @@ void INS_RawInput_MouseRead(void)
 				rawactivateclick &= ~(1<<b);
 				raw->data.mouse.usButtonFlags &= ~btnup[b];
 			}
+			//FTESurf Patch 2289: what this device holds, as dispatched below (presses only while active), for its removal
+			if (vid.activeapp && (raw->data.mouse.usButtonFlags & btndown[b]))
+				mouse->held |= 1<<b;
+			if (raw->data.mouse.usButtonFlags & btnup[b])
+				mouse->held &= ~(1<<b);
 		}
 	}
 
@@ -2871,12 +3482,16 @@ void INS_RawInput_MouseRead(void)
 		if ( (tbuttons & (1<<j)) && !(mouse->oldbuttons & (1<<j)) )
 		{
 			if (vid.activeapp)
+			{
 				IN_KeyEvent (mouse->qdeviceid, true, K_MOUSE1 + j, 0);
+				mouse->held |= 1<<j;	//FTESurf Patch 2289: as buttons 1-5
+			}
 		}
 
 		if ( !(tbuttons & (1<<j)) && (mouse->oldbuttons & (1<<j)) )
 		{
 			IN_KeyEvent (mouse->qdeviceid, false, K_MOUSE1 + j, 0);
+			mouse->held &= ~(1<<j);
 		}
 	}
 
@@ -2895,20 +3510,21 @@ static void INS_RawInput_PadRead(void)
 	for (i = 0; i < rawpadcount; i++)
 	{
 		if (rawpad[i] == raw->header.hDevice)
-		{
-			rawpad_lasttime = Sys_DoubleTime();
-			if (guard_applied & GUARD_TOUCH)
-				pad_rejected = 1;	//Patch 1576: INS_GuardPublish says so once
-			if (in_raw_padreports >= 0)
-				in_raw_padreports++;
-			return;
-		}
+			break;
 	}
+	if (i == rawpadcount)
+		i = INS_RawInput_AddPad(raw->header.hDevice);	//FTESurf Patch 2289
+	if (i < 0)
+		return;
+	rawpad_lasttime = Sys_DoubleTime();
+	if (in_raw_padreports >= 0)
+		in_raw_padreports++;
 }
 
 void INS_RawInput_KeyboardRead(void)
 {
 	int i;
+	keyboard_t *k;
 	qboolean down;
 	WPARAM wParam;
 	LPARAM lParam;
@@ -2922,38 +3538,54 @@ void INS_RawInput_KeyboardRead(void)
 
 	if (!rawkbd_nolegacy)
 		return;
+	if (raw->header.dwType != RIM_TYPEKEYBOARD)
+		return;
 
 	for (i = 0; i < rawkbdcount; i++)
 	{
-		if (rawkbd[i].handles.rawinputhandle == raw->header.hDevice)
+		if (!rawkbd[i].gone && rawkbd[i].handles.rawinputhandle == raw->header.hDevice)	//FTESurf Patch 2289: gone
 			break;
 	}
+	k = (i < rawkbdcount) ? &rawkbd[i] : NULL;
+	if (!k && raw->header.hDevice)
+		k = INS_RawInput_AddDevice(raw->header.hDevice, RIM_TYPEKEYBOARD);	//FTESurf Patch 2289: arrived since init, if it passes
+	/*FTESurf Patch 2289: a report with no device handle (another program's keys, with raw keyboard opted into) is
+	  taken onto nohandlekbd and its presses counted, as the window procedures' keys are (INS_KeySource).*/
+	if (!k && !raw->header.hDevice)
+		k = &nohandlekbd;
 
-	if (i == rawkbdcount) // not tracking this device
+	if (!k) // not tracking this device
 	{
-		/*FTESurf Patch 306: the keyboard half.  Note what this CANNOT see: with
-		  in_rawinput_keyboard 0 -- the shipped default -- rawkbdcount is 0, nothing
-		  is registered, no keyboard WM_INPUT ever arrives, and an injected keystroke
-		  takes the legacy WM_KEYDOWN path without passing through here at all.  This
-		  counts injected keys only in sessions that opted into raw keyboard.*/
-		if (raw->header.dwType == RIM_TYPEKEYBOARD)
-		{
-			if (!raw->header.hDevice)
-				in_raw_injected++;
-			else
-				in_raw_unenum++;
-		}
+		/*FTESurf Patch 306: the keyboard half: a real keyboard raw input still refuses.  With
+		  in_rawinput_keyboard 0 -- the shipped default -- nothing is registered and no
+		  keyboard WM_INPUT arrives here at all.*/
+		in_raw_unenum++;
 		return;
 	}
 
-	if (rawkbd[i].qdeviceid == DEVID_UNSET)
-		rawkbd[i].qdeviceid = Keyboard_AllocateDevID();
+	if (k->qdeviceid == DEVID_UNSET)
+		k->qdeviceid = Keyboard_AllocateDevID();
 
 	down = !(raw->data.keyboard.Flags & RI_KEY_BREAK);
 	wParam = raw->data.keyboard.VKey ;//(-down) & 0xC0000000;
 	lParam = (MapVirtualKey(raw->data.keyboard.VKey, 0)<<16) | ((!!(raw->data.keyboard.Flags & RI_KEY_E0))<<24);
+	{	//FTESurf Patch 2289: what this keyboard holds, so its removal can let go of it
+		int qcode = MapKey(lParam);
+		if (qcode > 0 && qcode < K_MAX)
+		{
+			qboolean held = !!(k->held[qcode>>3] & (1<<(qcode&7)));
+			if (down)
+				k->held[qcode>>3] |= 1<<(qcode&7);
+			else
+				k->held[qcode>>3] &= ~(1<<(qcode&7));
+			if (k == &nohandlekbd && down && !held)
+				INS_SourceTaken(SRCK_KEYS, SRC_NOHANDLE);	//a held key's repeats count once
+		}
+		else if (k == &nohandlekbd && down)
+			INS_SourceTaken(SRCK_KEYS, SRC_NOHANDLE);
+	}
 
- 	INS_TranslateKeyEvent(wParam, lParam, down, rawkbd[i].qdeviceid, true);
+ 	INS_TranslateKeyEvent(wParam, lParam, down, k->qdeviceid, true);
 }
 
 void INS_RawInput_Read(HANDLE in_device_handle)
@@ -3477,16 +4109,40 @@ void INS_JoyMove (void)
 
 void INS_EnumerateDevices(void *ctx, void(*callback)(void *ctx, const char *type, const char *devicename, unsigned int *qdevid))
 {
-	int idx;
+	int idx, count;
 
-	for (idx = 0; idx < rawkbdcount; idx++)
+	//FTESurf Patch 2289: present devices only (a gone slot waits for its device to return, see INS_RawInput_AddDevice).
+	//The window thread fills a slot, fences, then counts it or marks it present; so read in that order here.
+	count = rawkbdcount;
+	RAW_ACQUIRE();
+	for (idx = 0; idx < count; idx++)
+	{
+		if (rawkbd[idx].gone)
+			continue;
+		RAW_ACQUIRE();
 		callback(ctx, "keyboard", rawkbd[idx].sysname?rawkbd[idx].sysname:va("rawk%i", idx), &rawkbd[idx].qdeviceid);
+	}
 	callback(ctx, "keyboard", "system", NULL);
+	if (nohandlekbd.qdeviceid != DEVID_UNSET)	//FTESurf Patch 2289: once it has taken a report
+		callback(ctx, "keyboard", "nohandle", &nohandlekbd.qdeviceid);
 
-	for (idx = 0; idx < rawmicecount; idx++)
+	count = rawmicecount;
+	RAW_ACQUIRE();
+	for (idx = 0; idx < count; idx++)
+	{
+		if (rawmice[idx].gone)
+			continue;
+		RAW_ACQUIRE();
 		callback(ctx, "mouse", rawmice[idx].sysname?rawmice[idx].sysname:va("raw%i", idx), &rawmice[idx].qdeviceid);
+	}
 	if (rawpadcount > 0)	//FTESurf Patch 468: the synthesised motion's own device, so a reader can tell it from a mouse
 		callback(ctx, "touchpad", padmouse.sysname, &padmouse.qdeviceid);
+	if (nohandlemouse.numbuttons)	//FTESurf Patch 2289: once it has taken a report
+	{
+		RAW_ACQUIRE();	//INS_RawInput_NoHandle unsets qdeviceid before it raises numbuttons
+		if (nohandlemouse.qdeviceid != DEVID_UNSET)
+			callback(ctx, "synthetic", "nohandle", &nohandlemouse.qdeviceid);
+	}
 
 #ifdef AVAIL_DINPUT
 #if (DIRECTINPUT_VERSION >= DINPUT_VERSION_DX7)
@@ -3626,11 +4282,11 @@ void INS_TranslateKeyEvent(WPARAM wParam, LPARAM lParam, qboolean down, int qdev
 	extern int		shift_down;
 
 	qcode = MapKey(lParam);
-	if (!genkeystate && INS_KeyGuardBlocks(down, qcode, lParam, true))
-		return;	//FTESurf Patch 1576; the raw opt-in path already drops handle-less reports
+	if (!genkeystate)
+		INS_KeySource(down, lParam);	//FTESurf Patch 1576: counted, never dropped (Patch 2289)
 #ifdef USINGRAWINPUT
 	if (!genkeystate)
-		INS_LegacyKeyObserve(lParam, down);	//FTESurf Patch 1424: only the legacy callers pass false; P1594: after the guard
+		INS_LegacyKeyObserve(lParam, down);	//FTESurf Patch 1424: only the legacy callers pass false
 #endif
 #ifdef USINGRAWINPUT
 	if (!genkeystate && !down)
@@ -3770,8 +4426,9 @@ int INS_AppCommand(LPARAM lParam)
 {
 	const char *b;
 	int qkey = 0;
-	if (INS_KeyGuardBlocks(true, 0, 0, false))
-		return true;	//FTESurf Patch 1576: posted or injected; swallowed
+	int from = INS_CheckedSource(GUARD_KEYS);	//FTESurf Patch 1576: counted, never dropped (Patch 2289)
+	if (from > 0)
+		INS_SourceTaken(SRCK_KEYS, from);
 	switch(HIWORD(lParam)&0xfff)
 	{
 	case APPCOMMAND_BROWSER_BACKWARD:	qkey = K_MM_BROWSER_BACK;			break;

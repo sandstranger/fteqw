@@ -64,6 +64,16 @@ void GLVID_Crashed(void);
 #ifndef WM_APPCOMMAND
 #define WM_APPCOMMAND					0x0319
 #endif
+#ifndef WM_INPUT_DEVICE_CHANGE	//FTESurf Patch 2289: Vista and later, for older headers
+#define WM_INPUT_DEVICE_CHANGE			0x00FE
+#endif
+#ifndef GIDC_ARRIVAL
+#define GIDC_ARRIVAL					1
+#define GIDC_REMOVAL					2
+#endif
+#ifndef RIDEV_DEVNOTIFY
+#define RIDEV_DEVNOTIFY					0x00002000
+#endif
 
 #define WM_USER_SPEECHTOTEXT			(WM_USER+0)	//used by stt
 #define WM_USER_VIDSHUTDOWN				(WM_USER+4)	//used by multithreading
@@ -121,12 +131,16 @@ void INS_UpdateGrabs(int fullscreen, int activeapp);
 void INS_RestoreOriginalMouseState (void);
 void INS_SetQuakeMouseState (void);
 void INS_MouseEvent (int mstate);
-qboolean INS_PointerGuardBlocks(int changed);	//FTESurf Patch 1576
-qboolean INS_HookKeyBlocks(unsigned int llflags, qboolean down, int qkey);
+void INS_PointerSource(int changed);	//FTESurf Patch 1576: counts a click/wheel another program sent (Patch 2289: never drops it)
+qboolean INS_LegacyWheel(void);	//FTESurf Patch 2289: false = a WM_MOUSEWHEEL the raw path already took
+void INS_HookKeySource(unsigned int llflags);
 extern int in_extcommands, in_qcdebugged;
-qboolean INS_TouchAllowed(void);
+#define FS_COPYDATA_OWN 0xdeadf11eu	//FTESurf Patch 2289: WM_COPYDATA dwData of sys_win.c's second instance handing over its file or URL
+int INS_TouchAllowed(void);	//FTESurf Patch 2289: 0 touch is off, 1 taps only, 2 taps and motion
 void INS_MouseActivateClick (int buttons);
 void INS_RawInput_Read(HANDLE in_device_handle);
+void INS_RawInput_DeviceChange(WPARAM wParam, HANDLE device);	//FTESurf Patch 2289: WM_INPUT_DEVICE_CHANGE
+void INS_RawInput_DevicesChanged(void);	//FTESurf Patch 2289: WM_DEVICECHANGE, on the window's own thread
 
 extern qboolean	winsock_lib_initialized;
 
