@@ -43,6 +43,8 @@ char shaders[][64] =
 	"latewarp",	//FTESurf Patch 1914
 	"fxaa",
 	"ftesurf_taa",	//FTESurf Patch 2183
+	"ftesurf_speedblur",	//FTESurf Patch 2276
+	"ftesurf_streak",	//FTESurf Patch 2283
 	"underwaterwarp",
 	"menutint",
 	"terrain",

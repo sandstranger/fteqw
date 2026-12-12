@@ -3910,6 +3910,14 @@ void World_RBE_Shutdown(world_t *world)
 	wedict_t *ed;
 	if (!world->rbe)
 		return;
+#if defined(CSQC_DAT) && !defined(SERVERONLY) && defined(RAGDOLL)
+	{	//FTESurf Patch 2281: a ragdoll batch may still be stepping this world
+		extern world_t csqc_world;
+		extern void CSQC_RagJoin(void);
+		if (world == &csqc_world)
+			CSQC_RagJoin();
+	}
+#endif
 
 	if (world->progs)
 	{

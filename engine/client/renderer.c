@@ -386,6 +386,8 @@ static void QDECL R_LightmapBicubic_Changed(struct cvar_s *var, char *oldvalue)
 }
 cvar_t r_lightmap_bicubic				= CVARFCD ("r_lightmap_bicubic", "1", CVAR_ARCHIVE, R_LightmapBicubic_Changed, "FTESurf Patch 1275: Source maps' lightmaps filtered bicubically (as HL2's 20th-anniversary update does): smoother shadow and light edges than bilinear on coarse lightmaps. Applies when a map's lightmaps are built (the next new map, or vid_restart; a reload of the same map keeps its own). 0: bilinear.");
 cvar_t r_lightmap_bicubic_world			= CVARFD ("r_lightmap_bicubic_world", "0", CVAR_NOSAVE|CVAR_NOSET|CVAR_SHADERSYSTEM, "FTESurf Patch 1275: 1 when the active Source world's lightmap blocks were built with the border bicubic sampling needs (set by Surf_NewMap); the vmt shaders read this, not r_lightmap_bicubic.");
+cvar_t r_snowcover						= CVARFD ("r_snowcover", "0", CVAR_NOSAVE, "FTESurf Patch 2287: snow on the world's floors, 0 off to 1 every floor (less leaves patches). Faces whose normal points up as far as a walkable floor get it, surf ramps and walls do not (r_snowcover_slope); decals, water, sky and models never. OpenGL only (defaultwall and the Source world programs); WorldofSurf's csprogs sets it in its Christmas season.");
+cvar_t r_snowcover_slope				= CVARFD ("r_snowcover_slope", "0.73 0.78", CVAR_NOSAVE, "FTESurf Patch 2287: r_snowcover's band in a face's world-space normal z: no snow at or below the first value, full snow from the second (walkable floors start at 0.7).");
 cvar_t r_lightstylesmooth					= CVARF	("r_lightstylesmooth", "0", CVAR_ARCHIVE);
 cvar_t r_lightstylesmooth_limit				= CVAR	("r_lightstylesmooth_limit", "2");
 cvar_t r_lightstylespeed					= CVAR	("r_lightstylespeed", "10");
@@ -705,6 +707,14 @@ cvar_t r_taa_clip							= CVARFD("r_taa_clip", "1.25", CVAR_ARCHIVE, "FTESurf Pa
 cvar_t r_taa_jitter							= CVARFD("r_taa_jitter", "1", CVAR_ARCHIVE, "FTESurf Patch 2183: r_taa's camera offset per frame, in pixels of a one-pixel pattern (0 = no offset: only blending).");
 cvar_t r_taa_reset							= CVARFD("r_taa_reset", "64", CVAR_ARCHIVE, "FTESurf Patch 2183: a camera that moves further than this in one frame (a teleport) starts r_taa's blend again.");
 cvar_t r_taa_motion							= CVARFD("r_taa_motion", "8", CVAR_ARCHIVE, "FTESurf Patch 2183: r_taa keeps less history where the picture moves fast: full blending up to 1 pixel of motion a frame, none at this many (fast surfing is mostly motion). 0 blends whatever the motion.");
+//FTESurf Patch 2276: speed blur (OpenGL)
+cvar_t r_speedblur							= CVARFD("r_speedblur", "0", CVAR_ARCHIVE, "FTESurf Patch 2276: motion blur from your own speed (OpenGL). Only the camera's movement blurs, never turning: near walls and ramps streak, the point you are heading for and the distance stay sharp. No pass below r_speedblur_minspeed; while on, the scene keeps a depth target at any speed (a little GPU time).");
+cvar_t r_speedblur_shutter					= CVARFD("r_speedblur_shutter", "0.012", CVAR_ARCHIVE, "FTESurf Patch 2276: seconds of movement each streak shows (the strength). The same at any frame rate.");
+cvar_t r_speedblur_minspeed					= CVARFD("r_speedblur_minspeed", "900", CVAR_ARCHIVE, "FTESurf Patch 2276: speed (units a second) below which there is no blur and no pass.");
+cvar_t r_speedblur_fullspeed				= CVARFD("r_speedblur_fullspeed", "1600", CVAR_ARCHIVE, "FTESurf Patch 2276: speed at which the blur reaches full strength; it fades in from r_speedblur_minspeed.");
+cvar_t r_speedblur_max						= CVARFD("r_speedblur_max", "0.05", CVAR_ARCHIVE, "FTESurf Patch 2276: the longest streak, as a fraction of the screen's height.");
+cvar_t r_speedblur_samples					= CVARFD("r_speedblur_samples", "16", CVAR_ARCHIVE, "FTESurf Patch 2276: most samples a pixel takes (4-32); short streaks take fewer (one per 3 pixels).");
+cvar_t r_speedblur_debug					= CVARFD("r_speedblur_debug", "0", CVAR_NOSAVE, "FTESurf Patch 2276: 1 shows each pixel's streak (red/green = length across/down, blue = capped); 2 prints the velocity, its source and the strength once a second; 3 keeps a paused replay's speed (World of Surf), to compare blur on a still frame.");
 cvar_t r_graphics							= CVARFD("r_graphics", "1", CVAR_ARCHIVE, "Turning this off will result in ascii-style rendering.");
 cvar_t r_postprocshader						= CVARD("r_postprocshader", "", "Specifies a custom shader to use as a post-processing shader");
 //FTESurf Patch 1230: machine-set by CSQC while a pass tests against the scene (the aura glow).
@@ -1147,15 +1157,21 @@ cvar_t r_fastturbcolour						= CVARFD ("r_fastturbcolour", "0.1 0.2 0.3", CVAR_A
 // Use the selected renderer, not the requested vid_renderer string (the driver can fall back).
 cvar_t vk_source_effects_active = CVARFD("vk_source_effects_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER,
 	"Read-only: whether Vulkan beta effect defaults are active on the running renderer.");
+/*FTESurf Patch 2284: whether hl2_water -1 / hl2_refract -1 draw full Source water and glass (live reflection and
+  refraction). OpenGL always does now (Lex, 12 Dec: its captures are cheap, r_capturerate); Vulkan with its beta effects
+  on (Patch 2249). The bloom and sun-shadow defaults stay vk_source_effects_active's (Vulkan only).*/
+cvar_t r_source_fullfx_active = CVARFD("r_source_fullfx_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER,
+	"Read-only (FTESurf Patch 2284): whether hl2_water -1 and hl2_refract -1 draw full Source water and glass on the running renderer: OpenGL always, Vulkan unless vk_source_effects 0.");
 static void R_VulkanBetaEffectsChanged(cvar_t *var, char *oldvalue)
 {
 	Cvar_ForceSet(&vk_source_effects_active, qrenderer == QR_VULKAN && var->ival ? "1" : "0");
+	Cvar_ForceSet(&r_source_fullfx_active, (qrenderer == QR_OPENGL || (qrenderer == QR_VULKAN && var->ival)) ? "1" : "0");
 }
 static cvar_t vk_source_effects = CVARFCD("vk_source_effects", "1", CVAR_ARCHIVE|CVAR_SHADERSYSTEM|CVAR_NOTFROMSERVER,
-	R_VulkanBetaEffectsChanged, "Vulkan beta: use full Source water/glass and enable supported sun shadow paths by default. 0: use the conservative defaults. Has no effect on OpenGL.");
+	R_VulkanBetaEffectsChanged, "Vulkan beta: use full Source water/glass and enable supported sun shadow paths and bloom by default. 0: use the conservative defaults (flat water, translucent glass). OpenGL always defaults to full Source water and glass (Patch 2284) and is not affected.");
 // The plugin API masks CVAR_SHADERSYSTEM, so register material modes here first.
 static cvar_t hl2_water_shaderpolicy = CVARFD("hl2_water", "-1", CVAR_SHADERSYSTEM,
-	"Source water mode. -1: renderer default (full reflection/refraction on Vulkan beta, flat elsewhere). "
+	"Source water mode. -1: renderer default (full reflection/refraction; flat on Vulkan with vk_source_effects 0). "
 	"0: flat translucent, no captures (Patch 1587). 1: live refraction with baked reflection. "
 	"2: live refraction/reflection. 3: depth-writing dither. "
 	"4: budget animated, translucent fog colour/normals/approximate baked reflection, no captures or screen copy. "
@@ -1168,7 +1184,7 @@ static cvar_t hl2_dither_force_shaderpolicy = CVARFD("hl2_dither_force", "0", CV
 // Patch 894: the rest of the hud_gfx material rows, read only while a .vmt is turned into a shader,
 // so a change rebuilds materials without restarting the map. Default, help and group as the plugin's.
 static cvar_t hl2_refract_shaderpolicy = CVARFD("hl2_refract", "-1", CVAR_SHADERSYSTEM,
-	"How Source's Refract materials (glass, windows) are drawn.\n-1: renderer default (refracting on Vulkan beta, translucent elsewhere).\n0: translucent (Patch 1587), no framebuffer copy.\n1: Source's live refraction.\n2: dithered flat if the pane has its own texture, otherwise translucent.");
+	"How Source's Refract materials (glass, windows) are drawn.\n-1: renderer default (refracting; translucent on Vulkan with vk_source_effects 0).\n0: translucent (Patch 1587), no framebuffer copy.\n1: Source's live refraction.\n2: dithered flat if the pane has its own texture, otherwise translucent.");
 static cvar_t hl2_translucent_shaderpolicy = CVARFD("hl2_translucent", "1", CVAR_SHADERSYSTEM,
 	"$translucent world materials (windows, grates, railings).\n0: draw them OPAQUE -- they keep their texture and lightmap but stop being sorted, which is what they actually cost on a map with a lot of glazing.\n1: as the material author wrote them (default).");
 static cvar_t hl2_animated_shaderpolicy = CVARFD("hl2_animated", "0", CVAR_SHADERSYSTEM,
@@ -1854,6 +1870,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_fastturbcolour, GRAPHICALNICETIES);
 	Cvar_Register (&r_waterstyle, GRAPHICALNICETIES);
 	Cvar_Register (&vk_source_effects_active, GRAPHICALNICETIES);
+	Cvar_Register (&r_source_fullfx_active, GRAPHICALNICETIES);	//FTESurf Patch 2284
 	Cvar_Register (&vk_source_effects, GRAPHICALNICETIES);
 	Cvar_Register (&hl2_water_shaderpolicy, GRAPHICALNICETIES);
 	Cvar_Register (&hl2_dither_alpha_shaderpolicy, GRAPHICALNICETIES);
@@ -1915,6 +1932,19 @@ void Renderer_Init(void)
 	Cvar_Register (&r_taa_jitter, GRAPHICALNICETIES);
 	Cvar_Register (&r_taa_reset, GRAPHICALNICETIES);
 	Cvar_Register (&r_taa_motion, GRAPHICALNICETIES);
+#ifdef GLQUAKE
+	{
+		void R_TAA_Init(void);	//gl_rmain.c, FTESurf Patch 2278: r_taa_stats
+		R_TAA_Init();
+	}
+#endif
+	Cvar_Register (&r_speedblur, GRAPHICALNICETIES);	//FTESurf Patch 2276
+	Cvar_Register (&r_speedblur_shutter, GRAPHICALNICETIES);
+	Cvar_Register (&r_speedblur_minspeed, GRAPHICALNICETIES);
+	Cvar_Register (&r_speedblur_fullspeed, GRAPHICALNICETIES);
+	Cvar_Register (&r_speedblur_max, GRAPHICALNICETIES);
+	Cvar_Register (&r_speedblur_samples, GRAPHICALNICETIES);
+	Cvar_Register (&r_speedblur_debug, GRAPHICALNICETIES);
 	Cvar_Register (&r_graphics, GRAPHICALNICETIES);
 	Cvar_Register (&r_renderscale, GRAPHICALNICETIES);
 	Cvar_Register (&r_stereo_separation, GRAPHICALNICETIES);
@@ -2043,6 +2073,8 @@ void Renderer_Init(void)
 	Cvar_Register (&r_deluxemapping_cvar, GRAPHICALNICETIES);
 	Cvar_Register (&r_lightmap_bicubic, GRAPHICALNICETIES);	//FTESurf Patch 1275
 	Cvar_Register (&r_lightmap_bicubic_world, GRAPHICALNICETIES);
+	Cvar_Register (&r_snowcover, GRAPHICALNICETIES);	//FTESurf Patch 2287
+	Cvar_Register (&r_snowcover_slope, GRAPHICALNICETIES);
 	Cvar_Register (&r_max_gpu_bones, GRAPHICALNICETIES);
 	Cvar_Register (&r_drawflat, GRAPHICALNICETIES);
 	Cvar_Register (&r_lightmap, GRAPHICALNICETIES);

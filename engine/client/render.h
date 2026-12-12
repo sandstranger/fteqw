@@ -333,6 +333,8 @@ typedef struct refdef_s
 	float		fov_x, fov_y, afov;
 	float		fovv_x, fovv_y;	//viewmodel fovs
 	float		viewmodel_afov;	//P970: scene-only override: 0=default, -1=world, >0=weapon AFOV
+	vec3_t		motionvel;		//FTESurf Patch 2276: VF_MOTIONVEL, the camera's velocity for r_speedblur (world units/s)
+	qboolean	motionvel_known;	//set this frame by CSQC; otherwise the renderer estimates it from the camera
 	float		mindist, maxdist;	//maxdist may be 0, for 'infinite', in which case mindist probably isn't valid either.
 
 	qboolean	drawsbar;
@@ -456,6 +458,19 @@ void R_InitSky (shader_t *shader, const char *skyname, uploadfmt_t fmt, qbyte *s
 
 void R_Clutter_Emit(struct batch_s **batches);
 void R_Clutter_Purge(void);
+
+/*FTESurf Patch 2278: the OpenGL window depth the viewmodel never reaches, from m_projection_view as R_SetupGL left it: its
+  point at infinity. R_SetupGL squeezes the viewmodel's depth with a constant shift in clip space, not in NDC, so the
+  viewmodel lands in [0, this) -- about 0.667 -- and not in the [0, 1/3] its comment gives (a weapon part 20 units away is at
+  ~0.63). The world reaches this depth about 3 x gl_mindist away; nearer, it reads as viewmodel too (closer than the player's
+  hull lets the eye come to a wall). Orthographic (p[11] 0): the shift is exact, 1/3. Vulkan (no shift; its ftetransform
+  maps z as (z+w)/2) puts the viewmodel in [0.33, this) and this limit holds there too.*/
+static inline float R_ViewmodelDepthLimit(const float *projview)
+{
+	if (!projview[11])
+		return 0.3333f;
+	return bound(0, 0.5f + 0.5f * projview[10] / projview[11], 1);
+}
 
 //r_surf.c
 extern quint64_t r_map_serial;

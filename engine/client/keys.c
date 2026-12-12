@@ -1347,6 +1347,12 @@ int Con_ExecuteLine(console_t *con, const char *line)
 				Con_Footerf(con, false, "Commands cannot be execed while debugging QC");
 			}
 #endif
+			{	/*FTESurf Patch 2290: a single +command typed here is the player's own press, as a key's bind is
+				  (key -1: KeyDown reads no key from it). Not for a line QC typed (con_input) or a plugin's Enter.*/
+				qboolean IN_SynthKeyDispatch(void);
+				if (!key_fromqc && !IN_SynthKeyDispatch())
+					CL_DirectPress(exec, -1, RESTRICT_LOCAL);
+			}
 			Cbuf_AddText (exec, RESTRICT_LOCAL);
 		}
 	}
@@ -5350,7 +5356,12 @@ defaultedbind:
 		{	//review 5: a + bind runs with " <key>" appended (below), so an empty last command runs the key number --
 			//judged so only where an alias of that name exists (review 6: else `+showscores;` is no play)
 			const char *num = va("%i", bkey);
-			padheld[key][devid%MAX_INDEVS] = Key_PadBindPlays((dc[0] == '+' && Cmd_AliasExist(num, bl)) ? va("%s %s", dc, num) : dc);
+			int tl = strlen(dc);	//Patch 2290: judged on the text that runs ("+cmd;" runs as "+cmd <key>", below)
+			while (tl > 1 && (dc[tl-1] == ';' || dc[tl-1] == ' ' || dc[tl-1] == '\t'))
+				tl--;
+			if (memchr(dc, ';', tl))
+				tl = strlen(dc);
+			padheld[key][devid%MAX_INDEVS] = Key_PadBindPlays((dc[0] == '+' && Cmd_AliasExist(num, bl)) ? va("%.*s %s", tl, dc, num) : dc);
 			if (padheld[key][devid%MAX_INDEVS])
 				CL_PadInput();
 		}
@@ -5360,10 +5371,17 @@ defaultedbind:
 			  cl_input.c's KeyDown takes the note.  The wheel, gamepad buttons and touch call Key_Event
 			  directly, so the test is "not synthetic", not IN_RealKeyDown.*/
 			qboolean IN_SynthKeyDispatch(void);
+			int dl = strlen(dc);
 			if (!wasdown && !IN_SynthKeyDispatch())
 				CL_DirectPress(dc, bkey, bl);
-			uc = va("-%s%s %i\n", p, dc+1, bkey);
-			dc = va("+%s%s %i\n", p, dc+1, bkey);
+			/*FTESurf Patch 2290: a single command with trailing ';' or blanks ("+jump;") gets the key number itself,
+			  not a stray "<key>" command after it, so its press and release track the key*/
+			while (dl > 1 && (dc[dl-1] == ';' || dc[dl-1] == ' ' || dc[dl-1] == '\t'))
+				dl--;
+			if (memchr(dc, ';', dl))
+				dl = strlen(dc);
+			uc = va("-%s%.*s %i\n", p, dl-1, dc+1, bkey);
+			dc = va("+%s%.*s %i\n", p, dl-1, dc+1, bkey);
 		}
 		else
 		{
