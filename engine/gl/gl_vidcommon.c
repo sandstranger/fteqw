@@ -169,10 +169,9 @@ void (APIENTRY *qglFramebufferTexture2DMultisample)(GLenum target, GLenum attach
 void (APIENTRY *qglRenderbufferStorageMultisampleMSRTT)(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height);
 void (APIENTRY *qglGetInternalformativ)(GLenum target, GLenum internalformat, GLenum pname, GLsizei bufSize, GLint *params);
 
-//the renderer's GLSL ES ceiling. The GLES path targets OpenGL ES 3.0 / GLSL ES 3.00 even when the driver hands
-//out a 3.1 or 3.2 context: nothing generated may depend on 3.1/3.2 features (compute, SSBO, image load/store,
-//geometry/tessellation stages, texture buffers), so a 3.0-only device runs exactly what was tested elsewhere.
-#define GLES_GLSL_BASELINE 300
+//the GLES3 renderer's GLSL ES: 3.20 on an OpenGL ES 3.2 context (Android's GLES3 mode asks for and requires 3.2;
+//GLES2, the legacy mode, stays GLSL ES 1.00). A 3.0/3.1 context elsewhere compiles GLSL ES 3.00.
+#define GLES_GLSL_BASELINE 320
 
 //standard 1.1 opengl calls
 void (APIENTRY *qglAlphaFunc) (GLenum func, GLclampf ref);
@@ -272,6 +271,13 @@ FTEPFNGLCOMPRESSEDTEXIMAGE3DARBPROC qglCompressedTexImage3D;
 
 void (APIENTRY *qglGenVertexArrays)(GLsizei n, GLuint *arrays);
 void (APIENTRY *qglBindVertexArray)(GLuint vaoarray);
+//OpenGL ES 3.2 (gles3.1 core): vertex attrib binding, for the backend's own vertex array object (GLBE_ES32_*).
+//qglGenVertexArrays stays NULL on gles: the per-vbo vao scheme is not used there.
+void (APIENTRY *qglGenVertexArraysES32)(GLsizei n, GLuint *arrays);
+void (APIENTRY *qglDeleteVertexArraysES32)(GLsizei n, const GLuint *arrays);
+void (APIENTRY *qglVertexAttribFormat)(GLuint attribindex, GLint size, GLenum type, GLboolean normalized, GLuint relativeoffset);
+void (APIENTRY *qglVertexAttribBinding)(GLuint attribindex, GLuint bindingindex);
+void (APIENTRY *qglBindVertexBuffer)(GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride);
 
 const GLubyte * (APIENTRY * qglGetStringi) (GLenum name, GLuint index);
 void (APIENTRY * qglGetPointerv) (GLenum pname, GLvoid **parms);
@@ -676,10 +682,12 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 
 	gl_config.maxglslversion = 0;
 	if (gl_config.gles && gl_config.glversion >= 2)
-	{	//a gles 3.1/3.2 context is backwards compatible with 3.0, and the renderer is held to 3.0 (GLSL ES 3.00):
-		//a 3.2 driver must not get shaders that a 3.0 driver would refuse.
-		if (gl_config.glversion >= 3)
+	{	//GLSL ES 3.20 on a gles3.2 context (the GLES3 renderer), 3.00 on a 3.0/3.1 one, 1.00 on gles2 (the legacy mode
+		//pins its version string to 2.0 whatever the driver hands out)
+		if (gl_config.glversion >= 3.2)
 			gl_config.maxglslversion = GLES_GLSL_BASELINE;
+		else if (gl_config.glversion >= 3)
+			gl_config.maxglslversion = 300;
 		else
 			gl_config.maxglslversion = 100;
 	}
@@ -975,7 +983,8 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 		qglPNTrianglesiATI = (void *)getglext("glPNTrianglesiATI");
 	}
 	if (gl_config.gles)
-	{	//tessellation is gles3.2 core / an extension of gles3.1: outside the gles3.0 baseline.
+	{	//tessellation is gles3.2 core, but not used on gles: the TESS programs are desktop glsl 4.x, and on a tiler
+		//the extra stages cost more than the smoother models give.
 		gl_config.arb_tessellation_shader = false;
 		qglPatchParameteriARB = NULL;
 	}
@@ -1299,8 +1308,10 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 	else
 		qglGetGraphicsResetStatus = NULL;				//its not allowed to crash us. probably will. grr. oh well.
 #else
-	//glGetGraphicsResetStatus is gles3.2 core; at the gles3.0 baseline only the robustness extensions provide it.
-	if (GL_CheckExtension("GL_KHR_robustness"))
+	//glGetGraphicsResetStatus is gles3.2 core; on older contexts only the robustness extensions provide it.
+	if (gl_config.gles && gl_config.glversion >= 3.2)
+		qglGetGraphicsResetStatus = (void *)getglext("glGetGraphicsResetStatus");
+	else if (GL_CheckExtension("GL_KHR_robustness"))
 		qglGetGraphicsResetStatus = (void *)getglext("glGetGraphicsResetStatusKHR");
 	else if (GL_CheckExtension("GL_EXT_robustness"))
 		qglGetGraphicsResetStatus = (void *)getglext("glGetGraphicsResetStatusEXT");
@@ -1356,7 +1367,7 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 		qglEnable(0x884F);	//TEXTURE_CUBE_MAP_SEAMLESS                   0x884F
 
 	if (gl_config.gles)
-		gl_config.geometryshaders = false;	//gles3.2 core / OES_geometry_shader needs gles3.1: outside the gles3.0 baseline
+		gl_config.geometryshaders = false;	//gles3.2 core, but not used on gles: geometry stages are slow on tilers
 	else
 		gl_config.geometryshaders = (gl_config.glversion >= 3.2);
 
@@ -1420,7 +1431,8 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 				gl_config.blit_noscale = false;
 			}
 		}
-		if (!gl_config_gles && (gl_config.glversion >= 4.3 || GL_CheckExtension("GL_ARB_copy_image")))
+		if ((!gl_config_gles && (gl_config.glversion >= 4.3 || GL_CheckExtension("GL_ARB_copy_image"))) ||
+			(gl_config_gles && gl_config.glversion >= 3.2))	//gles3.2 core
 			qglCopyImageSubData		= (void *)getglext("glCopyImageSubData");	//FTESurf Patch 1885: the sun cascades' kept world depth
 
 		gl_config.arb_framebuffer_srgb = GL_CheckExtension("GL_ARB_framebuffer_sRGB");
@@ -2747,14 +2759,13 @@ static qboolean GLSlang_MapVersion(int *inoutver, char *verline, size_t verlines
 
 			if (gl_config_gles)
 			{	//gles2 is rougly gl2 so 100(es)==110ish; gles3 is roughly gl3.3 so 300es==330ish.
-				//The GLES renderer is held to GLSL ES 3.00 whatever the context reports (maxglslversion is
-				//clamped to 300 for gles3+), so a 3.1/3.2 driver compiles exactly what a 3.0 one would.
-				//Anything above 300 (310/320/desktop 4xx) is not available at the baseline: refuse it here
-				//rather than silently rewriting it into a version whose features it would then lack.
+				//Every gles3 program compiles at the context's GLSL ES: 3.20 on a gles3.2 context (the GLES3
+				//renderer), so the depth passes and the light passes matched against them with an EQUAL test are
+				//all the same language version (invariant gl_Position). Desktop 4xx (tessellation) is refused.
 				if (ver <= 110)
 					ver = 100;
 				else if (ver <= 330)
-					ver = (gl_config.maxglslversion >= GLES_GLSL_BASELINE) ? GLES_GLSL_BASELINE : 100;
+					ver = (gl_config.maxglslversion >= 300) ? gl_config.maxglslversion : 100;
 				else
 					return 0;
 				if (ver > GLES_GLSL_BASELINE)
@@ -3525,7 +3536,7 @@ qboolean GLSlang_CreateProgramPermu(program_t *prog, struct programpermu_s *perm
 		else
 			ver = 110;
 #else
-		//gles3 contexts get the gles3.0 baseline (maxglslversion is clamped to 300 for any gles3.x context)
+		//gles3 mode: the context's GLSL ES (3.20 on the gles3.2 context it requires)
 		ver = useGLes2_0Version() ? 100 : min(gl_config.maxglslversion, GLES_GLSL_BASELINE);
 #endif
 	}
@@ -4074,6 +4085,11 @@ void GL_ForgetPointers(void)
 
 	qglGenVertexArrays	= NULL;
 	qglBindVertexArray	= NULL;
+	qglGenVertexArraysES32		= NULL;
+	qglDeleteVertexArraysES32	= NULL;
+	qglVertexAttribFormat		= NULL;
+	qglVertexAttribBinding		= NULL;
+	qglBindVertexBuffer			= NULL;
 	qglTexStorage2D = NULL;
 	qglTexStorage3D = NULL;
 
@@ -4246,6 +4262,14 @@ qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name))
     gl_version = useGLes2_0Version() ? "OpenGL ES 2.0" : (const char *)qglGetString (GL_VERSION);
 #endif
 	Con_SafePrintf ("GL_VERSION: %s\n", gl_version);
+#ifdef ANDROID
+	if (!useGLes2_0Version())
+	{	//the GLES3 mode is an OpenGL ES 3.2 renderer (GLSL ES 3.20, vertex attrib binding, texture copies, astc)
+		int major = 0, minor = 0;
+		if (!gl_version || sscanf(gl_version, "OpenGL ES %d.%d", &major, &minor) != 2 || major*10+minor < 32)
+			Sys_Error("The OpenGL ES 3 renderer needs an OpenGL ES 3.2 context (got %s).\nChoose OpenGL ES 2.0 in the launcher's settings for this device.", gl_version?(const char*)gl_version:"none");
+	}
+#endif
 
 	memset(&sh_config, 0, sizeof(sh_config));
 
@@ -4270,8 +4294,8 @@ qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name))
 #endif
 
 	if (gl_config.gles)
-	{	//the gles3.0 baseline. Android's libGLESv3 exports every gles3.2 symbol regardless of the context version,
-		//so a non-NULL lookup does not mean the call is legal on this context.
+	{	//gles: what the context's version has. Android's libGLESv3 exports every gles3.2 symbol regardless of the
+		//context version, so a non-NULL lookup does not mean the call is legal on this context.
 		if (gl_config.glversion < 3)
 		{	//gles2: sync objects are gles3 (APPLE_sync is not used); instancing only via the extensions
 #ifndef GL_STATIC
@@ -4288,7 +4312,9 @@ qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name))
 		}
 		else
 			qglDrawElementsInstanced = (void *)getglext("glDrawElementsInstanced");
-		//texture buffers: gles3.2 core, EXT/OES_texture_buffer require gles3.1. Not part of the baseline.
+		//texture buffers (gles3.2 core) stay off on gles: the instanced models' values are read from a uniform
+		//block, which the vertex stage of tilers reads from its uniform storage (a texture buffer read is a texture
+		//fetch per value), and Mali's texture buffers hold 65536 texels, too few to fetch whole models' poses.
 		qglTexBuffer = NULL;
 		//FTESurf Patch 831 there: the instanced models' values go through the fte_instances uniform block
 		//(gles3.0 core, as gl_InstanceID and flat varyings are). How many models one draw takes is what the
@@ -4315,6 +4341,27 @@ qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name))
 		//glGetTexLevelParameteriv is gles3.1.
 		qglGetTexLevelParameteriv = NULL;
 #endif
+		//gles3.2 (gles3.1 core): vertex attrib binding in a vertex array object of the backend's own (GLBE_ES32_*);
+		//qglGenVertexArrays stays NULL, so the per-vbo vao scheme stays off and vao 0 keeps the client arrays
+		if (gl_config.glversion >= 3.2)
+		{
+			qglGenVertexArraysES32		= (void *)getglext("glGenVertexArrays");
+			qglDeleteVertexArraysES32	= (void *)getglext("glDeleteVertexArrays");
+			qglBindVertexArray			= (void *)getglext("glBindVertexArray");
+			qglVertexAttribFormat		= (void *)getglext("glVertexAttribFormat");
+			qglVertexAttribBinding		= (void *)getglext("glVertexAttribBinding");
+			qglBindVertexBuffer			= (void *)getglext("glBindVertexBuffer");
+			if (!qglGenVertexArraysES32 || !qglDeleteVertexArraysES32 || !qglBindVertexArray || !qglVertexAttribFormat ||
+				!qglVertexAttribBinding || !qglBindVertexBuffer || !qglMapBufferRange || !qglUnmapBufferARB)
+			{
+				qglGenVertexArraysES32 = NULL;
+				qglDeleteVertexArraysES32 = NULL;
+				qglBindVertexArray = NULL;
+				qglVertexAttribFormat = NULL;
+				qglVertexAttribBinding = NULL;
+				qglBindVertexBuffer = NULL;
+			}
+		}
 	}
 
 #ifndef FTE_TARGET_WEB
@@ -4453,7 +4500,7 @@ qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name))
 	{
 		sh_config.minver = 100;
 		if (gl_config.glversion >= 3.0)
-			sh_config.maxver = GLES_GLSL_BASELINE;	//never 310/320, even on a 3.1/3.2 context
+			sh_config.maxver = gl_config.maxglslversion;	//320 on gles3.2
 		else
 			sh_config.maxver = 100;
 		sh_config.blobpath = "gles/%s.blob";

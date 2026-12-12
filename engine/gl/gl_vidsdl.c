@@ -483,13 +483,12 @@ static qboolean SDLVID_Init (rendererstate_t *info, unsigned char *palette, r_qr
 #else
             extern bool useGLes2_0Version();
             const bool useLegacyOpenGLES2_0 = useGLes2_0Version();
-            //the targets are OpenGL ES 3.0 (GLSL ES 3.00, gl_vidcommon.c GLES_GLSL_BASELINE) and OpenGL ES 2.0
-            //(GLSL ES 1.00): exactly that version is asked for. A 3.1/3.2 driver still hands out its newest
-            //compatible context, but nothing here depends on more than 3.0.
+            //the targets are OpenGL ES 3.2 (GLSL ES 3.20, gl_vidcommon.c GLES_GLSL_BASELINE; GL_Init refuses less)
+            //and OpenGL ES 2.0 (GLSL ES 1.00), the legacy mode
             SDL_Log(useLegacyOpenGLES2_0 ? "Legacy OpenGL ES 2.0 is using for rendering" :
-                    "OpenGL ES 3.0 context, OpenGL ES 3.0 / GLSL ES 3.00 renderer");
+                    "OpenGL ES 3.2 context, OpenGL ES 3.2 / GLSL ES 3.20 renderer");
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, useLegacyOpenGLES2_0 ? 2 : 3);
-            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, useLegacyOpenGLES2_0 ? 0 : 2);
             vid_isfullscreen = true;
             info->fullscreen = true;
 #endif
@@ -724,6 +723,11 @@ static qboolean SDLVID_Init (rendererstate_t *info, unsigned char *palette, r_qr
 
 		sdlcontext = SDL_GL_CreateContext(sdlwindow);
 #if ANDROID
+		{
+			extern bool useGLes2_0Version();
+			if (!sdlcontext && !useGLes2_0Version())
+				Sys_Error("Couldn't create an OpenGL ES 3.2 context (%s).\nChoose OpenGL ES 2.0 in the launcher's settings for this device.", SDL_GetError());
+		}
 #endif
 		if (!sdlcontext)
 		{

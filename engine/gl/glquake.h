@@ -780,7 +780,7 @@ extern void (APIENTRY *qglBufferSubDataARB)(GLenum target, GLint offset, GLsizei
 extern void *(APIENTRY *qglMapBufferARB)(GLenum target, GLenum access);
 extern GLboolean (APIENTRY *qglUnmapBufferARB)(GLenum target);
 extern void *(APIENTRY *qglMapBufferRange)(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access);	//gl3.0
-//FTESurf Patch 831 on gles3.0 (no texture buffers there): the instanced models' values in a uniform block
+//FTESurf Patch 831 on gles (no texture buffers used there): the instanced models' values in a uniform block
 #ifndef GL_MAP_INVALIDATE_RANGE_BIT
 #define GL_MAP_INVALIDATE_RANGE_BIT 0x0004
 #endif
@@ -1170,6 +1170,12 @@ extern void (APIENTRY *qglVertexPointer) (GLint size, GLenum type, GLsizei strid
 
 extern void (APIENTRY *qglGenVertexArrays)(GLsizei n, GLuint *arrays);
 extern void (APIENTRY *qglBindVertexArray)(GLuint vaoarray);
+//OpenGL ES 3.2 only (gles3.1 core): vertex attrib binding for the backend's own vertex array object
+extern void (APIENTRY *qglGenVertexArraysES32)(GLsizei n, GLuint *arrays);
+extern void (APIENTRY *qglDeleteVertexArraysES32)(GLsizei n, const GLuint *arrays);
+extern void (APIENTRY *qglVertexAttribFormat)(GLuint attribindex, GLint size, GLenum type, GLboolean normalized, GLuint relativeoffset);
+extern void (APIENTRY *qglVertexAttribBinding)(GLuint attribindex, GLuint bindingindex);
+extern void (APIENTRY *qglBindVertexBuffer)(GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride);
 
 extern void (APIENTRY *qglTexStorage2D)(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height);		//gl4.2
 extern void (APIENTRY *qglTexStorage3D)(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth);	//gl4.2

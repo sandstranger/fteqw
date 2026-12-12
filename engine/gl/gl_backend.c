@@ -804,13 +804,60 @@ void GL_SelectVBO(int vbo)
 		qglBindBufferARB(GL_ARRAY_BUFFER_ARB, shaderstate.currentvbo);
 	}
 }
+
+/*
+OpenGL ES 3.2 (the GLES3 renderer on Android): vertex attrib binding.
+The gles path has no vertex array objects of its own (qglGenVertexArrays stays NULL there) and draws in vao 0, where
+BE_EnableShaderAttributes points every attribute of the program again for every draw (glBindBuffer and
+glVertexAttribPointer per attribute) and client memory arrays are legal. GLSL draws whose attributes and indices all
+come from buffer objects go through be_es32.vao instead: attribute i reads binding point i, and its format
+(glVertexAttribFormat) and buffer range (glBindVertexBuffer) are set only when they change, so draws from the same
+buffers set no vertex state at all, a model's next pose is one glBindVertexBuffer per moved attribute. Client memory
+draws stay in vao 0 exactly as before (gles3.1+ refuses glBindVertexBuffer in vao 0 and client pointers anywhere else).
+The merged index list of a multi-surface batch without multidraw (BE_SubmitMeshChainDraw builds it on the cpu for
+every draw) is written into a streamed element buffer there, instead of client memory the driver copies once more.
+*/
+#define BE_ES32_ATTRIBS VATTR_LEG_FIRST
+static struct
+{
+	GLuint vao;				//0: not in use (gles2/legacy mode, desktop gl)
+	unsigned int enabled;	//the attributes enabled in vao
+	int otherebo;			//GL_SelectEBO's cache of whichever of vao 0 and be_es32.vao is not bound (-1: unknown)
+	struct
+	{
+		GLuint vbo;			//~0u: unknown, bound again
+		GLintptr offset;
+		GLsizei stride;
+		GLint size;
+		GLenum type;
+		GLboolean normalized;
+		qboolean formatted;
+	} attr[BE_ES32_ATTRIBS];
+	unsigned int progattrmask;	//what BE_ES32_EnableShaderAttributes last pointed, for a fallback to vao 0
+	GLuint ibo;				//the streamed merged indices
+	size_t ibosize, ibopos;
+	qboolean ibofailed;
+} be_es32;
+#define BE_ES32_IBOSIZE (2*1024*1024)
+
+//binds a vertex array object. The element array binding belongs to it: GL_SelectEBO's cache follows.
+static void GL_SetVAO(int vao)
+{
+	if (shaderstate.currentvao == vao)
+		return;
+	if (be_es32.vao && (vao == (int)be_es32.vao || shaderstate.currentvao == (int)be_es32.vao))
+	{
+		int t = shaderstate.currentebo;
+		shaderstate.currentebo = be_es32.otherebo;
+		be_es32.otherebo = t;
+	}
+	shaderstate.currentvao = vao;
+	qglBindVertexArray(vao);
+}
 void GL_DeselectVAO(void)
 {
 	if (shaderstate.currentvao)
-	{
-		qglBindVertexArray(0);
-		shaderstate.currentvao = 0;
-	}
+		GL_SetVAO(0);
 }
 void GL_SelectEBO(int vbo)
 {
@@ -827,12 +874,20 @@ void GL_SelectEBO(int vbo)
 //buffer's data goes to buffer 0 and its draws read offsets as client pointers (eg: the scene cache's ebos).
 void GL_ForgetBufferBinding(unsigned int buf)
 {
+	unsigned int i;
 	if (!buf)
 		return;
 	if (shaderstate.currentvbo == buf)
 		shaderstate.currentvbo = 0;
 	if (shaderstate.currentebo == buf)
 		shaderstate.currentebo = 0;
+	//gles3.2: deleting a buffer detaches it from the bound vertex array object only; the other one keeps the dead
+	//buffer under a name that may come back, so neither cache may take that name for what is bound
+	if (be_es32.otherebo == (int)buf)
+		be_es32.otherebo = -1;
+	for (i = 0; i < BE_ES32_ATTRIBS; i++)
+		if (be_es32.attr[i].vbo == buf)
+			be_es32.attr[i].vbo = ~0u;
 }
 
 void GL_MTBind(int tmu, int target, texid_t texnum)
@@ -1220,11 +1275,7 @@ static void BE_EnableShaderAttributes(unsigned int progattrmask, int usevao)
 {
 	unsigned int bitstochange, bitstoendisable;
 
-	if (shaderstate.currentvao != usevao)
-	{
-		shaderstate.currentvao = usevao;
-		qglBindVertexArray(usevao); 
-	}
+	GL_SetVAO(usevao);
 
 	if (shaderstate.currentvao)
 	{
@@ -1263,6 +1314,328 @@ static void BE_EnableShaderAttributes(unsigned int progattrmask, int usevao)
 
 	if (bitstochange || bitstoendisable)
 		BE_ApplyAttributes(bitstochange, bitstoendisable);
+}
+
+//gles3.2 (see be_es32): the backend's vertex array object for this context, attribute i on binding point i
+static void GLBE_ES32_Init(void)
+{
+	unsigned int i;
+	memset(&be_es32, 0, sizeof(be_es32));
+	if (!gl_config_gles || !qglGenVertexArraysES32 || !qglVertexAttribBinding || !qglBindVertexBuffer || !qglVertexAttribFormat)
+		return;
+	for (i = 0; i < BE_ES32_ATTRIBS; i++)
+		be_es32.attr[i].vbo = ~0u;
+	qglGenVertexArraysES32(1, &be_es32.vao);
+	if (!be_es32.vao)
+		return;
+	qglBindVertexArray(be_es32.vao);
+	for (i = 0; i < BE_ES32_ATTRIBS; i++)
+		qglVertexAttribBinding(i, i);
+	qglBindVertexArray(shaderstate.currentvao);
+	be_es32.otherebo = 0;	//a new vertex array object has no element buffer
+}
+static void GLBE_ES32_Shutdown(void)
+{
+	if (!be_es32.vao)
+		return;
+	GL_SetVAO(0);
+	if (be_es32.ibo)
+	{
+		GL_ForgetBufferBinding(be_es32.ibo);
+		qglDeleteBuffersARB(1, &be_es32.ibo);
+	}
+	if (qglDeleteVertexArraysES32)
+		qglDeleteVertexArraysES32(1, &be_es32.vao);
+	memset(&be_es32, 0, sizeof(be_es32));
+}
+
+static GLsizei BE_ES32_TypeSize(GLenum type)
+{
+	switch(type)
+	{
+	case GL_UNSIGNED_BYTE:	return 1;
+	case GL_UNSIGNED_SHORT:	return 2;
+	default:				return 4;
+	}
+}
+//where BE_ApplyAttributes points attribute i (it is the authority; this follows it case by case).
+//1: an array in a buffer object. 0: no array, the attribute is disabled (colour then takes its constant).
+//-1: client memory or nothing usable: the draw stays in vao 0.
+static int BE_ES32_AttribSource(unsigned int i, GLuint *vbo, GLintptr *offset, GLint *size, GLenum *type, GLboolean *normalized)
+{
+	const vbo_t *s = shaderstate.sourcevbo;
+	int v;
+	const void *p;
+	*type = GL_FLOAT;
+	*normalized = GL_FALSE;
+	switch(i)
+	{
+	case VATTR_VERTEX1:
+		v = shaderstate.pendingvertexvbo, p = shaderstate.pendingvertexpointer;
+		*size = 3;
+		break;
+	case VATTR_VERTEX2:
+		if (!s->coord2.gl.vbo && !s->coord2.gl.addr)
+			v = shaderstate.pendingvertexvbo, p = shaderstate.pendingvertexpointer;
+		else
+			v = s->coord2.gl.vbo, p = s->coord2.gl.addr;
+		*size = 3;
+		break;
+	case VATTR_COLOUR:
+		if (!shaderstate.pendingcolourvbo && !shaderstate.pendingcolourpointer)
+			return 0;
+		v = shaderstate.pendingcolourvbo, p = shaderstate.pendingcolourpointer;
+		*size = 4;
+		*type = shaderstate.colourarraytype;
+		*normalized = (*type == GL_FLOAT)?GL_FALSE:GL_TRUE;
+		break;
+#if MAXRLIGHTMAPS > 1
+	case VATTR_COLOUR2:
+	case VATTR_COLOUR3:
+	case VATTR_COLOUR4:
+		v = s->colours[i-VATTR_COLOUR2+1].gl.vbo, p = s->colours[i-VATTR_COLOUR2+1].gl.addr;
+		*size = 4;
+		*type = shaderstate.colourarraytype;
+		*normalized = (*type == GL_FLOAT)?GL_FALSE:GL_TRUE;
+		break;
+#endif
+	case VATTR_TEXCOORD:
+		if (!shaderstate.pendingtexcoordvbo[0] && !shaderstate.pendingtexcoordpointer[0])
+			return 0;
+		v = shaderstate.pendingtexcoordvbo[0], p = shaderstate.pendingtexcoordpointer[0];
+		*size = shaderstate.pendingtexcoordparts[0];
+		break;
+	case VATTR_LMCOORD:
+		if (!s->lmcoord[0].gl.vbo && !s->lmcoord[0].gl.addr)
+			v = s->texcoord.gl.vbo, p = s->texcoord.gl.addr;
+		else
+			v = s->lmcoord[0].gl.vbo, p = s->lmcoord[0].gl.addr;
+		*size = 2;
+		break;
+#if MAXRLIGHTMAPS > 1
+	case VATTR_LMCOORD2:
+	case VATTR_LMCOORD3:
+	case VATTR_LMCOORD4:
+		v = s->lmcoord[i-VATTR_LMCOORD2+1].gl.vbo, p = s->lmcoord[i-VATTR_LMCOORD2+1].gl.addr;
+		*size = 2;
+		break;
+#endif
+	case VATTR_NORMALS:
+		if (!s->normals.gl.addr)
+			return 0;
+		v = s->normals.gl.vbo, p = s->normals.gl.addr;
+		*size = 3;
+		break;
+	case VATTR_SNORMALS:
+		if (!s->svector.gl.addr)
+			return 0;
+		v = s->svector.gl.vbo, p = s->svector.gl.addr;
+		*size = 3;
+		break;
+	case VATTR_TNORMALS:
+		if (!s->tvector.gl.addr)
+			return 0;
+		v = s->tvector.gl.vbo, p = s->tvector.gl.addr;
+		*size = 3;
+		break;
+	case VATTR_BONENUMS:
+		if (!s->bonenums.gl.vbo && !s->bonenums.gl.addr)
+			return 0;
+		v = s->bonenums.gl.vbo, p = s->bonenums.gl.addr;
+		*size = 4;
+		*type = GL_BONE_INDEX_TYPE;
+		break;
+	case VATTR_BONEWEIGHTS:
+		if (!s->boneweights.gl.vbo && !s->boneweights.gl.addr)
+			return 0;
+		v = s->boneweights.gl.vbo, p = s->boneweights.gl.addr;
+		*size = 4;
+		break;
+	default:
+		return -1;
+	}
+	if (v <= 0)
+		return -1;	//client memory
+	*vbo = v;
+	*offset = (GLintptr)p;
+	return 1;
+}
+
+//the draw BE_SubmitMeshChainDraw will make reads its indices from client memory (the merged list) and the streamed
+//element buffer cannot take them
+static qboolean BE_ES32_ClientIndices(void)
+{
+	unsigned int m;
+	size_t total;
+	if (be_instancecount > 1 && be_instdraw && shaderstate.meshcount == 1)
+		return false;	//the instanced draw, from the element buffer
+	if (shaderstate.streamvbo[0] || shaderstate.meshcount == 1)
+		return false;
+	if (r_multidraw.ival && qglMultiDrawElements && shaderstate.sourcevbo->indicies.gl.vbo)
+		return false;
+	if (be_es32.ibofailed)
+		return true;
+	for (total = 0, m = 0; m < shaderstate.meshcount; m++)
+		total += shaderstate.meshes[m]->numindexes;
+	return !total || total*sizeof(index_t) > BE_ES32_IBOSIZE;
+}
+
+//gles3.2: points the program's attributes in be_es32.vao, setting only what changed. false: the draw needs vao 0.
+static qboolean BE_ES32_EnableShaderAttributes(unsigned int progattrmask)
+{
+	struct
+	{
+		GLuint vbo;
+		GLintptr offset;
+		GLint size;
+		GLenum type;
+		GLboolean normalized;
+	} src[BE_ES32_ATTRIBS];
+	unsigned int i, arrays = 0, change;
+
+	if (!be_es32.vao || !shaderstate.sourcevbo || shaderstate.sourcevbo->vao)
+		return false;
+	if (progattrmask >> BE_ES32_ATTRIBS)
+		return false;	//fixed function attributes
+	if (shaderstate.sourcevbo->indicies.gl.vbo <= 0 || BE_ES32_ClientIndices())
+		return false;
+	be_es32.progattrmask = progattrmask;
+	for (i = 0; i < BE_ES32_ATTRIBS; i++)
+	{
+		int r;
+		if (!(progattrmask & (1u<<i)))
+			continue;
+		r = BE_ES32_AttribSource(i, &src[i].vbo, &src[i].offset, &src[i].size, &src[i].type, &src[i].normalized);
+		if (r < 0)
+			return false;
+		if (r)
+			arrays |= 1u<<i;
+	}
+
+	GL_SetVAO(be_es32.vao);
+	for (i = 0; i < BE_ES32_ATTRIBS; i++)
+	{
+		GLsizei stride;
+		if (!(arrays & (1u<<i)))
+			continue;
+		if (!be_es32.attr[i].formatted || be_es32.attr[i].size != src[i].size || be_es32.attr[i].type != src[i].type ||
+			be_es32.attr[i].normalized != src[i].normalized)
+		{
+			qglVertexAttribFormat(i, src[i].size, src[i].type, src[i].normalized, 0);
+			be_es32.attr[i].formatted = true;
+			be_es32.attr[i].size = src[i].size;
+			be_es32.attr[i].type = src[i].type;
+			be_es32.attr[i].normalized = src[i].normalized;
+		}
+		//BE_ApplyAttributes' stride: VECV_STRIDE for positions, packed elsewhere (0 there; glBindVertexBuffer has no "packed")
+		if ((i == VATTR_VERTEX1 || i == VATTR_VERTEX2) && VECV_STRIDE)
+			stride = VECV_STRIDE;
+		else
+			stride = src[i].size * BE_ES32_TypeSize(src[i].type);
+		if (be_es32.attr[i].vbo != src[i].vbo || be_es32.attr[i].offset != src[i].offset || be_es32.attr[i].stride != stride)
+		{
+			qglBindVertexBuffer(i, src[i].vbo, src[i].offset, stride);
+			be_es32.attr[i].vbo = src[i].vbo;
+			be_es32.attr[i].offset = src[i].offset;
+			be_es32.attr[i].stride = stride;
+		}
+	}
+	change = be_es32.enabled ^ arrays;
+	for (i = 0; change >> i; i++)
+	{
+		if (!(change & (1u<<i)))
+			continue;
+		if (arrays & (1u<<i))
+			qglEnableVertexAttribArray(i);
+		else
+			qglDisableVertexAttribArray(i);
+	}
+	be_es32.enabled = arrays;
+
+	if ((progattrmask & (1u<<VATTR_COLOUR)) && !(arrays & (1u<<VATTR_COLOUR)))
+	{	//no colour array: the constant, as BE_ApplyAttributes gives it (FTESurf Patch 166)
+		if (shaderstate.pendingcolourflatvalid)
+			qglVertexAttrib4f(VATTR_COLOUR,
+				shaderstate.pendingcolourflat[0], shaderstate.pendingcolourflat[1],
+				shaderstate.pendingcolourflat[2], shaderstate.pendingcolourflat[3]);
+		else
+			qglVertexAttrib4f(VATTR_COLOUR, 1, 1, 1, 1);
+	}
+	return true;
+}
+
+//gles3.2: the merged index list of BE_SubmitMeshChainDraw, written straight into a streamed element buffer (each draw
+//a fresh range, mapped unsynchronised; orphaned when full) and drawn from there. false: it could not be streamed.
+static qboolean BE_ES32_DrawMergedIndices(int batchtype)
+{
+	const size_t size = BE_ES32_IBOSIZE;
+	int startv, endv, endi, m, starti;
+	mesh_t *mesh;
+	size_t bytes;
+	index_t *fte_restrict out;
+	qboolean mapped;
+
+	if (be_es32.ibofailed)
+		return false;
+	mesh = shaderstate.meshes[0];
+	startv = mesh->vbofirstvert;
+	endv = startv + mesh->numvertexes;
+	endi = mesh->numindexes;
+	for (m = 1; m < shaderstate.meshcount; m++)
+	{
+		mesh = shaderstate.meshes[m];
+		endi += mesh->numindexes;
+		if (startv > mesh->vbofirstvert)
+			startv = mesh->vbofirstvert;
+		if (endv < mesh->vbofirstvert+mesh->numvertexes)
+			endv = mesh->vbofirstvert+mesh->numvertexes;
+	}
+	bytes = (size_t)endi * sizeof(index_t);
+	if (!endi || bytes > size)
+		return false;
+
+	if (!be_es32.ibo)
+	{
+		qglGenBuffersARB(1, &be_es32.ibo);
+		if (!be_es32.ibo)
+		{
+			be_es32.ibofailed = true;
+			return false;
+		}
+		GL_SelectEBO(be_es32.ibo);
+		qglBufferDataARB(GL_ELEMENT_ARRAY_BUFFER_ARB, size, NULL, GL_STREAM_DRAW_ARB);
+		be_es32.ibosize = size;
+		be_es32.ibopos = 0;
+	}
+	else
+		GL_SelectEBO(be_es32.ibo);
+	if (be_es32.ibopos + bytes > be_es32.ibosize)
+	{	//full: orphan (the draws still queued keep the old storage)
+		qglBufferDataARB(GL_ELEMENT_ARRAY_BUFFER_ARB, be_es32.ibosize, NULL, GL_STREAM_DRAW_ARB);
+		be_es32.ibopos = 0;
+	}
+
+	out = qglMapBufferRange(GL_ELEMENT_ARRAY_BUFFER_ARB, be_es32.ibopos, bytes, GL_MAP_WRITE_BIT|GL_MAP_UNSYNCHRONIZED_BIT|GL_MAP_INVALIDATE_RANGE_BIT);
+	mapped = out != NULL;
+	if (!mapped)
+		out = alloca(bytes);
+	for (endi = 0, m = 0; m < shaderstate.meshcount; m++)
+	{
+		mesh = shaderstate.meshes[m];
+		for (starti = 0; starti < mesh->numindexes; starti++)
+			out[endi++] = mesh->vbofirstvert + mesh->indexes[starti];
+	}
+	if (mapped)
+		qglUnmapBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB);
+	else
+		qglBufferSubDataARB(GL_ELEMENT_ARRAY_BUFFER_ARB, be_es32.ibopos, bytes, out);
+
+	qglDrawRangeElements(batchtype, startv, endv - 1, endi, GL_INDEX_TYPE, (const void*)(quintptr_t)be_es32.ibopos);
+	be_es32.ibopos += (bytes + 15) & ~(size_t)15;
+	RQuantAdd(RQUANT_DRAWS, 1);
+	DRAWCALL("BE_SubmitMeshChain N (streamed)");
+	RQuantAdd(RQUANT_PRIMITIVEINDICIES, endi);
+	return true;
 }
 
 void GLBE_SetupVAO(vbo_t *vbo, unsigned int vaodynamic, unsigned int vaostatic)
@@ -3437,6 +3810,7 @@ void GLBE_Shutdown(void)
 	GLBE_FBO_Destroy(&shaderstate.fbo_2dfbo);
 	GLBE_DestroyFBOs();
 	GLRT_Shutdown(true);	//the context is still current here (GLDraw_DeInit, GLBE_Init)
+	GLBE_ES32_Shutdown();
 	be_pendingclear.pending = false;
 
 	for (u = 0; u < countof(shaderstate.programfixedemu); u++)
@@ -3605,6 +3979,7 @@ void GLBE_Init(void)
 
 	memset(&shaderstate, 0, sizeof(shaderstate));
 	GLBE_InstanceReset();	//FTESurf Patch 831
+	GLBE_ES32_Init();	//gles3.2: vertex attrib binding (a new context: its objects are new)
 #ifdef RTLIGHTS
 	GLBE_LampReset();	//FTESurf Patch 2166: the same for the lamp table
 	{	//FTESurf Patch 2171: before the first map loads, so the hl2 plugin knows not to bake the fill lights
@@ -5474,6 +5849,16 @@ static void BE_SubmitMeshChainDraw(qboolean usetesselation)
 		else
 		{
 			index_t *fte_restrict ilst; //FIXME: this should be cached for multiple-pass shaders.
+			//gles3.2: the attributes are in be_es32.vao (BE_ES32_EnableShaderAttributes), where the list goes
+			//through the streamed element buffer
+			if (be_es32.vao && shaderstate.currentvao == (int)be_es32.vao)
+			{
+				if (BE_ES32_DrawMergedIndices(batchtype))
+					return;
+				//no streamed element buffer: such draws stay in vao 0 from now on, this one too (client indices)
+				be_es32.ibofailed = true;
+				BE_EnableShaderAttributes(be_es32.progattrmask, 0);
+			}
 			GL_SelectEBO(0);
 
 			//FIXME: use a coherant persistently mapped buffer.
@@ -6795,7 +7180,8 @@ static void BE_RenderMeshProgram(const shader_t *shader, const shaderpass_t *pas
 		GL_LazyBind(--shaderstate.lastpasstmus, r_nulltex);
 	shaderstate.lastpasstmus = i;
 
-	BE_EnableShaderAttributes(permu->attrmask, shaderstate.sourcevbo->vao);
+	if (!BE_ES32_EnableShaderAttributes(permu->attrmask))	//gles3.2: vertex attrib binding where all comes from buffers
+		BE_EnableShaderAttributes(permu->attrmask, shaderstate.sourcevbo->vao);
 	BE_SubmitMeshChain(permu->h.glsl.usetesselation);
 	be_instdraw = false;
 }
@@ -10192,7 +10578,7 @@ frame pair's vertex ranges and blend, uniforms of the run - so a run takes the m
 first's pose (GLBE_InstancePose), and moves the others behind it for runs of their own. The glow
 and player colours are uniforms as well (GLBE_InstanceSame).
 
-GLES 3.0 has no texture buffers: there the values go into the fte_instances uniform block instead
+GLES uses no texture buffers (gl_vidcommon.c says why): there the values go into the fte_instances uniform block instead
 (gl_instubo_max models a draw, what GL_MAX_UNIFORM_BLOCK_SIZE holds, at most 256), each run a fresh
 range of inst_buf written unsynchronised, the block's whole declared size bound at its start.
 */
