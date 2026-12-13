@@ -55,286 +55,24 @@
 #endif
 
 
+/*
+Ogg Vorbis. A long one (PCMSTREAM_MIN_BYTES or more decoded: music) is a pcm stream (snd_mem.c): vorbisfile decodes
+the frames the mixer reaches, sample-exact seeks included, and the stream resamples them as ResampleSfx would. A
+short one is decoded whole at load and given to ResampleSfx, as wavs and mp3s are.
+Both used to be decoded in pieces of one ov_read each (some 1000 frames), each piece resampled on its own by
+SND_ResampleStream with s_linearresample_stream (0, nearest): the position restarted at every piece, which dropped
+a fraction of a frame each time and put a step in the waveform 40 times a second, over the nearest-sample aliasing.
+*/
 typedef struct {
-	unsigned char *start;	//file positions
+	unsigned char *start;	//the file, which vorbisfile reads through the callbacks
 	unsigned long length;
 	unsigned long pos;
 	int srcspeed;
 	int srcchannels;
-
-	qboolean nopurge;
-	qboolean failed;
-
-	char *tempbuffer;
-	int tempbufferbytes;
-
-	char *decodedbuffer;
-	int decodedbufferbytes;
-	int decodedbytestart;
-	int decodedbytecount;
-
-	quintptr_t pcmtotal;
-	float timetotal;
 	OggVorbis_File vf;
 
 	sfx_t *s;
 } ovdecoderbuffer_t;
-
-static float QDECL OV_Query(struct sfx_s *sfx, struct sfxcache_s *buf, char *name, size_t namesize)
-{
-	ovdecoderbuffer_t *dec = sfx->decoder.buf;
-	if (!dec)
-		return -1;
-
-//	if (dec->pcmtotal == 0)
-//		dec->pcmtotal = p_ov_pcm_total(&dec->vf, -1);
-//	if (dec->timetotal < 0)
-//		dec->timetotal = p_ov_time_total(&dec->vf, -1);
-
-	if (buf)
-	{
-		buf->data = NULL;	//you're not meant to actually be using the data here
-		buf->soundoffset = 0;
-		buf->length = dec->pcmtotal;
-		buf->numchannels = dec->srcchannels;
-		buf->speed = dec->srcspeed;
-		buf->format = QAF_S16;
-	}
-	if (name)
-	{
-		vorbis_comment *c = p_ov_comment(&dec->vf, -1);
-		int i;
-		const char *artist = NULL;
-		const char *title = NULL;
-		for (i = 0; i < c->comments; i++)
-		{
-			if (!strncmp(c->user_comments[i], "ARTIST=", 7))
-				artist = c->user_comments[i]+7;
-			else if (!strncmp(c->user_comments[i], "TITLE=", 6))
-				title = c->user_comments[i]+6;
-		}
-
-		if (artist && title)
-			Q_snprintfz(name, namesize, "%s - %s", artist, title);
-		else if (title)
-			Q_snprintfz(name, namesize, "%s", title);
-	}
-	return dec->timetotal;
-}
-
-static sfxcache_t *QDECL OV_DecodeSome(struct sfx_s *sfx, struct sfxcache_s *buf, ssamplepos_t start, int length)
-{
-	extern int snd_speed;
-	extern cvar_t snd_linearresample_stream;
-	int bigendianp = bigendian;
-	int current_section = 0;
-
-	ovdecoderbuffer_t *dec = sfx->decoder.buf;
-	int bytesread;
-
-	int outspeed = snd_speed;
-
-//	Con_Printf("Minlength = %03i   ", minlength);
-
-	start *= 2*dec->srcchannels;
-	length *= 2*dec->srcchannels;
-
-	if (length)
-	{
-		if (start < dec->decodedbytestart)
-		{
-	//		Con_Printf("Rewound to %i\n", start);
-			dec->failed = false;
-
-			//check pos
-			if (p_ov_pcm_seek(&dec->vf, start * (dec->srcspeed/(2.0*dec->srcchannels*outspeed))) == 0)
-			{
-				/*something rewound, purge clear the buffer*/
-				dec->decodedbytecount = 0;
-				dec->decodedbytestart = start;
-			}
-		}
-
-	/*	if (start > dec->decodedbytestart + dec->decodedbytecount)
-		{
-			dec->decodedbytestart = start;
-			p_ov_pcm_seek(&dec->vf, (dec->decodedbytestart * dec->srcspeed) / outspeed);
-		}
-	*/
-		if (dec->decodedbytecount > outspeed*8 && !dec->nopurge)
-		{
-			/*everything is okay, but our buffer is getting needlessly large.
-			keep anything after the 'new' position, but discard all before that
-			trim shouldn't be able to go negative
-			*/
-			int trim = start - dec->decodedbytestart;
-			if (trim < 0)
-			{
-				dec->decodedbytecount = 0;
-				dec->decodedbytestart = start;
-	//			Con_Printf("trim < 0\n");
-			}
-			else if (trim > dec->decodedbytecount)
-			{
-				if (0==p_ov_pcm_seek(&dec->vf, start * (dec->srcspeed/(2.0*dec->srcchannels*outspeed))))
-				{
-					dec->decodedbytecount = 0;
-					dec->decodedbytestart = start;
-				}
-	//			Con_Printf("trim > count\n");
-			}
-			else
-			{
-	//			Con_Printf("trim retain\n");
-				//FIXME: retain an extra half-second for dual+ sound devices running slightly out of sync
-				memmove(dec->decodedbuffer, dec->decodedbuffer + trim, dec->decodedbytecount - trim);
-				dec->decodedbytecount -= trim;
-				dec->decodedbytestart += trim;
-			}
-		}
-
-		for (;;)
-		{
-			if (dec->failed || start+length <= dec->decodedbytestart + dec->decodedbytecount)
-				break;
-
-			if (dec->decodedbufferbytes < start+length - dec->decodedbytestart + 4096 && !dec->nopurge)	//expand if needed. 4096 seems to be the recommended size.
-			{
-//				Con_Printf("Expand buffer for %s\n", sfx->name);
-				dec->decodedbufferbytes = (start+length - dec->decodedbytestart) + max(outspeed, 4096); //over allocate, because we can.
-				dec->decodedbuffer = BZ_Realloc(dec->decodedbuffer, dec->decodedbufferbytes);
-			}
-
-			if (outspeed == dec->srcspeed)
-			{
-				bytesread = p_ov_read(&dec->vf, dec->decodedbuffer+dec->decodedbytecount, (start+length) - (dec->decodedbytestart+dec->decodedbytecount), bigendianp, 2, 1, &current_section);
-				if (bytesread <= 0)
-				{
-					if (bytesread != 0)	//0==eof
-					{
-						dec->failed = true;
-						Con_Printf("ogg decoding failed %i\n", bytesread);
-						break;
-					}
-					if (start >= dec->decodedbytestart+dec->decodedbytecount)
-						return NULL;	//let the mixer know that we hit the end
-					break;
-				}
-			}
-			else
-			{
-				double scale = dec->srcspeed / (double)outspeed;
-				int decodesize = dec->decodedbufferbytes-dec->decodedbytecount; //bytes available
-				decodesize /= 2*dec->srcchannels; //convert bytes to frames
-				decodesize = floor(decodesize * scale); //round down, so that the SND_ResampleStream won't overflow the target buffer.
-				decodesize *= 2*dec->srcchannels; //convert from frames back to bytes
-				if (decodesize > dec->tempbufferbytes)
-				{
-					dec->tempbuffer = BZ_Realloc(dec->tempbuffer, decodesize);
-					dec->tempbufferbytes = decodesize;
-				}
-
-				bytesread = p_ov_read(&dec->vf, dec->tempbuffer, decodesize, bigendianp, 2, 1, &current_section);
-
-				if (bytesread <= 0)
-				{
-					if (bytesread != 0)	//0==eof
-					{
-						dec->failed = true;
-						Con_Printf("ogg decoding failed %i\n", bytesread);
-						return NULL;
-					}
-					if (start >= dec->decodedbytestart+dec->decodedbytecount)
-						return NULL;	//let the mixer know that we hit the end
-					break;
-				}
-
-				SND_ResampleStream(dec->tempbuffer,
-					dec->srcspeed,
-					2,
-					dec->srcchannels,
-					bytesread / (2 * dec->srcchannels),
-					dec->decodedbuffer+dec->decodedbytecount,
-					outspeed,
-					2,
-					dec->srcchannels,
-					snd_linearresample_stream.ival);
-				bytesread /= 2*dec->srcchannels;	//convert bytes to frames
-				bytesread = bytesread / scale;		//calculate the same ammount that SND_ResampleStream will have splurged (we should probably make the output count explicit).
-				bytesread *= 2*dec->srcchannels;	//convert frames to bytes
-			}
-
-			dec->decodedbytecount += bytesread;
-		}
-	}
-
-	if (buf)
-	{
-		buf->data = dec->decodedbuffer;
-		buf->soundoffset = dec->decodedbytestart / (2 * dec->srcchannels);
-		buf->length = dec->decodedbytecount / (2 * dec->srcchannels);
-		buf->numchannels = dec->srcchannels;
-		buf->speed = snd_speed;
-		buf->format = QAF_S16;
-	}
-	return buf;
-}
-/*static void OV_CanceledDecoder(void *ctx, void *data, size_t a, size_t b)
-{
-	sfx_t *s = ctx;
-	if (s->loadstate != SLS_LOADING)
-		s->loadstate = SLS_NOTLOADED;
-}*/
-static void QDECL OV_CancelDecoder(sfx_t *s)
-{	//called when the sound is unloaded. the entire thing is going away.
-	ovdecoderbuffer_t *dec;
-	s->loadstate = SLS_FAILED;
-
-	dec = s->decoder.buf;
-	s->decoder.buf = NULL;
-	s->decoder.purge = NULL;
-	s->decoder.ended = NULL;
-	s->decoder.querydata = NULL;
-	s->decoder.decodedata = NULL;
-	p_ov_clear (&dec->vf);	//close the decoder
-
-	if (dec->tempbuffer)
-	{
-		BZ_Free(dec->tempbuffer);
-		dec->tempbufferbytes = 0;
-	}
-
-	BZ_Free(dec->decodedbuffer);
-	dec->decodedbuffer = NULL;
-
-	BZ_Free(dec);
-
-	//due to the nature of message passing, we can get into a state where the main thread is going to flag us as loaded when we have already failed.
-	//that is bad.
-	//so post a message to the main thread to override it, just in case.
-//	COM_AddWork(WG_MAIN, OV_CanceledDecoder, s, NULL, SLS_NOTLOADED, 0);
-	s->loadstate = SLS_NOTLOADED;
-}
-static void QDECL OV_ClearDecoder(sfx_t *s)
-{	//called when the sound is no longer playing.
-	ovdecoderbuffer_t *dec;
-	dec = s->decoder.buf;
-	if (dec->nopurge)
-	{
-/*		BZ_Free(dec->tempbuffer);
-		dec->tempbuffer = NULL;
-		dec->tempbufferbytes = 0;
-
-		BZ_Free(dec->decodedbuffer);
-		dec->decodedbuffer = NULL;
-		dec->decodedbufferbytes = 0;
-		dec->decodedbytestart = 0;
-		dec->decodedbytecount = 0;
-*/
-		return;
-	}
-	OV_CancelDecoder(s);
-}
 
 static size_t VARGS read_func (void *ptr, size_t size, size_t nmemb, void *datasource)
 {
@@ -488,70 +226,156 @@ static qboolean OV_StartDecode(unsigned char *start, unsigned long length, ovdec
 	    (long)p_ov_pcm_total(&buffer->vf,-1));
     Con_Printf("Encoded by: %s\n\n",p_ov_comment(&buffer->vf,-1)->vendor);
 */  }
-	buffer->tempbuffer = NULL;
-	buffer->tempbufferbytes = 0;
-
+	//vorbisfile read the caller's buffer to open it; from now on it reads its own copy (from the same position)
 	buffer->start = BZ_Malloc(length);
 	memcpy(buffer->start, start, length);
-
-	buffer->pcmtotal = p_ov_pcm_total(&buffer->vf, -1);
-	buffer->timetotal = buffer->pcmtotal / (float)buffer->srcspeed;
-
-	if (buffer->timetotal < 5)	//short sounds might as well remain cached.
-		buffer->nopurge = true;
-
-	if (buffer->nopurge)
-	{	//waste more memory upfront to avoid reallocs later.
-		buffer->decodedbufferbytes = buffer->pcmtotal;
-		buffer->decodedbufferbytes += 4096;	 //ogg vorbis apparently lies/fails sometimes.
-		buffer->decodedbufferbytes *= (double)snd_speed / buffer->srcspeed;	//from src rate to dst rate
-		buffer->decodedbufferbytes *= 2*buffer->srcchannels; //convert from frames to bytes.
-		buffer->decodedbufferbytes += 4096;	 //just general paranoia.
-		buffer->decodedbuffer = BZ_Realloc(buffer->decodedbuffer, buffer->decodedbufferbytes);
-	}
 	return true;
 }
 
 
+static void OVSource_Describe(pcmstream_t *ps, char *name, size_t namesize)
+{
+	ovdecoderbuffer_t *dec = ps->ctx;
+	vorbis_comment *c = p_ov_comment(&dec->vf, -1);
+	int i;
+	const char *artist = NULL;
+	const char *title = NULL;
+	for (i = 0; c && i < c->comments; i++)
+	{
+		//(field names are case-insensitive: encoders write "title=" as often as "TITLE=")
+		if (!Q_strncasecmp(c->user_comments[i], "ARTIST=", 7))
+			artist = c->user_comments[i]+7;
+		else if (!Q_strncasecmp(c->user_comments[i], "TITLE=", 6))
+			title = c->user_comments[i]+6;
+	}
+
+	if (artist && title)
+		Q_snprintfz(name, namesize, "%s - %s", artist, title);
+	else if (title)
+		Q_snprintfz(name, namesize, "%s", title);
+}
+
+static qboolean OVSource_Fill(pcmstream_t *ps, usamplepos_t first, usamplepos_t last)
+{
+	ovdecoderbuffer_t *dec = ps->ctx;
+	usamplepos_t end = ps->srcstart + ps->srccount;
+	int current_section = 0;
+	long bytesread;
+
+	if (first >= ps->srcstart && last < end)
+		return true;
+	if (first < ps->srcstart || first > end)
+	{	//not straight on: vorbisfile's seek is sample exact
+		if (p_ov_pcm_seek(&dec->vf, first) != 0)
+			return false;
+		ps->srcstart = first;
+		ps->srccount = 0;
+	}
+	else if (first > ps->srcstart)
+	{	//what is behind first is done with
+		memmove(ps->src, ps->src + (first - ps->srcstart) * ps->channels, (end - first) * ps->channels * sizeof(short));
+		ps->srccount = end - first;
+		ps->srcstart = first;
+	}
+
+	while (ps->srcstart + ps->srccount <= last)
+	{
+		if (!S_PCMStream_Grow(ps, ps->srccount + 4096))
+			return false;
+		bytesread = p_ov_read(&dec->vf, (char *)(ps->src + ps->srccount * ps->channels), (int)((ps->srcsize - ps->srccount) * ps->channels * sizeof(short)), bigendian, 2, 1, &current_section);
+		if (bytesread <= 0)
+		{
+			if (bytesread != 0)	//0==eof
+				Con_DPrintf("ogg decoding failed %li\n", bytesread);
+			break;
+		}
+		ps->srccount += bytesread / (ps->channels * sizeof(short));
+	}
+	return last < ps->srcstart + ps->srccount;
+}
+
+static void OVSource_Close(pcmstream_t *ps)
+{
+	ovdecoderbuffer_t *dec = ps->ctx;
+	p_ov_clear(&dec->vf);	//(close_func frees its copy of the file)
+	BZ_Free(dec);
+}
+
 qboolean QDECL S_LoadOVSound (sfx_t *s, qbyte *data, size_t datalen, int sndspeed, qboolean forcedecode)
 {
 	ovdecoderbuffer_t *buffer;
+	pcmstream_t *ps;
+	ogg_int64_t total;
+	short *pcm, *grown;
+	size_t frames, capacity;
+	int channels, speed;
+	int current_section = 0;
+	long bytesread;
+	qboolean ok;
 
 	if (datalen < 4 || strncmp(data, "OggS", 4))
 		return false;
 
-	buffer = Z_Malloc(sizeof(ovdecoderbuffer_t));
-
-	buffer->decodedbytestart = 0;
-	buffer->decodedbytecount = 0;
-	buffer->nopurge = forcedecode;
+	buffer = BZ_Malloc(sizeof(ovdecoderbuffer_t));
+	memset(buffer, 0, sizeof(*buffer));
 	buffer->s = s;
-	s->decoder.buf = buffer;
-	s->loopstart = -1;
-
 	if (!OV_StartDecode(data, datalen, buffer))
 	{
-		if (buffer->decodedbuffer)
-		{
-			BZ_Free(buffer->decodedbuffer);
-			buffer->decodedbuffer = NULL;
-		}
-		buffer->decodedbufferbytes = 0;
-		buffer->decodedbytestart = 0;
-		buffer->decodedbytecount = 0;
-		Z_Free(s->decoder.buf);
-		s->decoder.buf = NULL;
+		BZ_Free(buffer);
 		s->loadstate = SLS_FAILED;	//failed!
 		return false;
 	}
-	s->decoder.decodedata = OV_DecodeSome;
-	s->decoder.querydata = OV_Query;
-	s->decoder.purge = OV_CancelDecoder;
-	s->decoder.ended = OV_ClearDecoder;
+	s->loopstart = -1;
+	channels = buffer->srcchannels;
+	speed = buffer->srcspeed;
 
-	s->decoder.decodedata(s, NULL, 0, 100);
+	total = p_ov_pcm_total(&buffer->vf, -1);
+	if (!forcedecode && total > 0)
+	{
+		ps = BZ_Malloc(sizeof(*ps));
+		if (S_PCMStream_Setup(ps, speed, channels, (usamplepos_t)total))
+		{
+			ps->ctx = buffer;
+			ps->fill = OVSource_Fill;
+			ps->close = OVSource_Close;
+			ps->describe = OVSource_Describe;
+			S_PCMStream_Attach(s, ps);
+			return true;
+		}
+		BZ_Free(ps);
+	}
 
-	return true;
+	//short, or wanted whole: decoded now, then resampled as any other sound (pcm_total can be short of it)
+	capacity = ((total > 0)?(size_t)total:0) + 4096;
+	frames = 0;
+	pcm = BZ_Malloc(capacity * channels * sizeof(short));
+	for (;;)
+	{
+		if (frames + 4096 > capacity)
+		{
+			capacity *= 2;
+			grown = BZ_Realloc(pcm, capacity * channels * sizeof(short));
+			if (!grown)
+				break;
+			pcm = grown;
+		}
+		bytesread = p_ov_read(&buffer->vf, (char *)(pcm + frames * channels), (int)((capacity - frames) * channels * sizeof(short)), bigendian, 2, 1, &current_section);
+		if (bytesread <= 0)
+		{
+			if (bytesread != 0)	//0==eof
+				Con_Printf("ogg decoding failed %li\n", bytesread);
+			break;
+		}
+		frames += bytesread / (channels * sizeof(short));
+	}
+	p_ov_clear(&buffer->vf);	//(close_func frees its copy of the file)
+	BZ_Free(buffer);
+
+	ok = frames && ResampleSfx(s, speed, channels, QAF_S16, (int)frames, -1, (qbyte *)pcm);
+	BZ_Free(pcm);
+	if (!ok)
+		s->loadstate = SLS_FAILED;
+	return ok;
 }
 
 #endif

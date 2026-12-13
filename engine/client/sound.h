@@ -261,6 +261,33 @@ void S_Voip_Ignore(unsigned int plno, qboolean ignore);
 qboolean S_IsPlayingSomewhere(sfx_t *s);
 qboolean ResampleSfx (sfx_t *sfx, int inrate, int inchannels, qaudiofmt_t informat, int insamps, int inloopstart, qbyte *data);	//snd_mem.c
 
+//A long sound decoded as it plays instead of whole at load (snd_mem.c): the mixer gets the source's 16 bit frames
+//resampled to snd_speed exactly as ResampleSfx would have. The source (a wav file, an mp3) fills src.
+#define PCMSTREAM_MIN_BYTES	(2*1024*1024)	//sounds decoding to less are loaded whole
+typedef struct pcmstream_s
+{
+	int channels;
+	usamplepos_t srcframes;	//the source's length
+	usamplepos_t outframes;	//at outrate: the length ResampleSfx would have given it
+	int outrate;
+	int mode;				//how ResampleSfx would have resampled it: 0 a copy, 1 linearly, 2 nearest
+	unsigned int infrac;
+	usamplepos_t outmain;
+
+	short *src;				//source frames [srcstart, srcstart+srccount)
+	usamplepos_t srcstart, srccount, srcsize;
+	short *out;				//the range last given out
+	usamplepos_t outsize;
+
+	qboolean (*fill)(struct pcmstream_s *ps, usamplepos_t first, usamplepos_t last);	//source frames first to last (inclusive) into src
+	void (*close)(struct pcmstream_s *ps);	//frees ctx
+	void (*describe)(struct pcmstream_s *ps, char *title, size_t titlesize);	//optional: the title its tags give
+	void *ctx;
+} pcmstream_t;
+qboolean S_PCMStream_Setup(pcmstream_t *ps, int rate, int channels, usamplepos_t srcframes);	//false: load the sound whole
+qboolean S_PCMStream_Grow(pcmstream_t *ps, usamplepos_t frames);	//room for frames in src, keeping what it holds
+void S_PCMStream_Attach(sfx_t *s, pcmstream_t *ps);	//the sound plays it (its windows freed when it stops, the stream closed when it is purged)
+
 // picks a channel based on priorities, empty slots, number of channels
 channel_t *SND_PickChannel(soundcardinfo_t *sc, int entnum, int entchannel);
 

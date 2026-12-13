@@ -27,11 +27,11 @@
 	-- ambient_generic, the music/cd path, S_LocalSound -- starts working with
 	no changes anywhere else.
 
-	Decoding is done up-front into one PCM block rather than streamed.  That
-	matches how S_LoadWavSound and S_LoadOVSound already behave for
-	non-forcedecode sounds, and keeps this file to one entry point.  Cost is
-	memory: a 3-minute stereo track is ~30 MB of S16 at 44.1kHz before
-	ResampleSfx trims it to the mixer rate.
+	A short mp3 is decoded up-front into one PCM block and given to
+	ResampleSfx.  One that decodes to PCMSTREAM_MIN_BYTES or more (a music
+	track: 3 minutes of stereo are ~30 MB of S16 at 44.1kHz, which stayed in
+	memory) is streamed (S_LoadMP3Stream): the file stays in memory compressed,
+	and the mixer decodes the frames it reaches.
 */
 
 #include "quakedef.h"
@@ -173,6 +173,189 @@ static qboolean MP3_Sniff (const qbyte *data, size_t datalen, size_t *startofs)
 	return false;
 }
 
+/*
+	Streaming (see snd_mem.c's streamed sounds).
+
+	A first pass makes the very decode calls the whole decode below makes, in
+	order, and records where each starts in the file and where its samples
+	start: that pass is the index, and it ends where the whole decode would
+	(a format change, the end of the data).  Played straight through, the
+	stream makes the same calls on the same decoder, so it gives the same
+	samples.  A jump (a seek, or the sound muted and heard again) starts a
+	fresh decoder MP3STREAM_PREROLL calls before the target, so the bit
+	reservoir, the overlap and the synthesis filter have their history
+	again; the index keeps the positions.
+*/
+#define MP3STREAM_PREROLL	8
+
+typedef struct
+{
+	size_t ofs;				//in data
+	usamplepos_t start;		//its first sample
+} mp3streamcall_t;
+
+typedef struct
+{
+	qbyte *data;
+	size_t datalen;
+	mp3streamcall_t *call;
+	size_t numcalls;
+	size_t next;			//the call to make next
+	mp3dec_t dec;
+	short pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+} mp3source_t;
+
+static qboolean MP3Source_Fill(pcmstream_t *ps, usamplepos_t first, usamplepos_t last)
+{
+	mp3source_t *m = ps->ctx;
+	mp3dec_frame_info_t info;
+	usamplepos_t end = ps->srcstart + ps->srccount, want;
+	size_t lo, hi, mid, k, c;
+	int samples;
+
+	if (first >= ps->srcstart && last < end)
+		return true;
+	if (first < ps->srcstart || first > end)
+	{	//not straight on: the call whose samples hold first, with a fresh decoder warmed up before it
+		lo = 0;
+		hi = m->numcalls;
+		while (hi - lo > 1)
+		{
+			mid = (lo + hi) / 2;
+			if (m->call[mid].start <= first)
+				lo = mid;
+			else
+				hi = mid;
+		}
+		k = lo;
+		mp3dec_init(&m->dec);
+		for (c = (k > MP3STREAM_PREROLL)?k-MP3STREAM_PREROLL:0; c < k; c++)
+			mp3dec_decode_frame(&m->dec, m->data + m->call[c].ofs, (int)(m->datalen - m->call[c].ofs), m->pcm, &info);
+		m->next = k;
+		ps->srcstart = m->call[k].start;
+		ps->srccount = 0;
+	}
+	else if (first > ps->srcstart)
+	{	//what is behind first is done with
+		memmove(ps->src, ps->src + (first - ps->srcstart) * ps->channels, (end - first) * ps->channels * sizeof(short));
+		ps->srccount = end - first;
+		ps->srcstart = first;
+	}
+
+	while (ps->srcstart + ps->srccount <= last && m->next < m->numcalls)
+	{
+		c = m->next++;
+		samples = mp3dec_decode_frame(&m->dec, m->data + m->call[c].ofs, (int)(m->datalen - m->call[c].ofs), m->pcm, &info);
+		want = ((c + 1 < m->numcalls)?m->call[c+1].start:ps->srcframes) - m->call[c].start;
+		if (!S_PCMStream_Grow(ps, ps->srccount + want))
+			return false;
+		//the index has the count: a frame that comes out short (the reservoir not yet refilled) is padded
+		samples = min((usamplepos_t)max(samples, 0), want);
+		memcpy(ps->src + ps->srccount * ps->channels, m->pcm, samples * ps->channels * sizeof(short));
+		memset(ps->src + (ps->srccount + samples) * ps->channels, 0, (want - samples) * ps->channels * sizeof(short));
+		ps->srccount += want;
+	}
+	return last < ps->srcstart + ps->srccount;
+}
+
+static void MP3Source_Close(pcmstream_t *ps)
+{
+	mp3source_t *m = ps->ctx;
+	BZ_Free(m->call);
+	BZ_Free(m->data);
+	BZ_Free(m);
+}
+
+//true if it set the sound up as a stream; false to decode it whole as before
+static qboolean S_LoadMP3Stream(sfx_t *s, const qbyte *data, size_t datalen, size_t startofs)
+{
+	mp3dec_frame_info_t info;
+	mp3source_t *m;
+	pcmstream_t *ps;
+	size_t ofs, maxcalls = 0;
+	usamplepos_t total = 0;
+	int samples, channels = 0, hz = 0;
+	mp3streamcall_t *grown;
+
+	m = BZ_Malloc(sizeof(*m));
+	ps = BZ_Malloc(sizeof(*ps));
+	if (!m || !ps)
+		goto fail;
+	memset(m, 0, sizeof(*m));
+
+	//headers only first (nothing decoded), to leave short sounds to the whole decode
+	mp3dec_init(&m->dec);
+	for (ofs = startofs; ofs < datalen; ofs += info.frame_bytes)
+	{
+		samples = mp3dec_decode_frame(&m->dec, data + ofs, (int)(datalen - ofs), NULL, &info);
+		if (!info.frame_bytes)
+			break;
+		if (samples && !channels)
+			channels = info.channels;
+		total += samples;
+	}
+	if (!channels || total * channels * sizeof(short) < PCMSTREAM_MIN_BYTES)
+		goto fail;
+
+	//the index: the whole decode's calls (S_LoadMP3Sound below), decoded the same way
+	total = 0;
+	channels = 0;
+	mp3dec_init(&m->dec);
+	for (ofs = startofs; ofs < datalen; ofs += info.frame_bytes)
+	{
+		samples = mp3dec_decode_frame(&m->dec, data + ofs, (int)(datalen - ofs), m->pcm, &info);
+		if (!info.frame_bytes)
+			break;
+		if (samples)
+		{
+			if (!channels)
+			{
+				channels = info.channels;
+				hz = info.hz;
+				if (channels < 1 || channels > 2 || hz < 1)
+					goto fail;
+			}
+			else if (info.channels != channels || info.hz != hz)
+				break;
+		}
+		if (m->numcalls == maxcalls)
+		{
+			maxcalls = maxcalls?maxcalls*2:4096;
+			grown = BZ_Realloc(m->call, maxcalls * sizeof(*m->call));
+			if (!grown)
+				goto fail;
+			m->call = grown;
+		}
+		m->call[m->numcalls].ofs = ofs;
+		m->call[m->numcalls].start = total;
+		m->numcalls++;
+		total += samples;
+	}
+	if (!total || !S_PCMStream_Setup(ps, hz, channels, total))
+		goto fail;
+
+	m->data = BZ_Malloc(datalen);	//(the loader frees its copy)
+	if (!m->data)
+		goto fail;
+	memcpy(m->data, data, datalen);
+	m->datalen = datalen;
+	mp3dec_init(&m->dec);
+	m->next = 0;	//played from the start, it makes the whole decode's calls from the first (src is empty at 0)
+	ps->ctx = m;
+	ps->fill = MP3Source_Fill;
+	ps->close = MP3Source_Close;
+	S_PCMStream_Attach(s, ps);
+	Con_DPrintf("Streaming %s: %i Hz, %i channels, %.1f s\n", s->name, hz, channels, ps->outframes / (double)ps->outrate);
+	return true;
+
+fail:
+	if (m)
+		BZ_Free(m->call);
+	BZ_Free(m);
+	BZ_Free(ps);
+	return false;
+}
+
 static qboolean QDECL S_LoadMP3Sound (sfx_t *s, qbyte *data, size_t datalen, int sndspeed, qboolean forcedecode)
 {
 	mp3dec_t         *dec;
@@ -188,6 +371,8 @@ static qboolean QDECL S_LoadMP3Sound (sfx_t *s, qbyte *data, size_t datalen, int
 
 	if (!MP3_Sniff(data, datalen, &ofs))
 		return false;
+	if (!forcedecode && S_LoadMP3Stream(s, data, datalen, ofs))
+		return true;
 
 	/* ~7KB of tables and history; too big for the stack on some of the worker
 	   threads this runs on. */

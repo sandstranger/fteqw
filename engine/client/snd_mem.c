@@ -1065,6 +1065,322 @@ void S_UnregisterSoundInputModule(void *module)
 	}
 }
 
+/*
+==============
+Streamed sounds
+
+Long sounds were decoded whole at load and resampled to snd_speed into a second copy that stayed in memory. Those are
+music: Quake's id1/music/trackNN.wav, ripped from the CD, are 44.1 kHz stereo, 25 to 90 MB, so each track start read
+up to 90 MB and kept another 100 MB; an mp3 track (snd_minimp3.c) is some 30 MB decoded. Now a sound that would
+decode to PCMSTREAM_MIN_BYTES or more is decoded as it plays: its source fills a window of source frames, and the
+mixer gets them resampled as ResampleSfx would have (SND_ResampleStream's macros give output frame n from source
+frame (n*infrac)>>16 and, linearly, the next one: nothing carries from frame to frame), so the output is the same
+sample for sample. The mixer calls the decoder with the mixer locked.
+==============
+*/
+static usamplepos_t PCMStream_SourceFrame(const pcmstream_t *ps, usamplepos_t n)
+{
+	usamplepos_t i;
+	if (ps->mode == 0)
+		i = n;
+	else
+	{
+		if (ps->mode == 1 && n > ps->outmain)
+			n = ps->outmain;	//LINEARUPSCALE's last frames repeat the frame its loop ended at
+		i = (usamplepos_t)(((quint64_t)n * ps->infrac) >> 16);
+	}
+	return min(i, ps->srcframes-1);
+}
+
+qboolean S_PCMStream_Grow(pcmstream_t *ps, usamplepos_t frames)
+{
+	short *n;
+	if (frames <= ps->srcsize)
+		return true;
+	frames = max(frames, ps->srcsize*2);
+	n = BZ_Realloc(ps->src, frames * ps->channels * sizeof(short));
+	if (!n)
+		return false;
+	ps->src = n;
+	ps->srcsize = frames;
+	return true;
+}
+
+static sfxcache_t *QDECL PCMStream_Decode(sfx_t *sfx, sfxcache_t *buf, ssamplepos_t start, int length)
+{
+	pcmstream_t *ps = sfx->decoder.buf;
+	usamplepos_t n, i, end;
+	const short *in, *next;
+	short *o;
+	int c, f;
+
+	if (!ps || start < 0 || (usamplepos_t)start >= ps->outframes)
+		return NULL;	//the end
+	end = start + max(length, 1);
+	end = min(end, ps->outframes);
+	if (end - start > ps->outsize)
+	{
+		BZ_Free(ps->out);
+		ps->out = BZ_Malloc((end - start) * ps->channels * sizeof(short));
+		ps->outsize = ps->out?(end - start):0;
+		if (!ps->out)
+			return NULL;
+	}
+	if (!ps->fill(ps, PCMStream_SourceFrame(ps, start), min(PCMStream_SourceFrame(ps, end-1) + (ps->mode == 1), ps->srcframes-1)))
+		return NULL;
+
+	o = ps->out;
+	for (n = start; n < end; n++)
+	{
+		i = PCMStream_SourceFrame(ps, n);
+		in = ps->src + (i - ps->srcstart) * ps->channels;
+		if (ps->mode == 1 && n < ps->outmain)
+		{	//LINEARUPSCALE(STEREO)'s ((0xFFFF - inaccum)*in[0] + inaccum*in[a frame on]) >> 16, in ints
+			f = (int)(((quint64_t)n * ps->infrac) & 0xffff);
+			next = (i + 1 < ps->srcframes)?in + ps->channels:in;
+			for (c = 0; c < ps->channels; c++)
+				*o++ = ((0xFFFF - f)*in[c] + f*next[c]) >> 16;
+		}
+		else
+		{
+			for (c = 0; c < ps->channels; c++)
+				*o++ = in[c];
+		}
+	}
+
+	buf->data = (qbyte *)ps->out;
+	buf->soundoffset = start;
+	buf->length = end - start;
+	buf->numchannels = ps->channels;
+	buf->speed = ps->outrate;
+	buf->format = QAF_S16;
+	return buf;
+}
+
+static float QDECL PCMStream_Query(sfx_t *sfx, sfxcache_t *buf, char *title, size_t titlesize)
+{
+	pcmstream_t *ps = sfx->decoder.buf;
+	if (!ps)
+		return -1;
+	if (buf)
+	{
+		buf->data = NULL;	//not for reading samples
+		buf->soundoffset = 0;
+		buf->length = ps->outframes;
+		buf->numchannels = ps->channels;
+		buf->speed = ps->outrate;
+		buf->format = QAF_S16;
+	}
+	if (title && ps->describe)
+		ps->describe(ps, title, titlesize);
+	return ps->outframes / (float)ps->outrate;
+}
+
+//it stopped playing (anywhere): the windows go, the source stays open, so it plays again at once (as a sound loaded
+//whole stays in memory); the next fill starts the source over from where it is asked for
+static void QDECL PCMStream_Ended(sfx_t *sfx)
+{
+	pcmstream_t *ps = sfx->decoder.buf;
+	if (!ps)
+		return;
+	BZ_Free(ps->src);
+	ps->src = NULL;
+	ps->srcsize = 0;
+	ps->srccount = 0;
+	ps->srcstart = ~(usamplepos_t)0;	//before anything: the source seeks
+	BZ_Free(ps->out);
+	ps->out = NULL;
+	ps->outsize = 0;
+}
+
+//it is being purged: everything goes, and it loads again when next played
+static void QDECL PCMStream_Close(sfx_t *sfx)
+{
+	pcmstream_t *ps = sfx->decoder.buf;
+	memset(&sfx->decoder, 0, sizeof(sfx->decoder));
+	sfx->loadstate = SLS_NOTLOADED;
+	if (ps)
+	{
+		if (ps->close)
+			ps->close(ps);
+		BZ_Free(ps->src);
+		BZ_Free(ps->out);
+		BZ_Free(ps);
+	}
+}
+
+qboolean S_PCMStream_Setup(pcmstream_t *ps, int rate, int channels, usamplepos_t srcframes)
+{
+	extern cvar_t snd_linearresample, snd_loadas8bit, snd_loadasstereo;
+	double scale;
+
+	memset(ps, 0, sizeof(*ps));
+	if (snd_speed <= 0 || snd_loadas8bit.ival || snd_loadasstereo.ival || rate <= 0 || channels < 1 || channels > 2 || !srcframes)
+		return false;	//(ResampleSfx would convert them)
+	if (srcframes * channels * sizeof(short) < PCMSTREAM_MIN_BYTES)
+		return false;
+
+	//how SND_ResampleStream would have resampled it, and its arithmetic to the letter
+	if (rate == snd_speed)
+		ps->mode = 0;
+	else if (rate < snd_speed)
+		ps->mode = snd_linearresample.ival?1:2;
+	else if (snd_linearresample.ival > 1)
+		return false;	//LINEARDOWNSCALE averages across frames
+	else
+		ps->mode = 2;
+	if (ps->mode)
+	{
+		scale = rate / (double)snd_speed;
+		ps->infrac = floor(scale * 65536);
+		ps->outmain = (int)((int)srcframes / scale) - ((ps->mode == 1)?(int)floor(1.0 / scale):0);
+	}
+
+	ps->channels = channels;
+	ps->srcframes = srcframes;
+	ps->outrate = snd_speed;
+	ps->outframes = srcframes * (snd_speed / (double)rate);	//ResampleSfx's length
+	return ps->outframes > 0;
+}
+
+void S_PCMStream_Attach(sfx_t *s, pcmstream_t *ps)
+{
+	s->loopstart = -1;
+	s->decoder.buf = ps;
+	s->decoder.decodedata = PCMStream_Decode;
+	s->decoder.querydata = PCMStream_Query;
+	s->decoder.ended = PCMStream_Ended;
+	s->decoder.purge = PCMStream_Close;
+}
+
+/*
+A long 16 bit PCM wav, streamed from its file: WAVSTREAM_READ_FRAMES source frames read at a time. Not for files a
+ruleset hashes (never read whole, they could not be checked) or wavs with cue loops (GetWavinfo's).
+*/
+#define WAVSTREAM_READ_FRAMES	32768	//0.74 s of CD audio
+typedef struct
+{
+	vfsfile_t *file;
+	qofs_t dataofs;		//where the samples start
+} wavsource_t;
+
+static qboolean WavSource_Fill(pcmstream_t *ps, usamplepos_t first, usamplepos_t last)
+{
+	wavsource_t *w = ps->ctx;
+	size_t framebytes = ps->channels * sizeof(short);
+	usamplepos_t count;
+	int got;
+
+	if (first >= ps->srcstart && last < ps->srcstart + ps->srccount)
+		return true;
+
+	count = max(last - first + 1, WAVSTREAM_READ_FRAMES);
+	count = min(count, ps->srcframes - first);
+	ps->srccount = 0;
+	if (!S_PCMStream_Grow(ps, count))
+		return false;
+	if (!VFS_SEEK(w->file, w->dataofs + (qofs_t)first * framebytes))
+		return false;
+	got = VFS_READ(w->file, ps->src, count * framebytes);
+	if (got <= 0)
+		return false;
+	count = got / framebytes;
+	COM_SwapLittleShortBlock(ps->src, count * ps->channels);
+	ps->srcstart = first;
+	ps->srccount = count;
+	return last < first + count;
+}
+
+static void WavSource_Close(pcmstream_t *ps)
+{
+	wavsource_t *w = ps->ctx;
+	VFS_CLOSE(w->file);
+	BZ_Free(w);
+}
+
+//true if it set the sound up as a stream of filename; false to load it as before
+static qboolean S_LoadWavStream(sfx_t *s, const char *filename)
+{
+	extern cvar_t snd_ignorecueloops;
+	vfsfile_t *f;
+	qbyte hdr[40];
+	char ext[8];
+	qofs_t filelen, pos, chunklen, dataofs = 0, datalen = 0;
+	int format = 0, channels = 0, rate = 0, blockalign = 0, bits = 0;
+	qboolean havefmt = false, havedata = false;
+	pcmstream_t *ps;
+	wavsource_t *w;
+
+	COM_FileExtension(filename, ext, sizeof(ext));
+	if (Q_strcasecmp(ext, "wav") || Ruleset_FileChecked(s->name))
+		return false;
+
+	f = FS_OpenVFS(filename, "rb", FS_GAME);
+	if (!f)
+		return false;
+	filelen = VFS_GETLEN(f);
+	if (filelen < PCMSTREAM_MIN_BYTES || VFS_READ(f, hdr, 12) != 12 || memcmp(hdr, "RIFF", 4) || memcmp(hdr+8, "WAVE", 4))
+	{
+		VFS_CLOSE(f);
+		return false;
+	}
+
+	//the chunks, as GetWavinfo finds them: a chunk longer than the file is cut at its end, odd ones are padded
+	for (pos = 12; pos + 8 <= filelen; pos += 8 + chunklen + ((chunklen & 1) && pos + 8 + chunklen < filelen))
+	{
+		if (!VFS_SEEK(f, pos) || VFS_READ(f, hdr, 8) != 8)
+			break;
+		chunklen = hdr[4] | (hdr[5]<<8) | (hdr[6]<<16) | ((quint32_t)hdr[7]<<24);
+		if (hdr[7] & 0x80)
+			break;	//GetWavinfo stops at a negative length
+		chunklen = min(chunklen, filelen - pos - 8);
+		if (!memcmp(hdr, "fmt ", 4) && !havefmt && chunklen >= 16)
+		{
+			if (VFS_READ(f, hdr, min(chunklen, sizeof(hdr))) != (int)min(chunklen, sizeof(hdr)))
+				break;
+			havefmt = true;
+			format = hdr[0] | (hdr[1]<<8);
+			channels = hdr[2] | (hdr[3]<<8);
+			rate = hdr[4] | (hdr[5]<<8) | (hdr[6]<<16) | (hdr[7]<<24);
+			blockalign = hdr[12] | (hdr[13]<<8);
+			bits = hdr[14] | (hdr[15]<<8);
+			if (format == 0xfffe && chunklen >= 40 && (hdr[16] | (hdr[17]<<8)) >= 22 &&
+				!memcmp(hdr+24, "\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71", 16))
+				format = 1;	//WAVE_FORMAT_EXTENSIBLE holding plain pcm
+		}
+		else if (!memcmp(hdr, "cue ", 4) && chunklen >= 36-8 && !snd_ignorecueloops.ival)
+			break;	//a loop point: GetWavinfo's, so loaded whole
+		else if (!memcmp(hdr, "data", 4) && !havedata)
+		{
+			havedata = true;
+			dataofs = pos + 8;
+			datalen = chunklen;
+		}
+	}
+	ps = NULL;
+	w = NULL;
+	if (pos + 8 > filelen && havefmt && havedata && format == 1 && bits == 16 && blockalign == channels*2)
+	{	//(pos + 8 <= filelen: the walk stopped early, at a cue or a read failing)
+		ps = BZ_Malloc(sizeof(*ps));
+		w = BZ_Malloc(sizeof(*w));
+	}
+	if (!ps || !w || !S_PCMStream_Setup(ps, rate, channels, datalen / (2 * max(channels, 1))))
+	{
+		BZ_Free(ps);
+		BZ_Free(w);
+		VFS_CLOSE(f);
+		return false;
+	}
+	w->file = f;
+	w->dataofs = dataofs;
+	ps->ctx = w;
+	ps->fill = WavSource_Fill;
+	ps->close = WavSource_Close;
+	S_PCMStream_Attach(s, ps);
+	Con_DPrintf("Streaming %s: %i Hz, %i channels, %.1f s\n", filename, rate, channels, ps->outframes / (double)ps->outrate);
+	return true;
+}
+
 static void S_LoadedOrFailed (void *ctx, void *ctxdata, size_t a, size_t b)
 {
 	sfx_t *s = ctx;
@@ -1149,6 +1465,11 @@ static void S_LoadSoundWorker (void *ctx, void *ctxdata, size_t forcedecode, siz
 			else
 				Q_snprintfz(namebuffer, sizeof(namebuffer), "%s%s", prefixes[pre], name);
 
+			if (!forcedecode && S_LoadWavStream(s, namebuffer))
+			{	//(a long wav: a music track)
+				COM_AddWork(WG_MAIN, S_LoadedOrFailed, s, NULL, SLS_LOADED, 0);
+				return;
+			}
 			data = FS_LoadMallocFile(namebuffer, &filesize);
 			if (data)
 				break;

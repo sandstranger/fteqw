@@ -591,6 +591,29 @@ qboolean Ruleset_FileLoaded(const char *filename, const qbyte *filedata, size_t 
 #endif
 	return true;	//nothing restricting it.
 }
+//whether Ruleset_FileLoaded would hash this file's data, as it decides that
+qboolean Ruleset_FileChecked(const char *filename)
+{
+	size_t i;
+
+	if (ruleset_current && ruleset_current->filehashes)
+	{
+		for (i = 0; i < ruleset_current->filehashes; i++)
+		{
+			if (!strcmp(filename, ruleset_current->filehash[i].filename))
+				return true;
+		}
+		return false;
+	}
+#ifdef HAVE_LEGACY
+	for (i = 0; i < countof(modifiles); i++)
+	{
+		if (!strcmp(filename, modifiles[i].name) && (modifiles[i].flags & (cl.teamfortress?FMOD_TF:FMOD_DM)))
+			return true;
+	}
+#endif
+	return false;
+}
 void Validation_FlushFileList(void)
 {
 #ifdef HAVE_LEGACY

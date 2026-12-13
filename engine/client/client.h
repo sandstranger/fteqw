@@ -1890,6 +1890,7 @@ void		Ruleset_Scan(void);
 void		Ruleset_Shutdown(void);
 const char *Ruleset_GetRulesetName(void);
 qboolean	Ruleset_FileLoaded(const char *filename, const qbyte *filedata, size_t filesize);	//return false if the file is not permitted.
+qboolean	Ruleset_FileChecked(const char *filename);	//whether Ruleset_FileLoaded hashes this file (a loader that never reads it whole must not skip that)
 void	Validation_Apply_Ruleset(void);
 void	Validation_FlushFileList(void);
 void	Validation_CheckIfResponse(char *text);
