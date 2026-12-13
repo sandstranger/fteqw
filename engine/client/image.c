@@ -1,6 +1,9 @@
 #include "quakedef.h"
 #include "shader.h"
 #include "glquake.h"	//we need some of the gl format enums
+#ifdef FTE_ASTC
+#include "image_astcenc.h"
+#endif
 
 #ifdef __GNUC__
 #pragma
@@ -14508,6 +14511,124 @@ nextface:;
 	return mips;
 }
 
+#ifdef FTE_ASTC
+//ASTC textures on the OpenGL ES 3.2 renderer only (image_astcenc.h): the OpenGL ES 2.0 one (the launcher's legacy mode)
+//and the others upload as before
+qboolean Image_AstcEnabled(void)
+{
+	extern bool useGLes2_0Version();
+	return qrenderer == QR_OPENGL && !useGLes2_0Version();
+}
+
+static uploadfmt_t Image_AstcFormat(int blockwidth, int blockheight, qboolean srgb)
+{
+	static const struct
+	{
+		int w, h;
+		uploadfmt_t ldr, srgb;
+	} formats[] =
+	{
+		{4,4,	PTI_ASTC_4X4_LDR,	PTI_ASTC_4X4_SRGB},
+		{5,4,	PTI_ASTC_5X4_LDR,	PTI_ASTC_5X4_SRGB},
+		{5,5,	PTI_ASTC_5X5_LDR,	PTI_ASTC_5X5_SRGB},
+		{6,5,	PTI_ASTC_6X5_LDR,	PTI_ASTC_6X5_SRGB},
+		{6,6,	PTI_ASTC_6X6_LDR,	PTI_ASTC_6X6_SRGB},
+		{8,5,	PTI_ASTC_8X5_LDR,	PTI_ASTC_8X5_SRGB},
+		{8,6,	PTI_ASTC_8X6_LDR,	PTI_ASTC_8X6_SRGB},
+		{8,8,	PTI_ASTC_8X8_LDR,	PTI_ASTC_8X8_SRGB},
+		{10,5,	PTI_ASTC_10X5_LDR,	PTI_ASTC_10X5_SRGB},
+		{10,6,	PTI_ASTC_10X6_LDR,	PTI_ASTC_10X6_SRGB},
+		{10,8,	PTI_ASTC_10X8_LDR,	PTI_ASTC_10X8_SRGB},
+		{10,10,	PTI_ASTC_10X10_LDR,	PTI_ASTC_10X10_SRGB},
+		{12,10,	PTI_ASTC_12X10_LDR,	PTI_ASTC_12X10_SRGB},
+		{12,12,	PTI_ASTC_12X12_LDR,	PTI_ASTC_12X12_SRGB},
+	};
+	size_t i;
+	for (i = 0; i < countof(formats); i++)
+		if (formats[i].w == blockwidth && formats[i].h == blockheight)
+			return srgb?formats[i].srgb:formats[i].ldr;
+	return PTI_INVALID;
+}
+
+//The 2D RGBA8 levels the loader made of a texture as ASTC, in place: when the renderer takes the footprint and the
+//alpha survives (else they are left as they are, and go up uncompressed). Runs on the loader threads.
+static void Image_AstcMips(struct pendingtextureinfo *mips, unsigned int flags, const char *name)
+{
+	fteastc_level_t levels[countof(mips->mip)];
+	void *blocks[countof(mips->mip)];
+	size_t sizes[countof(mips->mip)];
+	qboolean bgra, srgb, opaque, transparent = false;
+	int blockwidth, blockheight;
+	uploadfmt_t fmt;
+	unsigned int i;
+	size_t p;
+
+	if (!Image_AstcEnabled() || mips->type != PTI_2D || mips->mipcount < 1 || (flags & (IF_RENDERTARGET|IF_PALETTIZE)))
+		return;
+	//the engine's own tables ($colourmap and the like) are read texel by texel; runtime textures are not loaded here
+	if (name && (*name == '$' || !strncmp(name, "***", 3)))
+		return;
+	switch(mips->encoding)
+	{
+	case PTI_RGBA8:			bgra = false;	srgb = false;	opaque = false;	break;
+	case PTI_RGBX8:			bgra = false;	srgb = false;	opaque = true;	break;
+	case PTI_BGRA8:			bgra = true;	srgb = false;	opaque = false;	break;
+	case PTI_BGRX8:			bgra = true;	srgb = false;	opaque = true;	break;
+	case PTI_RGBA8_SRGB:	bgra = false;	srgb = true;	opaque = false;	break;
+	case PTI_RGBX8_SRGB:	bgra = false;	srgb = true;	opaque = true;	break;
+	case PTI_BGRA8_SRGB:	bgra = true;	srgb = true;	opaque = false;	break;
+	case PTI_BGRX8_SRGB:	bgra = true;	srgb = true;	opaque = true;	break;
+	default:
+		return;	//(compressed already, paletted, float, ...)
+	}
+	for (i = 0; i < mips->mipcount; i++)
+	{
+		if (!mips->mip[i].data || mips->mip[i].depth != 1 || !mips->mip[i].width || !mips->mip[i].height ||
+			mips->mip[i].datasize < (size_t)mips->mip[i].width*mips->mip[i].height*4)
+			return;
+		levels[i].data = mips->mip[i].data;
+		levels[i].width = mips->mip[i].width;
+		levels[i].height = mips->mip[i].height;
+		if (!opaque && !transparent)
+		{	//(alpha is the 4th byte in both orders)
+			const qbyte *px = mips->mip[i].data;
+			for (p = 3; p < (size_t)levels[i].width*levels[i].height*4; p += 4)
+			{
+				if (px[p] != 255)
+				{
+					transparent = true;
+					break;
+				}
+			}
+		}
+	}
+	//the interface and normal maps 1:1 (4x4), the world's opaque textures the launcher's block size
+	FTEASTC_Footprint((flags & (IF_UIPIC|IF_TRYBUMP))?FTEASTC_DETAIL:FTEASTC_WORLD, transparent, &blockwidth, &blockheight);
+	fmt = Image_AstcFormat(blockwidth, blockheight, srgb);
+	if (fmt == PTI_INVALID || !sh_config.texfmt[fmt])
+		return;	//(the renderer does not take that footprint)
+	if (!FTEASTC_Compress(levels, mips->mipcount, bgra, srgb, opaque, transparent, blockwidth, blockheight, blocks, sizes))
+		return;
+	for (i = 0; i < mips->mipcount; i++)
+	{
+		if (mips->mip[i].needfree)
+			BZ_Free(mips->mip[i].data);
+		mips->mip[i].data = blocks[i];
+		mips->mip[i].datasize = sizes[i];
+		mips->mip[i].needfree = true;
+	}
+	mips->encoding = fmt;
+}
+
+static void Image_AstcStats_f(void)
+{
+	char stats[512];
+	Con_Printf("%s\n", FTEASTC_Describe());
+	FTEASTC_Stats(stats, sizeof(stats));
+	Con_Printf("%s", stats);
+}
+#endif
+
 //loads from a single mip. takes ownership of the data.
 static qboolean Image_LoadRawTexture(texid_t tex, unsigned int flags, void *rawdata, void *palettedata, int imgwidth, int imgheight, uploadfmt_t fmt)
 {
@@ -14527,6 +14648,9 @@ static qboolean Image_LoadRawTexture(texid_t tex, unsigned int flags, void *rawd
 	fmt &= ~PTI_FULLMIPCHAIN;
 	Image_GenerateMips(mips, flags);
 	Image_ChangeFormatFlags(mips, flags, fmt, tex->ident);
+#ifdef FTE_ASTC
+	Image_AstcMips(mips, flags, tex->ident);	//(OpenGL ES 3.2)
+#endif
 
 	Image_FixupImageSize(tex, imgwidth, imgheight, mips->mip[0].depth);
 	if (flags & IF_NOWORKER)
@@ -14576,6 +14700,9 @@ qboolean Image_LoadTextureFromMemory(texid_t tex, int flags, const char *iname, 
 				Image_DecompressFormat(mips, fname);
 			Image_GenerateMips(mips, flags | sampling);
 		}
+#ifdef FTE_ASTC
+		Image_AstcMips(mips, flags | sampling, iname);	//(OpenGL ES 3.2)
+#endif
 		tex->flags |= sampling;
 		BZ_Free(tex->fallbackdata);
 		tex->fallbackdata = NULL;
@@ -15944,6 +16071,9 @@ void Image_Init(void)
 
 	Cmd_AddCommandD("r_imagelist", Image_List_f, "Prints out a list of the currently-known textures.");
 	Cmd_AddCommandD("r_imageformats", Image_Formats_f, "Prints out a list of the usable hardware pixel formats.");
+#ifdef FTE_ASTC
+	Cmd_AddCommandD("r_astcstats", Image_AstcStats_f, "Prints the ASTC textures' settings and counts (OpenGL ES 3.2).");
+#endif
 #endif
 }
 

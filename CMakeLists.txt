@@ -1085,15 +1085,24 @@ IF(ANDROID)
 	#android sucks. everything is a library. so we build the engine as a shared library and completely ignore dedicated servers+tools
 	SET(FTE_ENGINE_FTEDROID true CACHE BOOL "Compile ftedroid engine shared library.")
 	IF(FTE_ENGINE_FTEDROID)
+		#ASTC textures on the OpenGL ES 3.2 renderer (engine/client/image_astcenc.cpp): the app's
+		#astc-encoder (app/src/main/jni/astcencsources)
+		ENABLE_LANGUAGE(CXX)
+		IF(NOT TARGET astctex)
+			MESSAGE(FATAL_ERROR "ftedroid: the astctex target (astcencsources) is missing")
+		ENDIF()
 		ADD_LIBRARY(ftedroid MODULE
 			${FTE_ARCH_FILES}
 			${FTE_COMMON_FILES}
 			${FTE_CLIENT_FILES}
             ${FTE_SERVER_FILES}
+			engine/client/image_astcenc.cpp
+			engine/client/astc_texture_cache.cpp
 		)
 		SET_TARGET_PROPERTIES(ftedroid PROPERTIES COMPILE_DEFINITIONS "${FTE_LIB_DEFINES};${FTE_DEFINES};${FTE_REVISON}")
+		TARGET_COMPILE_DEFINITIONS(ftedroid PRIVATE FTE_ASTC=1)
 		TARGET_INCLUDE_DIRECTORIES(ftedroid PUBLIC ${FTE_INCLUDES})
-		TARGET_LINK_LIBRARIES(ftedroid ${FTE_LIBS} ${libpng_LIBRARY} AndroidGraphicsLayer)
+		TARGET_LINK_LIBRARIES(ftedroid ${FTE_LIBS} ${libpng_LIBRARY} AndroidGraphicsLayer astctex)
 	ENDIF()
 ELSE()
 	#systems that actually have executables...

@@ -8465,6 +8465,15 @@ static void DrawMeshes_Passes(void)
 						"","#ALPHATEST=>0.0","#ALPHATEST=<0.5","#ALPHATEST=>=0.5",
 						"#UC","#ALPHATEST=>0.0#UC","#ALPHATEST=<0.5#UC","#ALPHATEST=>=0.5#UC"
 					};
+#ifdef FTE_ASTC
+					//the ASTC textures' alpha may be off by up to 16 of 255 (image_astcenc.h): "drawn where not
+					//transparent" tests above that, so that no transparent texel comes through
+					if (Image_AstcEnabled())
+					{
+						modes[1] = "#ALPHATEST=>0.0647";
+						modes[5] = "#ALPHATEST=>0.0647#UC";
+					}
+#endif
 					shaderstate.programfixedemu[emumode] = Shader_FindGeneric(va("fixedemu%s", modes[emumode]), QR_OPENGL);
 					if (!shaderstate.programfixedemu[emumode])
 						break;
