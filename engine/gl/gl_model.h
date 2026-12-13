@@ -79,6 +79,7 @@ typedef unsigned char boneidx_t;
 typedef boneidx_t bone_vec4_t[4];
 
 struct doll_s;
+struct srcragdoll_s;	//FTESurf Patch 2309: com_mesh.h
 void rag_uninstanciateall(void);
 void rag_flushdolls(qboolean force);
 void rag_freedoll(struct doll_s *doll);
@@ -427,6 +428,7 @@ typedef struct
 #define SURF_DRAWALPHA		0x10000
 #define SURF_NODRAW			0x20000	//set on non-vertical halflife water submodel surfaces
 #define SURF_DETACHED		0x40000	//face not coplanar with the node it is filed under (misc_external_mesh bake); mark visible before the world walk so it does not pop
+#define SURF_DISPLACEMENT	0x80000	//FTESurf Patch 2303: a Source displacement (HL2 plugin); batched apart (BEF_DISPLACEMENT) for r_wireframe_displacements
 
 // !!! if this is changed, it must be changed in asm_draw.h too !!!
 typedef struct
@@ -1248,6 +1250,18 @@ typedef struct model_s
 	//0..255 like getlight; false = none there.  NULL = none.  APPEND-ONLY; set only on an exe answering
 	//plugmodeltail2293_name.  CSQC getlight(org, 1) reads it.
 	qboolean		(*LightPointLightmap)(struct model_s *model, const vec3_t start, const vec3_t end, vec3_t res);
+	//FTESurf Patch 2309: a Source MDL's ragdoll from its .phy (hl2 plugin; com_mesh.h srcragdoll_t); false = none (no .phy,
+	//one solid, unreadable).  NULL = none.  APPEND-ONLY; set only on an exe answering plugmodeltail2309_name.
+	//skel_ragupdate "dollsource" reads it.
+	qboolean		(*SourceRagdoll)(struct model_s *model, struct srcragdoll_s *out);
+	//FTESurf Patch 2307: r_blendsort 1's order across materials (r_surf.c Surf_BlendRuns). blendmark[ebobatch] (0..blendmarks-1)
+	//is set for a SHADER_SORT_BLEND world batch; the hl2 plugin's VBSP_EMIT_SURF then appends that batch to blendlog in walk
+	//order, front to back (Surf_BlendNote). The engine owns both and each view's range; blendlogoverflow abandons the view's
+	//log. APPEND-ONLY; the plugin writes them only on an exe answering plugmodeltail2307_name.
+	unsigned char	*blendmark;
+	struct batch_s	**blendlog;
+	unsigned int	blendmarks, numblendlog, maxblendlog;
+	qboolean		blendlogoverflow;
 } model_t;
 
 //FTESurf Patch 1911: a world batch about to take its first mesh of this view; lists it once per top-level view.
@@ -1271,6 +1285,19 @@ static inline void Surf_ChainNote(model_t *m, struct batch_s *b)
 	}
 }
 
+//FTESurf Patch 2307: a world batch just given a mesh by the walk; logged when it is a blended one (see model_t.blendmark).
+static inline void Surf_BlendNote(model_t *m, struct batch_s *b)
+{
+	unsigned int k = b->user.bmodel.ebobatch;
+	if (k < m->blendmarks && m->blendmark[k])
+	{
+		if (m->numblendlog < m->maxblendlog)
+			m->blendlog[m->numblendlog++] = b;
+		else
+			m->blendlogoverflow = qtrue;
+	}
+}
+
 #define MDLF_EMITREPLACE     0x0001 // particle effect engulphs model (don't draw)
 #define MDLF_EMITFORWARDS    0x0002
 #define MDLF_NODEFAULTTRAIL  0x0004
@@ -1290,6 +1317,7 @@ static inline void Surf_ChainNote(model_t *m, struct batch_s *b)
 #define MDLF_SOURCELOD      0x20000 // Patch 1810: a Source studio model whose surfaces' mindist/maxdist are VTX switch points
 #define MDLF_GOLDSRCBSP     0x40000 // BSP30 on disk; fg_halflife can also be inferred for Quake BSPs
 #define MDLF_LMPADDED       0x8000 // Patch 1275: its lightmap blocks have the border bicubic sampling needs (Surf_NewMap tells the shaders)
+#define MDLF_QUAKELMPSKIN   0x80000 // Patch 2294: an MD5 skinned from the Quake remaster's 8-bit .lmp beside it (r_quake_nearest)
 
 //============================================================================
 #endif	// __MODEL__

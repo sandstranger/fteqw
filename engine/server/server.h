@@ -738,6 +738,7 @@ typedef struct client_s
 //speed cheat testing
 #define NEWSPEEDCHEATPROT
 	float msecs;
+	float msecs_spare;	//FTESurf P2315: move time the 500 ms cap clipped off at an arrival gap (up to 500), spent when a command finds the bank short
 #ifndef NEWSPEEDCHEATPROT
 	int msec_cheating;
 	float last_check;
@@ -1454,6 +1455,9 @@ void SV_QCStatPtr(int type, void *ptr, int statnum);
 void SV_ClearQCStats(void);
 
 void SV_SendClientMessages (void);
+#ifdef NEWSPEEDCHEATPROT
+void SV_CreditMoveTime (void);	// P2312: in SV_ReadPacket and before SV_ReadPackets
+#endif
 
 void SV_SendLightstyle(client_t *cl, sizebuf_t *forcemsg, int style, qboolean initial);
 void VARGS SV_Multicast (vec3_t origin, multicast_t to);

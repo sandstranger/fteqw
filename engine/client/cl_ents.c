@@ -3065,7 +3065,7 @@ void CLQ1_DrawPolyEdges(shader_t *shader, vecV_t *verts, int n, float r, float g
 /*FTESurf Patch 1201: how surf_view and ent_view draw brush faces.  Bit 1: translucent planes
   instead of Patch 331's ordered dither (the coverage becomes the opacity).  Bit 0: every face
   edged too; ent_view's hover and clip hulls were always edged, so it adds the in-view set's.*/
-cvar_t surf_view_style = CVARFD("surf_view_style", "1", CVAR_ARCHIVE, "FTESurf Patch 1201. How surf_view and ent_view draw brush faces: 0 = ordered dither, 1 = dither with edges, 2 = translucent planes, 3 = translucent planes with edges. surf_view_fill (and ent_view's own levels) is the dither coverage or the planes' opacity.");
+cvar_t surf_view_style = CVARFD("surf_view_style", "1", CVAR_ARCHIVE, "How surf_view and ent_view draw surfaces. 0 dotted fill, 1 dotted fill with edges, 2 see-through planes, 3 see-through planes with edges.");
 #define OVERLAY_EDGES(s)	((s) & 1)
 #define OVERLAY_BLEND(s)	((s) & 2)
 static const char *CLQ1_OverlayStyleName (int style)
@@ -3792,10 +3792,10 @@ along an edge, so it has no face of its own -- which is why mode 1 looks identic
 with bevels on and off.  That is correct and is the reason mode 2 exists.
 ==================================================
 */
-cvar_t r_showbrushes			= CVARFD("r_showbrushes", "0", CVAR_CHEAT, "FTESurf Patch 319. Draw world brush COLLISION hulls as wireframe, for brushes that have no renderable faces (nodraw clip brushes are invisible by construction -- VBSP emits no faces for them). 1 = the brush as built. 2 = the SWEPT hull, every plane offset by the player box support, i.e. the surface your origin is actually stopped by -- this is the one that shows what hl2_brushbevels changes. Orange = PLAYERCLIP, green = SOLID, blue = anything else.");
-cvar_t r_showbrushes_dist		= CVARFD("r_showbrushes_dist", "768", CVAR_CHEAT, "r_showbrushes: only draw brushes within this many units of the view. A whole map's brush hulls will overflow the line buffer and then nothing draws at all.");
-cvar_t r_showbrushes_mask		= CVARFD("r_showbrushes_mask", "0", CVAR_CHEAT, "r_showbrushes: if non-zero, only draw brushes whose contents share a bit with this mask. 65536 (0x10000) is PLAYERCLIP alone, which is usually what you want -- 0 draws every solid brush near you and is unreadable indoors.");
-cvar_t r_showbrushes_fill		= CVARFD("r_showbrushes_fill", "0.25", CVAR_CHEAT, "FTESurf Patch 331. r_showbrushes: shade each brush FACE with an ordered dither as well as edging it, so a hull reads as a volume and not as a wire cage. The value is the dither COVERAGE in 0..1 (1/16 steps: 0.25 is four of sixteen screen pixels), not a blend alpha -- the fill is opaque geometry with a discard, so forty overlapping faces of one hull stipple over each other with no sort decision. 0 = the wireframe only, the Patch 319 picture.");
+cvar_t r_showbrushes			= CVARFD("r_showbrushes", "0", 0, "Show invisible collision shapes as wireframe. 1 as built, 2 the shape your player box actually hits. Orange is player clip, green solid, blue other.");
+cvar_t r_showbrushes_dist		= CVARFD("r_showbrushes_dist", "768", 0, "r_showbrushes: only draw brushes within this many units of the view. A whole map's brush hulls will overflow the line buffer and then nothing draws at all.");
+cvar_t r_showbrushes_mask		= CVARFD("r_showbrushes_mask", "0", 0, "r_showbrushes: if non-zero, only draw brushes whose contents share a bit with this mask. 65536 (0x10000) is PLAYERCLIP alone, which is usually what you want -- 0 draws every solid brush near you and is unreadable indoors.");
+cvar_t r_showbrushes_fill		= CVARFD("r_showbrushes_fill", "0.25", 0, "Fill r_showbrushes shapes with a dotted shade so they look solid. From 0 (wireframe only) to 1 (densest).");
 
 #if defined(Q2BSPS) || defined(Q3BSPS)
 struct brushviz_s
@@ -3813,6 +3813,8 @@ struct brushviz_s
 	float		fillalpha;
 	int		nolines;	//Patch 331 addendum: fill-only pass (the in-view set)
 	qboolean teleport;	//P693: CSQC's entity classname, not brush contents
+	qboolean usecolour;	//FTESurf Patch 2325: r_wireframe_clips/_triggers draw in their own colour
+	vec3_t colour;
 	qboolean transform;
 	vec3_t origin, axis[3];
 };
@@ -3844,7 +3846,8 @@ static void CLQ1_DrawOneBrush (void *ctx, const q2cbrush_t *brush)
 		}
 	}
 
-	if (v->teleport)							{r=1.0; g=0.12; b=0.12;}
+	if (v->usecolour)							{r=v->colour[0]; g=v->colour[1]; b=v->colour[2];}	//FTESurf Patch 2325
+	else if (v->teleport)						{r=1.0; g=0.12; b=0.12;}
 	else if (brush->contents & FTECONTENTS_PLAYERCLIP)	{r=1.0; g=0.35; b=0.10;}
 	else if (brush->contents & FTECONTENTS_SOLID)	{r=0.25; g=0.80; b=0.25;}
 	else											{r=0.40; g=0.55; b=1.00;}
@@ -3953,6 +3956,147 @@ void CLQ1_AddVisibleBrushes(void)
 		Con_Printf("r_showbrushes %i: %i brush(es), %i face(s) within %g units, mask 0x%x%s\n",
 			r_showbrushes.ival, v.brushes, v.faces, d, v.mask,
 			v.expand?" (SWEPT hull: offset by the 32x32x62 player box, so it hangs below the brush)":"");
+	}
+#endif
+}
+
+/*FTESurf Patch 2325 (Lex, 14 Dec: "r_wireframe separate colours for ... trigger and clip brushes"): neither has a face
+  the renderer draws (hl2_hidetools gives tool faces a nodraw shader, and world batches drop those), so they cannot ride
+  the wireframe pass. Their brushes can: clips from the world's BIH (PLAYERCLIP/MONSTERCLIP contents, as r_showbrushes
+  mask 0x30000), triggers from each trigger_* entity's own submodel BIH (its "*N" in the entity lump, posed by its keys,
+  as SurfView_Teleports does). Lines only, depth-tested (a see-through line from a scene-tri batch draws nothing:
+  Patch 331), within r_wireframe_tools_dist, in r_wireframe_colour_clips / _triggers. r_wireframe on its own shows them too.*/
+#if defined(Q2BSPS) || defined(Q3BSPS)
+#define WF_TRIGGERS_MAX 1024
+static struct
+{
+	model_t *world;
+	int count;
+	struct {model_t *mod; vec3_t origin, angles, mins, maxs;} t[WF_TRIGGERS_MAX];
+} wf_triggers;
+static void CLQ1_WireframeTriggerList(void)
+{
+	const char *data = Mod_GetEntitiesString(cl.worldmodel);
+	char key[256], value[1024], cn[128], mdl[64];
+	vec3_t org, ang;
+	model_t *mod;
+	wf_triggers.world = cl.worldmodel;
+	wf_triggers.count = 0;
+	while (data && (data = COM_ParseOut(data, key, sizeof(key))) && key[0] == '{')
+	{
+		*cn = *mdl = 0;
+		VectorClear(org);
+		VectorClear(ang);
+		while ((data = COM_ParseOut(data, key, sizeof(key))) && key[0] != '}')
+		{
+			if (!(data = COM_ParseOut(data, value, sizeof(value))))
+				break;
+			if (!strcmp(key, "classname"))
+				Q_strncpyz(cn, value, sizeof(cn));
+			else if (!strcmp(key, "model"))
+				Q_strncpyz(mdl, value, sizeof(mdl));
+			else if (!strcmp(key, "origin"))
+				sscanf(value, "%f %f %f", &org[0], &org[1], &org[2]);
+			else if (!strcmp(key, "angles"))
+				sscanf(value, "%f %f %f", &ang[0], &ang[1], &ang[2]);
+			else if (!strcmp(key, "angle"))
+				ang[1] = atof(value);
+		}
+		if (!data)
+			break;
+		if (strncmp(cn, "trigger_", 8) || mdl[0] != '*' || wf_triggers.count >= WF_TRIGGERS_MAX)
+			continue;
+		mod = Mod_ForName(Mod_FixName(mdl, cl.worldmodel->publicname), MLV_SILENT);
+		if (!mod || mod->loadstate != MLS_LOADED || !mod->cnodes)
+			continue;
+		wf_triggers.t[wf_triggers.count].mod = mod;
+		VectorCopy(org, wf_triggers.t[wf_triggers.count].origin);
+		VectorCopy(ang, wf_triggers.t[wf_triggers.count].angles);
+		VectorAdd(org, mod->mins, wf_triggers.t[wf_triggers.count].mins);	//angles ignored for the cull: a little generous
+		VectorAdd(org, mod->maxs, wf_triggers.t[wf_triggers.count].maxs);
+		if (ang[0] || ang[1] || ang[2])
+		{	//a rotated trigger: cull on the sphere that holds it
+			float rad = max(VectorLength(mod->mins), VectorLength(mod->maxs));
+			VectorSet(wf_triggers.t[wf_triggers.count].mins, org[0]-rad, org[1]-rad, org[2]-rad);
+			VectorSet(wf_triggers.t[wf_triggers.count].maxs, org[0]+rad, org[1]+rad, org[2]+rad);
+		}
+		wf_triggers.count++;
+	}
+}
+#endif
+void CLQ1_AddWireframeTools(void)
+{
+#if defined(Q2BSPS) || defined(Q3BSPS)
+	struct brushviz_s v;
+	vec3_t mins, maxs, fwd, right, up;
+	vec4_t colour;
+	float d;
+	int i, k, clips = R_WireframeMode(R_WF_CLIP), triggers = R_WireframeMode(R_WF_TRIGGER), cb = 0, tb = 0, tn = 0;
+	static int lastclips, lasttriggers;
+	if ((!clips && !triggers) || !cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED || !cl.worldmodel->cnodes)
+	{
+		lastclips = lasttriggers = 0;
+		return;
+	}
+	if (R2D_Flush)
+		R2D_Flush();
+	d = R_WireframeToolsDist();
+	VectorSet(mins, r_refdef.vieworg[0]-d, r_refdef.vieworg[1]-d, r_refdef.vieworg[2]-d);
+	VectorSet(maxs, r_refdef.vieworg[0]+d, r_refdef.vieworg[1]+d, r_refdef.vieworg[2]+d);
+	memset(&v, 0, sizeof(v));
+	v.shader = R_RegisterShader("hullshader", SUF_NONE,
+		"{\n"
+			"polygonoffset\n"
+			"{\n"
+				"map $whiteimage\n"
+				"rgbgen vertex\n"
+			"}\n"
+		"}\n");
+	v.usecolour = true;
+	if (clips)
+	{
+		R_WireframeColour(R_WF_CLIP, colour);
+		VectorCopy(colour, v.colour);
+		v.mask = FTECONTENTS_PLAYERCLIP|FTECONTENTS_MONSTERCLIP;
+		BIH_EnumBrushes(cl.worldmodel, mins, maxs, CLQ1_DrawOneBrush, &v);
+		cb = v.brushes;
+	}
+	if (triggers)
+	{
+		vec3_t all0 = {-131072, -131072, -131072}, all1 = {131072, 131072, 131072};
+		if (wf_triggers.world != cl.worldmodel)
+			CLQ1_WireframeTriggerList();
+		R_WireframeColour(R_WF_TRIGGER, colour);
+		VectorCopy(colour, v.colour);
+		v.mask = 0;
+		for (i = 0; i < wf_triggers.count; i++)
+		{
+			for (k = 0; k < 3; k++)
+				if (wf_triggers.t[i].maxs[k] < mins[k] || wf_triggers.t[i].mins[k] > maxs[k])
+					break;
+			if (k < 3)
+				continue;
+			v.transform = (wf_triggers.t[i].origin[0] || wf_triggers.t[i].origin[1] || wf_triggers.t[i].origin[2] ||
+				wf_triggers.t[i].angles[0] || wf_triggers.t[i].angles[1] || wf_triggers.t[i].angles[2]);
+			if (v.transform)
+			{
+				AngleVectors(wf_triggers.t[i].angles, fwd, right, up);
+				VectorCopy(wf_triggers.t[i].origin, v.origin);
+				VectorCopy(fwd, v.axis[0]);
+				VectorNegate(right, v.axis[1]);
+				VectorCopy(up, v.axis[2]);
+			}
+			BIH_EnumBrushes(wf_triggers.t[i].mod, all0, all1, CLQ1_DrawOneBrush, &v);
+			tn++;
+		}
+		tb = v.brushes - cb;
+	}
+	if (clips != lastclips || triggers != lasttriggers)
+	{	//one readout when turned on: a blank screen should say why
+		lastclips = clips;
+		lasttriggers = triggers;
+		Con_Printf("r_wireframe tools within %g units: %i clip brush(es); %i of %i trigger entities, %i brush(es)\n",
+			d, cb, tn, triggers ? wf_triggers.count : 0, tb);
 	}
 #endif
 }
@@ -4203,8 +4347,8 @@ entities the prediction collides with.  ENGINE_PATCHES.md, Patches 776 and 818.
 #define SURFVIEW_CLIP	1
 #define SURFVIEW_TELE	2
 #define SURFVIEW_WALL	0.1f	//pm_source.c's ramp band (Patch 131): below this a face is a wall
-cvar_t surf_view_dist = CVARFD("surf_view_dist", "8192", 0, "FTESurf Patch 776. surf_view draws faces within this many units of the view.");
-cvar_t surf_view_fill = CVARFD("surf_view_fill", "0.25", 0, "FTESurf Patch 776. surf_view's dither coverage (0..1 in 1/16 steps), or the planes' opacity when surf_view_style is translucent (Patch 1201).");
+cvar_t surf_view_dist = CVARFD("surf_view_dist", "8192", 0, "How far from you, in units, surf_view draws surfaces.");
+cvar_t surf_view_fill = CVARFD("surf_view_fill", "0.25", 0, "How dense the surf_view dotted fill is, from 0 to 1, or how solid the planes are in see-through styles.");
 static qboolean surfview_on;
 
 #if defined(Q2BSPS) || defined(Q3BSPS)
@@ -6594,7 +6738,7 @@ void CL_TransitionEntities (void)
   CL_LinkPacketEntities found them again for every entity every frame (VBSP_FindTouchedLeafs: ~3% of a bhop_canals frame),
   though nearly all of them -- doors at rest, triggers' brushes, props -- do not move; the walk depends on nothing else.
   cl_entleafmemo 0 = walk every frame.*/
-cvar_t cl_entleafmemo = CVARD("cl_entleafmemo", "1", "FTESurf Patch 1911: a network entity whose box has not moved keeps the map leaves it was found to touch instead of walking the map's tree for them every frame. 0 = walk every frame.");
+cvar_t cl_entleafmemo = CVARD("cl_entleafmemo", "1", "Speeds up drawing by remembering where still objects are. 0 off, 1 on.");
 typedef struct
 {
 	vec3_t mins, maxs;
@@ -7335,6 +7479,7 @@ void CL_LinkPacketEntities (void)
 	CLQ1_AddVisibleBBoxes();
 	CLQ1_AddVisibleHulls();
 	CLQ1_AddVisibleBrushes();	//FTESurf Patch 319
+	CLQ1_AddWireframeTools();	//FTESurf Patch 2325
 	CLQ1_AddHoverBrushes();	//FTESurf Patch 331
 	CLQ1_AddSurfView();	//FTESurf Patch 776
 

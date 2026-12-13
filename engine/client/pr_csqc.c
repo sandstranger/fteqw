@@ -311,6 +311,7 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 		csqcg.predmove_bvfired = csqcg.predmove_offset = NULL;
 		csqcg.predmove_bvset = csqcg.predmove_bvsetflag = csqcg.predmove_wasground = NULL;
 		csqcg.predmove_onground = csqcg.predmove_pmtype = csqcg.predmove_buttons = csqcg.predmove_fixangle = NULL;
+		csqcg.predmove_ticks = NULL;
 		csqcg.predmove_mins = csqcg.predmove_maxs = csqcg.predmove_anglesnap = csqcg.predmove_cmdangles = NULL;
 		csqcg.input_sequence = NULL;
 		csqcg.input_angles = csqcg.input_movevalues = csqcg.input_buttons = csqcg.input_impulse = csqcg.input_lightlevel = csqcg.input_servertime = NULL;
@@ -5206,6 +5207,7 @@ static void QCBUILTIN PF_cs_runplayerphysics (pubprogfuncs_t *prinst, struct glo
 
 	movevars.bunnyspeedcap = cl.bunnyspeedcap;
 	movevars.coordtype = cls.netchan.message.prim.coordtype;
+	movevars.noclipsmoothtau = CL_NoclipSmoothTau();	//FTESurf Patch 2301
 	if (csqc_playerseat >= 0 && cl.playerview[csqc_playerseat].playernum+1 == ent->xv->entnum)
 	{
 		movevars.entgravity = cl.playerview[csqc_playerseat].entgravity;
@@ -7800,7 +7802,8 @@ static void QCBUILTIN PF_quake_player_physics(pubprogfuncs_t *prinst, struct glo
 		extern cvar_t cl_quake_player;
 		// After a cold restart the preference and mount persist, but a
 		// fresh process has not executed quake_player.cfg's plug_load.
-		if (!cl_quake_player.ival || (!csqc_world.rbe && !Plug_EnsureQuakeBox3D()))
+		// FTESurf Patch 2309: a nonzero argument (Source ragdolls) needs no Quake preference.
+		if ((!cl_quake_player.ival && !(prinst->callargc > 0 && G_FLOAT(OFS_PARM0))) || (!csqc_world.rbe && !Plug_EnsureQuakeBox3D()))
 			return;
 #endif
 		if (!csqc_world.rbe)
@@ -8581,6 +8584,7 @@ static struct {
 	{"argv_end_index",			PF_argv_end_index,			516},
 	{"buf_cvarlist",			PF_buf_cvarlist,			517},
 	{"cvar_description",		PF_cvar_description,		518},
+	{"cvar_setdescription",		PF_cvar_setdescription,		0},	//FTESurf Patch 2302
 
 	{"gettimef",				PF_gettimef,				519},
 	{"gettimed",				PF_gettimed,				0},
@@ -10098,8 +10102,8 @@ static void CSQC_PredAngDump_f(void);
 void CSQC_RegisterCvarsAndThings(void)
 {
 	Cmd_AddCommand("coredump_csqc", CSQC_CoreDump);
-	Cmd_AddCommandD("predangle_dump", CSQC_PredAngDump_f, "Prints and clears the cl_predict_angledebug log (FTESurf Patch 396).");
-	Cmd_AddCommandD("skysegment_info", CS_SkySegmentInfo_f, "FTESurf Patch 1886: the skysegment builtin's state and how many of its answers since the last call settled a sprite sky test without a trace.");
+	Cmd_AddCommandD("predangle_dump", CSQC_PredAngDump_f, "Debug: print and clear the cl_predict_angledebug log.");
+	Cmd_AddCommandD("skysegment_info", CS_SkySegmentInfo_f, "Debug: show sky test statistics since the last call.");
 	Cmd_AddCommand ("extensionlist_csqc", PR_CSExtensionList_f);
 	Cmd_AddCommandD("cl_cmd", CSQC_GameCommand_f, "Calls the csqc's GameCommand function");
 	Cmd_AddCommand("breakpoint_csqc", CSQC_Breakpoint_f);
@@ -12332,6 +12336,8 @@ void CSQC_PredictPlayerMove(int seat, const usercmd_t *cmd, const float *preorig
 		VectorCopy(pmove.player_maxs, csqcg.predmove_maxs);
 	if (csqcg.predmove_pmtype)
 		*csqcg.predmove_pmtype = pmove.pm_type;
+	if (csqcg.predmove_ticks)	//FTESurf P2305: a piece shorter than the tick left runs no tick but still touches
+		*csqcg.predmove_ticks = pmove.ticksrun;
 	if (csqcg.predmove_buttons)
 		*csqcg.predmove_buttons = cmd->buttons;
 	if (csqcg.predmove_cmdangles)

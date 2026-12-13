@@ -1761,6 +1761,30 @@ static qboolean VMT_IsKnownIgnoredBlock(const char *key)
 static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line);
 
 /*
+FTESurf Patch 2308: the shader-named fallback block CS:S's material system merges over the material's keys on a DX9
+card (materialsystem.so: after the DX-level names it tries "hdr_dx9", then "hdr" -- only while HDR is on -- then "dx9",
+each bare or as "<shader>_<suffix>", and takes the first found). HL2's citadel_tilefloor016a is $envmaptint .6 at the
+top and .01 + a normal-map-alpha mask in LightmappedGeneric_DX9 / _HDR_DX9; skipped, surf_fruits' walls mirrored
+the default cubemap at 0.6. 147 HL2 and 9 CS:S materials carry these blocks (mostly that tint fix and $bumpmap).
+Returns 0..2 (lower wins) or -1.
+*/
+qboolean vmt_hdrmap = true;	//Source enables HDR only on a map with HDR lighting; mod_vbsp.c sets it from usehdr
+static int VMT_FallbackRank(const char *type, const char *key)
+{
+	static const char *suffix[3] = {"hdr_dx9", "hdr", "dx9"};
+	size_t tl = strlen(type);
+	int r;
+	for (r = vmt_hdrmap ? 0 : 2; r < 3; r++)
+	{
+		if (!Q_strcasecmp(key, suffix[r]))
+			return r;
+		if (tl && !Q_strncasecmp(key, type, tl) && key[tl] == '_' && !Q_strcasecmp(key + tl + 1, suffix[r]))
+			return r;
+	}
+	return -1;
+}
+
+/*
 FTESurf Patch 1731: a DX-level conditional block (">=dx90", "<dx90_20b", "<=dx81", ...) as Source's material system
 evaluates it on a current GPU (dxlevel 98, ps2.0b): true blocks merge into the material over its own keys, false ones
 are DX8 fallbacks. Skipped wholesale before, so HL2's canal water lost $refractamount .2 and $reflectentities 1 (Valve:
@@ -2477,7 +2501,8 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 {	//assumes the open { was already parsed, but will parse the close.
 	char *replace = NULL;
 	char *dxblock[4];	//FTESurf Patch 1731: true DX-level blocks, merged after the material's own keys
-	int ndx = 0, i;
+	char *fbblock = NULL;	//FTESurf Patch 2308: the shader-named fallback block, see VMT_FallbackRank
+	int ndx = 0, i, rank, fbrank = 3;
 	com_tokentype_t ttype;
 	char key[MAX_OSPATH];
 	char value[MAX_OSPATH];
@@ -2527,6 +2552,11 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 				else if (dxtrue)
 					Con_DPrintf("%s: more than %i true DX-level blocks; \"%s\" not applied\n", fname, (int)countof(dxblock), key);
 			}
+			else if (st && (rank = VMT_FallbackRank(st->type, key)) >= 0)
+			{
+				if (rank < fbrank)
+					fbrank = rank, fbblock = line;
+			}
 			else if (VMT_IsKnownIgnoredBlock(key))
 				;	//nettest: Source per-DX/HDR shader-variant sub-block (vertexlitgeneric_dx9, Proxies, …) — benign
 			else if (st)	//nettest: only warn about UNKNOWN blocks at the material TOP level. Nested sub-blocks recurse with st==NULL — e.g. every proxy entry inside "Proxies" (GaussianNoise/PlayerProximity/Add/Subtract/Multiply/Equals/Sine/Clamp/…). FTE handles no nested blocks, so they're all benign noise.
@@ -2548,6 +2578,10 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 				linear light, which this renderer does not do.*/
 				cond = srgbkey = !Q_strcasecmp(qmark, "$fogcolor");
 			}
+			else if (!Q_strcasecmp(key, "hdr"))	//FTESurf Patch 2308: Source's GetHDRType() != NONE, see vmt_hdrmap
+				cond = vmt_hdrmap;
+			else if (!Q_strcasecmp(key, "ldr"))
+				cond = !vmt_hdrmap;
 			else
 			{
 				Con_DPrintf("%s: Unknown vmt conditional \"%s\"\n", fname, key);
@@ -3042,6 +3076,8 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 	}
 	for (i = 0; i < ndx; i++)
 		VMT_ParseBlock(fname, st, dxblock[i]);
+	if (!ndx && fbblock)	//Patch 2308: Source's cascade takes one block, the DX-level names before these
+		VMT_ParseBlock(fname, st, fbblock);
 	if (replace)
 		VMT_ParseBlock(fname, st, replace);
 	return line;
@@ -3259,6 +3295,39 @@ static void VMT_NoSnow(const vmtstate_t *st, char *progargs, size_t size)
 {
 	if (st->decal || st->decalsrc || st->translucent || st->vertexalpha_on || (st->alphaval > 0 && st->alphaval < 1))
 		Q_strlcat(progargs, "#NOSNOW", size);
+}
+
+/*FTESurf Patch 2320 (Lex, 14 Dec: surf_fruits "cubemaps still insane"): which $envmap values name a cube the map's
+  cubemap build makes -- the literal env_cubemap, and the names vbsp patches in for it: maps/<map>/c<x>_<y>_<z> and
+  maps/<map>/cubemapdefault (".vtf" / ".hdr" optional). A map compiled without buildcubemaps ships vbsp's stand-in for
+  all of them, a bright sky picture (surf_fruits: average ~200/255), and every such surface mirrors it at full tint.*/
+static qboolean VMT_EnvmapBuildDependent(const char *e)
+{
+	const char *b;
+	int n = 0;
+	if (!Q_strcasecmp(e, "env_cubemap"))
+		return true;
+	if (Q_strncasecmp(e, "maps/", 5) && Q_strncasecmp(e, "materials/maps/", 15))
+		return false;
+	b = strrchr(e, '/');
+	b = b ? b + 1 : e;
+	if (!Q_strncasecmp(b, "cubemapdefault", 14))
+		return !b[14] || b[14] == '.';
+	if (*b != 'c' && *b != 'C')
+		return false;
+	for (b++; ; b++)
+	{	//c<int>_<int>_<int>
+		if (*b == '-')
+			b++;
+		if (*b < '0' || *b > '9')
+			return false;
+		while (*b >= '0' && *b <= '9')
+			b++;
+		if (++n == 3)
+			return !*b || *b == '.';
+		if (*b != '_')
+			return false;
+	}
 }
 
 static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char *shortname, void (*LoadMaterialString)(parsestate_t *ps, const char *script))
@@ -3532,6 +3601,11 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 			//curbatch->envmap -- see the sentinel emit in the shared tail.
 			if (!strcmp(st->envmap, "env_cubemap") && hl2_envcubemap && hl2_envcubemap->ival)
 				st->wantenvcube = true;
+			//FTESurf Patch 2320: a cube that exists only once the mapper builds cubemaps. On a map that never did,
+			//the shaders scale it by hl2_envmap_unbuilt (read at draw time, so a material shared with a map that
+			//did build its cubemaps stays at full strength there).
+			if (VMT_EnvmapBuildDependent(st->envmap) && strlen(progargs) + 12 < sizeof(progargs))
+				Q_strlcat(progargs, "#ENVDEFAULT", sizeof(progargs));
 		}
 	}
 

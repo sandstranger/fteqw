@@ -37,6 +37,9 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!cvar3f r_shadows_sundir=0 0 -1\n"
 "!!cvarf gl_overbright\n"
 "!!cvarf r_autoexposure_sky=1\n"
+"!!cvarf r_lightmap=0\n"
+"!!cvarf hl2_envmap_unbuilt=0.25\n"
+"!!cvarf hl2_cubemaps_unbuilt=0\n"
 "!!cvarf r_shadows_bias=0.5\n"
 "!!cvarf r_shadows_worldbias=0\n"
 "!!cvarf r_snowcover=0\n"
@@ -308,6 +311,30 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 "uniform float cvar_gl_overbright;\n"
 "uniform float cvar_r_autoexposure_sky; //FTESurf Patch 1811: Source exposes the envmap with the rest of the pixel\n"
+//FTESurf Patch 2329 (Lex, 14 Dec: "a cvar for lightmap ... the world in a solid white texture with the lightmap
+//drawn on it, and also in point filtering mode ... r_lightmap 0/1/2 did nothing"): r_lightmap 1 = white surfaces
+//under their lightmap (the engine's own r_lightmap shader never reaches a Source material), 2 = the same with each
+//lightmap texel drawn as a block (snapped to texel centres with e_lmsize, as the bicubic filter reads it).
+"uniform float cvar_r_lightmap;\n"
+"vec2 lmview_c(vec2 c)\n"
+"{\n"
+"return (cvar_r_lightmap > 1.5) ? (floor(c * e_lmsize.xy) + 0.5) * e_lmsize.zw : c;\n"
+"}\n"
+"vec3 lightmap_view()\n"
+"{\n"
+"#ifdef LIGHTSTYLED\n"
+"return texture2D(s_lightmap0, lmview_c(lm0)).rgb * e_lmscale[0].rgb + texture2D(s_lightmap1, lmview_c(lm1)).rgb * e_lmscale[1].rgb +\n"
+"texture2D(s_lightmap2, lmview_c(lm2)).rgb * e_lmscale[2].rgb + texture2D(s_lightmap3, lmview_c(lm3)).rgb * e_lmscale[3].rgb;\n"
+"#else\n"
+"return texture2D(s_lightmap, lmview_c(lm0)).rgb * e_lmscale.rgb;\n"
+"#endif\n"
+"}\n"
+"uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt; //FTESurf Patch 2320\n"
+"#ifdef ENVDEFAULT //FTESurf Patch 2320: a build-dependent cube (env_cubemap / vbsp's c*_*_* / cubemapdefault) on a map that never built one\n"
+"#define ENVBUILT mix(1.0, cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt)\n"
+"#else\n"
+"#define ENVBUILT 1.0\n"
+"#endif\n"
 "vec3 lightmap_fragment()\n"
 "{\n"
 "vec3 lightmaps;\n"
@@ -687,7 +714,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 
 
 "vec3 cube_c = reflect(-eyevector, normal_f.rgb);\n"
-"vec3 cube_tint = vec3(ENVTINT);\n"
+"vec3 cube_tint = vec3(ENVTINT) * ENVBUILT; //FTESurf Patch 2320\n"
 "vec3 cube_sat = vec3(ENVSAT);\n"
 "cube_c = cube_c.x * invsurface[0] + cube_c.y * invsurface[1] + cube_c.z * invsurface[2];\n"
 "cube_c = (m_model * vec4(cube_c.xyz, 0.0)).xyz;\n"
@@ -811,6 +838,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "outcol.rgb += fog3additive(fsum);\n"
 "}\n"
 "#endif\n"
+"if (cvar_r_lightmap > 0.5) outcol.rgb = lightmap_view(); //FTESurf Patch 2329\n"
 "gl_FragColor = outcol;\n"
 "}\n"
 "#endif\n"
@@ -990,6 +1018,9 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!cvar3f r_shadows_sundir=0 0 -1\n"
 "!!cvarf gl_overbright\n"
 "!!cvarf r_autoexposure_sky=1\n"
+"!!cvarf r_lightmap=0\n"
+"!!cvarf hl2_envmap_unbuilt=0.25\n"
+"!!cvarf hl2_cubemaps_unbuilt=0\n"
 "!!cvarf r_shadows_bias=0.5\n"
 "!!cvarf r_shadows_worldbias=0\n"
 "!!cvarf r_snowcover=0\n"
@@ -1221,6 +1252,30 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 "uniform float cvar_gl_overbright;\n"
 "uniform float cvar_r_autoexposure_sky; //FTESurf Patch 1811: Source exposes the envmap with the rest of the pixel\n"
+//FTESurf Patch 2329 (Lex, 14 Dec: "a cvar for lightmap ... the world in a solid white texture with the lightmap
+//drawn on it, and also in point filtering mode ... r_lightmap 0/1/2 did nothing"): r_lightmap 1 = white surfaces
+//under their lightmap (the engine's own r_lightmap shader never reaches a Source material), 2 = the same with each
+//lightmap texel drawn as a block (snapped to texel centres with e_lmsize, as the bicubic filter reads it).
+"uniform float cvar_r_lightmap;\n"
+"vec2 lmview_c(vec2 c)\n"
+"{\n"
+"return (cvar_r_lightmap > 1.5) ? (floor(c * e_lmsize.xy) + 0.5) * e_lmsize.zw : c;\n"
+"}\n"
+"vec3 lightmap_view()\n"
+"{\n"
+"#ifdef LIGHTSTYLED\n"
+"return texture2D(s_lightmap0, lmview_c(lm0)).rgb * e_lmscale[0].rgb + texture2D(s_lightmap1, lmview_c(lm1)).rgb * e_lmscale[1].rgb +\n"
+"texture2D(s_lightmap2, lmview_c(lm2)).rgb * e_lmscale[2].rgb + texture2D(s_lightmap3, lmview_c(lm3)).rgb * e_lmscale[3].rgb;\n"
+"#else\n"
+"return texture2D(s_lightmap, lmview_c(lm0)).rgb * e_lmscale.rgb;\n"
+"#endif\n"
+"}\n"
+"uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt; //FTESurf Patch 2320\n"
+"#ifdef ENVDEFAULT //FTESurf Patch 2320: a build-dependent cube (env_cubemap / vbsp's c*_*_* / cubemapdefault) on a map that never built one\n"
+"#define ENVBUILT mix(1.0, cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt)\n"
+"#else\n"
+"#define ENVBUILT 1.0\n"
+"#endif\n"
 "vec3 lightmap_fragment()\n"
 "{\n"
 "vec3 lightmaps;\n"
@@ -1604,7 +1659,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 //FTESurf Patch 1811: in LINEAR light, as Source: cube * mask * tint, contrast, saturation, then the tonemap scale (the
 //exposure, r_autoexposure_sky^2.2) and the add onto the linear diffuse, encoded after (this cube is sRGB-encoded).
 "#ifdef ENVSRCSPEC\n"
-"vec3 cube_tint = vec3(ENVTINT);\n"
+"vec3 cube_tint = vec3(ENVTINT) * ENVBUILT; //FTESurf Patch 2320\n"
 "vec3 cube_sat = vec3(ENVSAT);\n"
 "vec3 spec = pow(textureCube(s_reflectcube, cube_c).rgb, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl); //snow is matte\n"
 "spec *= cube_tint;\n"
@@ -1613,7 +1668,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + spec * pow(cvar_r_autoexposure_sky, 2.2), vec3(1.0/2.2));\n"
 //FTESurf Patch 268 B: without #ENVSRCSPEC, today's line, verbatim.
 "#else\n"
-"diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + (pow(textureCube(s_reflectcube, cube_c).rgb, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl)) * pow(cvar_r_autoexposure_sky, 2.2), vec3(1.0/2.2));\n"
+"diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + (pow(textureCube(s_reflectcube, cube_c).rgb, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl)) * pow(cvar_r_autoexposure_sky, 2.2) * ENVBUILT, vec3(1.0/2.2));\n"
 //FTESurf Patch 268 B: end of the ENVSRCSPEC wrapper.
 "#endif\n"
 "#endif\n"
@@ -1624,6 +1679,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 //refl was a constant zero, so #ENVFROMBASE on a transition material has
 //never reflected anything until now.)
 "diffuse_f.a *= float(ALPHA);\n"
+"if (cvar_r_lightmap > 0.5) diffuse_f.rgb = lightmap_view(); //FTESurf Patch 2329\n"
 
 "#ifdef NOFOG\n"
 "gl_FragColor = diffuse_f;\n"
@@ -1809,6 +1865,8 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!cvar3f r_shadows_sunlm=0 0 0\n"
 "!!cvar3f r_shadows_sundir=0 0 -1\n"
 "!!cvarf r_autoexposure_sky=1\n"
+"!!cvarf hl2_envmap_unbuilt=0.25\n"
+"!!cvarf hl2_cubemaps_unbuilt=0\n"
 
 // envmaps only
 "!!samps =REFLECTCUBEMASK reflectmask reflectcube\n"
@@ -1907,6 +1965,12 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 //in place of the light fold's directional term (a cube from one trace at its origin, on a half-lambert ramp: the
 //corrugated ramp drew flat where Momentum's grooves go dark).
 "uniform float cvar_r_autoexposure_sky; //FTESurf Patch 1811: Source exposes the envmap with the rest of the pixel\n"
+"uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt; //FTESurf Patch 2320\n"
+"#ifdef ENVDEFAULT //FTESurf Patch 2320: a build-dependent cube (env_cubemap / vbsp's c*_*_* / cubemapdefault) on a map that never built one\n"
+"#define ENVBUILT mix(1.0, cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt)\n"
+"#else\n"
+"#define ENVBUILT 1.0\n"
+"#endif\n"
 "#if defined(FAKESHADOWS) && !defined(VC) && !defined(AMBIENTCUBE)\n"
 "#define LIVESUN\n"
 "varying vec3 lsun_t; //toward the sun in (s, t, n)\n"
@@ -2340,7 +2404,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 //FTESurf Patch 268 B: end of the ENVSRCMASK wrapper.
 "#endif\n"
 
-"vec3 cube_tint = vec3(ENVTINT);\n"
+"vec3 cube_tint = vec3(ENVTINT) * ENVBUILT; //FTESurf Patch 2320\n"
 "vec3 cube_sat = vec3(ENVSAT);\n"
 
 //FTESurf Patch 268 B: Source's envmap term, under #ENVSRCSPEC --
@@ -5520,6 +5584,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!ver 110\n"
 "!!permu FOG\n"
 "!!samps diffuse\n"
+"!!cvarf hl2_detail_dist\n"
 
 "#include \"sys/defs.h\"\n"
 
@@ -5527,9 +5592,11 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 //mod_vbsp.c VBSP_DetailBuild.  v_normal carries the billboard: x along the viewer's horizontal right,
 //y up, z 1 when fully screen-aligned (orientation 1); 0,0,0 for a sprite or shape the map fixed in
 //place, whose corner is already in v_position.
-//MAXD/FADE are cl_detaildist/cl_detailfade after env_detail_controller: alpha falls off in squared
-//distance from (MAXD-FADE)^2 to MAXD^2. Dither coverage so cells need no back-to-front sort.
-//An explicitly translucent atlas contributes sampled opacity; authored cutouts still test at MASK.
+//MAXD/FADE are cl_detaildist/cl_detailfade after env_detail_controller, both times hl2_detail_dist (P2308,
+//live): alpha falls off in squared distance from (MAXD-FADE)^2 to MAXD^2. Coverage, so cells need no
+//back-to-front sort: alpha-to-coverage under MSAA, else a screen-space dither (P2308: the dither drew
+//every soft grass edge as a stipple at full resolution). An explicitly translucent atlas contributes
+//sampled opacity; authored cutouts still test at MASK.
 "#ifndef MAXD\n"
 "#define MAXD 1200.0\n"
 "#endif\n"
@@ -5547,6 +5614,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 
 "varying vec2 tex_c;\n"
 "varying vec4 vex_color;\n"
+"uniform float cvar_hl2_detail_dist;\n"
 
 "#ifdef VERTEX_SHADER\n"
 "void main ()\n"
@@ -5562,8 +5630,9 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "up = normalize(cross(normalize(d), right));\n"
 "pos += right * v_normal.x + up * v_normal.y;\n"
 "}\n"
-"float far2 = float(MAXD) * float(MAXD);\n"
-"float near = max(float(MAXD) - float(FADE), 0.0);\n"
+"float k = clamp(cvar_hl2_detail_dist, 0.25, 8.0); //mod_vbsp.c VBSP_DetailDraw culls with the same clamp\n"
+"float far2 = float(MAXD) * k * float(MAXD) * k;\n"
+"float near = max(float(MAXD) - float(FADE), 0.0) * k;\n"
 "vex_color = v_colour;\n"
 "vex_color.a = clamp((far2 - dot(d, d)) / max(far2 - near * near, 1.0), 0.0, 1.0);\n"
 "tex_c = v_texcoord;\n"
@@ -5589,13 +5658,25 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#ifdef TEXOPACITY\n"
 "coverage *= c.a;\n"
 "#endif\n"
+"#ifdef FTE_ALPHACOVERAGE\n"
+"if (e_alphacoverage > 0.0)\n"
+"{\n"
+"if (coverage <= 0.0)\n"
+"discard;\n"
+"}\n"
+"else\n"
+"#endif\n"
 //One threshold for opacity and distance so both attenuate coverage independently.
 "if (coverage < 1.0 && coverage <= fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))))\n"
 "discard;\n"
 "gl_FragColor = fog4(vec4(c.rgb * vex_color.rgb, 1.0));\n"
-"#if defined(DETAIL_MASKED) && defined(FTE_ALPHACOVERAGE)\n"
+"#ifdef FTE_ALPHACOVERAGE\n"
 "if (e_alphacoverage > 0.0)\n"
-"gl_FragColor.a = min(a2c, 1.0);\n"
+"#ifdef DETAIL_MASKED\n"
+"gl_FragColor.a = min(a2c, 1.0) * coverage;\n"
+"#else\n"
+"gl_FragColor.a = coverage;\n"
+"#endif\n"
 "#endif\n"
 "}\n"
 "#endif\n"

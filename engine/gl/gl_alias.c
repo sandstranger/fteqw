@@ -45,6 +45,7 @@ extern cvar_t r_noaliasshadows;
 extern cvar_t r_lodscale, r_lodbias;
 extern cvar_t r_model_mincoverage;	//nettest Patch 100: screen-coverage entity cull
 extern cvar_t r_batchsort;	//FTESurf Patch 831
+extern cvar_t mod_quake_nearest;	//FTESurf Patch 2294
 #if defined(VKQUAKE) && defined(RTLIGHTS)
 extern qboolean VKBE_SourceAliasBatches(unsigned int entindex, entity_t *ent, batch_t **batches);
 #endif
@@ -935,6 +936,9 @@ static shader_t *GL_ChooseSkin(galiasinfo_t *inf, model_t *model, int surfnum, e
 				unsigned	scaled_width, scaled_height;
 				//FTESurf Patch 2273: ready on the frame first drawn (a worker upload drew one frame with blank layers)
 				unsigned int cmnow = Sys_IsMainThread()?IF_NOWORKER:0;
+				//FTESurf Patch 2294: the Quake remaster player point-filtered (r_quake_nearest), as its legacy texnums
+				if ((model->engineflags & MDLF_QUAKELMPSKIN) && mod_quake_nearest.ival)
+					cmnow |= IF_NEAREST;
 				qbyte		*inrow;
 
 				cm->texnum.base = r_nulltex;
@@ -4371,13 +4375,13 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 #ifdef HALFLIFEMODELS
 	extern qboolean R_HalfLife_CullStaticModel(const entity_t *rent);
 	extern void R_HalfLife_GenerateMainBatches(entity_t *rent, batch_t **batches);
-	extern cvar_t r_wireframe, r_outline;
+	extern cvar_t r_outline;
 	qboolean goldsrcmain = bemode == BEM_STANDARD && !r_refdef.recurse && !r_secondaryview &&
 		!(r_refdef.flags & RDF_NOWORLDMODEL) && r_refdef.stereomethod == STEREO_OFF &&
 		(qrenderer == QR_OPENGL || qrenderer == QR_VULKAN) && cl.worldmodel &&
 		cl.worldmodel->type == mod_brush && (cl.worldmodel->engineflags & MDLF_GOLDSRCBSP);
 	qboolean cullstudio = goldsrcmain && !(r_novis.ival & 4);
-	qboolean cachestudio = goldsrcmain && !r_lightprepass && !r_wireframe.ival && !r_outline.ival &&
+	qboolean cachestudio = goldsrcmain && !r_lightprepass && !R_WireframeAny() && !r_outline.ival &&
 		!r_refdef.globalfog.density && r_lightmap_scale.value && r_refdef.hdr_value;
 #ifdef RTLIGHTS
 	cachestudio = cachestudio && (!r_shadow_realtime_world.ival || r_shadow_realtime_world_lightmaps.value);
@@ -4587,7 +4591,7 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 			safeswitch(emodel->type)
 			{
 			case mod_brush:
-				if (r_drawentities.ival == 2 && cls.allow_cheats)	//2 is considered a cheat, because it can be used as a wallhack (whereas mdls are not normally considered as occluding).
+				if (r_drawentities.ival == 2)	//FTESurf Patch 2297: no longer gated on cls.allow_cheats
 					continue;
 				if (emodel->lightmaps.maxstyle >= cl_max_lightstyles)
 					R_BumpLightstyles(emodel->lightmaps.maxstyle);

@@ -1,5 +1,494 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2329 — r_lightmap on Source maps, point-sampled, allowed on lobbies (client exe; hl2 plugin vmt shaders)
+
+**Problem (Lex, 14 Dec).** "I wanted to see the world in a solid white texture with the lightmap drawn on it, and also in point filtering mode, I tried r_lightmap 0/1/2 and it did nothing ... allow on lobbies too." r_lightmap swaps in a lightmap-only builtin only inside the engine's own BSP shader generators (gl_shader.c), which a plugin VMT material never reaches, and it was CVAR_SEMICHEAT.
+
+**Change.** renderer.c: r_lightmap is CVAR_RENDERERCALLBACK|CVAR_SHADERSYSTEM only (not SEMICHEAT, not archived), with a description. vmt/lightmapped.glsl and vmt/transition.glsl read `!!cvarf r_lightmap`: above 0.5 the pixel is the lightmap alone (every style, times e_lmscale); above 1.5 each lightmap coordinate is snapped to its texel centre with e_lmsize first. in_generic.c records r_lightmap in the journal's render table (P2297's rule: recorded, not judged; hidcheck reports any listed name generically).
+
+**Verified.** surf_fruits start, GL: r_lightmap 0/1/2 screenshots (normal, white walls under the lightmap, the same blocky); no GLSL errors in the log. Engine 0 new warnings. **Limits.** Models keep their textures (a world view). On Quake/GoldSrc maps 2 draws as 1 (the engine builtin; gl_lightmap_nearest + vid_reload for blocks). Vulkan's vmt shaders unchanged.
+
+## Patch 2328 — "Add friend" from the main menu: the signer takes op add (client exe; surfd; menu QC)
+
+**Problem (Lex, 14 Dec).** "Add an add as friend button to the main menu player menu, when viewing a profile." The menu's signed Friends path had no add (surfd menu_target, CL_FriendsSign), and a test pinned "menu cannot add". Also: the in-server player card's Stats page "can be too short and cuts off runs".
+
+**Change.** cl_receipt.c CL_FriendsSign: op `add`, who an 8-hex mark or 12-hex handle, signed only while disconnected (P1009's gate already refuses posts while a remote server is connected; a loopback game is refused too, as tournament/storyedit). surfd social.py: menu_target accepts add with a MARK; menu_read takes the write lock for it and runs befriend(), answering refusals with ok 0 (200) so the menu shows the reason. Menu: an "Add friend" chip on another player's profile (not shown for friends or someone already asked); on a lobby it sends `cmd friend add <who>`. cl_avatar.qc: the card is 56 text rows tall (was 38) on a Stats page, within the screen.
+
+**Verified.** surfd test_social 93/93 (the old "menu cannot add" test now pins: a banned account is refused; new test: add, "You already added them", not yourself, bad mark refused at the challenge). Engine 0 new warnings, QC 0 new warnings. **Limits.** Main-menu adds need this engine (a client release) and a surfd generation; until then the chip explains it and works on a lobby. Not rigged (needs linked accounts).
+
+## Patch 2327 — Tournament polish: smooth cards, champion camera, quicker crown, ghosts, spectator row, one list (game QC)
+
+**Problem (Lex, 14 Dec).** Centre cards "point filtered" with "a flare where it grows and shrinks"; the champion shown as a 2D card only; after the final the HUD said "Next round in 0:15" before the champion card; knocked-out players could only spectate; a spectator's own row ran the watched player's clock; two player lists, the tournament's small.
+
+**Change.** cl_tourfx.qc: seven single-size linear bakes (32-224 px); TFx_Text draws a line from the bake chosen by its settled size (a pop only scales it; one slot with four bakes switched bakes mid-pop) and UI-face text from a linear UI font. Tour_ChampCam: while the champion card plays, viewers' camera faces the winner (body yaw + 200), orbits at hud_tour_champcam_spin deg/s, the mouse turns it (Tour_ChampMouse), via surf_camera_view; not for the winner. sv_tournament.qc: Tour_ResultsWait 4 s once the snapshot names a champion (tq_crowned), 15 s otherwise (advance, Tour_Remaining, the clock line); client labels "We have a champion!" / "Champion in". Tour_CanSurf: a knocked-out player who typed !play surfs that round as a ghost (role 3: nothing scores, no *tqplayer); !watch spectates again; the HUD hint says so. cl_players.qc: an engine spectator's own row shows "spectating". Tour_Hud replaces the player list during a tournament (Tour_HudActive): 8.5/11 px text at scale 1 (was 6.5/9), 360 wide, 12 rows, spectators listed, knocked-out faded, the watched player highlighted.
+
+**Verified.** fteqcc 0 new warnings, qcframes clean; zone hashes and Tour_Observe untouched (no re-qualification). **Limits.** Not rigged in a live tournament (needs surfd); Lex's check pending.
+
+## Patch 2326 — Online Players and Friends sooner; online friends first; trophies say "..." (menu QC)
+
+**Problem (Lex, 14 Dec).** Online Players and Friends "takes forever to load"; online friends were below offline ones; trophies "just says 0". Measured: the challenge answers in 15 ms on the LAN and the Pi verifies a signature in 0.2 ms, so the wait was the menu's: the Online tab asked only once open and hid any list older than 16 s; Friends every 5 s plus chat every 8 s was 19.5 of the account's 20 requests a minute; surfd counts a friend at the main menu as offline; the Story total drew 0 until progress arrived (and for good when the menu does not know who you are).
+
+**Change.** m_friends.qc: Online Players fetched in the background every 30 s while the menu is up (its own budget), an in-flight one waited for, a list up to 2 minutes old kept on screen while it refreshes ("Updating..."); Friends every 8 s; MF_Swap puts friends online in a lobby or the main menu first. m_story.qc: "..." / "-" with a line saying why instead of 0; pending progress re-asked for about two minutes.
+
+**Verified.** fteqcc 0 new warnings. **Limits.** Not rigged (needs a linked account). The server still counts a new medal only after its receipt is verified (the sweep); surf_cinder is in no Story/Event list.
+
+## Patch 2325 — r_wireframe parts for sprites, particles, clip and trigger brushes (client exe)
+
+**Problem (Lex, 14 Dec).** "r_wireframe separate colours for sprites/particles/trigger and clip brushes." P2303's parts left these as one "other" colour, and tool faces have nodraw shaders that world batches drop, so clips and triggers had no wireframe at all.
+
+**Change.** renderer.c: r_wireframe_sprites/_particles/_clips/_triggers and their r_wireframe_colour_*, r_wireframe_tools_dist (1536). gl/vk WireKind: BEF_PARTICLE batches (new tag bit 15, set on p_script.c's scene tris) and sprite entities. cl_ents.c CLQ1_AddWireframeTools: clip brushes from the world BIH (PLAYERCLIP|MONSTERCLIP), trigger_* entities' submodel BIHs from the entity lump (posed by origin/angles, culled by distance), drawn as depth-tested lines in their colours, with a one-line readout when turned on.
+
+**Verified.** surf_kitsune stage 2: "52 trigger entities, 2 near, 2 brush(es); 2 clip brushes"; r_wireframe 1 screenshot. Engine 0 new warnings. **Limits.** Clip/trigger lines are depth-tested (a see-through scene-tri line draws nothing, P331). Vulkan: colours per kind, on/off only (P2303).
+
+## Patch 2324 — Main-menu chat: first click focuses; in a lobby it sends (menu QC)
+
+**Problem (Lex, 14 Dec).** "Gotta click twice on the chat and it doesn't work when in a lobby/server." sui hover is rebuilt only by mouse motion, and while the keyboard cursor is active the motion that wakes the mouse is swallowed, so the first click acted on stale hover. Connected, MC_Send refused by design (the engine signs only reads then).
+
+**Change.** sui_sys.qc: _sui_rehover(); a click that wakes the mouse cursor rebuilds hover at the pointer first. m_chat.qc: connected, the line goes the in-game chat's way: `cmd say` (via cl_safetmp) and `cmd friend message -` for the room (not !commands), or `cmd friend message <who>` to a friend.
+
+**Verified.** fteqcc 0 new warnings. Not rigged.
+
+## Patch 2323 — A departed player's room line is not echoed back to their lobby (lobby server QC)
+
+**Problem (Lex, 14 Dec).** "Erik: ok / server: Erik left / [surf_nuclear S1] Erik: ok". Social_Reply drops a relayed room line only while Social_HereWho finds its sender, asked when the 5 s poll answers.
+
+**Change.** sv_social.qc: the lobby remembers who posted a room line from it (16 senders, 2 minutes); a relayed line from one of them carrying this lobby's map tag is dropped.
+
+**Verified.** fteqcc 0 new warnings. **Limits.** Another lobby on the same map within 2 minutes of the same sender would also drop their line there.
+
+## Patch 2322 — Quake crash bodies: hold, limits, hats, floating bodies, axe, head items (client QC)
+
+**Problem (Lex, 14 Dec).** Blood and body limits; the oldest body should go with its gun/axe/hat; a hat on every body until it goes; hold the crash camera until a key; bodies frozen in the air after a reset; the axe stuck under the arm; hats/crowns flicker and the crown sits too low.
+
+**Change.** cl_quake_blood_max (64) caps kept splats. QP_KeepAftermath gives up the oldest by qpa_kept (was qpa_born, which a wake resets, and the oldest moving one). hud_crash_hold (1): no "joke complete" end; a key leaves (Joke_SkipKey honours it with hud_crash_skip 0). A kept body still or asleep with no floor under its hip (24-unit box, 64 down) is pushed awake (impulse), and removed after four pushes that do not move it. Weapons spawn 12/8 units out through the hand and the axe pops as the gun. Hats_Kit: a crash body gets its hat even inside the last crash's off-window; the 12 s fade no longer applies to a body's hat (an else bound to a debug line). QP_HeadFrame uses the Head joint's own frame (-v_right up, v_up face; bind pose is a y/z swap), falling back to Neck->Head; the crown sits 4.5 up and 0.7 forward at radius 4.9 (was 1.2 up, radius 4.4, inside a 4.5-wide skull); the Santa hat 5 up, 1.2 forward.
+
+**Verified.** Measured from the remaster player.md5mesh: skull top 7.5 above the Head joint, radius 3.9-4.5 at the crown band; the axe is dropped whole (142 rigid triangles, none left on the body). hud_player card A/B: control crown over the face, fix on top of the head. fteqcc 0 new warnings. **Limits.** The crash rig did not trigger a crash in this overlay (control too): hold, hats, floating bodies and the axe await Lex's check. The stiff body on bhop_canals is not reproduced.
+
+## Patch 2321 — Christmas deep snow covers big start zones; Settings switches (client QC; glsl)
+
+**Problem (Lex, 14 Dec).** Deep snow did not cover big start zones; wanted a switch for it and snowflakes all the time.
+
+**Change.** cl_xmas.qc: a zone wider than XMAS_PSIZE gets up to 3x3 patches (XMAS_PATCHES 12), each a whole number of units and at most 1024, meeting on a shared row of traces; shared sides ride glowmod's fractions (.25 low, .5 high) and ftesurf_snowpatch2.glsl keeps them at full depth. A zone that no longer fits whole takes the old centred patch. Settings rows "Deep snow at starts" (r_xmas_snowpatch) and "Snow everywhere" (r_snow_indoor, now archived).
+
+**Verified.** surf_kitsune: each 1136-unit start gets two 568-unit patches with the shared-side flags; no groove at the seam in the screenshot. fteqcc 0 new warnings.
+
+## Patch 2320 — Reflections of an unbuilt cubemap scaled (hl2 plugin; vmt shaders)
+
+**Problem (Lex, 14 Dec).** "surf_fruits cubemaps still insane." It never built cubemaps: every env_cubemap material is patched to maps/surf_fruits/c0_0_0, vbsp's stand-in (a bright sky, average ~200/255), and e.g. tile/tilefloor020a_cheap reflects it at .45 unmasked -- Source's own arithmetic, but it reads as a mirror.
+
+**Change.** mod_vbsp.c sets hl2_cubemaps_unbuilt (NOSET) per map; mat_vmt.c tags materials whose $envmap is build-dependent (env_cubemap, maps/<map>/c<x>_<y>_<z>, cubemapdefault) #ENVDEFAULT; lightmapped/transition/vertexlit scale their tint by mix(1, hl2_envmap_unbuilt, flag) at draw time (archived, default 0.25), so a shared material stays full strength on a map that built its cubemaps.
+
+**Verified.** surf_fruits stage 4: hl2_envmap_unbuilt 0 / 0.25 / 1 screenshots (dark tile / faint sheen / today's mirror); the program reads #ENVDEFAULT. **Limits.** Vulkan's vmt shaders unchanged.
+
+## Patch 2319 — r_latewarp says when a change waits for the next run (client exe)
+
+**Problem (Lex, 14 Dec).** "Couldn't get r_latewarp to turn on in a lobby." A recorded run keeps the mode it started with (P1938) and a lobby records from the start zone, so a change mid-run did nothing visible and said nothing. Rig: unrecorded, mode 1 warped 127/127 frames.
+
+**Change.** r_latewarp callback: during a recorded run a change prints that it applies from the next run; on a non-GL renderer that it is OpenGL only. Not at start-up. The evidence rule is unchanged.
+
+**Verified.** Engine 0 new warnings. The recorded-run case was not reached in the rig (its teleport made it practice).
+
+## Patch 2318 — Automatic exposure on the frame clock (client exe, GL + Vulkan)
+
+**Problem (Lex, 14 Dec).** In the demo recorder "the exposure changes much faster". Exposure eased on Sys_DoubleTime; a capture with forced frame times advances realtime one video frame per frame however long it takes to draw.
+
+**Change.** R_SourceExposureClock() = realtime; GLR_AutoExposureFrame/ReadDue and VKAE_Begin ease and sample on it.
+
+**Verified.** Engine 0 new warnings. Not captured on a rig.
+
+## Patch 2317 — Borderless fullscreen no longer minimizes on alt-tab (Windows client)
+
+**Problem (Lex, 14 Dec).** A player: alt-tab "minimized the game" in borderless. vid_minonfocusloss defaulted to 1 (minimize any non-plain window).
+
+**Change.** Default 2 (only exclusive fullscreen); a saved 1 migrated once (cl_migratefocusdefault, cl_focus_default_migrated), as the rate/shadow migrations.
+
+**Verified.** Linux build 0 new warnings; the Windows build of gl_vidnt.c is the next release's.
+
+## Patch 2315 — Move time clipped at an arrival gap is kept in a spare pool (server)
+
+**Problem.** P2312 left one class of the "commands the lobby never ran" prederror reports (ace_121138, colin): NEWSPEEDCHEATPROT credits each client's msec bank with wall time and clips it to 500 ms at every command. After an arrival gap H (a network hold, a server stall) the bank holds 500 + H when the queued commands arrive; the clip throws the H away, the commands then drain the bank to 500 - H, and since the client claims exactly real time the bank never refills: from then on jitter larger than the reserve drops commands ("ignoring N msecs"), and a gap over 500 ms drops its own commands at once.
+
+**Change.** Server engine only (lobby engine). client_t gains msecs_spare: the clip at a command moves the excess into it (capped at 500 ms) and a command the bank cannot pay draws on it before the existing truncation, only when the truncation will then accept it. Not after forced anti-hover steps (hoverms set, i.e. the bank passed 1000 ms with no commands and the server already moved the player for that time; hoverms is now cleared only by a command that spends time, so an msec 0 command cannot clear it first): then the pool is emptied and the late commands run exactly as before, so a long hold is never simulated twice. Bound: bank + pool <= 1000 ms at every payment. The pool also fills from ordinary late arrivals and does not drain, so every client has up to ~1 s of reserve, i.e. a lag switch can run about 1 s of commands ahead instead of 0.5 s (Lex's choice, 13 Dec: "do whatever is still open"; a draining pool would bring back the shrunken reserve).
+
+**Verified.** Linux sv-rel (no new warnings). Rig A/B (dedicated server, 0.1.91 client strafing on surf_ace, sv_showpredloss 1, server frozen 0.7 s then 0.15/0.3/0.15 s): P2312 build dropped 14 commands (196 ms) in each of 2 runs, this build 0 in 2; the P2312 stall pattern (0.45 s + seven short freezes, ping 50) 0 dropped in 2 runs. The anti-hover path is unchanged by construction (read, not rig-tested with a network hold). Review round 1: an msec 0 command could clear hoverms before the clip (a lag-switch hold then got forced steps and the pool), and the pool could pay into a command still dropped; both fixed.
+
+## Patch 2305 — trigger_softbarrier as CS:GO plays it (surf_beyond2's tubes) (game QC + client exe predmove_ticks)
+
+**Problem.** surf_beyond2's three tube sections are trigger_softbarrier volumes with pushdir "-90 0 0" and no floor
+under them. The class was inert except P2138's bhop_cooksassistant special case (a guessed 0.8-per-tick brake,
+no client mirror), so a player fell straight through the tube into the fail teleport (Akatosh: "tube preserving
+speed thingy on beyond2"). 21 entities on 4 library maps.
+
+**Change.** CTriggerSoftBarrier decoded from CS:GO's csgo/bin/server.so (Spawn/plane setup at 0x8ace30/0x8ac9a0,
+Touch at 0x8a8560, Bias at 0xef2480; Momentum's server.so carries the same class and warnings verbatim). Front =
+the face most along pushdir, back = the face most against it (inward normal + point); t = depth from the front
+over front-to-back, f = Bias(t, 0.2) = t^2.321936, n = normalize((fn + bn) * f - fn), and if vel.n < 0 the share
+f of vel along n is removed: never adds speed, velocity across n untouched. Once per mover tick per barrier, as
+CS:GO's per-tick Touch: a piece shorter than the tick left runs no mover tick but still touches triggers, so
+PlayerPreThink latches run_movetick (sb_premt) and a barrier brakes only when the piece advanced it -- no limit
+on overlapping barriers. The client mirror reads the new engine global predmove_ticks (pmove.ticksrun) and skips
+0-tick pieces; an older engine leaves its -1 and brakes per command. shared/sh_softbarrier.qc serves
+sv_entities.qc's touch and cl_triggers.qc's mirror (TG_BARRIER). Planes come from the model's box shrunk by the
+loader's one-unit spread (mod_vbsp.c "spread the mins / maxs by a pixel"): a box's back normal is minus its
+front, so n is a fixed axis for any pushdir and the box matches the faces for an unrotated entity
+(surf_beyond2's arcs: the only horizontal faces are the box's top and bottom at +-448, raw face planes checked in
+the BSP); a rotated one gets a dprint at spawn. Physics follow a per-run latch, run_sbon (momtrig on when the run
+started), written as the additive header `softbarrier` and carried in saves, rewind state, parks and the retry
+slot: a save without the key restores barriers inert, so a run keeps one rule (P869). A named barrier stays
+inert with entity I/O off. SV_TrigStateSend reports that per client (SV_SbGateFrame re-sends when the latch
+flips), so the client predicts what the server applies; an older server sends no gate and keeps barriers its
+own. The touch writes .velocity and records a `speed` warp, as an EveryTick setspeed (pm_verify re-seeds from
+it); SB_Vel only shrinks an axial component, so velocity_z never rises (no run_pushed). run_softbarrier 2 prints
+a line per touch (debug only). reccheck knows `softbarrier` (additive, the bhopdoors precedent); pm_verify reads
+only the header keys it knows, and tasverify replays on a live server (speed warps are world warps there), so
+neither changes. bhop_cooksassistant now uses the real rule; its "stoppers" filter keeps it server-only. Lobbies
+run run_momtriggers at its registered default 1 (cfg/lobby/*.cfg do not set it; the live Pi config was not read).
+
+**Verified.** surf_beyond2 barrier *53. Local arms (this engine): from rest 14 u under the top the fall is caught
+and sinks ever slower (z -3151 -> ~-3715 in 6 s; t starts 0.0157 = 14/896, the loader's spread undone); entering
+at 2000 u/s along the arc, x/y stay 1546/1268 on every tick while -300 u/s is damped to -74 in 0.7 s; origin/main
+QC falls through into the fail teleport. Command rate (an attacker client: cl_netfps 1000 with the engine's tick
+snap and the game's clamp removed): round 0's per-command rule braked ~15 times per tick and hovered near the
+top (z -3384 at 5 s, against -3682 for a 66-command client); the per-tick rule sinks the same at both rates.
+Six overlapping barriers (five clones of *53 in a rig-only tree): 6.0 brakes per tick at 66 and at ~1000
+commands/s (z -3465 / -3461), against 46.8 and a hover (z -3314) under round 1's four-slot latch. Saves: a run
+saved inside the barrier (`softbarrier 1`) loads held (161 brakes); the same save with the line deleted loads
+with barriers inert (0 brakes; it falls into the fail teleport), the timer running in both. Prediction
+(cl_prederror 0.05 u): 300 ms ordinary client 2 lines (the arm's own setpos/pe_state teleports), 50 with a
+no-mirror client; the attacker at 40 ms, 2 lines on this engine against 35 on the 0.1.91 client. Client and
+server print identical t/f/velocity per command. test_reccheck.py 1505/0; QC 0 warnings. Reviewed in three rounds (logic/parity, evidence, abuse): round 1 found per-command braking, an unrecorded physics cvar, +1 u planes, an I/O gate mismatch; round 2 found five-barrier slot eviction and the momtrig meaning change; both fixed as above. Found on the way: a
+StartFrame cvar read ahead of a worldspawn registercvar creates it empty -- register beside the read. Not run:
+pm_verify on a finished run through a barrier; no KSF surf_beyond2 replay compared.
+
+**Ship notes.** the lobby csprogs and the client engine should ship together -- a 0.1.91 engine leaves predmove_ticks
+at -1 (per-command braking), which mispredicts against the per-tick server on 0-tick pieces (frame-time jitter;
+an attacker's command rate). Under non-Source physics without tick splitting a piece can run several ticks with
+one touch (one brake); barriers exist only on CS:GO/Momentum maps (Source physics), so it is moot. The
+vbsp_entity_io half of SV_SbOn is recorded only through the `contexts` header (older than P2305).
+
+## Patch 2307 — see-through Source surfaces sort across materials and in the 3D sky at r_blendsort 1 (r_surf.c, gl_backend.c, vk_backend.c, gl_model.h, com_mesh.h, plugin.c, hl2 mod_vbsp.c)
+
+**Problem.** Lex, 13 Dec: alpha ordering wrong on surf_antagonist2 (the far chain-link fence drawn over the B4 sign in
+front of it), surf_kitsune ("every ramp has several layers and they feel backwards", the whole map) and surf_gigapede.
+Default `r_blendsort 1` had two gaps. (1) The world walk fills one batch per material and Patch 218 reversed each batch
+alone, so two materials composited in batch-list order whatever their depth; Patch 700's plane refinement only reached
+single-pass `vmt/unlit` faces, so LightmappedGeneric `$translucent` faces (antagonist2's sign `lckd/b4nikki` at y -6070,
+fence `metal/metalfence007a` at y -5712, both world) never reordered. (2) The refinement skipped every nested view and
+refused a face crossing the eye plane, and ran only Patch 742's pass 2 (baseline order for every pair no plane proves):
+kitsune's 3D skybox is a copy of the map's `$alpha 0.75` grids, so its layers kept the walk's order inside a leaf -- the
+same skybox flip Patch 748 fixed for mode 2 only (ray cast at the disputed pixels: no world face along the main view's
+ray; in the skyroom two grid_orange faces at 28 and 38 units, the nearer drawn under the farther).
+
+**Change.** (1) Walk order across materials: the engine marks each SHADER_SORT_BLEND world batch (model_t.blendmark by
+ebobatch) and owns a log; the hl2 plugin's VBSP_EMIT_SURF appends the batch of every blended face it emits
+(Surf_BlendNote, gated on plugmodeltail2307_name), front to back. Surf_DrawWorld keeps one log range per view (pushed
+and popped with the chains), and after Patch 218's reversal builds this view's runs back to front across every
+material (a run = consecutive faces of one batch, a temporary batch copy). GL mode 1 and Vulkan read them through
+Surf_ViewBlendRuns for the blend bucket; every other reader still sees the real batches, reversed as before. Capture,
+procedural and displacement batches (displacements are emitted after the walk) and any batch the log does not account
+for go first, whole, as mode 2 treats captures; an overflowed or missing log keeps the old per-batch order.
+`r_blendsort_walk 0` is the old order; `r_blendsort_walk_stats` counts merged views, faces, runs and fallbacks.
+(2) GL mode 1's refinement: nested views sort under Patch 748's eye guard; its gather drops faces wholly outside the
+clip volume (as mode 2's, Patch 1465; most of a skyroom view is off screen and those faces were barriers, so the sort
+abstained, status -3); faces spanning the eye plane are admitted with unbounded screen boxes (was mode 2 only); and it
+starts at pass 0, falling back through passes 1 and 2 as mode 2 does. Mode 2 and mode 0 are unchanged.
+
+**Verified.** Linux GL, RTX 2080 SUPER, headless sway rigs on WOS-Client's maps, Lex's ftesurf.cfg copy (fov 100,
+r_portalrecursion 2), paused frames with snow off (FTESurf-worktrees/mapfix-20261213-29/alpha):
+- antagonist2 B4 sign: walk 0 (old) draws the fence over the letters' tops, walk 1 draws them clean, matching mode 2
+  (arms/ant3-sub, ant2-base).
+- kitsune, 50 paused views, mode 1 against mode 2 as the reference: before, 32 views differed (up to 6.2% of pixels:
+  skybox grid layers flipped); after, 3 views differ, under 1% (arms/kit12, kit12d). Mode 1 walk 0/1 alone changes no
+  kitsune main view (Patch 700 already ordered its unlit grids there): the kitsune fix is (2).
+- r_blendsort_walk_stats: kitsune 3026/3026 views merged (about 31 faces, 17 runs a view), antagonist2 470/470, no
+  overflow or fallback.
+- Cost, `timerefresh 2 240` (a full turn at a fixed spot), control c2e870d74 against the P2307 build (on c2e870d74; integrated on cff42e313), two alternating
+  processes each, three runs a spot, ms a frame: kitsune stage 1 start 0.51-0.64/0.49-0.57 control, 0.48-0.50 subject;
+  stage 2 0.53/0.53, 0.46-0.71 (noise); spawn 0.415-0.432 control, 0.440-0.469 subject (+0.03); gigapede two spots
+  0.284-0.304 / 0.307-0.332 control, 0.318-0.343 / 0.339-0.358 subject (+0.03-0.04, about +10% of a 0.3 ms frame);
+  surf_fairy looking down 0.94-1.17 control, 1.02-1.03 subject (within noise). antagonist2 and fairy's level view not
+  measurable: frame time climbs 8 -> 29 ms (fairy 70 -> 430) within each spot in both binaries (fires/particles pile up
+  while timerefresh holds the clock). Net: up to ~0.04 ms a frame on these maps, within noise elsewhere.
+- Vulkan (RIG_VULKAN=1, antagonist2): 811/811 views merged, no fallback; the B4 sign over the fence with walk 1, the
+  fence over it with walk 0 (arms/vk_ant).
+- Engine build: same 94 warnings as the baseline build.
+- tools/test_gl_blend_faces.py and test_gl_blend_planes.py fail identically on untouched c2e870d74 (stale against the
+  current source: missing stubs, a 3-argument call they assert); not run as evidence.
+
+**Limits.** gigapede's lava boxes are `Refract` (beautiful_glass/red, 298 world faces in one batch): a capture batch that
+every r_blendsort mode draws the same way (arms/giga2-base: modes 0/1/2 identical), so this patch does not change them.
+Likely cause, not verified: the box's six planes share the view's refraction capture (Patches 879/1386 render one water/
+refract view a frame), rendered from one plane with the far panes in it, so a near pane displays the far panes' image
+on top of itself. Translucent entities (brush models,
+props, sprites) still draw after the world's translucent faces in mode 1 (Source interleaves them per leaf). Faces in
+one leaf keep reverse marksurface order where no plane proof orders them, as in Source. Vulkan gets (1) only.
+Windows not built.
+
+## Patch 2313 — A seed from an older ack keeps its propagated duck/jump state (client exe)
+
+**Problem.** 13 prederror reports on surf_anubis (12 Dec, one player at ~15 ms): falling with duck held into a thin (8 u) teleport slab, the lobby caught the body and the compared prediction had not -- a re-prediction seeded 2-3 commands back, in 6 of 13 exactly 8.5 u (PMSrc_AirDuckShift) above free fall, in the other 7 landed on the slab's top 2 u under it. cl_pred.c finalises a command when it is acked and `simtime >= to.time` (simtime = realtime - 15 ms): an ack jump S->N arriving within 15 ms of N's send finalised S+1, which no snapshot acknowledges. The next frame's seed search takes the newest snapshot acked at or below prop.sequence -- S -- and the copy of the propagated (never networked) state runs only when the seed IS prop.sequence, so the seed kept the snapshot ring slot's zeroed pmsrc and oldbuttons: the held duck counted as a new press and finished a second mid-air duck. PMSrc_ReconcileHull, the backstop, returns at once on the lobbies (P2267's no-collide sends the own player's size as 0).
+
+**Change.** Client engine only. Every finalised command's `playerpredprop_s` is kept in an UPDATE_BACKUP-entry ring per seat (CL_PropRingKeep; cleared by CL_ClearState, reset on a new servercount or a sequence restart -- pring's `seq + UPDATE_BACKUP < last`, not the small step back every frame's re-finalisation makes -- and refilled with the reset state by CL_SourcePracticePredictReset); where a seed is a snapshot that is not prop.sequence, its own entry, if kept and not newer than the last finalised command, is applied (CL_PropApply: onground, jump_held, jump_msec, waterjumptime, pmsrc, gravitydir under the same protocol gates as the existing copy), in the replay and the extrapolation paths. The snap-back meter (Patch 335) and Patch 1742's keep stay on the prop.sequence path.
+
+**Verified.** Linux m-rel (no new warnings). Rig A/B (same tree with and without the change, surf_anubis report replays at sv_minping 0, also at cl_netfps 33 and with the server frozen 20 ms every 40 ms to batch commands): the ack race never occurred -- no 8.5 u rows or slab misses in either -- so the fix is NOT demonstrated in a rig: it rests on the cause traced from the reports' rows (the arithmetic for both kinds matches to 0.01 u) and independent review (round 1: the ring reset wiped the seed's row on re-finalisation and the practice-return reset left old rows; round 2: a reconnect on the same servercount and a ring shorter than the replay window); no regression in those runs. A quick in-game check: `cl_predict_extrapolate 1` (simtime = realtime) should also make the misfire disappear on the old build.
+
+## Patch 2309 — prop_ragdoll on Source maps flops to the ground (skel_ragupdate "dollsource")
+
+**Problem.** Lex (13 Dec): bhop_canals' prop_ragdoll (Arlene by the start, 18 more) stood stiff in mid-air at its entity
+angles. The server spawns prop_ragdoll as a non-solid prop (sv_entities.qc SV_SpawnProp) and nothing simulated it; in
+Source a prop_ragdoll without "Start asleep" (65536) or "Motion disabled" (16384) is a ragdoll from map start and falls
+limp. The Quake ragdoll physics (Box3D, P2271/P2279/P2281) only took hand-written .doll files.
+
+**Change.** Engine + hl2 plugin: model_t gains SourceRagdoll (APPEND-ONLY tail, plugmodeltail2309_name), which the hl2
+plugin sets on every MDL and which reads the model's .phy on demand (mod_phy.c Mod_PHY_Ragdoll): each solid's bone
+("name"), mass and the box of its hull in that bone's frame (Mod_PHY_SolidPieces), and each ragdollconstraint's solids
+and x/y/z limits. pr_skelobj.c rag_loadsourcedoll turns that into a doll (cached as "<model>#phy"): a body per solid,
+its hull box (a capsule down an axis 1.6x the others), named after the bone's tail so Box3D's distal rule still lets
+forearm/calf/hand/foot touch the torso; a joint per constraint about the child bone's bind-pose axes -- one free axis a
+hinge with its limits, more a cone (the widest swing) with a twist about x (down the bone), none a weld.
+`skel_ragupdate(e, "dollsource [interp]", pose)` instances it and returns 0 when the model has none.
+`quake_player_physics(1)` starts the client physics without the Quake-model preference. Extension
+FTESURF_SOURCE_RAGDOLL. Game (csprogs, cl_srcdoll.qc): every prop_ragdoll in the lump that may move gets a CSQC doll at
+its spawn pose (pitch/roll through r_meshpitch/r_meshroll), the server's rigid copy is hidden through deltalisten
+(composed with LO_Delta/Tint_Delta), and once the engine's "still" test and the pelvis have been quiet for 1 s and 30
+frames the doll sleeps and turns static ("freeze"), so a settled doll costs no physics. cl_src_ragdoll 0, an older
+engine, a .phy without a ragdoll, a bodygroup or a scale outside 0.5-2 keep the posed model. Nothing reaches the
+server, movement or a recording.
+
+**Verified.** GPU rig (mapfix-20261213-29/rig.sh, bhop_canals, engine b293d2459 + WorldofSurf 8f3c11ad): every one of
+the 8 models' .phy builds a doll (humans 15 bodies / 14 joints, corpse1 13/12, headcrab 9/8, mattress 6/5); control
+engine (c2e870d74) = all 19 posed and Arlene floating stiff over the toolbox, subject = all 19 settle within ~1-2 s of
+simulation and Arlene lies limp over the bench edge (evidence/aim_crop.jpg, aimc/aims-aim_090.png). After settling the
+dolls are static: worker 0.13 ms and main thread ~2 ms per second of physics. Works with Quake models off (the first cut
+gated on Box3D's cvar before loading it: caught by the q0s1 arm) and on. ahop_coast (2), ahop_outlands (8 of 9) and
+surf_happyhands (1) load and settle with no doll or QC errors. Limit: the first physics step builds Box3D's map
+collision on the main thread, one frame over 250 ms at spawn (canals ~0.8 s, outlands ~0.77, coast ~0.31, happyhands
+~0.11); Quake-model players already pay it at map start (canals 755 ms with cl_src_ragdoll 0). A doll stays if the map
+later kills or moves its prop_ragdoll.
+
+## Patch 2312 — Movement time credited where commands are charged (lobby server engine)
+
+**Problem.** Prederror reports 6-12 Dec: in 7, the lobby never ran some client commands and the client ended 1-9 ticks ahead along its line (surf_ace 10 Dec 15:04: server rows 307523 and 307529 one tick apart, the ack for 307528 carrying 307523's position, no loss fill). NEWSPEEDCHEATPROT credited each client's msec bank with wall time in SV_SendClientMessages, after SV_ReadPackets had run the commands that arrived, so commands queued during a server stall were charged against a bank short of the stall's time and SV_RunCmdPart dropped them ("ignoring N msecs") before PlayerPreThink. In the 5 reports beside a stall (100-306 ms), stall start + length = the burst's server time, and a bank model reproduces the missing commands.
+
+**Change.** Server engine only. SV_CreditMoveTime (sv_send.c) credits the clients past cs_loadzombie with the wall time since its last call (one static clock); SV_ReadPacket calls it before each packet's commands are charged -- every socket read: the epoll reads NET_Sleep makes between frames (the lobbies: no sv_minping), loopback -- and SV_Frame before its reads (its minping queue too); at most once a millisecond, so a packet flood costs nothing more. SV_SendClientMessages keeps the anti-hover loop on the already-credited bank. The total credited is still exactly wall time.
+
+**Verified.** Linux sv-rel (no new warnings). Rig: dedicated server + 0.1.91 client on surf_ace, sv_showpredloss 1, the server process frozen (SIGSTOP) 450 ms then 7 x 150-300 ms while the client strafes. At sv_minping 0 (the lobby path): the 0.1.91 server dropped 224 and 168 ms (a prederr over 20 u each run), a first cut crediting only in SV_Frame 112 and 112, this server 0 and 0; at sv_minping 50: 0 and 0 (0.1.91: 154 ms in 4 runs). Independent review (what a cheater gains: none -- the 500 cap and the anti-hover limits are unchanged; it found the first cut missed the epoll read path). Limits (BACKLOG): a single stall over 500 ms still loses what is past 500 (the cap at the next charge); an arrival gap still shrinks the bank's reserve to 500 - H for good, which jitter can then cross; the fix (a spare pool) widens a lag switch's lead and waits for Lex. Reaches the lobbies with the next lobby engine build.
+
+## Patch 2311 — Prederror reports skip moves the client never predicted
+
+**Problem.** Since P2295 reports send by themselves; three kinds of last week's were no mispredictions: the lobby restoring a body right after the player left spectate/ghost/replay/rewind/TAS (citypop 19652 u; the old rule looked only at report time), the client's own frame stall (mesa 2.2 s, tensor2 0.9 s, industries 0.5 s), and a tournament round start resetting competitors (citypop 24150 u).
+
+**Change.** WorldofSurf client QC. cl_prederr.qc PE_Unpredicted, asked last before a report: a frame gap over 0.25 s, the last frame in a mode that predicts nothing, or the tournament play phase (Tour_PlayPhase) being the countdown or having changed, each within a round trip (+0.5 s; +1 s for the phase line). Engine prederr lines and the context notes unchanged.
+
+**Verified.** fteqcc 0 new warnings, qcframes clean; read against the three reports' contexts. Report decisions only.
+
+## Patch 2310 — A spectate window no longer costs race or tournament placement
+
+**Problem.** Lex (13 Dec): "allow players to enter spec mode, it shouldn't affect their placement". Lobby_RaceFinish, Tour_Finished and Tour_OvertimeRunner kept any run with a spectate window (TF_SPEC) out, though its finish time already carries the viewing time (SV_TimerTicks = counted ticks + SV_ViewTicks, Patch 914).
+
+**Change.** WorldofSurf server QC. TF_SPEC dropped from those three checks; the tournament refusal names only a resumed run. The marker, its .rec window and the SPECTATED banner label stay. Stage results still drop a stage spanning a viewing window (run_st_sp): a stage slice does not serialise the viewclock records its readers need.
+
+**Verified.** fteqcc 0 warnings; read against SV_TimerTicks/SV_ViewTicks and surfd's race-finish and tournament intake (neither reads TF_SPEC). Not rig-tested in a race or tournament (lextest).
+
+## Patch 2308 — Source material fallback blocks; detail sprites under MSAA and their distance (hl2 plugin; game cl_gfx.qc)
+
+**Problem.** Lex (13 Dec): (1) surf_fruits "reflections maxed out, the cubemap is very visible". Its walls are HL2's
+metal/citadel_tilefloor016a: `$envmaptint [.6 .6 .6]` at the top, and `.01` plus a bump map whose alpha masks the
+reflection in `LightmappedGeneric_DX9` / `LightmappedGeneric_HDR_DX9`. The parser skipped every shader-named sub-block
+(VMT_IsKnownIgnoredBlock prefix "lightmappedgeneric") and dropped both branches of `hdr?`/`ldr?` keys, so the walls
+mirrored the map's default cubemap (no env_cubemap built; cubemapdefault is a bright sky) at 0.6, unmasked.
+(2) surf_happyhands' grass sprites were stippled: since P1947 a `$translucent` detail atlas (detail/detailsprites in
+HL2, CS:S and Momentum) turns texture alpha into a screen-space dither, with no alpha-to-coverage path even under MSAA.
+(3) No way to draw detail props farther than Source's 1200 units / the map's env_detail_controller.
+
+**Change.** mat_vmt.c: VMT_FallbackRank mirrors CS:S materialsystem.so's cascade (after the DX-level names: "hdr_dx9",
+"hdr" while HDR is on, then "dx9", each bare or as "<shader>_<suffix>", first found); when no true P1731 DX-level block
+applied, that one block is merged over the material's keys. `hdr?` / `ldr?` keys follow vmt_hdrmap, which mod_vbsp.c
+sets from the map's own lighting choice (usehdr; Source enables HDR only on a map with HDR lighting). 147 HL2 and 9 CS:S
+materials carry such blocks, mostly Valve's envmaptint fix and $bumpmap. vmt/detail: under MSAA with r_alphacoverage,
+the sprite's opacity times the distance fade is the alpha-to-coverage output (no dither); the dither stays without MSAA.
+New hl2_detail_dist (archived, default 1, 0.25-8, live): multiplies the detail draw and fade distances, read by
+vmt/detail (!!cvarf) and VBSP_DetailDraw's cell cull with the same clamp. Game: hud_gfx row 42 "Grass distance"
+(1x-4x) on the Map detail tab, "OpenGL only" elsewhere.
+
+**Verified.** Rig on a copy of Lex's settings (GL, vid_multisample 4, r_alphacoverage 1), control = unmodified
+c2e870d74 binaries, same views. surf_fruits stage-4 room: control walls are the default cubemap (with hl2_envmap 0
+they are dark tile, so the walls ARE the reflection); subject walls are dark tile with a faint sheen, and r_showshader
+gives `vmt/lightmapped#ENVFROMNORM#ENVSRCMASK#ENVSRCSPEC#ENVTINT=0.01` + normalmap tilefloor021a_normal (control:
+ENVTINT=0.6, no normal map). surf_happyhands grass, 1:1 crop: control blades are pixel speckle, subject soft; edge
+high-frequency energy (|img - 3x3 box blur|) 1.96 -> 1.02 mean, p99 36 -> 17. hl2_detail_dist 3 at the corridor
+start: 6 cells drawn / 0 beyond (x1: 4 / 4) and grass visible to the far end; detail_census prints the multiplier.
+hud_gfx Map detail shows "Grass distance 1.5x 2/5" after `gfx_menu cycle 42` (hl2_detail_dist 1.5).
+tools/test_detail_opacity.py --plugin PASS (32 GLSL stage compiles; embedded source in the built plugin). Engine 0 new
+warnings; QC 0 warnings, qcframes/qcprec clean. Not measured: frame time (rig capped at 100 fps); maps other than
+these two; an HDR map's _hdr_dx9 branch (same code path, rank 0). Evidence: materials/arms/{fr2-*,hh-base2,hh-fix3,
+hhd-1,hhd-3,gfx-1}, materials/{fr2.jpg,hhcrop.png,hhdist.jpg}.
+
+**Limits.** The shader cache is per session: a material first built on an HDR map keeps its `_hdr_dx9` choice on a
+later LDR map (Source reloads materials when the HDR state changes). Vulkan keeps its own vmt/detail
+(engine/shaders/vulkan/vmt/detail.glsl -> gl/r_vmtvulkan.h): still dithered, and hl2_detail_dist only moves its cull
+(97's lane). Without MSAA the detail sprites are still dithered (P1947's choice for density).
+
+## Patch 2306 — the whole 2D sky behind a 3D sky that shows no sky face; reflections from a brush entity's own place (client exe)
+
+**Problem (Lex, 13 Dec).** (a) surf_olivia: "parts of the map rendering through the skybox, and the skybox stops
+rendering at certain viewangles" (start zone, looking up; moving fixes it). The start is at z 13633, so the scaled
+eye (sky_camera 217 1369 3373 + eye/16) lands at z 4230, above the 3D sky's box floor: the camera stands in a
+144-unit void under that floor (area 6), the box above is area 5 of the same cluster. The sky view enables the
+camera's area only (P880), and from there looking up no sky face of area 6 is in front, so no sky batch reached
+R_DrawSkyChain and P1192's whole box was never drawn: black (the scene target's clear), or the previous frame
+smeared where the backbuffer is kept. Control: 92-96% of the sky band black at pitch -40/-70. (b) surf_beyond's
+hub floor (func_reflective_glass) reflected track pieces and rings from the other stages. A reflection's PVS point
+is the mirror mesh's centroid, and a Source brush entity's mesh is in the entity's own frame (origin + faces about
+it): the hub glass gave (0 0 32), outside the map (cluster -1, area 0), so the reflection drew the whole map. The
+refraction's per-mesh points and Vulkan's copy (BE_WaterMeshCentre: PVS, capture key) had the same fault.
+
+**Change.** gl_warp.c R_SkyroomBoxBackstop: after a Source sky room view's SKY sort, if no sky batch drew the box,
+draw it from the forced sky (six-image faces, or the cubemap/equirect shader), once per view, under
+r_skyroom_fullbox; GLBE_SubmitMeshes and VKBE_SubmitMeshes call it. gl_rmain.c R_PortalMeshPointToWorld moves a
+brush entity's mesh centroid through its origin/axis/scale for the mirror PVS point (then 0.1 u off the glass),
+the refraction's per-mesh points and the portal mirror fallback; vk_backend.c's BE_WaterMeshCentre does the same
+for its PVS, capture key and mirror fallback. World surfaces are unchanged.
+
+**Verified.** Owned GPU rig (headless sway, RTX 2080 Super, 1280x720, Lex's cfg copy), control = c2e870d74 build,
+ABAB runs, matched poses, uncapped, r_budget_dump. surf_olivia start (0 -2768 13633): sky band black at pitch
+-40 yaw 90 / -40 yaw 212 / -70 yaw 0: control 94.7/92.0/96.0% (run 2: 94.8/91.9/95.9), fix 0/0/0% (both runs);
+pitch 0 and -10 0% both. Frame / GPU ms, control runs vs fix runs: -40 y90 1.63,1.43 / 0.68,0.64 against
+1.41,1.53 / 0.65,0.67; -40 y212 1.72,1.67 / 0.66,0.69 against 1.55,1.49 / 0.64,0.63; -70 1.35,1.45 / 0.62,0.68
+against 1.33,1.32 / 0.62,0.62; level 3.92,3.07 / 1.74,1.60 against 3.37,3.19 / 1.69,1.59 (noise, no cost).
+surf_beyond hub (-14400 -13824 -12831): the reflection shows the hub's own arches and sign only (pitch 12 and 30,
+both runs); a temporary print showed the mirror view at cluster -1 area 0 before, cluster 923 area 16 after; dark
+share of the floor at pitch 12 5.5/5.5% against 2.1/2.2%; frame / GPU ms pitch 12 0.94,1.03 / 0.51,0.54 against
+0.93,1.02 / 0.51,0.54. Vulkan (one run each): the hub reflection clean at the matched pose; olivia's sky drawn
+looking up (control black, but its pose landed late at ~10 fps under the rig, so that pair is not matched). The
+commit's code equals the tested build but for one comment. Not reviewed.
+
+## Patch 2304 — surf_beyond's portal particles stand up; surf_legends' fog stays a wall; hud_gfx's long value is crisp (client exe, CSQC, tools/pcf.py)
+
+**Problem (Lex, 13 Dec).** (1) surf_beyond's teleporter swirl (custom_particle_001/002/003, 20 info_particle_system,
+angles e.g. "90 180 0") lay flat facing the sky. Source draws an orientation_type 2 sprite across its orientation
+control point's X/Y (normal = the CP's up); P2277 bakes it as `type udecal`, which R_AddUnclippedDecal always built
+in world X/Y. The dark glow (003) also vanished whenever its quad's back faced the eye: its Source material resolves
+to a shader that culls. (2) P1559 gave surf_legends sidistic's half density as well as the double distance; the fog
+is meant to be a solid wall. (3) hud_gfx's "Budget (no captures)" water value was drawn at a free scale (tsz * fit),
+resampling the glyphs.
+
+**Change.** (1) p_script.c: r_part key `orientdir 1` -- a udecal's spawn dir is its plane normal (particle_t.udnorm)
+and adds no velocity; R_AddUnclippedDecal builds the quad across it with its front turned to the eye
+(plooks_t.orientdir keeps such types from sharing looks with flat ones). tools/pcf.py writes `orientdir 1` and a
+trailing 1 on the index row (27th word of psys, 30th of burst) for orientation_type 2 on control point 0 when the
+system has no velocity of its own; cl_emit.qc's Emit_PsysVel then hands the engine the entity's v_up. Rebaked:
+bhop_angst, rj_doom, surf_angst, surf_beyond, surf_dune, surf_honour (17 index rows; tools/p2304-bake.sha256 is a
+release input after P2277's). (2) cl_fog.qc: legends distance x2, density as authored (sidistic unchanged).
+(3) cl_gfx.qc: a chip value too wide drops its bracketed part (list and tooltip keep it), then steps down the native
+pixel ladder (Font_NativeSlot + sui_native_text).
+
+**Verified.** Owned GPU rig (mapfix-20261213-29/arms/tpf-*, control = c2e870d74 binaries + origin/main QC): control
+draws a flat dark disc from above, nothing from below, a line face-on; subject an upright portal with its rings from
+the approach, the side and below; a red-tinted 003 drew only after the front-to-eye flip. Rebake control (origin/main
+pcf.py) reproduced the shipped P2277 set byte for byte (surf_boreas excepted, kept on its old bake on purpose); the
+new bake differs by 6 `orientdir 1` lines and 17 flagged rows. surf_legends: `fog` reads 2700 / alpha 0.5 -> 5400 /
+alpha 1.0. hud_gfx at 1920x1114 (Lex's settings): "Budget" crisp at the row size. An engine without the key warns
+once per type and draws the old flat decal; an old bake with the new csprogs keeps the old behaviour.
+
+## Patch 2303 — Wireframe by part, each in its own colour; line width; smooth lines
+
+**Problem.** Lex (13 Dec): "r_wireframe_models, r_wireframe_vmodels, r_wireframe_displacements, r_wireframe_brushes ... turn on specific parts", in slightly different colours, r_wireframe following those colours, a line width, and an option for anti-aliased lines ("it's currently quite sharp"). r_wireframe drew everything white at 1 px; the existing r_wireframe_smooth (GL_LINE_SMOOTH) changed nothing under vid_multisample 4, the default; and the GLSL wireframe shader was always nodepthtest, so r_wireframe 2 never depth-tested on OpenGL.
+
+**Change.** Client engine + HL2 plugin.
+- Cvars (renderer.c): r_wireframe_brushes, _displacements, _models, _vmodels (0 off, 1 through walls, 2 only where visible; a part's own value wins over r_wireframe); r_wireframe_colour_brushes "1 1 1", _displacements "1 0.6 0.25", _models "0.35 1 0.45", _vmodels "0.45 0.75 1", _other "0.7 0.7 0.7" (particles, decals, sprites: r_wireframe only); r_wireframe_width (pixels). R_WireframeMode/Colour/Width/Any (render.h).
+- GL: GLBE_WireKind classifies each batch (RF_WEAPONMODEL; BEF_DISPLACEMENT; a world or brush-entity batch with a texture; any other model except sprites; CSQC polygons ride the world entity without a texture, so "other"). The wireframe pass runs while any part is on, skips the parts that are off, sends the part's colour as e_colourident (lastuniform reset per batch: entity uniforms are otherwise skipped for an unchanged entity, and a world brush and a displacement batch share one), sets glLineWidth per draw and 1 after, and draws mode 2 with a depth-tested twin of the shader.
+- r_wireframe_smooth now draws the triangles filled with an inline program: the geometry stage gives each corner barycentrics and the fragment keeps a soft band along the edges (distance in pixels from fwidth, half of r_wireframe_width each side of a shared edge, a 1.5 px smoothstep), blended. No driver line-width cap applies. Needs GL 3.2 geometry shaders; without them the line pass as before. GL_LINE_SMOOTH is still toggled for r_outline.
+- Displacements: the HL2 plugin flags a displacement's face SURF_DISPLACEMENT (VBSP_LoadDisplacements, after the faces load) and Mod_Batches_Generate keeps such faces in their own batches (BEF_DISPLACEMENT, a tag with no render state); the planar blend-face tests (GLBE_BlendPlane / GLBE_BlendWorldBatchEligible) ignore that bit. Ship that plugin with this exe.
+- Vulkan: parts on/off only (VKBE_SubmitBatch); colours, width and smoothing are OpenGL's. GoldSrc studio caching and Vulkan's Source light groups stand aside for any part, as they did for r_wireframe.
+
+**Verified.** Linux, RTX 2080 SUPER (NVIDIA 620.85), headless sway (GL) rigs on surf_chateau (62 displacements) with the new plugin, sv_cheats 0, run beside Lex's game at low priority with his OK (FTESurf-worktrees/lexlist-20261213-29 evidence/wire1-4): displacements alone orange and only on displacement faces; brushes alone white and not on the terrain; the knife and arms light blue; the third-person avatar green; r_wireframe 1 every part in its colour; r_wireframe 2 depth-tested. Width 1 against 3. Smooth: before, a 3 px line's edge read 95/255/95 with MSAA off (GL_LINE_SMOOTH ignored); now 143/242/255/255/239/159 against MSAA's 178/255/255/186; width 1 smooth; the knife smooth (skeletal path). linux64 m-rel and plugins-rel (hl2) build, no new warnings in the touched files. Not tested: Vulkan, Windows, mode 2's depth test against coplanar decals.
+
+## Patch 2302 — Plain player descriptions; game code can describe its own cvars and commands (cvar_setdescription)
+
+**Problem.** Lex (13 Dec): cvar descriptions carried patch numbers and developer notes, and players could not see what our commands do. The console shows a description under a cvar or command as you type it (and the saved config writes it beside each cvar), but ~300 engine and ~60 HL2-plugin descriptions were developer essays naming patches, every game-code cvar read "QC created vars" and every game-code command showed nothing.
+
+**Change.** Client engine + HL2 plugin.
+- `float(string name, string desc) cvar_setdescription` (named builtin, CSQC and menu; pr_bgcmd.c): sets the description of a cvar with CVAR_USERCREATED (made by the game code or the player) or of a console command whose description is empty or was set this way (Cmd_SetGameDescription, cmd.c). Engine cvars and described engine commands keep their own. Texts are kept once each for the life of the process (Cvar_KeepDescription, cvar.c: a command's description is a stored pointer and CSQC re-registers its commands at every map), at most 1 KB each and 4 MB in all, as a server's csprogs calls it. Returns 1 when it set one.
+- Every engine cvar/command description that named a patch (300: client, renderer, common, server, Vulkan) and the HL2 plugin's (59) rewritten for players: what it does and what the values mean, no history or internals. The developer detail stays in this file and in git.
+
+**Verified.** Linux builds m-rel, sv-rel, qcc-rel, plugins-rel (hl2); headless GL client: cvar_description() of game cvars and the console query show the new texts; no description in the tree names a patch any more (extract_engine.py / extract_plugin.py report 0). Not tested: Windows, Vulkan (no renderer code).
+
+## Patch 2301 — Smooth noclip weight per player (cl_noclipsmooth_time)
+
+**Problem.** Lex (13 Dec): smooth noclip (Patch 2241) still felt too snappy; he wants a setting for how much, with the weight of momentum. Its 55 ms time constant is shared movement code the server runs too, so a client-only value would mispredict.
+
+**Change.** Client and server engine.
+- `cl_noclipsmooth_time` (cl_input.c, archived, default 250): milliseconds to reach 90% of the target speed or to lose 90% of it, 50-1500; mirrored into userinfo `ncsmooth`.
+- PM_NoclipStep (pmove.c) uses `movevars.noclipsmoothtau` (seconds; 0 = the old 0.055). PM_NoclipSmoothTau() turns the userinfo text into the constant (ms / 1000 / ln 10, clamped), the same function on both ends so prediction agrees exactly.
+- The server sets `*ncsmooth 1` in serverinfo and gives each client its own constant on every move (SV_ClientNoclipSpeed, next to its noclip speed); the client predicts with its own (CL_NoclipSmoothTau in cl_pred.c and CSQC's runplayerphysics) only where `*ncsmooth` is advertised, else the old constant, so an older server (the live lobby engine) sees no mismatch.
+
+**Verified.** See WorldofSurf lextest (P2301) and FTESurf-worktrees/describe-20261213-ba evidence. Not tested: Windows; a lobby (needs the lobby engine rebuilt).
+
+## Patch 2300 — `!r` waits for the lobby when the leg it restarts may have moved
+
+**Problem.** BoroBongo (300 ms, via Lex, 13 Dec): "when i fall i click r and start jumping and it puts me back ... server thinks i just 'failed'". `!r` restarts the leg the lobby latched at that command (sv_zones.qc SV_ZoneChatCommand, run_leg_zone set per packet in SV_TimerFrame from the arm-able box the body is in) and STAT_FS_WOPR (P680/P753) trails it by a round trip. P1555 sent the op blind only under WOPD_FLIP (a startmark or start-zone save). A prederror report from surf_ace at 399 ms (10 Dec 14:14:44): stage 2's box entered ~23 commands before `!r`; the client predicted the map start (-1632 -128 3232), the lobby put the player on s2 (1664 -128 2560): 3364 u for a round trip. A fall into a teleport only the lobby runs moves the leg the same way before the client sees the fall.
+
+**Change.** WorldofSurf client QC only. cl_warpop.qc WarpOp_LegMayFlip, asked by WarpOp_ResetTry for WOP_RESET when nothing else made it blind: this client's own bodies since the ack (P1899's wop_pmr ring, then pmove_org) entering a start/stage box of another leg than STAT_FS_LEGTRACK/LEGSEG that the acknowledged origin is not in (WarpOp_OtherLegAt), or touching a server-only mover (cl_triggers.qc TG_NoteServerMover at every demotion of a teleport, and of an event that writes the activator's origin: box, destination) whose destination is another leg's box, or any such mover under WOPD_FLIP. Then the op goes blind (PE_Expect "a reset whose leg may have moved").
+
+**Verified.** Linux rig (0.1.91 dedicated server + headless client, sv_minping 200) replaying the report's rows into stage 2, `!r` as the replay ends: control csprogs 2/2 predicted the map start, 3364 u off; this csprogs 2/2 blind -- one 134 u catch-up onto s2, once the lobby's own map-start answer (the press landed before its per-packet latch). With the press a round trip after the entry both predict s2; leaving the start box and pressing `!r` stays predicted at the press. Four fix rounds, a fifth clean (WorldofSurf "P2299/P2300 review 1-4"): the leg is the zone SV_TimerFrame latches (WarpOp_ArmZoneAt: the first START over the first STAGE, a running run's own track from STAT_FS_TIMERTRACK; surf_doodles' overlap), the acked box against stale STAT_FS_LEG* flips, bodies a round trip (+8) before the ack count against the published leg; under WOPD_FLIP only a mover arriving in a box flips; teleports with AddOutput target/SetRemoteDestination rows (IOP_TARGET) have no known destination. fteqcc 0 new warnings. Limits (BACKLOG): a press in that window waits one round trip; movers are bounding boxes; a leg moved by anything else the lobby alone sees still predicts the old destination.
+
+## Patch 2299 — Name filters predicted on every map from the seat stat
+
+**Problem.** Lex (13 Dec): "trigger_multiple + trigger_teleport logic is still delayed on some maps like surf_sofia". surf_sofia tags the player: trigger_multiple *137 (start) `!activator,AddOutput,targetname filter_name_1`, *138 (mid-route) `... other_name`, and the fail volume *29 is a trigger_teleport to map_start behind filter_activator_name `filter_name_1`. The client judged name filters on *tn (P1405), a userinfo key on the reliable channel. Akatosh's three reports (12 Dec, 332-362 ms): the client's name stayed filter_name_1 from ack 24405 to 24898 while the lobby renamed him at ~24763, so *29 fired on the client and not on the lobby: 37 commands at map_start, 20810 u, then `!r`. Other reports show server prints 2-2.7 s late at ~390 ms: the reliable queue, not the network. P2120 had the cure (a per-seat string stat plus replayed renames) on surf_chaos and surf_deadline only.
+
+**Change.** WorldofSurf server and client QC. sv_main.qc publishes STAT_FS_ROUTENAME (the seat's targetname, a datagram string stat resent on loss) and serverinfo fs_routename "1" on every map. cl_triggers.qc: TG_RouteNameRow is any predicted slot's delay-0, unlimited-times, non-empty `!activator` targetname row on a touch edge (EV_START/EV_END); TG_ChainStart seeds tg_route_name from the stat (as of the ack); TG_IOFireEv replays the rows at the command they fire; every name-judged slot reads the route name. After a predicted or blind warp op (cl_warpop.qc WarpOp_Apply sets tg_route_wseq) the name is unknown -- SV_MapStateReset clears it on a warp, a stage restart keeps it, a load restores the save's -- until a replayed rename or the next seed; name-judged slots are the server's meanwhile. The prederror report's names column reads the stat where fs_routename is "1", and the context has a `route name` line.
+
+**Verified.** Linux rig (0.1.91 engines, sv_minping 165) replaying Akatosh's report rows (tools/prederr_replay.py --plan + pe_replay) through *138 into *29, against a scratch server QC holding *tn back 2 s after each rename: control csprogs 44 errors over 1000 u, the first 19975.04 u (the report's 19975.03), *29 fired; this csprogs one error (the replay's own placement), *29 refused on `other_name`, the rename replayed at *138's command. Without the hold both pass. Census of the 2339-map library on the Pi: 803 maps rename the player behind name filters, 645 with rows this mirror replays. Four fix rounds, a fifth clean (WorldofSurf "P2299/P2300 review 1-4"): the lobby ends a warp's left triggers inline (SV_TouchRelocate) and then clears or restores the name, so a stay the warp takes the body out of (probed after the command's move; every stay for a blind op) replays no END rename (tg_rnwarp, bhop_futile's block 1 on `!r`); the newest replayed rename is held over a seed still showing the name before it for a round trip + 8 commands (a changed stat is resent only once its loss is noticed). fteqcc 0 new warnings, qcframes clean. Limits (BACKLOG): OnTrigger, delayed and finite-times renames, those of entities the mirror does not predict, respawns and arms wait for the seed; after any warp op the name is unknown until a replayed rename or the seed, also where the lobby kept it; a lost stat packet leaves the seed stale a round trip.
+
+## Patch 2298 — Tournaments: knocked-out view, "has readied", smooth cards, full-size pictures
+
+**Problem.** Lex (13 Dec), tournament mode: knocked out into spectate, "a broken spectate mode": the Quake model drew in first person; the race strip's gradient left a gap at the top of the screen; no word when a player readied; the countdown text looked bad as it grew and shrank; the map pictures in your turn's pick and the winner's Steam picture were low quality.
+
+**Change.** WorldofSurf client, menu and server QC and surfd (no engine change; ENGINE.txt's pin moves for P2297).
+- Spectate: a forced spectator follows players with the engine's own tracking (cl_cam.c Cam_TourneyTrackOnly), which puts the eye in the tracked player (player_localentnum), while Body_Predraw drew their Quake body round the camera and QP_SelfFrame ran the spectator's own live body and camera. `Spec_NativeEye` hides the tracked body (as spectate's first person does through spc_hideslot) and a `*spectator` has no live view.
+- TRace_Draw's backdrop began at tour_racetop = y0 - 6*sc, 4*hud_scale below the top edge; it now fades down from y 0 (tour_racetop keeps clearing the run timer).
+- `<name> has readied` (PRINT_CHAT): in warmup from Tour_WarmReady (at most once per 5 s a player), in the host-start ready check from Tour_Announce comparing surfd's `ready` (autostart readies everyone and leaves loading in the same revision, so it says nothing). Tour_IsReady (warmup: the player's `*tqready`; otherwise the row's surfd field) lights the top-left standings plate (Players_Plate hot) with READY, and fixes the F6 pill and "Ready: n of m", which read surfd's field only (0 all warmup).
+- TFx_Text drew the cards' display text at up to ~1.7x the display ladder's 80 px top bake, point-sampled under r_font_linear 0: stair-stepped glyphs as they scaled. It now draws display text from its own slot `fstour_smooth` (`pixels=1 linear=1 48 96 160 224`, as cl_joke.qc's giant letters).
+- In game the map rows use the 160x90 cell of gfx/mapthumbs/hd<N> (mapmeta's 14th/15th fields) where the install has that page at 1920x2016, and your turn's rows are 84 px (135x76 pictures; were 64x36 from the 128x72 atlas). The menu's draft cards wider than the HD cell load the map's own picture (a local mapshot, else the bounded 1920x1080 `-bg.jpg` online, as the loading card), drawing the cell until it has loaded.
+- Champion picture: drawn 184 px from the 64 px game copy. surfd steamsync keeps the linked accounts' Steam `_full.jpg` (184 px) as `<hash>.full.jpg` (full_pictures: a pass of its own after the picture pass, accounts only, its own retry markers and pruning); `/api/board?avatar=<mark>&size=full` serves it as a JPEG; TFx_Face loads it as an image past 80 px (the engine downloads http(s) image names), the 64 px copy until then or where there is none.
+
+**Verified.** Linux, RTX 2080 SUPER, headless sway (GL) rigs with a dedicated server on surf_kitsune, the client fed `tourney_*` lines (FTESurf-worktrees/lexlist-20261213-29 runs/): ready plates; the countdown digit zoomed 4x, smooth against stair steps before; your-turn rows with HD pictures (the same arm without the HD page shows the title card); the champion face from a local HTTP server shows a 2 px checker that a 64 px source cannot. surfd test_fullpics 4 OK; test_ranked 164 ok, its one failure also on the untouched base. fteqcc 0 new warnings, qcframes, qcprec 0 flagged. Not rigged: a real knocked-out spectate, the strip backdrop (needs racers), hover. The surfd half needs a generation.
+
+## Patch 2297 — Purely visual debug cvars are no longer cheat-locked
+
+**Problem.** Lex (13 Dec): "r_wireframe should not be cheat protected, a lot of debug visual commands do not need to be cheat protected, we are speedrunning, wall hacks are not a concern." CVAR_CHEAT (Cvar_SetCore latches the value while connected without cls.allow_cheats; Cvar_ForceCheatVars forces the default) held them, and every session has two slots (sv_playerslots 2), so they needed sv_cheats 1, which voids the run.
+
+**Change.** Client engine only. CVAR_CHEAT dropped from r_showtris/r_wireframe, r_fullbright, r_ambient, r_torch, r_mirroralpha (also no longer carries two latch bits), r_showbboxes, r_showhull and r_showhull_maxdist, r_showbrushes and its _dist/_mask/_fill; r_showfields (view.c) and r_drawentities 2 (gl_alias.c) lose their cls.allow_cheats gates. Kept: collision (hl2_propcollision, hl2_dispcollision, hl2_displacement_scale, map_noCurves), netcode (net_fakeloss, net_fakemtu), input (cl_iDrive, cl_instantrotate, cl_fullpitch), audio (s_nominaldistance, snd_playbackrate), chase_active and the fog lock. Gameplay cheats use SV_MayCheat / SV_MovementLocked / CL_ServerSvCheats, not CVAR_CHEAT, and are untouched. The input journal still records r_wireframe and r_showbboxes (hidcheck: recorded, not judged). No game cfg sets any of them (Cvar_LockDefaults now reads them).
+
+**Verified.** Headless sway rig, dedicated server with sv_cheats 0: `r_wireframe 1; r_fullbright 1; r_showbboxes 1` take and the frame draws wireframe; the 0.1.83-era engine (control) prints "is a cheat variable - latched" for all three and draws none. linux64 m-rel builds, no new warnings in the touched files. Not tested: Windows, Vulkan (r_wireframe reads only the value there).
+
+## Patch 2296 — Online Players: Steam pictures, name and map links; Friends in the same rows
+
+**Problem.** Lex (13 Dec): keep the Online Players row height, put the Steam picture by the name, make the name open their account page and the map join their lobby, underline them under the cursor, and use the style for Friends too. surfd's Online Players rows had no player mark or join target, so the menu could draw neither.
+
+**Change.** WorldofSurf surfd and menu QC. social.online_players adds `who` (the public 8-hex mark) and, in a public lobby, `addr` (never under a tournament reservation). The menu reads both as optional (an older service lists as before; a bad mark or a host off lobby_hosts is dropped, not the list). MF_Row draws both lists at 43 px: picture (MP_Draw; else the name's first letter), name -> MStats_Player, the status line's map -> MF_OnlineJoin (ui_prejoin, then connect; in that lobby already, the menu closes), both underlined under the cursor (Patch 991's map link). Friends keeps Message / Add back, centred.
+
+**Verified.** surfd test_social 92 OK, test_accounts, test_inventory; tools/test_online_menu.py 23/23 (who/addr decode, bad id and foreign host dropped, an older reply). Offline menu rig in a network namespace: both tabs drawn as described. The surfd half needs a generation; the menu rides the next client release.
+
+## Patch 2295 — Prediction error reports send by themselves
+
+**Problem.** Lex (13 Dec): the reports are wanted, but pressing F6 annoys people. Since P1195 a written report opened a box asking for F6 and nothing was sent without it.
+
+**Change.** WorldofSurf client QC. PE_Write opens the notice and sends at once (with the online-features consent the HTTP half already required); a report written during an upload follows it. The notice is one line under its header ("Sending...", "Sent, thanks -- +1 point (n)", "Not sent (see console)"), up while it sends and 4 s after. PE_Key and its F6 call sites are gone; Tour_Key keeps F6 except under a crash report box. `cl_prederr_ask 0` keeps reports local. Limits unchanged: a report a minute (client), 20 s a connection and 10 s a lobby (sv_prederr.qc).
+
+**Verified.** Rig: dedicated server and client on surf_kitsune, a 412-unit setpos snap: the report was kept, sent with no key ("prederr: report sent, thank you") and stored by the lobby; the notice read "Prediction error report 412u / Sent, thanks" and was gone 11 s later.
+
+## Patch 2294 — The Quake remaster player is point-filtered (r_quake_nearest)
+
+**Problem.** Lex (13 Dec): the Quake model "should use point filtering on its textures". The remaster player's skin is an 8-bit .lmp beside its .md5mesh (Patch 2271), built into the shader's base/upper/lower images and, for colour-mapped drawing, into per-model `base$`/`up$`/`lo$` images in gl_alias.c; all of them sampled with gl_texturemode like any model (Lex's GL_LINEAR_MIPMAP_LINEAR), so the Quake texels were smeared.
+
+**Change.** Client engine only.
+- `MDLF_QUAKELMPSKIN` (gl_model.h): set by the MD5 loader's rerelease skin path (com_mesh.c) when it found `<shader>_NN_NN.lmp` skins, i.e. on avatar.md5, crash.md5, gun.md5 and axe.md5 (all the same player.md5mesh).
+- `r_quake_nearest` (com_mesh.c, registered in renderer.c, archived, default 1): such a model's legacy texnums (Mod_LoadSkins' imageflags) and its colour-mapped images (gl_alias.c GL_ChooseSkin's cmnow flags) load with IF_NEAREST. 0: as before. Read when the images are built, so a change applies after vid_reload or a map change.
+
+**Verified.** Linux, RTX 2080 SUPER, headless sway (GL) rigs under FTESurf-worktrees/quakefix-20261213-ba: the live avatar in third person, `r_quake_nearest 1` against `r_quake_nearest 0` + vid_reload (runs/b-third, crops upscaled): hard texel edges against smooth. Builds: linux64 m-rel, sv-rel and qcc-rel, no new warnings in the touched files. Not tested: Windows, Vulkan (IF_NEAREST is the image flag every renderer reads), other rerelease MD5s (any model skinned through that path is affected; only the Quake player is shipped).
+
 ## Patch 2293 — CSQC getlight can read the floor's lightmap on Source maps (FTESURF_GETLIGHT_LIGHTMAP)
 
 **Problem.** Lex (13 Dec), on P2287's Christmas mode: the deep snow on start floors was "all shaded the same" and the trees and snowmen were brighter than the snow they stand on. On a Source map CSQC's getlight answers from the leaf's ambient cube and the lights reaching the point (VBSP_LightPointValues), never the lightmap: on surf_tensor2's stage starts that is 155 against the floor's 47, so a model lit by it glows and a sheet lit by it is one flat level.

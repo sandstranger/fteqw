@@ -1304,6 +1304,7 @@ void CL_ConnectionlessPacket (void);
 qboolean CL_DemoBehind(void);
 void CL_SaveInfo(vfsfile_t *f);
 void CL_SetInfo (int pnum, const char *key, const char *value);
+float CL_NoclipSmoothTau(void);	//FTESurf Patch 2301: cl_input.c, the smooth-noclip constant this client predicts with
 void CL_SetInfoBlob (int pnum, const char *key, const char *value, size_t valuesize);
 
 char *CL_TryingToConnect(void);
@@ -1783,6 +1784,7 @@ void CL_CacheSourcePhase(int seat, const char *text); // P924: packet-time phase
 qboolean CL_GetSourcePracticeViewOffset(const playerview_t *pv, vec3_t out, float *viewheight); // camera-only paired feet/eye
 void CL_ApplyRotatingBrushView(playerview_t *pv, vec3_t eye);
 void CL_PredictMove (void);
+void CL_PropRingClear (void);	//FTESurf P2313
 void CL_PredictUsercmd (int seat, int entnum, player_state_t *from, player_state_t *to, usercmd_t *u);
 #ifdef Q2CLIENT
 void CLQ2_CheckPredictionError (void);

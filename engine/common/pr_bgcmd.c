@@ -52,7 +52,7 @@ cvar_t pr_gc_threaded = CVARFD("pr_gc_threaded", "1", CVAR_NOSAVE, "Says whether
 #else
 cvar_t pr_gc_threaded = CVARFD("pr_gc_threaded", "0", CVAR_NOSET|CVAR_NOSAVE, "Says whether to use a separate thread for tempstring garbage collections. This avoids main-thread stalls but at the expense of more memory usage. 2 is a FTESurf DIAGNOSTIC value that disables the collector outright, leaking every tempstring for the life of the VM -- see PR_RunGC.");
 #endif
-cvar_t pr_gc_writewatch = CVARFD("pr_gc_writewatch", "1", CVAR_NOSAVE, "FTESurf Patch 1481 (Windows; Linux 6.7+ with userfaultfd since Patch 1605): a tempstring collection's start copies only the QC memory pages written since the last one, not all of it. 0: copy all (as before); 2: also compare the copy with the memory and report any difference (a check, costs more than 0). Latched when a VM loads.");
+cvar_t pr_gc_writewatch = CVARFD("pr_gc_writewatch", "1", CVAR_NOSAVE, "Debug: faster game script memory cleanup. 1 on, 0 off, 2 also checks it. Applies when the game loads.");
 cvar_t	pr_sourcedir = CVARD("pr_sourcedir", "src", "Subdirectory where your qc source is located. Used by the internal compiler and qc debugging functionality.");
 cvar_t pr_enable_uriget = CVARD("pr_enable_uriget", "1", "Allows gamecode to make direct http requests");
 cvar_t pr_enable_profiling = CVARD("pr_enable_profiling", "0", "Enables profiling support. Will run more slowly. Change the map and then use the profile_ssqc/profile_csqc commands to see the results.");
@@ -1908,7 +1908,7 @@ static struct
 	unsigned int epoch;
 } pfcv_slot[PFCV_SLOTS];
 extern unsigned int cvar_freeepoch;
-cvar_t pr_cvarslots = CVARD("pr_cvarslots", "1", "FTESurf Patch 1911: QC cvar lookups by a string constant remember the cvar they found (checked by an exact name compare) instead of hashing the name every call. 0 = hash every call.");
+cvar_t pr_cvarslots = CVARD("pr_cvarslots", "1", "Speeds up game script setting lookups. 1 on, 0 off.");
 cvar_t *PF_Cvar_FindOrGet(const char *var_name)
 {
 	const char *def;
@@ -1992,6 +1992,38 @@ void QCBUILTIN PF_cvar_description (pubprogfuncs_t *prinst, struct globalvars_s 
 	}
 	else
 		G_INT(OFS_RETURN) = 0;
+}
+
+//FTESurf Patch 2302: float(string name, string desc) cvar_setdescription -- what the console shows under a cvar the
+//game code (or the player) created, or under a console command the game code registered: QC cvars otherwise read
+//"QC created vars" and QC commands nothing. Engine cvars and described engine commands keep their own. 1 if set.
+void QCBUILTIN PF_cvar_setdescription (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char	*name = PR_GetStringOfs(prinst, OFS_PARM0);
+	const char	*desc = PR_GetStringOfs(prinst, OFS_PARM1);
+	cvar_t *var;
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!name || !*name || !desc || !*desc)
+		return;
+	var = Cvar_FindVar(name);
+	if (var)
+	{
+		if (var->flags & CVAR_USERCREATED)
+		{
+			desc = Cvar_KeepDescription(desc);
+			if (desc)
+			{
+				var->description = desc;
+				G_FLOAT(OFS_RETURN) = 1;
+			}
+		}
+		return;
+	}
+	if (!Cmd_Exists(name))
+		return;
+	desc = Cvar_KeepDescription(desc);
+	if (desc && Cmd_SetGameDescription(name, desc))
+		G_FLOAT(OFS_RETURN) = 1;
 }
 
 //float(string name) cvar_type
@@ -9212,6 +9244,7 @@ qc_extension_t QSG_Extensions[] = {
 	{"FTESURF_RENDERTARGETS_3D", check_rendertargets_3d, 0,{NULL}, "renderscene() after setproperty(VF_RT_DESTCOLOUR, ...) draws its 3D view into that RGBA8/RGBA16F target, with a same-size setproperty(VF_RT_DEPTH, ...) texture as its depth, and r_scenedepth 1 keeps the screen view's depth as rt/$lastgameviewdepth (r_scenedepth_drawn 1 when this frame's view wrote it). OpenGL, and Vulkan without MSAA. Vulkan compiles no inline glslprogram: it embeds the inventory aura's as programs ftesurf_aura_mask (#DEPTH: drops what rt/$lastgameviewdepth, mapped in pass 0, hides) and ftesurf_aura_comp. Vulkan's targets keep the view's top row first, so its programs read the scene's depth unflipped."},
 	{"FTESURF_2D_COVERAGE", check_2d_coverage, 0,{NULL}, "setproperty(VF_RT_COVERAGE (226), 1) while a 2D render target is bound: a blend over the target adds to its alpha and an additive one leaves it, and drawsetcliparea is not mirrored there, so the target composites exactly with blendfunc gl_one gl_one_minus_src_alpha (FTESurf Patch 871)."},
 	{"FTESURF_GETLIGHT_LIGHTMAP", NULL, 1,{"getlight"}, "CSQC getlight(org, 1): the world lightmap of the first lit face up to 96 units straight below org (style 0, getlight's 0..255 scale), as that floor is drawn. Elsewhere the usual getlight: no lit face there, or not a Source map (a Quake-format map's usual answer already comes from the lightmap below) (FTESurf P2293)."},
+	{"FTESURF_SOURCE_RAGDOLL", NULL, 0,{NULL}, "skel_ragupdate(e, \"dollsource [interp]\", pose) builds the ragdoll a Source model's .phy describes (solid boxes, ragdollconstraint limits) and returns 0 when it has none; quake_player_physics(1) starts the client physics without the Quake model preference (FTESurf Patch 2309)."},
 	{"FTESURF_MOTIONVEL", NULL, 0,{NULL}, "setproperty(VF_MOTIONVEL (229), velocity) gives this frame's main view the camera's velocity in units a second, for r_speedblur. Unset, the renderer estimates it from the camera's movement (FTESurf P2276)."},
 	{"FTESURF_VIEWMODEL_FOV", NULL, 0,{NULL}, "setproperty(VF_VIEWMODEL_AFOV (227), degrees) changes only this scene's weapon projection: 0 restores normal settings, -1 inherits world FOV. No archived cvar or input change (FTESurf P970)."},
 	{"FTE_CSQC_HL2_WATER_BUDGET", check_hl2_waterbudget, 0,{NULL}, "Local programmable OpenGL renderer has the live hl2_water policy and a loaded material loader providing vmt/waterbudget. Mode 4 needs no scene captures; availability is not a driver-compilation guarantee."},
