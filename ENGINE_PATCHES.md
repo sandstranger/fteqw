@@ -1,5 +1,77 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2340 — Input devices that arrive or leave (Windows and X11 clients)
+
+**Problem.** A departed X11 mouse could still block software pointer movement. Windows missed a fresh key press after a focus change and could not bind the first precision touchpad connected after launch.
+
+**Change.** Track movement per XI2 pointer and retire it on removal or disable. Clear held source keys with the other window-thread key state. Subscribe to the digitizer with the raw mouse, publish one logical pad only after a valid report, keep legacy cursor fallback with zero mouse slots and release earlier drags on their original pointer.
+
+**Verified.** Linux x64 and MinGW Win64 clients built without new warnings. Synthetic C tests in tools/test_x11_pointer_lifetime.py and tools/test_win_input_lifecycle.py reproduced the old failures and passed the changed handlers. The game reader tests include a late pad. Real Windows focus, pad and KVM checks are still listed in lextest.md. No Wayland, server or format change.
+
+## Patch 2339 — Progressive record viewer and map content (website only)
+
+**Problem.** The board held an already playable track behind the run header and the entire world behind a trailing archive. Even a kept map opened a GET. Players had no list of missing assets and could not connect several packs used by the maps.
+
+**Change.** Let either API response start the map. Parse a safe geometry prefix once, keep the replay clock across the scene swap and validate known kept maps by HEAD. The web viewer reports missing files, reads more Source 1 Steam packs and uses WOS colours and relief patterns for stand-ins. No game, engine, recording, API or CSP change.
+
+**Verified.** Controlled local playback of board record 90897 in Chrome and Firefox with a delayed header and streamed map: the world drew before the ZIP finished and the playhead stayed at 4 seconds through the change. Repeat loads used HEAD without a second map body. In both browsers, CS:GO Legacy reduced 46 missing files to 6. Momentum's HL2 mount reduced 6 to 2 after adding Strata VTF 7.6 AXC support, including a reload using only the kept files. The board publisher refused the live generation's absent Git source_ref; website rollout remains pending.
+
+## Patch 2338 — Lobby replay copies (server game code only)
+
+**Problem.** The owner archive repeatedly read the same bytes while processing one line at a time. A short output on close could be listed as a finished replay, and long recording names left no room for temporary names.
+
+**Change.** Process whole records per read, capped at 64 KiB of reads or 1,024 line pieces per frame. Count successful output bytes and check the closed part before publishing. Use per-lobby temporary names under data/parts and compact metadata suffixes only where the old names could not fit. No engine change, recording migration or automatic deletion.
+
+**Verified.** In a Linux headless server fixture the same 113,678-byte input advanced 63,623 bytes on frame one instead of 8,669. Substituting a six-byte part after writing used to produce a copy and seal and now produces neither. The synthetic test checks exact source and copy digests, 120- and 122-byte paths, dense rows and pending publication. Not a disk-full or live lobby test; source paths over 122 bytes cannot get an owner copy.
+
+## Patch 2337 — Christmas replaces map rain (game code only)
+
+**Problem.** On surf_tensor2 the map kept emitting rain through the Christmas snow. **Change.** Client QC skips the rain pass of func_precipitation and removes rain particle systems from the emission budget while Christmas is active. It preserves the map's Start/Stop state and the separate native snow fallback. Existing drops finish their short lifetime.
+
+**Verified.** Local Linux surf_tensor2: 850 drops/s requested with Christmas off and in automatic July, zero with forced Christmas or automatic December. The drop count held steady while suppressed and grew again on exit. The previous client requested 850/s throughout. Mixed rain and snow volumes checked in QCVM, not on a second live map.
+
+## Patch 2336 — Snow tracks in replay videos (game code only)
+
+**Problem.** The snow followed live players, not the recorded runner. **Change.** Feed the replay sample into the existing two-foot drag, breaking the path on seeks and teleports. Starting a video clears pressure from earlier tracks without rebuilding floor geometry or lighting. No recording format change.
+
+**Verified.** Local Linux GL on surf_kitsune: a 2.4 s synthetic run plus the end hold gave 102 frames at 1080p30. The decoded MP4 starts clear and shows both tracks behind the runner. The previous client and drag-off control made no tracks. Tested the shape of the tracks, not colour fidelity, on a minimal asset fixture.
+
+## Patch 2335 — Source map ragdolls retain angular travel
+
+**Problem.** On bhop_canals, Arlene fell in a rigid T. The VPHY parser wrote the min and max to the same stop on each axis, welding all 14 joints in the model. **Change.** Parse the stops separately in plugins/hl2/mod_phy.c. The existing skeletal path gets 15 bodies, 4 hinges and 10 cone joints for this model. tools/test_source_ragdoll.c covers both asymmetric and fixed limits with synthetic input. Requires the rebuilt HL2 plugin. No model, entity I/O or Box3D tuning changes.
+
+**Verified.** Local Linux bhop_canals: 19/19 went static, 0 fallback poses. Arlene's screenshot shows bent legs and arms leaning against workshop furniture, not a T-pose. Exact contact with the props and interaction I/O not tested.
+
+## Patch 2334 — Lobby zoning previews (game code only)
+
+**Problem.** Only the editor saw the draft. **Change.** Relay bounded, validated, expiring geometry to subscribed lobby clients. Uses existing CSQC requests and unreliable unicast, no entity, zone file or engine protocol changes.
+
+**Verified.** Two local Linux clients on a private dedicated surf_kitsune server: polygon draft visible in normal, first-person spectator and third-person spectator captures; gone after cancel.
+
+## Patch 2333 — Pick the course at a foreign start (game code only)
+
+**Problem.** P2225 ignored foreign starts even when deliberately changing bonuses. **Change.** In the live timer scan, admit a foreign start after a portal or when settled, keeping owned overlaps, fly-throughs and pending bhop starts. Re-arm through the ordinary path; allow for that selection when predicting restart. No physics or recording format changes.
+
+**Verified.** 20 synthetic QCVM checks (tools/test_timer_course.py in WOS). On local surf_tensor2 the server and HUD selected tracks 4, 5 and main using map triggers, then again by occupying starts. Practice, not timed board submission.
+
+## Patch 2332 — Immediate Story and Event progress (game and service only)
+
+**Problem.** New results could appear late or be obscured by an older progress response. **Change.** Preview local facts by level for the active identity and list, carry a same-tick stage/map pair, refresh on acknowledgements, reject stale responses and track authoritative stage and pending spot updates. No new award rules or schema. Requires matching menu, client, server QC and surfd.
+
+**Verified.** 55 local Story service tests and synthetic menu checks for overlapping completions, reordered replies and stale progress. Not tested with live awards.
+
+## Patch 2331 — Prepare the selected save's view
+
+**Problem.** The predicted save camera can move a round trip ahead of the destination's network entities. **Change.** Server QC publishes one selected eye (sv_save_pvs 1). Snapshot setup adds it after normal cameras, view2, sky and portals, ignoring invalid clusters and respecting the camera cap. Reset the field cache on progs reload. No new edict, global PVS override or interpolation change.
+
+**Verified.** tools/test_save_camera.py exercises disjoint snapshot views. Local surf_tensor2: from B4 with a B5 save selected, toggling the extra camera on/off/on sent, removed and resent the same 27 remote entities. Loading needed no new destination entity updates. Not a guarantee before a snapshot is received. Requires the rebuilt server or listen engine and server QC.
+
+## Patch 2330 — Offscreen capture progress
+
+**Problem.** The preview printed the engine clock without units. **Change.** Show video time from submitted frames, expected duration from the replay window less skipped attempts plus the final hold, and estimated render time from unpaused wall time. For seekable native demos show consumption less buffered read-ahead as a file percentage, not a duration. No percentage for unknown streams. Draw on the preview only, not in the captured image. During recording only, Watch_VideoStep carries the subframe rounding error to keep long replays at the intended playback rate. At 49 min a float rounds 1/3840 s down to 1/4096 s on each naive add. Client engine and client QC; no encoder changes.
+
+**Verified.** tools/test_capture_progress.py exercises the display and file paths; tools/test_video_subframes.py in WOS tests clock drift. Linux GL: a 20 s test replay with a 4.5 s skip produced a 495-frame 16.5 s MP4 at 30 fps; window captures showed the scaled progress card and bar, absent from sampled video.
+
 ## Patch 2329 — r_lightmap on Source maps, point-sampled, allowed on lobbies (client exe; hl2 plugin vmt shaders)
 
 **Problem (Lex, 14 Dec).** "I wanted to see the world in a solid white texture with the lightmap drawn on it, and also in point filtering mode, I tried r_lightmap 0/1/2 and it did nothing ... allow on lobbies too." r_lightmap swaps in a lightmap-only builtin only inside the engine's own BSP shader generators (gl_shader.c), which a plugin VMT material never reaches, and it was CVAR_SEMICHEAT.
