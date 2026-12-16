@@ -4144,6 +4144,9 @@ static unsigned long long R_BatchSortKey(const batch_t *b, qboolean late)
 	unsigned long long rest;
 	if (late)
 		return 1ull << 63;
+	if (!b->buildmeshes && b->ent && b->ent != &r_worldentity && b->ent->model && b->ent->model->type == mod_brush &&
+		b->ent->model->submodelof != r_worldentity.model)	//ammo and health boxes: the same ones together (GLBE_BrushInstanceSame)
+		return (1ull << 61) | (R_BatchSortHash((uintptr_t)b->shader, 24) << 37) | (R_BatchSortHash((uintptr_t)b->ent->model, 20) << 17);
 	if (b->buildmeshes != R_GAlias_DrawBatch)
 		return 0;
 	rest = (unsigned long long)b->user.alias.surfrefs[0];

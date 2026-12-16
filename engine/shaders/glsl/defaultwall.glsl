@@ -8,6 +8,7 @@
 !!permu SPECULAR
 !!permu REFLECTCUBEMASK
 !!permu FAKESHADOWS
+!!permu INSTANCED
 !!cvardf r_glsl_offsetmapping_scale
 !!cvardf r_glsl_emissive=1
 !!cvardf r_glsl_pcf
@@ -35,6 +36,38 @@
 #endif
 
 #include "sys/defs.h"
+
+//one draw for a run of the same brush model (Quake's ammo and health boxes): each one's values as in defaultskin.glsl
+#ifdef INSTANCED
+	#ifdef INST_UBO_MAX
+		layout(std140) uniform fte_instances
+		{
+			vec4 inst_data[INST_UBO_MAX*18];
+		};
+		#define instfetch_raw(i) inst_data[i]
+	#else
+		uniform samplerBuffer s_instdata;
+		uniform int e_instbase;
+		#define instfetch_raw(i) texelFetch(s_instdata, e_instbase + (i))
+	#endif
+	uniform mat4 l_cubeworld;
+	flat varying int inst_id;
+	flat varying vec4 inst_colourident;
+	#ifdef VERTEX_SHADER
+		#define INST_ID gl_InstanceID
+	#else
+		#define INST_ID inst_id
+	#endif
+	vec4 instfetch(int k)
+	{
+		return instfetch_raw(INST_ID*18 + k);
+	}
+	#define e_eyepos (instfetch(7).xyz)
+	#ifdef FRAGMENT_SHADER
+		#define e_colourident inst_colourident
+	#endif
+	#define m_model mat4(vec4(instfetch(4).xyz,0.0), vec4(instfetch(5).xyz,0.0), vec4(instfetch(6).xyz,0.0), vec4(instfetch(4).w,instfetch(5).w,instfetch(6).w,1.0))
+#endif
 
 #ifndef EIGHTBIT
 	#define SNOWCOVER	//FTESurf Patch 2287: floor snow, r_snowcover
@@ -133,7 +166,17 @@ void main ()
 	snoww = vec4((m_model * vec4(v_position.xyz, 1.0)).xyz, snow_upz(v_normal));
 #endif
 
-#ifdef FAKESHADOWS	
+#ifdef INSTANCED
+	inst_id = gl_InstanceID;
+	inst_colourident = instfetch(11);
+	gl_Position = mat4(instfetch(0), instfetch(1), instfetch(2), instfetch(3)) * vec4(v_position.xyz, 1.0);
+	#ifdef FAKESHADOWS
+		vtexprojcoord = l_cubeworld * (m_model * vec4(v_position.xyz, 1.0));
+		#ifdef FAKESHADOWS_CASCADE
+			shwpos = (m_model*vec4(v_position.xyz, 1.0)).xyz;
+		#endif
+	#endif
+#elif defined(FAKESHADOWS)
 	gl_Position = ftetransform();
 	vtexprojcoord = (l_cubematrix*vec4(v_position.xyz, 1.0));
 	#ifdef FAKESHADOWS_CASCADE

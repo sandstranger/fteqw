@@ -3973,34 +3973,27 @@ static int BE_MidFrameFlushMask(void)
 #endif
 	return 0;
 }
-//framebuffer fetch is asked to prove itself: a pixel is cleared to a known colour and a shader writes it back with its
-//channels turned. A driver that names the extension and answers something else gets the copy of the screen as before
+//framebuffer fetch is asked to prove itself, in the window where it is used: a pixel is cleared to a known colour and a
+//shader writes it back with its channels turned. A driver that names the extension and answers something else gets the copy of the screen as before
 //(the brightness and the menu's tint would be a black screen otherwise).
 static void GLBE_TestFramebufferFetch(void)
 {
 	static const float tri[] = {-1,-1, 3,-1, -1,3};
 	const char *defs[] = {NULL};
 	union programhandle_u prog;
-	GLuint tex = 0, fbo = 0;
 	GLint attr;
 	qbyte px[4] = {0};
 	if (!gl_config.fbfetch || !qglReadPixels)
 		return;
 	prog = GLSlang_CreateProgram(NULL, "fbfetchtest", min(sh_config.maxver, gl_config.maxglslversion), defs,
-		"attribute vec2 v_fetchpos;\nvoid main(){gl_Position = vec4(v_fetchpos, 0.0, 1.0);}", NULL, NULL, NULL,
-		"void main(){gl_FragColor = vec4(fte_lastfragment.gbr, 1.0);}", true, NULL);
+		"attribute vec2 v_fetchpos;\nvarying vec2 tc;\nvoid main(){tc = v_fetchpos;gl_Position = vec4(v_fetchpos, 0.0, 1.0);}", NULL, NULL, NULL,
+		//(a varying too, as the real ones have: Mesa's software rasteriser crashes on a fetch in a shader without inputs)
+		"varying vec2 tc;\nvoid main(){gl_FragColor = vec4(fte_lastfragment.gbr + vec3(tc, 0.0)*0.001, 1.0);}", true, NULL);
 	if (prog.glsl.handle)
 	{
 		while (qglGetError())
 			;
-		qglGenTextures(1, &tex);
-		qglBindTexture(GL_TEXTURE_2D, tex);
-		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		qglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-		qglGenFramebuffersEXT(1, &fbo);
-		qglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo);
-		qglFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, tex, 0);
+		qglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0);
 		qglViewport(0, 0, 4, 4);
 		qglDisable(GL_SCISSOR_TEST);
 		qglDisable(GL_BLEND);
@@ -4021,16 +4014,14 @@ static void GLBE_TestFramebufferFetch(void)
 			qglReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
 		}
 		qglUseProgramObjectARB(0);
-		qglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0);
-		qglDeleteFramebuffersEXT(1, &fbo);
-		qglBindTexture(GL_TEXTURE_2D, 0);
-		qglDeleteTextures(1, &tex);
 		qglDeleteProgramObject_(prog.glsl.handle);
+		qglClearColor(0, 0, 0, 1);
+		qglClear(GL_COLOR_BUFFER_BIT);
 		while (qglGetError())
 			;
 	}
-	//1, 0.5, 0 turned: 0.5, 0, 1
-	if (abs(px[0]-128) > 4 || px[1] > 4 || px[2] < 251)
+	//1, 0.5, 0 turned: 0.5, 0, 1 (a half is 188 in an sRGB window)
+	if ((abs(px[0]-128) > 4 && abs(px[0]-188) > 4) || px[1] > 4 || px[2] < 251)
 	{
 		Con_DPrintf("framebuffer fetch does not work here (%i %i %i): screen copies instead\n", px[0], px[1], px[2]);
 		gl_config.fbfetch = 0;
@@ -10892,8 +10883,26 @@ static qboolean GLBE_InstanceShader(const shader_t *s)
 			return false;
 	return true;
 }
+//Brush models that are items (Quake's ammo and health boxes, maps/b_*.bsp): a box is two or three draws, and a room of them
+//was more than half of the frame's. The same box's batches differ in nothing but the entity.
+static qboolean GLBE_BrushInstanceCandidate(const batch_t *b)
+{
+	return !b->buildmeshes && b->ent && b->ent != &r_worldentity && b->shader && b->vbo && !b->fog && b->meshes == 1 && !b->firstmesh &&
+		b->mesh && b->mesh[0] && b->ent->model && b->ent->model->type == mod_brush && b->ent->model->submodelof != r_worldentity.model &&
+		!(b->ent->flags & (RF_DEPTHHACK|RF_XFLIP)) && GLBE_InstanceShader(b->shader);
+}
+static qboolean GLBE_BrushInstanceSame(const batch_t *a, const batch_t *b)
+{
+	return GLBE_BrushInstanceCandidate(b) && b->shader == a->shader && b->ent->model == a->ent->model && b->vbo == a->vbo &&
+		b->mesh[0]->vbofirstelement == a->mesh[0]->vbofirstelement && b->mesh[0]->numindexes == a->mesh[0]->numindexes &&
+		b->skin == a->skin && b->envmap == a->envmap && b->flags == a->flags && b->ent->shaderTime == a->ent->shaderTime &&
+		!memcmp(b->lightmap, a->lightmap, sizeof(a->lightmap)) && !memcmp(b->lmlightstyle, a->lmlightstyle, sizeof(a->lmlightstyle)) &&
+		VectorCompare(b->ent->glowmod, a->ent->glowmod);
+}
 static qboolean GLBE_InstanceCandidate(const batch_t *b)
 {
+	if (!b->buildmeshes)
+		return GLBE_BrushInstanceCandidate(b);
 	return b->buildmeshes == R_GAlias_DrawBatch && b->ent && b->shader && !b->fog && GLBE_InstanceShader(b->shader) &&
 		!(b->ent->flags & (RF_DEPTHHACK|RF_XFLIP)) &&
 		!(b->ent->srclight[0][3] > 0.5);	//FTESurf Patch 1919: the instance texels carry no Source lighting state
@@ -10931,6 +10940,8 @@ static const char *GLBE_InstanceRefusal(const batch_t *b, const char **progname)
 }
 static qboolean GLBE_InstanceSame(const batch_t *a, const batch_t *b)
 {
+	if (!a->buildmeshes)
+		return GLBE_BrushInstanceSame(a, b);
 	return b->buildmeshes == a->buildmeshes && b->shader == a->shader && b->ent->model == a->ent->model &&
 		b->user.alias.surfrefs[0] == a->user.alias.surfrefs[0] && b->skin == a->skin &&
 		b->envmap == a->envmap && b->fog == a->fog && b->flags == a->flags &&
@@ -11002,6 +11013,7 @@ static int GLBE_SubmitInstancedRun(batch_t *first, int count, int *alone)
 	vec3_t eye;
 	size_t bytes;
 	qboolean baked = false;
+	const qboolean brush = !first->buildmeshes;
 	const int lampt = gl_instubo_max ? 0 : GL_LAMP_TEXELS;	//FTESurf Patch 2166: a prop's lamp texels after the run's own (GLBE_LampPackRun); none in the GLES fte_instances block (no lamps on GLES)
 	static float firstbones[256*12];	//the first member's pose: a run draws every member with it
 	int firstnb = 0;
@@ -11026,6 +11038,16 @@ static int GLBE_SubmitInstancedRun(batch_t *first, int count, int *alone)
 	joined = others = 0;
 	for (i = 0, b = first; i < count; i++, b = b->next)
 	{
+		if (brush)
+		{	//nothing of its mesh is the entity's
+			if (joined >= cap)
+			{
+				otherlist[others++] = b;
+				continue;
+			}
+			vc = 0;
+			goto joins;
+		}
 		b->buildmeshes(b);
 		vc = (b->meshes == 1) ? R_GAlias_InstanceColours(b) : -1;
 		//FTESurf Patch 1047: the run's permutation is the first member's, VC or not, so a member with
@@ -11059,6 +11081,7 @@ static int GLBE_SubmitInstancedRun(batch_t *first, int count, int *alone)
 			continue;
 		}
 
+joins:
 		e = b->ent;
 		d = inst_data + (size_t)joined*INST_TEXELS*4;
 		R_RotateForEntity(m, mv, e, e->model);
@@ -11077,6 +11100,12 @@ static int GLBE_SubmitInstancedRun(batch_t *first, int count, int *alone)
 			Vector4Copy(e->shaderRGBAf, d+44);
 		else
 			Vector4Set(d+44, 1, 1, 1, e->shaderRGBAf[3]);
+		if (brush)
+		{
+			memset(d+48, 0, sizeof(*d)*24);
+			joinedlist[joined++] = b;
+			continue;
+		}
 		cube = BE_EntityAmbientCube(e, false);	//the counters stay the single-draw uploads'
 		for (vc = 0; vc < 6; vc++)
 		{
@@ -11111,7 +11140,8 @@ static int GLBE_SubmitInstancedRun(batch_t *first, int count, int *alone)
 		memset(inst_data + (size_t)count*INST_TEXELS*4, 0, (size_t)count*lampt*16);
 	bytes += (size_t)count*lampt*16;
 	//the shared alias mesh and colour slice now describe the last; make them the first's again
-	first->buildmeshes(first);
+	if (!brush)
+		first->buildmeshes(first);
 	if (first->meshes != 1)
 		return 0;
 
