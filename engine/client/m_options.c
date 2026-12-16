@@ -229,6 +229,20 @@ static qboolean M_Options_AlwaysRun (menucheck_t *option, struct emenu_s *menu, 
 		}
 	}
 }
+#if defined(GLQUAKE) || defined(VKQUAKE)
+//r_bloom -1 is the renderer's default, which may be off: tick what is drawn, so one press always changes it.
+static qboolean M_Options_Bloom (menucheck_t *option, struct emenu_s *menu, chk_set_t set)
+{
+	extern cvar_t r_bloom;
+	extern qboolean R_LitEffectsDefault(void);	//renderer.c
+	qboolean on = (r_bloom.value == -1) ? R_LitEffectsDefault() : r_bloom.value != 0;
+	if (set == CHK_CHECKED)
+		return on;
+	Cvar_SetValue(&r_bloom, !on);
+	return !on;
+}
+#endif
+
 static qboolean M_Options_InvertMouse (menucheck_t *option, struct emenu_s *menu, chk_set_t set)
 {
 	if (set == CHK_CHECKED)
@@ -1382,7 +1396,7 @@ void M_Menu_Preset_f (void)
 	extern cvar_t sv_nqplayerphysics;
 #endif
 #if defined(RTLIGHTS) && (defined(GLQUAKE) || defined(VKQUAKE))
-	extern cvar_t r_bloom, r_shadow_realtime_world_importlightentitiesfrommap;
+	extern cvar_t r_shadow_realtime_world_importlightentitiesfrommap;
 #endif
 
 	static const char *deluxeopts[] = {
@@ -1423,7 +1437,7 @@ void M_Menu_Preset_f (void)
 			MB_COMBOCVAR("deluxemaps", r_deluxemapping_cvar, deluxeopts, NULL, NULL),
 #if defined(RTLIGHTS) && (defined(GLQUAKE) || defined(VKQUAKE))
 		MB_CONSOLECMDRETURN("^7realtime    (all on)",	"fps_preset realtime\n",	"For people who value pretty over fast/smooth. Not viable for deathmatch.", presetoption[6]),
-			MB_CHECKBOXCVAR("bloom", r_bloom, 1),
+			MB_CHECKBOXFUNC("bloom", M_Options_Bloom, 0, NULL),
 			MB_CHECKBOXCVAR("force rtlights", r_shadow_realtime_world_importlightentitiesfrommap, 1),
 #endif
 		MB_SPACING(16),
@@ -1679,9 +1693,6 @@ void M_Menu_Render_f (void)
 
 	emenu_t *menu;
 	extern cvar_t r_novis, cl_item_bobbing, r_waterwarp, r_nolerp, r_noframegrouplerp, r_fastsky, gl_nocolors, gl_lerpimages, r_wateralpha, r_drawviewmodel, gl_cshiftenabled, r_hdr_irisadaptation, scr_logcenterprint, r_fxaa, r_graphics;
-#if defined(GLQUAKE) || defined(VKQUAKE)
-	extern cvar_t r_bloom;
-#endif
 	static menuresel_t resel;
 
 	int y;
@@ -1707,7 +1718,7 @@ void M_Menu_Render_f (void)
 		MB_COMBOCVAR("Log Centerprints", scr_logcenterprint, logcenteropts, logcentervalues, "Display centerprints in the console also."),
 		MB_CHECKBOXCVAR("FXAA", r_fxaa, 0),
 #if defined(GLQUAKE) || defined(VKQUAKE)
-		MB_CHECKBOXCVAR("Bloom", r_bloom, 0),
+		MB_CHECKBOXFUNC("Bloom", M_Options_Bloom, 0, NULL),
 #endif
 		MB_CHECKBOXCVARTIP("HDR", r_hdr_irisadaptation, 0, "Adjust scene brightness to compensate for lighting levels."),
 		MB_END()

@@ -359,6 +359,7 @@ static texid_t R_TAA_Pass(texid_t sourcetex, texid_t sourcedepth, qboolean lw2vi
 		R2D_Flush();
 	GLBE_FBO_Sources(sourcetex, sourcedepth);
 	oldfbo = GLBE_FBO_Update(&taa.fbo, 0, &out, 1, r_nulltex, w, h, 0);
+	GLBE_InvalidateAttachments(BEPASS_COLOUR);	//a full-target pass: nothing to load from memory
 	qglViewport(0, 0, w, h);
 	R2D_ScalePic(0, 0, vid.fbvwidth, vid.fbvheight, sh);
 	if (R2D_Flush)
@@ -529,11 +530,97 @@ static texid_t R_SpeedBlur_Pass(texid_t sourcetex, texid_t sourcedepth, unsigned
 		R2D_Flush();
 	GLBE_FBO_Sources(sourcetex, sourcedepth);
 	oldfbo = GLBE_FBO_Update(&speedblur.fbo, 0, &out, 1, r_nulltex, w, h, 0);
+	GLBE_InvalidateAttachments(BEPASS_COLOUR);	//a full-target pass: nothing to load from memory
 	qglViewport(0, 0, w, h);
 	R2D_ScalePic(0, 0, vid.fbvwidth, vid.fbvheight, speedblur.shader);
 	if (R2D_Flush)
 		R2D_Flush();
 	GLBE_FBO_Pop(oldfbo);	//as R_TAA_Pass: back to the same post-process destination
+	GL_ViewportUpdate();
+	return out;
+}
+
+//FTESurf Patch 2365: r_upscale 1, AMD FSR 1 (shaders/glsl/ftesurf_fsr.glsl) in place of the bilinear stretch of a view
+//drawn below its output size. After r_taa and r_speedblur, before the other post passes (which ran at the output size
+//already): EASU to the output size, then RCAS unless r_upscale_sharpen is 0.
+extern cvar_t r_upscale, r_upscale_sharpen;
+static struct
+{
+	fbostate_t fbo;
+	shader_t *easu, *rcas;
+} fsr;
+static shader_t *R_FSR_Shader(const char *name, const char *program)
+{
+	return R_RegisterShader(name, SUF_NONE, va(
+		"{\n"
+			"program %s\n"
+			"affine\n"
+			"{\n"
+				"map $sourcecolour\n"
+				"nodepthtest\n"
+			"}\n"
+		"}\n", program));
+}
+//The upscaled frame, or sourcetex if FSR cannot run. With rcaslast, RCAS is left for the caller to draw as the final
+//pass (*rcaslast says whether it is due): it needs a target its source's size, and the screen is one.
+static texid_t R_FSR_Pass(texid_t sourcetex, qboolean *rcaslast)
+{
+	//the destination's pixels as GL_Set2D(2) found them: the window, a capturedemowidth texture or r_latewarp 2's scene
+	unsigned int w = (r_refdef.vrect.width * vid.fbpwidth) / vid.fbvwidth;
+	unsigned int h = (r_refdef.vrect.height * vid.fbpheight) / vid.fbvheight;
+	qboolean sharpen = r_upscale_sharpen.value > 0;
+	texid_t out;
+	int oldfbo;
+
+	if (rcaslast)
+		*rcaslast = false;
+	if (!TEXVALID(sourcetex) || (w <= sourcetex->width && h <= sourcetex->height) ||
+		w > sh_config.texture2d_maxsize || h > sh_config.texture2d_maxsize)
+		return sourcetex;
+	if (!fsr.easu)
+		fsr.easu = R_FSR_Shader("fte_fsr_easu", "ftesurf_fsr#EASU");
+	if (!fsr.easu || !fsr.easu->prog)
+		return sourcetex;
+	if (sharpen && !fsr.rcas)
+		fsr.rcas = R_FSR_Shader("fte_fsr_rcas", "ftesurf_fsr#RCAS");
+	sharpen = sharpen && fsr.rcas && fsr.rcas->prog;
+
+	out = R2D_RT_Configure("rt/$fsr", w, h, sourcetex->format, RT_IMAGEFLAGS);	//the scene's own format, as r_speedblur
+	if (!TEXVALID(out))
+		return sourcetex;
+	{
+		extern cvar_t r_capturelog;
+		if (r_capturelog.ival && !r_refdef.recurse)
+			Con_Printf("[capture] GL fsr %ix%i -> %ix%i%s\n", sourcetex->width, sourcetex->height, w, h,
+				sharpen ? (rcaslast ? " rcas-final" : " rcas") : "");
+	}
+	if (R2D_Flush)
+		R2D_Flush();
+	GLBE_FBO_Sources(sourcetex, r_nulltex);
+	oldfbo = GLBE_FBO_Update(&fsr.fbo, 0, &out, 1, r_nulltex, w, h, 0);
+	GLBE_InvalidateAttachments(BEPASS_COLOUR);	//a full-target pass: nothing to load from memory
+	qglViewport(0, 0, w, h);
+	R2D_ScalePic(0, 0, vid.fbvwidth, vid.fbvheight, fsr.easu);
+	if (R2D_Flush)
+		R2D_Flush();
+	if (sharpen && rcaslast)
+		*rcaslast = true;
+	else if (sharpen)
+	{
+		texid_t sharp = R2D_RT_Configure("rt/$fsrsharp", w, h, sourcetex->format, RT_IMAGEFLAGS);
+		if (TEXVALID(sharp))
+		{
+			GLBE_FBO_Sources(out, r_nulltex);
+			GLBE_FBO_Update(&fsr.fbo, 0, &sharp, 1, r_nulltex, w, h, 0);
+			GLBE_InvalidateAttachments(BEPASS_COLOUR);	//a full-target pass: nothing to load from memory
+			qglViewport(0, 0, w, h);
+			R2D_ScalePic(0, 0, vid.fbvwidth, vid.fbvheight, fsr.rcas);
+			if (R2D_Flush)
+				R2D_Flush();
+			out = sharp;
+		}
+	}
+	GLBE_FBO_Pop(oldfbo);
 	GL_ViewportUpdate();
 	return out;
 }
@@ -573,6 +660,7 @@ void GL_ShutdownPostProcessing(void)
 	GLBE_FBO_Destroy(&taa.fbo);	//FTESurf Patch 2183
 	taa.valid = false;
 	GLBE_FBO_Destroy(&speedblur.fbo);	//FTESurf Patch 2276
+	GLBE_FBO_Destroy(&fsr.fbo);	//FTESurf Patch 2365
 	GL_LateWarp2_Shutdown();	//FTESurf Patch 1928: the presenter stops and hands the window back first
 	GLBE_FBO_Destroy(&fbo_lwhud);	//FTESurf Patch 1914 (Destroy hands the window back first)
 	GLBE_FBO_Destroy(&fbo_lwscene);
@@ -589,6 +677,7 @@ void GL_InitSceneProcessingShaders (void)
 	taa.shader[0] = taa.shader[1] = NULL;	//FTESurf Patch 2183
 	taa.valid = false;
 	speedblur.shader = NULL;	//FTESurf Patch 2276
+	fsr.easu = fsr.rcas = NULL;	//FTESurf Patch 2365
 	scenepp_gamma = R_RegisterShader("fte_scenegamma", 0, 
 		"{\n"
 			"program defaultgammacb\n"
@@ -2237,6 +2326,7 @@ static void R_PortalApertureFrustum(batch_t *batch, const refdef_t *outer, float
 //origin plus faces about it), so its centroid is no PVS point until moved through the entity.
 static void R_PortalMeshPointToWorld(const entity_t *e, const vec3_t in, vec3_t out)
 {
+	vec3_t world;
 	float scale;
 	int j;
 	if (!e || e == &r_worldentity)
@@ -2246,7 +2336,8 @@ static void R_PortalMeshPointToWorld(const entity_t *e, const vec3_t in, vec3_t 
 	}
 	scale = (e->scale > 0) ? e->scale : 1;
 	for (j = 0; j < 3; j++)
-		out[j] = e->origin[j] + scale * (in[0]*e->axis[0][j] + in[1]*e->axis[1][j] + in[2]*e->axis[2][j]);
+		world[j] = e->origin[j] + scale * (in[0]*e->axis[0][j] + in[1]*e->axis[1][j] + in[2]*e->axis[2][j]);
+	VectorCopy(world, out);	//Patch 2353: in and out can be the same PVS point; rotate before overwriting it.
 }
 
 float r_portalproj[16];	//FTESurf Patch 1475: the projection the last portal view rendered with (a mirror's is oblique)
@@ -3771,6 +3862,7 @@ void GLR_RenderView (void)
 	float renderscale;	//extreme, but whatever
 	qboolean taaview = false;	//FTESurf Patch 2183: r_taa jitters and blends this view
 	qboolean sbview = false;	//FTESurf Patch 2276: r_speedblur blurs this view
+	qboolean fsrview = false;	//FTESurf Patch 2365: r_upscale's FSR upscales this view
 	int oldfbo = 0;
 	qboolean forcedfb = false;
 	qboolean fbdepth = false;
@@ -4086,6 +4178,10 @@ void GLR_RenderView (void)
 		sbview = R_SpeedBlur_Begin() > 0;
 	}
 
+	fsrview = r_upscale.ival == 1 && renderscale > 0 && renderscale < 1 && !dofbo && !vid.vr &&
+		r_refdef.stereomethod == STEREO_OFF && r_refdef.useperspective && gl_config.arb_shader_objects &&
+		gl_config.ext_framebuffer_objects && sh_config.texture_non_power_of_two_pic && gl_config.maxglslversion >= 130;
+
 	//disable stuff if its simply not supported.
 	if (dofbo || !gl_config.arb_shader_objects || !gl_config.ext_framebuffer_objects || !sh_config.texture_non_power_of_two_pic)
 	{
@@ -4291,6 +4387,7 @@ void GLR_RenderView (void)
 		vid.fbpwidth = vid.pixelwidth;
 		vid.fbpheight = vid.pixelheight;
 	}
+	fsrview = fsrview && dofbo && TEXVALID(sourcetex) && !lwguard;
 	r_refdef.flipcull = 0;
 	if (lwcapture && !dofbo)
 		lwcapture = false;	//FTESurf Patch 1914: no FBO after all: it draws into the HUD layer like any other
@@ -4327,7 +4424,7 @@ void GLR_RenderView (void)
 	{
 		if (taaview)
 			taastats.skipwhy = "a cubemap view";	//Patch 2278: r_taa_stats
-		lwcapture = taaview = sbview = false;	//not one perspective camera
+		lwcapture = taaview = sbview = fsrview = false;	//not one perspective camera
 	}
 	else
 	{
@@ -4429,11 +4526,19 @@ void GLR_RenderView (void)
 
 	if (forcedfb && !(r_refdef.flags & RDF_ALLPOSTPROC))
 	{
+		qboolean rcas = false;
+		if (fsrview)
+			sourcetex = R_FSR_Pass(sourcetex, &rcas);	//FTESurf Patch 2365: RCAS, if due, draws to the screen
 		GLBE_FBO_Sources(sourcetex, sourcedepth);
-		R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 1, 1, 0, scenepp_rescaled);
+		if (rcas)
+			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 0, 1, 1, fsr.rcas);	//(its shader flips)
+		else
+			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 1, 1, 0, scenepp_rescaled);
 	}
 	else
 	{
+		if (fsrview)
+			sourcetex = R_FSR_Pass(sourcetex, NULL);	//FTESurf Patch 2365: the passes below get the output size
 		sourcetex = R_RenderPostProcess (sourcetex, sourcedepth, RDF_WATERWARP, uwpostproc, "rt/$waterwarped");
 		sourcetex = R_RenderPostProcess (sourcetex, sourcedepth, RDF_CUSTOMPOSTPROC, custompostproc, "rt/$postproced");
 		// Author grade follows custom effects; user exposure sees the final graded

@@ -1779,6 +1779,7 @@ static void R_FrameTime_Dump_f(void)
 	float *raw;
 	int i, n, p, n1, n01, stutters = 0;
 	static const int pct[] = {500, 900, 990, 999};
+	int over8 = 0, over16 = 0, over33 = 0, over50 = 0, over100 = 0;
 	double now, sum = 0, tail1 = 0, tail01 = 0, median, threshold;
 	if (!ft.on || !ft.count)
 	{
@@ -1809,6 +1810,12 @@ static void R_FrameTime_Dump_f(void)
 			tail01 += raw[i];
 		if (raw[i] > threshold)
 			stutters++;
+		// Patch 2357: count the full retained window, not just the eight camera samples.
+		over8 += raw[i] > 8;
+		over16 += raw[i] > 16;
+		over33 += raw[i] > 33;
+		over50 += raw[i] > 50;
+		over100 += raw[i] > 100;
 	}
 	tail1 /= n1;
 	tail01 /= n01;
@@ -1826,6 +1833,8 @@ static void R_FrameTime_Dump_f(void)
 		Q_strncatz(out, va("  p%-4g %7.2f ms\n", pct[p] / 10.0, raw[n]), sizeof(out));
 	}
 	Q_strncatz(out, va("  stutters (over %.1fx the median, %.2f ms): %i\n", FT_STUTTER, threshold, stutters), sizeof(out));
+	Q_strncatz(out, va("  frames over 8/16/33/50/100 ms: %i/%i/%i/%i/%i; max %.2f ms\n",
+		over8, over16, over33, over50, over100, raw[ft.count-1]), sizeof(out));
 	Q_strncatz(out, "  slowest frames: ms, seconds ago, where you stood (standing height) and looked\n", sizeof(out));
 	for (i = 0; i < FT_WORST && ft.bad[i].ms; i++)
 		Q_strncatz(out, ft.bad[i].known
@@ -2128,6 +2137,8 @@ cvar_t	scr_loadingrefresh = CVARD("scr_loadingrefresh", "0", "Force redrawing of
 static cvar_t	scr_loadingstep = CVARFD("scr_loadingstep", "", CVAR_NOSAVE|CVAR_NOSET, "Set by the game; leave it alone. The current loading screen step.");
 static cvar_t	scr_loadingseq = CVARFD("scr_loadingseq", "0", CVAR_NOSAVE|CVAR_NOSET, "Set by the game; leave it alone. Counts loading steps.");
 static cvar_t	scr_loadingmap = CVARFD("scr_loadingmap", "", CVAR_NOSAVE|CVAR_NOSET, "Set by the game; leave it alone. The map currently loading.");
+static cvar_t scr_shaderprep = CVARFD("scr_shaderprep", "", CVAR_NOSAVE|CVAR_NOSET|CVAR_NOTFROMSERVER, "Current shader warm-up phase, successful builds and elapsed seconds.");
+static cvar_t scr_lastshaderprep = CVARFD("scr_lastshaderprep", "", CVAR_NOSAVE|CVAR_NOSET|CVAR_NOTFROMSERVER, "Seconds spent on the last optional map shader warm-up this session.");
 cvar_t	scr_loadtimes = CVARD("scr_loadtimes", "0", "Print each map loading stage taking at least this many milliseconds, plus the total. 0 off.");
 cvar_t	scr_showloading	= CVAR("scr_showloading", "1");
 //things to configure the legacy loading screen
@@ -2159,6 +2170,8 @@ void CLSCR_Init(void)
 	Cvar_Register(&scr_loadingstep, cl_screengroup);	//FTESurf Patch 1244
 	Cvar_Register(&scr_loadingseq, cl_screengroup);
 	Cvar_Register(&scr_loadingmap, cl_screengroup);	//FTESurf Patch 1265
+	Cvar_Register(&scr_shaderprep, cl_screengroup);
+	Cvar_Register(&scr_lastshaderprep, cl_screengroup);
 	Cvar_Register(&scr_loadtimes, cl_screengroup);
 	Cvar_Register(&scr_showloading, cl_screengroup);
 	Cvar_Register(&scr_loadingscreen_picture, cl_screengroup);
@@ -4090,6 +4103,7 @@ void SCR_SetLoadingStage(int stage)
 		loadingfile = NULL;
 		Cvar_ForceSet(&scr_loadingstep, "");	//FTESurf Patch 1244: no load in progress
 		Cvar_ForceSet(&scr_loadingmap, "");	//Patch 1265
+		Cvar_ForceSet(&scr_shaderprep, "");
 		scr_disabled_for_loading = scr_drawloading = false;
 		scr_loadingreleased = false;	//Patch 1258
 		break;
@@ -4258,6 +4272,35 @@ void SCR_LoadingPump(void)
 	SCR_UpdateScreen();
 	scr_loadingpumping = false;
 	r_refdef.warndraw = oldwarndraw;
+}
+
+// P2381: don't change the timed loading step or take scr_loadingrefresh's full
+// frame path while the renderer holds its program list. Only pump the card.
+void SCR_ShaderPrep(const char *phase, int compiled, double elapsed)
+{
+	char status[80];
+	if (loading_stage == LS_NONE || !SCR_LoadingPumpWanted())
+		return;
+	Q_snprintfz(status, sizeof(status), "%s %i %.1f", phase, compiled, elapsed);
+	Cvar_ForceSet(&scr_shaderprep, status);
+	if (!elapsed)
+		scr_loadingswap = 0;
+	scr_texhold = true;
+	SCR_LoadingPump();
+	scr_texhold = false;
+}
+
+void SCR_ShaderPrepDone(double elapsed)
+{
+	char seconds[32];
+	Q_snprintfz(seconds, sizeof(seconds), "%.3f", elapsed);
+	Cvar_ForceSet(&scr_lastshaderprep, seconds);
+	if (*scr_shaderprep.string)
+	{
+		Cvar_ForceSet(&scr_shaderprep, "");
+		if (elapsed >= 0.25)
+			SCR_LoadingPump();
+	}
 }
 
 //Patch 1453: a step before one long call (a game's mount), drawn past the 60 Hz limit -- bhop_landmark's

@@ -356,7 +356,7 @@ cvar_t r_cheapwaterstart					= CVARFD("r_cheapwaterstart", "0", CVAR_NOSAVE, "Se
 cvar_t r_cheapwaterend						= CVARFD("r_cheapwaterend", "0", CVAR_NOSAVE, "Set by the game; leave it alone. Distance beyond which the map's distant water is drawn cheaply.");
 cvar_t r_waterwalls						= CVARD ("r_waterwalls", "1", "How sloped or wall-like water gets reflections. 1 shares the main water's picture (faster), 0 draws separate ones for each.");
 cvar_t r_capturelog						= CVARD ("r_capturelog", "0", "Debug: prints water reflection and refraction choices for this many frames.");
-cvar_t r_nearestsort						= CVARD ("r_nearestsort", "1", "How glass and other screen-bending surfaces are ordered. 1 like Source (faster), 0 older order. OpenGL only.");
+cvar_t r_nearestsort						= CVARD ("r_nearestsort", "1", "How glass and other screen-bending surfaces are ordered. 1 like Source (faster), 0 older order.");
 cvar_t r_alphacoverage					= CVARFD ("r_alphacoverage", "1", CVAR_ARCHIVE, "Smooths the edges of cut-out textures like leaves and fences when multisampling is on. 0 off, 1 on. Source maps.");
 //the most MSAA samples the renderer's path takes, a power of two: set when a context starts (gl_backend.c GLBE_Init:
 //the device's maximum for its path, 4 at most whatever the driver reports), -1 while unknown. vid_multisample and
@@ -445,7 +445,7 @@ static void QDECL R_LightmapBicubic_Changed(struct cvar_s *var, char *oldvalue)
 }
 cvar_t r_lightmap_bicubic				= CVARFCD ("r_lightmap_bicubic", "1", CVAR_ARCHIVE, R_LightmapBicubic_Changed, "Smoother shadow and light edges on Source maps. 0 normal, 1 smooth. Applies to the next map loaded or after vid_restart.");
 cvar_t r_lightmap_bicubic_world			= CVARFD ("r_lightmap_bicubic_world", "0", CVAR_NOSAVE|CVAR_NOSET|CVAR_SHADERSYSTEM, "Set by the game; leave it alone. Remembers whether the current map's lighting suits smooth filtering.");
-cvar_t r_snowcover						= CVARFD ("r_snowcover", "0", CVAR_NOSAVE, "Snow on floors. From 0 (none) to 1 (every floor). Ramps and walls stay clear. OpenGL only.");
+cvar_t r_snowcover						= CVARFD ("r_snowcover", "0", CVAR_NOSAVE, "Snow on floors. From 0 (none) to 1 (every floor). Ramps and walls stay clear. OpenGL and Vulkan Source world materials.");
 cvar_t r_snowcover_slope				= CVARFD ("r_snowcover_slope", "0.73 0.78", CVAR_NOSAVE, "Two numbers setting how flat a surface must be to get snow: none below the first, full from the second.");
 cvar_t r_lightstylesmooth					= CVARF	("r_lightstylesmooth", "0", CVAR_ARCHIVE);
 cvar_t r_lightstylesmooth_limit				= CVAR	("r_lightstylesmooth_limit", "2");
@@ -762,7 +762,7 @@ cvar_t r_stains								= CVARFC("r_stains", IFMINIMAL("0","0"),
 cvar_t r_renderscale						= CVARFD("r_renderscale", "1", CVAR_ARCHIVE, "Provides a way to enable subsampling or super-sampling");
 cvar_t r_fxaa								= CVARFD("r_fxaa", "0", CVAR_ARCHIVE, "Runs a post-procesing pass to strip the jaggies.");
 //FTESurf Patch 2183: temporal anti-aliasing (OpenGL)
-cvar_t r_taa								= CVARFD("r_taa", "0", CVAR_ARCHIVE, "Temporal anti-aliasing: smooths edges and shimmer by blending frames. 0 off, 1 on. OpenGL only; replaces FXAA.");
+cvar_t r_taa								= CVARFD("r_taa", "0", CVAR_ARCHIVE, "Temporal anti-aliasing: smooths edges and shimmer by blending frames. 0 off, 1 on. Replaces FXAA.");
 cvar_t r_taa_blend							= CVARFD("r_taa_blend", "0.1", CVAR_ARCHIVE, "How much of the newest frame r_taa uses, 0.02 to 1. Lower is smoother but slower to react.");
 cvar_t r_taa_sharpen						= CVARFD("r_taa_sharpen", "0", CVAR_ARCHIVE, "Restores detail softened by r_taa, from 0 (none) to 1 (most).");
 cvar_t r_taa_clip							= CVARFD("r_taa_clip", "1.25", CVAR_ARCHIVE, "How far old frames may differ from the new one in r_taa. Lower means less ghosting but more flicker.");
@@ -777,6 +777,8 @@ cvar_t r_speedblur_fullspeed				= CVARFD("r_speedblur_fullspeed", "1600", CVAR_A
 cvar_t r_speedblur_max						= CVARFD("r_speedblur_max", "0.05", CVAR_ARCHIVE, "Longest speed blur streak, as a fraction of screen height.");
 cvar_t r_speedblur_samples					= CVARFD("r_speedblur_samples", "16", CVAR_ARCHIVE, "Quality of speed blur, from 4 to 32. Higher is smoother but costs more frames.");
 cvar_t r_speedblur_debug					= CVARFD("r_speedblur_debug", "0", CVAR_NOSAVE, "Debug: 1 shows each pixel streak, 2 prints speed once a second, 3 keeps speed in a paused replay.");
+cvar_t r_upscale							= CVARFD("r_upscale", "1", CVAR_ARCHIVE, "How an r_renderscale below 1 is stretched to the screen. 0 bilinear, 1 AMD FSR 1 (edge-adaptive upscale and sharpening).");	//FTESurf Patch 2365
+cvar_t r_upscale_sharpen					= CVARFD("r_upscale_sharpen", "0.5", CVAR_ARCHIVE, "Sharpening after the r_upscale 1 upscale, 0 to 1. 0 skips the sharpening pass.");
 cvar_t r_graphics							= CVARFD("r_graphics", "1", CVAR_ARCHIVE, "Turning this off will result in ascii-style rendering.");
 cvar_t r_postprocshader						= CVARD("r_postprocshader", "", "Specifies a custom shader to use as a post-processing shader");
 //FTESurf Patch 1230: machine-set by CSQC while a pass tests against the scene (the aura glow).
@@ -1179,14 +1181,16 @@ cvar_t r_model_mincoverage					= CVARFD ("r_model_mincoverage", "0", CVAR_ARCHIV
 cvar_t r_batchsort						= CVARD ("r_batchsort", "1", "Sorts opaque models so similar ones draw together for speed. 0 off, 1 on.");
 cvar_t r_multidraw						= CVARD ("r_multidraw", "1", "Draws groups of meshes in one step for speed. 0 off, 1 on.");
 cvar_t r_instancing						= CVARD ("r_instancing", "1", "Draws repeated identical props in one step for speed. 0 off, 1 on, 2 Debug: prints details.");
+static void R_ShadowsActiveUpdate(void);
 static void R_ShadowsChanged(cvar_t *var, char *oldvalue)
 {
 #ifdef RTLIGHTS
 	Sh_ShadowModeChanged(var);
 #endif
+	R_ShadowsActiveUpdate();
 }
 // GL retains both receiver permutations; Vulkan selects an atlas/program at draw time.
-cvar_t r_shadows							= CVARFCD ("r_shadows", "-1", CVAR_ARCHIVE, R_ShadowsChanged, "-1: renderer default (off on OpenGL, eligible Source shadows with Vulkan beta effects). 0: off. 0 to 1: OpenGL blob opacity. 2: shadow maps where supported. Baked shadows are unchanged.");
+cvar_t r_shadows							= CVARFCD ("r_shadows", "-1", CVAR_ARCHIVE, R_ShadowsChanged, "-1: renderer default (shadow maps on OpenGL, off on Android's OpenGL ES, eligible Source shadows with Vulkan beta effects). 0: off. 0 to 1: OpenGL blob opacity. 2: shadow maps where supported. Baked shadows are unchanged.");
 //nettest: whether BRUSH entities (the inline "*N" submodels a map's func_ classes are made of)
 //cast shadows at all.  DEFAULT 0 = models only: doors, lifts, crates, buttons and invisible
 //clip/trigger brushwork stop casting, while the world itself and every model entity keep doing
@@ -1221,12 +1225,34 @@ cvar_t vk_source_effects_active = CVARFD("vk_source_effects_active", "0", CVAR_N
 	"Read-only: whether Vulkan beta effect defaults are active on the running renderer.");
 /*FTESurf Patch 2284: whether hl2_water -1 / hl2_refract -1 draw full Source water and glass (live reflection and
   refraction). OpenGL always does now (Lex, 12 Dec: its captures are cheap, r_capturerate); Vulkan with its beta effects
-  on (Patch 2249). The bloom and sun-shadow defaults stay vk_source_effects_active's (Vulkan only).*/
-cvar_t r_source_fullfx_active = CVARFD("r_source_fullfx_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Read-only: shows whether full Source water and glass are being drawn.");
+  on (Patch 2249). Patch 2394 (Lex, 16 Dec): r_bloom -1 and r_shadows -1 follow it too, so OpenGL defaults to bloom and
+  shadow maps as Vulkan does.*/
+cvar_t r_source_fullfx_active = CVARFD("r_source_fullfx_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Read-only: shows whether the full Source effects (water, glass, bloom, shadow maps) are the renderer default.");
+// Patch 2394: for the hl2 plugin and the Graphics menu, which cannot tell what -1 means on the running renderer.
+cvar_t r_shadows_active = CVARFD("r_shadows_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Read-only: 1 while r_shadows asks for shadow maps (2, or -1 where they are the renderer default).");
+// What -1 means for r_shadows and r_bloom: on, as Patch 2394 has it, but off in Android's OpenGL ES. There both
+// stay what they were before it, a choice of the player's (r_shadows 2, r_bloom 1): every game shares this default.
+qboolean R_LitEffectsDefault(void)
+{
+	if (qrenderer == QR_OPENGL)
+#ifdef ANDROID
+		return false;
+#else
+		return true;
+#endif
+	return r_source_fullfx_active.ival != 0;
+}
+static void R_ShadowsActiveUpdate(void)
+{
+	if (!r_shadows_active.string || !r_shadows.string)
+		return;	// not registered yet
+	Cvar_ForceSet(&r_shadows_active, (r_shadows.value == 2 || (r_shadows.value == -1 && R_LitEffectsDefault())) ? "1" : "0");
+}
 static void R_VulkanBetaEffectsChanged(cvar_t *var, char *oldvalue)
 {
 	Cvar_ForceSet(&vk_source_effects_active, qrenderer == QR_VULKAN && var->ival ? "1" : "0");
 	Cvar_ForceSet(&r_source_fullfx_active, (qrenderer == QR_OPENGL || (qrenderer == QR_VULKAN && var->ival)) ? "1" : "0");
+	R_ShadowsActiveUpdate();
 }
 static cvar_t vk_source_effects = CVARFCD("vk_source_effects", "1", CVAR_ARCHIVE|CVAR_SHADERSYSTEM|CVAR_NOTFROMSERVER,
 	R_VulkanBetaEffectsChanged, "Vulkan beta: full Source water and glass, shadows and bloom. 0 simpler effects, 1 full. Not used by OpenGL.");
@@ -1914,6 +1940,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_waterstyle, GRAPHICALNICETIES);
 	Cvar_Register (&vk_source_effects_active, GRAPHICALNICETIES);
 	Cvar_Register (&r_source_fullfx_active, GRAPHICALNICETIES);	//FTESurf Patch 2284
+	Cvar_Register (&r_shadows_active, GRAPHICALNICETIES);	//FTESurf Patch 2394
 	Cvar_Register (&vk_source_effects, GRAPHICALNICETIES);
 	Cvar_Register (&hl2_water_shaderpolicy, GRAPHICALNICETIES);
 	Cvar_Register (&hl2_dither_alpha_shaderpolicy, GRAPHICALNICETIES);
@@ -2007,6 +2034,8 @@ void Renderer_Init(void)
 	Cvar_Register (&r_speedblur_max, GRAPHICALNICETIES);
 	Cvar_Register (&r_speedblur_samples, GRAPHICALNICETIES);
 	Cvar_Register (&r_speedblur_debug, GRAPHICALNICETIES);
+	Cvar_Register (&r_upscale, GRAPHICALNICETIES);	//FTESurf Patch 2365
+	Cvar_Register (&r_upscale_sharpen, GRAPHICALNICETIES);
 	Cvar_Register (&r_graphics, GRAPHICALNICETIES);
 	Cvar_Register (&r_renderscale, GRAPHICALNICETIES);
 	Cvar_Register (&r_stereo_separation, GRAPHICALNICETIES);

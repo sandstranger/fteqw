@@ -197,12 +197,41 @@ static qboolean cl_rate_migration_pending;
 static cvar_t cl_shadow_default_migrated = CVARFD("cl_shadow_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
 	"Whether the old World of Surf renderer-default shadow value has been migrated.");
 static qboolean cl_shadow_default_migration_pending;
+//FTESurf Patch 2394: r_bloom's default went 0 -> -1 (Patch 2249), on for OpenGL too now; configs saved the old 0.
+static cvar_t cl_bloom_default_migrated = CVARFD("cl_bloom_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Whether the old World of Surf r_bloom default has been migrated.");
+static qboolean cl_bloom_default_migration_pending;
 //FTESurf Patch 2317: vid_minonfocusloss's default went 1 -> 2 (borderless no longer minimizes on alt-tab).
 static cvar_t cl_focus_default_migrated = CVARFD("cl_focus_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
 	"Whether the old World of Surf vid_minonfocusloss default has been migrated.");
 static qboolean cl_focus_default_migration_pending;
-cvar_t cl_quake_player = CVARFD("cl_quake_player", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
-	"Use the local Quake remaster player assets (console: quake [on|off]).");
+// Register before startup configs. Old binds and new menu controls must write
+// the same value, even before the first map starts CSQC.
+cvar_t cl_quake_player = CVARAFD("cl_ragdoll_player", "2", "cl_quake_player", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Player model: 0 stock, 1 mounted Quake or Ragdoll Man, 2 Ragdoll Man. See hud_ragdoll.");
+static cvar_t cl_ragdoll_settings[] = {
+	CVARAF("cl_ragdoll_skin", "0", "cl_ragman_skin", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_player_scale", "1.33", "cl_quake_player_scale", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_enabled", "1", "cl_quake_ragdoll", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_max", "5", "cl_quake_ragdoll_max", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_fail", "0", "cl_quake_failragdoll", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_crash", "1", "cl_quake_crash", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_remote_crashes", "1", "cl_quake_remote_crashes", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_pileup", "1", "cl_quake_pileup", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_pileup_live", "16", "cl_quake_pileup_live", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_sfx", "1", "cl_quake_sfx", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_impact_volume", "0.8", "cl_quake_impact_volume", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_blood", "1", "cl_quake_blood", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_blood_max", "192", "cl_quake_blood_max", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_clear", "0", "cl_quake_clear", CVAR_NOSAVE),
+	CVARAF("cl_ragdoll_warm", "1", "cl_quake_warm", CVAR_NOSAVE),
+	CVARF("cl_ragdoll_eyes", "1", CVAR_ARCHIVE),
+	CVARF("cl_ragdoll_throw", "0.65", CVAR_ARCHIVE),
+	CVARF("cl_ragdoll_break", "50", CVAR_ARCHIVE),
+	CVARF("cl_ragdoll_cogs", "4", CVAR_ARCHIVE),
+	CVARF("cl_ragdoll_sparks", "1", CVAR_ARCHIVE),
+	CVARF("cl_ragdoll_fade", "2", CVAR_ARCHIVE)
+};
 
 static void CL_QuakeAvatar_f(void)
 {
@@ -210,11 +239,16 @@ static void CL_QuakeAvatar_f(void)
 	if (Cmd_IsInsecure())
 		return;
 	if (Cmd_Argc() == 2 && !strcmp(Cmd_Argv(1), "off"))
-		Cbuf_InsertText("seta cl_quake_player 0\n", RESTRICT_LOCAL, false);
+		Cbuf_InsertText("seta cl_ragdoll_player 0\n", RESTRICT_LOCAL, false);
 	else if (Cmd_Argc() == 1 || (Cmd_Argc() == 2 && !strcmp(Cmd_Argv(1), "on")))
-		Cbuf_InsertText("exec quake_player.cfg\n", RESTRICT_LOCAL, false);
+	{
+		if (!Q_strcasecmp(Cmd_Argv(0), "ragdoll"))
+			Cbuf_InsertText("seta cl_ragdoll_player 2\n", RESTRICT_LOCAL, false);
+		else
+			Cbuf_InsertText("exec quake_player.cfg\n", RESTRICT_LOCAL, false);
+	}
 	else
-		Con_Printf("usage: quake [on|off]\n");
+		Con_Printf("usage: %s [on|off]\n", Cmd_Argv(0));
 }
 
 static void CL_MigrateRateDefault_f(void)
@@ -238,6 +272,17 @@ static void CL_MigrateShadowDefault_f(void)
 	if (r_shadows.value == 0)
 		Cvar_Set(&r_shadows, "-1");
 	cl_shadow_default_migration_pending = true;
+}
+
+static void CL_MigrateBloomDefault_f(void)
+{
+	cvar_t *bloom = Cvar_FindVar("r_bloom");	// gl_bloom.c, absent from server-only builds
+	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_bloom_default_migrated.ival ||
+	    cl_bloom_default_migration_pending || Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+		return;
+	if (bloom && bloom->value == 0)
+		Cvar_Set(bloom, "-1");
+	cl_bloom_default_migration_pending = true;
 }
 
 static void CL_MigrateFocusDefault_f(void)
@@ -454,6 +499,7 @@ static struct
 qboolean	nomaster;
 
 double		oldrealtime;			// last frame run
+double		cl_frametop_sys;		// FTESurf Patch 2390: Sys_DoubleTime() when realtime was last set (Host_Frame)
 int			host_framecount;
 
 qbyte		*host_basepal;
@@ -579,6 +625,13 @@ void CL_MakeActive(char *gamename)
 		SCR_LoadTimesStage("shader warm list");
 		GLSLWarm_MapActive();
 	}
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+	{
+		void VKBE_SourceWorldMapActive(void);
+		VKBE_SourceWorldMapActive();
+	}
+#endif
 #ifdef GLQUAKE
 	if (qrenderer == QR_OPENGL)
 	{	//FTESurf Patch 1575: the water capture targets, so the first sight of water allocates nothing
@@ -6469,6 +6522,8 @@ void CL_Init (void)
 	Cmd_AddCommand ("cl_migrateratedefault", CL_MigrateRateDefault_f);
 	Cvar_Register(&cl_shadow_default_migrated, "client console variables");
 	Cmd_AddCommand ("cl_migrateshadowdefault", CL_MigrateShadowDefault_f);
+	Cvar_Register(&cl_bloom_default_migrated, "client console variables");	//FTESurf Patch 2394
+	Cmd_AddCommand ("cl_migratebloomdefault", CL_MigrateBloomDefault_f);
 	Cvar_Register(&cl_focus_default_migrated, "client console variables");
 	Cmd_AddCommand ("cl_migratefocusdefault", CL_MigrateFocusDefault_f);	//FTESurf Patch 2317
 #endif
@@ -6646,7 +6701,10 @@ void CL_Init (void)
 #endif
 #ifdef HAVE_LEGACY
 	Cmd_AddCommandAD("qwurl", CL_Connect_f, CL_Connect_c, "For compat with ezquake.");
-	Cvar_Register(&cl_quake_player, "client settings");
+	Cvar_Register(&cl_quake_player, "Ragdolls");
+	for (seat = 0; seat < countof(cl_ragdoll_settings); seat++)
+		Cvar_Register(&cl_ragdoll_settings[seat], "Ragdolls");
+	Cmd_AddCommandD("ragdoll", CL_QuakeAvatar_f, "Use Ragdoll Man without mounting anything, or ragdoll off for Stock.");
 	Cmd_AddCommandD("quake", CL_QuakeAvatar_f, "Enable the mounted Quake remaster player, or use quake off.");
 #endif
 	Cmd_AddCommand ("reconnect", CL_Reconnect_f);
@@ -7839,6 +7897,7 @@ double Host_Frame (double time)
 
 	time = newrealtime - realtime;
 	realtime = newrealtime;
+	cl_frametop_sys = Sys_DoubleTime();	//FTESurf Patch 2390
 	capturestep = time;	//FTESurf Patch 1747: the forced step before cl.gamespeed (SV_Frame applies sv.gamespeed itself)
 
 	if (oldrealtime > realtime)
@@ -7962,7 +8021,8 @@ double Host_Frame (double time)
 	{	//limit the fps freely, and expect the netfps to cope.
 		maxfpsignoreserver = true;
 #ifndef ANDROID
-		maxfps = CL_MaxFPSFloor(cl_maxfps.ival);
+		extern float LateWarp_RenderFPS(float fps);
+		maxfps = CL_MaxFPSFloor(LateWarp_RenderFPS(cl_maxfps.value));
 #endif
 	}
 	else
@@ -8660,7 +8720,7 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 		// After the saved profile; autoexec and final +set overrides win.
 		// Custom quake.rc/hexen.rc paths keep control of their own config order.
 		if (!Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
-			Cbuf_AddText ("cl_migrateratedefault\ncl_migrateshadowdefault\ncl_migratefocusdefault\n", RESTRICT_LOCAL);
+			Cbuf_AddText ("cl_migrateratedefault\ncl_migrateshadowdefault\ncl_migratebloomdefault\ncl_migratefocusdefault\n", RESTRICT_LOCAL);
 		if ((def != FDEPTH_MISSING || cfgdef != FDEPTH_MISSING) && !FS_FileIsAddonOnly("autoexec.cfg"))
 			Cbuf_AddText ("exec autoexec.cfg\n", RESTRICT_LOCAL);
 	}
@@ -8714,6 +8774,11 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 	{
 		Cvar_Set(&cl_shadow_default_migrated, "1");
 		cl_shadow_default_migration_pending = false;
+	}
+	if (cl_bloom_default_migration_pending)
+	{
+		Cvar_Set(&cl_bloom_default_migrated, "1");
+		cl_bloom_default_migration_pending = false;
 	}
 	if (cl_focus_default_migration_pending)
 	{

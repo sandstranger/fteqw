@@ -1219,6 +1219,7 @@ int Sh_FakeShadowFilter(int visedictindex);	//nettest P110: 1 = this visedict ca
 void Sh_CheckSettings(void);
 qboolean Sh_CanFakeShadows(void);
 void Sh_ShadowModeChanged(cvar_t *var);
+qboolean R_LitEffectsDefault(void);	//renderer.c: what r_shadows -1 and r_bloom -1 mean on the running renderer
 void SH_FreeShadowMesh(struct shadowmesh_s *sm);
 //frees all memory
 void Sh_Shutdown(void);

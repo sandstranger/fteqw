@@ -70,6 +70,11 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_debug,					VKRENDEREROPTIONS);
 	Cvar_Register (&vk_dualqueue,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_gpu_profile, VKRENDEREROPTIONS);
+	{
+		extern cvar_t vk_source_world_warm, vk_source_world_warm_threads;
+		Cvar_Register(&vk_source_world_warm, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_source_world_warm_threads, VKRENDEREROPTIONS);
+	}
 	Cvar_Register (&vk_draw_census, VKRENDEREROPTIONS);
 #ifdef RTLIGHTS
 	Cvar_Register (&vk_source_light_groups, VKRENDEREROPTIONS);
@@ -86,7 +91,10 @@ void VK_RegisterVulkanCvars(void)
 #ifdef RTLIGHTS
 	Cvar_Register (&vk_source_sun_debug, VKRENDEREROPTIONS);
 	{
-		extern cvar_t vk_source_prop_shadows, vk_source_sun_flipcull, vk_source_live_sun, vk_source_sun_world_chunks;
+		extern cvar_t vk_source_prop_shadows, vk_source_sun_flipcull, vk_source_live_sun, vk_source_sun_world_chunks, vk_source_sun_batch;
+		extern cvar_t vk_source_sun_volume;
+		Cvar_Register(&vk_source_sun_volume, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_source_sun_batch, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_prop_shadows, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_live_sun, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_sun_world_chunks, VKRENDEREROPTIONS);
@@ -194,10 +202,18 @@ static void VK_Shutdown_PostProc(void);
 static void VKAE_ReleaseBuffer(void);
 static void VKAE_Reset(void);
 static VkSampleCountFlags vk_float_scene_samples;
+
+qboolean VK_SourceSceneFloat(qboolean scene_gamma)
+{
+	return scene_gamma && sh_config.texfmt[PTI_RGBA16F] && (vk_float_scene_samples & vk.multisamplebits);
+}
+static qboolean vk_nvidia_wayland, vk_short_acquire_wait;
 		
 struct vulkaninfo_s vk;
 static struct vk_rendertarg postproc[4];
 static unsigned int postproc_buf;
+static struct vk_rendertarg vkfsr_rt[2];	//FTESurf Patch 2371: VK_FSR_Pass's EASU and RCAS targets
+static shader_t *vkfsr_easu, *vkfsr_rcas;
 static char vk_sourceoverlay_name[MAX_QPATH];
 static shader_t *vk_sourceoverlay_shader;
 static struct vk_rendertarg_cube vk_rt_cubemap;
@@ -885,6 +901,7 @@ static qboolean VK_CreateSwapChain(void)
 			}
 		}
 
+		vk_short_acquire_wait = vk_nvidia_wayland && swapinfo.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR;
 		pipelineinfo.vkpresent =	//FTESurf Patch 2197: for r_pipelinehud
 			swapinfo.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate (tears)" :
 			swapinfo.presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox (newest frame at each refresh)" :
@@ -1361,6 +1378,7 @@ void VK_CreateSampler(unsigned int flags, vk_image_t *img)
 {
 	struct vksamplers_s *ref;
 	qboolean clamptoedge = flags & IF_CLAMP;
+	qboolean pointmip = (flags & IF_POINTMIP) && !(flags & (IF_NOMIPMAP|IF_UIPIC)) && img->mipcount > 1;
 	VkSamplerCreateInfo lmsampinfo = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
 
 
@@ -1374,8 +1392,10 @@ void VK_CreateSampler(unsigned int flags, vk_image_t *img)
 	}
 	else if (flags & IF_NEAREST)
 	{
+		// Select one texel in each mip, not four. Only the player opt-in
+		// interpolates between levels and uses an anisotropic footprint.
 		lmsampinfo.minFilter = lmsampinfo.magFilter = VK_FILTER_NEAREST;
-		lmsampinfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+		lmsampinfo.mipmapMode = (pointmip && vk.filtermip[1] > 0) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
 	}
 	else
 	{
@@ -1398,7 +1418,7 @@ void VK_CreateSampler(unsigned int flags, vk_image_t *img)
 	lmsampinfo.addressModeV = clamptoedge?VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE:VK_SAMPLER_ADDRESS_MODE_REPEAT;
 	lmsampinfo.addressModeW = clamptoedge?VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE:VK_SAMPLER_ADDRESS_MODE_REPEAT;
 	lmsampinfo.mipLodBias = vk.lodbias;
-	lmsampinfo.anisotropyEnable = (flags & IF_NEAREST)?false:(vk.max_anistophy > 1);
+	lmsampinfo.anisotropyEnable = (!(flags & IF_NEAREST) || pointmip) && vk.max_anistophy > 1;
 	lmsampinfo.maxAnisotropy = vk.max_anistophy;
 	lmsampinfo.compareEnable = VK_FALSE;
 	lmsampinfo.compareOp = VK_COMPARE_OP_NEVER;
@@ -2353,9 +2373,12 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 			imgbarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			imgbarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 
-			imgbarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+			// A live mask may have been sampled in either shader, or uploaded
+			// twice before its first draw. Discarding contents doesn't order reuse.
+			imgbarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 			imgbarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-			vkCmdPipelineBarrier(vkloadcmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imgbarrier);
+			vkCmdPipelineBarrier(vkloadcmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+				VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imgbarrier);
 		}
 	}
 	else
@@ -2484,7 +2507,8 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 
 		imgbarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 		imgbarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
-		vkCmdPipelineBarrier(vkloadcmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &imgbarrier);
+		vkCmdPipelineBarrier(vkloadcmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &imgbarrier);
 	}
 
 	VK_FencedSubmit(fence);
@@ -3001,11 +3025,14 @@ static void VK_Shutdown_PostProc(void)
 	{
 		for (i = 0; i < countof(postproc); i++)
 			VKBE_RT_Gen(&postproc[i], NULL, 0, 0, true, RT_IMAGEFLAGS);
+		for (i = 0; i < countof(vkfsr_rt); i++)	//FTESurf Patch 2371
+			VKBE_RT_Gen(&vkfsr_rt[i], NULL, 0, 0, true, RT_IMAGEFLAGS);
 		VK_R_BloomShutdown();
 	}
 
 	// The shader registry is freed even when Wayland retains the Vulkan state.
 	vk.scenepp_rescale = NULL;
+	vkfsr_easu = vkfsr_rcas = NULL;	//FTESurf Patch 2371
 	vk.scenepp_waterwarp = NULL;
 	vk.scenepp_antialias = NULL;
 	vktaa.valid = false;	//FTESurf Patch 2203: rt/$taa0/1 go with the textures
@@ -3151,6 +3178,12 @@ static qboolean VK_R_RenderScene_Cubemap(struct vk_rendertarg *fb)
 	struct vk_rendertarg_cube *rtc = &vk_rt_cubemap;
 	qboolean initfaces;
 	const qboolean offscreen = fb != vk.rendertarg;
+
+	// Ordinary perspective does not use the cubemap projection shaders.
+	// Updating their ffov here would invalidate every pipeline on the first
+	// view (and again on FOV changes), just after map preparation.
+	if (r_projection.ival == PROJ_STANDARD)
+		return false;
 
 	if (!*ffov.string || !strcmp(ffov.string, "0"))
 	{
@@ -3696,6 +3729,74 @@ static struct vk_rendertarg *VK_PostProcessTarget(struct vk_rendertarg *source,
 	return target;
 }
 
+//FTESurf Patch 2371: r_upscale's FSR 1 (GL's Patch 2365) with shaders/vulkan/ftesurf_fsr.glsl. As GL: after r_taa (which
+//does not run at a render scale), before the other post passes, which already run at the output rect
+//(VK_PostProcessTarget): EASU to that rect, then RCAS unless r_upscale_sharpen is 0, straight to the screen if no post pass
+//follows (it reads one texel per pixel, and the screen's rect is EASU's size).
+extern cvar_t r_upscale, r_upscale_sharpen;
+static shader_t *VK_FSR_Shader(const char *name, const char *program)
+{
+	return R_RegisterShader(name, SUF_NONE, va(
+		"{\n"
+			"program %s\n"
+			"affine\n"
+			"{\n"
+				"map $sourcecolour\n"
+				"nodepthtest\n"
+			"}\n"
+		"}\n", program));
+}
+static struct vk_rendertarg *VK_FSR_Pass(struct vk_rendertarg *source, struct vk_rendertarg *screen, const pxrect_t *rect)
+{
+	extern cvar_t r_capturelog;
+	const qboolean final = !(r_refdef.flags & RDF_ALLPOSTPROC);
+	qboolean sharpen = r_upscale_sharpen.value > 0;
+	struct vk_rendertarg *up = &vkfsr_rt[0], *sharp = &vkfsr_rt[1];
+
+	if (rect->width <= 0 || rect->height <= 0 ||
+		((unsigned int)rect->width <= source->width && (unsigned int)rect->height <= source->height))
+		return source;
+	if (!vkfsr_easu)
+		vkfsr_easu = VK_FSR_Shader("fte_fsr_easu", "ftesurf_fsr");
+	if (!vkfsr_easu || !vkfsr_easu->prog)
+		return source;
+	if (sharpen && !vkfsr_rcas)
+		vkfsr_rcas = VK_FSR_Shader("fte_fsr_rcas", "ftesurf_fsr#RCAS");
+	sharpen = sharpen && vkfsr_rcas && vkfsr_rcas->prog;
+	if (r_capturelog.ival && !r_refdef.recurse)
+		Con_Printf("[capture] VK fsr %ux%u -> %ix%i%s\n", source->width, source->height, rect->width, rect->height,
+			sharpen ? (final ? " rcas-final" : " rcas") : "");
+
+	up->rpassflags = source->rpassflags & RP_FP16;	//the scene's precision, without its multisampling
+	VKBE_RT_Gen(up, NULL, rect->width, rect->height, false, RT_IMAGEFLAGS);
+	vk.sourcecolour = &source->q_colour;
+	VKBE_RT_Begin(up);
+	R2D_ImageColours(1, 1, 1, 1);
+	R2D_ScalePic(0, 0, vid.width, vid.height, vkfsr_easu);	//the whole target (the view's size), as bloom's targets
+	if (R2D_Flush)
+		R2D_Flush();
+	VKBE_RT_End(up);
+	if (!sharpen)
+		return up;
+
+	vk.sourcecolour = &up->q_colour;
+	if (final)
+	{
+		R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 0, 1, 1, vkfsr_rcas);
+		if (R2D_Flush)
+			R2D_Flush();
+		return screen;
+	}
+	sharp->rpassflags = up->rpassflags;
+	VKBE_RT_Gen(sharp, NULL, rect->width, rect->height, false, RT_IMAGEFLAGS);
+	VKBE_RT_Begin(sharp);
+	R2D_ScalePic(0, 0, vid.width, vid.height, vkfsr_rcas);
+	if (R2D_Flush)
+		R2D_Flush();
+	VKBE_RT_End(sharp);
+	return sharp;
+}
+
 extern cvar_t r_scenedepth, r_scenedepth_drawn;	//FTESurf Patch 1230
 static void VK_SceneDepthDrawn(int v)
 {	//only on change: this runs every screen view
@@ -3777,6 +3878,7 @@ void	VK_R_RenderView				(void)
 	const qboolean rtview = *dest ? strcmp(dest, "megascreeny") != 0 : *r_refdef.rt_depth.texname != 0;
 	qboolean scenedepth, forcedtarget;
 	qboolean taaview = false;	//FTESurf Patch 2203: r_taa jitters and blends this view
+	qboolean fsrview;	//FTESurf Patch 2371: r_upscale's FSR upscales this view
 
 	if (!rtview)
 		VK_SceneDepthDrawn(0);	//FTESurf Patch 1230: every screen view starts as "depth not written"
@@ -3963,6 +4065,8 @@ void	VK_R_RenderView				(void)
 		vktaa.jitter = true;
 		vktaa.curpvset = false;
 	}
+	fsrview = r_upscale.ival == 1 && renderscale > 0 && renderscale < 1 && !rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
+		r_refdef.stereomethod == STEREO_OFF && r_refdef.useperspective && !vid.vr;
 
 	//
 	// figure out the viewport
@@ -4033,8 +4137,7 @@ void	VK_R_RenderView				(void)
 		rt->rpassflags = 0;
 		if (vk.multisamplebits!=VK_SAMPLE_COUNT_1_BIT)
 			rt->rpassflags |= RP_MULTISAMPLE;
-		if ((r_refdef.flags & RDF_SCENEGAMMA) && sh_config.texfmt[PTI_RGBA16F] &&
-				(vk_float_scene_samples & vk.multisamplebits))
+		if (VK_SourceSceneFloat(!!(r_refdef.flags & RDF_SCENEGAMMA)))
 			rt->rpassflags |= RP_FP16;
 		VKBE_RT_Gen(rt, NULL, r_refdef.pxrect.width, r_refdef.pxrect.height, false, (r_renderscale.value < 0)?RT_IMAGEFLAGS-IF_LINEAR+IF_NEAREST:RT_IMAGEFLAGS);
 	}
@@ -4050,7 +4153,7 @@ void	VK_R_RenderView				(void)
 	if (!rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) && VK_R_RenderScene_Cubemap(rt))
 	{
 		r_refdef.flags &= ~RDF_FISHEYE;
-		taaview = false;	//not one perspective camera
+		taaview = fsrview = false;	//not one perspective camera
 	}
 	else
 	{
@@ -4144,6 +4247,8 @@ void	VK_R_RenderView				(void)
 	vktaa.jitter = false;	//FTESurf Patch 2203
 	if (taaview && rt != rtscreen)
 		rt = VK_TAA_Pass(rt);	//first, on the scene as drawn (as GL)
+	if (fsrview && rt != rtscreen)
+		rt = VK_FSR_Pass(rt, rtscreen, &screenrect);	//FTESurf Patch 2371: then FSR (rtscreen if it drew the screen)
 
 	if (r_refdef.flags & RDF_ALLPOSTPROC)
 	{
@@ -4270,7 +4375,7 @@ void	VK_R_RenderView				(void)
 			rt = rtscreen;
 		}
 	}
-	else if (r_refdef.flags & RDF_RENDERSCALE)
+	else if ((r_refdef.flags & RDF_RENDERSCALE) && rt != rtscreen)
 	{
 		if (!vk.scenepp_rescale)
 			vk.scenepp_rescale = R_RegisterShader("fte_rescaler", 0, 
@@ -4592,7 +4697,8 @@ static void VK_PaintScreen(void)
 	if (scr_disabled_for_loading)
 	{
 		extern float scr_disabled_time;
-		if (!scr_loadingpumping && (Sys_DoubleTime() - scr_disabled_time > 60 || !Key_Dest_Has(~kdm_game)))
+		// P2381: as on GL, keep the plaque during sign-on with only the game active.
+		if (!scr_loadingpumping && (Sys_DoubleTime() - scr_disabled_time > 60 || Key_Dest_Has(~kdm_game)))
 		{
 			//FIXME: instead of reenabling the screen, we should just draw the relevent things skipping only the game.
 			scr_disabled_for_loading = false;
@@ -4915,17 +5021,22 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		}
 		else
 		{
-			//friendly wait
-			int failures = 0;
-			for(;;)
+			// NVIDIA Wayland immediate: a long blocking wait can return ~10 ms
+			// after a sub-ms frame. Retry short blocking waits on the SAME fence;
+			// a timeout never gives us an image. Back off for genuinely long waits.
+			const unsigned int shortwaits = vk_short_acquire_wait ? 32 : 0;
+			const double deadline = vk_short_acquire_wait ? Sys_DoubleTime() + 5.0 : 0;
+			unsigned int timeouts = 0;
+			for (;;)
 			{
-				VkResult err = vkWaitForFences(vk.device, 1, &vk.acquirefences[vk.acquirenext%ACQUIRELIMIT], VK_FALSE, 1000000000);
+				uint64_t ns = timeouts < shortwaits ? 500000u : 1000000000u;
+				VkResult err = vkWaitForFences(vk.device, 1, &vk.acquirefences[vk.acquirenext%ACQUIRELIMIT], VK_FALSE, ns);
 
 				if (err == VK_SUCCESS)
 					break;
 				else if (err == VK_TIMEOUT)
 				{
-					if (++failures == 5)
+					if (++timeouts >= shortwaits + 5 || (shortwaits && Sys_DoubleTime() >= deadline))
 						Sys_Error("waiting for fence for over 5 seconds. Assuming bug.");
 					continue;
 				}
@@ -5394,6 +5505,19 @@ static void VK_DestroyRenderPasses(void)
 }
 VkRenderPass VK_GetRenderPass(int pass)
 {
+	VkRenderPass handle = VK_NULL_HANDLE;
+	VkResult err = VK_TryGetRenderPass(pass, &handle);
+	if (err)
+		Sys_Error("%s creating render pass %i\n", VK_VKErrorToString(err), pass);
+	return handle;
+}
+
+// An optional pipeline may need a compatible pass before the first scene.
+// Do not publish an undefined driver output or make a failed prediction fatal.
+VkResult VK_TryGetRenderPass(int pass, VkRenderPass *handle)
+{
+	VkResult err;
+	VkRenderPass created = VK_NULL_HANDLE;
 	int numattachments;
 	static	VkAttachmentReference color_reference;
 	static	VkAttachmentReference depth_reference;
@@ -5427,7 +5551,10 @@ VkRenderPass VK_GetRenderPass(int pass)
 		pass &= ~RP_MULTISAMPLE;	//no difference
 
 	if (vk.renderpass[pass] != VK_NULL_HANDLE)
-		return vk.renderpass[pass];	//already built
+	{
+		*handle = vk.renderpass[pass];
+		return VK_SUCCESS;
+	}
 
 	numattachments = 0;
 	if ((pass&3)==RP_DEPTHONLY)
@@ -5558,9 +5685,12 @@ VkRenderPass VK_GetRenderPass(int pass)
 		}
 	}
 
-	VkAssert(vkCreateRenderPass(vk.device, &rp_info, vkallocationcb, &vk.renderpass[pass]));
-	DebugSetName(VK_OBJECT_TYPE_RENDER_PASS, (uint64_t)vk.renderpass[pass], va("RP%i", pass));
-	return vk.renderpass[pass];
+	err = vkCreateRenderPass(vk.device, &rp_info, vkallocationcb, &created);
+	if (err)
+		return err;
+	*handle = vk.renderpass[pass] = created;
+	DebugSetName(VK_OBJECT_TYPE_RENDER_PASS, (uint64_t)created, va("RP%i", pass));
+	return VK_SUCCESS;
 }
 
 void VK_DoPresent(struct vkframe *theframe)
@@ -6484,6 +6614,13 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		struct {VkPhysicalDeviceProperties properties;} props;
 #endif
 		vkGetPhysicalDeviceProperties(vk.gpu, &props.properties);	//legacy
+		vk_nvidia_wayland = vk_short_acquire_wait = false;
+#ifdef VK_USE_PLATFORM_WAYLAND_KHR
+		if (props.properties.vendorID == 0x10DE && !vid.vr)
+			for (e = 0; e < extensions_count; ++e)
+				if (!strcmp(extensions[e], VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME))
+					vk_nvidia_wayland = true;
+#endif
 
 		vk.apiversion = props.properties.apiVersion;
 		if (vk.apiversion > app.apiVersion)
@@ -6726,6 +6863,8 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		features.tessellationShader			= avail.tessellationShader;
 		features.fillModeNonSolid			= avail.fillModeNonSolid;
 		vk.fillmodenonsolid = !!avail.fillModeNonSolid;
+		features.depthClamp = avail.depthClamp;
+		vk.depthclamp = !!features.depthClamp;
 
 		//Add in the extensions we support
 		for (e = 0; e < countof(knowndevexts); e++)
@@ -7024,6 +7163,8 @@ void VK_Shutdown(void)
 
 	for (i = 0; i < countof(postproc); i++)
 		VKBE_RT_Gen(&postproc[i], NULL, 0, 0, false, RT_IMAGEFLAGS);
+	for (i = 0; i < countof(vkfsr_rt); i++)	//FTESurf Patch 2371
+		VKBE_RT_Gen(&vkfsr_rt[i], NULL, 0, 0, false, RT_IMAGEFLAGS);
 	VK_R_BloomShutdown();
 
 	if (vk.cmdpool)

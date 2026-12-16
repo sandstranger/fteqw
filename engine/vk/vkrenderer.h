@@ -132,6 +132,7 @@
 	VKFunc(DestroyPipeline)				\
 	VKFunc(CreatePipelineCache)			\
 	VKFunc(GetPipelineCacheData)		\
+	VKFunc(MergePipelineCaches)			\
 	VKFunc(DestroyPipelineCache)		\
 	VKFunc(QueueSubmit)					\
 	VKFunc(QueueWaitIdle)				\
@@ -320,8 +321,9 @@ extern struct vulkaninfo_s
 #endif
 #ifdef VK_KHR_ray_query
 	qboolean		khr_ray_query;
-	qboolean		fillmodenonsolid;	// VK_POLYGON_MODE_LINE allowed (r_wireframe, `fte_wireframe` materials)
 #endif
+	qboolean		fillmodenonsolid;	// VK_POLYGON_MODE_LINE allowed (r_wireframe, `fte_wireframe` materials)
+	qboolean		depthclamp;	// optional core feature for orthographic sun casters
 #ifdef VK_KHR_acceleration_structure
 	qboolean		khr_acceleration_structure;
 	qboolean		khr_deferred_host_operations;	//need to enable it, we don't make use of it though.
@@ -506,6 +508,7 @@ struct pipeline_s
 	unsigned int permu;	// shader permutation plus backend vertex/attachment state
 	unsigned int flags;	// shader flags (cull etc)
 	unsigned int blendbits; //matches blend state.
+	qboolean reportwarm; // r_spikes 2: first bind after prediction
 	VkPipeline pipeline;
 };
 
@@ -530,6 +533,7 @@ VkCommandBuffer VK_AllocFrameCBuf(void);
 void VK_Submit_Work(VkCommandBuffer cmdbuf, VkSemaphore semwait, VkPipelineStageFlags semwaitstagemask, VkSemaphore semsignal, VkFence fencesignal, struct vkframe *presentframe, struct vk_fencework *fencedwork);
 
 void VKBE_Init(void);
+qboolean VK_SourceSceneFloat(qboolean scene_gamma);
 void VKBE_InitFramePools(struct vkframe *frame);
 void VKBE_RestartFrame(void);
 void VKBE_FlushDynamicBuffers(void);
@@ -640,6 +644,7 @@ VkImageAspectFlags VKBE_DepthAspect(void);	//vk.depthformat's aspects, for layou
 void	VK_Set2D(void);
 void	VK_Set2D_Rebind(void);
 VkRenderPass VK_GetRenderPass(int pass);
+VkResult VK_TryGetRenderPass(int pass, VkRenderPass *handle);
 
 //improved rgb get that calls the callback when the data is actually available. used for video capture.
 void VKVID_QueueGetRGBData			(void (*gotrgbdata) (void *rgbdata, qintptr_t bytestride, size_t width, size_t height, enum uploadfmt fmt));
