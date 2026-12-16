@@ -16,17 +16,32 @@ void main ()
 #endif
 #ifdef FRAGMENT_SHADER
 uniform vec3 cvar_r_bloom_filter;
-void main ()
+#ifdef HALFSIZE
+uniform vec3 e_glowmod;
+#endif
+vec3 bloompart(vec3 c)
 {
 #if r_bloom_luma
 	//FTESurf Patch 1912: by brightness, keeping the hue: a per-channel cut kept a warm grey sky's red and green and
 	//dropped its blue, so bloom glowed yellow round a white sun (bhop_canals save 49)
-	vec3 c = texture2D(s_t0, tc).rgb;
 	float t = dot(cvar_r_bloom_filter, vec3(1.0/3.0));
 	float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-	gl_FragColor.rgb = c * (max(l - t, 0.0) / ((1.0 - t) * max(l, 0.0001)));
+	return c * (max(l - t, 0.0) / ((1.0 - t) * max(l, 0.0001)));
 #else
-	gl_FragColor.rgb = (texture2D(s_t0, tc).rgb - cvar_r_bloom_filter)/(1.0-cvar_r_bloom_filter);
+	return max(c - cvar_r_bloom_filter, vec3(0.0))/(1.0-cvar_r_bloom_filter);
+#endif
+}
+#define TAP(x, y) bloompart(texture2D(s_t0, tc + e_glowmod.st * vec2(x, y)).rgb)
+void main ()
+{
+#ifdef HALFSIZE
+//tile gpus: the filter, the blur of its full size image and the first smaller level's, straight into that level
+	gl_FragColor.rgb =
+		0.140625 * TAP(0.0, 0.0) +
+		0.1171875 * (TAP(-1.0, 0.0) + TAP(1.0, 0.0) + TAP(0.0, -1.0) + TAP(0.0, 1.0)) +
+		0.09765625 * (TAP(-1.0, -1.0) + TAP(1.0, -1.0) + TAP(-1.0, 1.0) + TAP(1.0, 1.0));
+#else
+	gl_FragColor.rgb = bloompart(texture2D(s_t0, tc).rgb);
 #endif
 }
 #endif

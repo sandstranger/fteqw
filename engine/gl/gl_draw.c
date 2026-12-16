@@ -536,10 +536,41 @@ void GL_SetupFormats(void)
 Draw_Init
 ===============
 */
+//OpenGL ES has no GL_ARB_framebuffer_sRGB: a window made with EGL's sRGB colourspace encodes whatever is written into
+//it, always. Not knowing it left the whole game washed out to grey in every vid_srgb mode. Drivers disagree about what
+//they report of their window (and some quietly make a plain one), so write a half and look at what arrived: 188 or 128.
+static qboolean GLDraw_WindowEncodesSRGB(void)
+{
+	qbyte px[4] = {0};
+	if (!qglReadPixels || !qglClearColor)
+		return false;
+	GLBE_FBO_Pop(0);
+	qglDisable(GL_SCISSOR_TEST);
+	qglColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	qglClearColor(0.5, 0.5, 0.5, 1);
+	qglClear(GL_COLOR_BUFFER_BIT);
+	qglReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	qglClearColor(0, 0, 0, 1);
+	qglClear(GL_COLOR_BUFFER_BIT);
+	return px[1] > 158;
+}
+
 void GLDraw_Init (void)
 {
 	extern cvar_t scr_showloading;
 	extern cvar_t vid_srgb;
+	if (gl_config.gles && !vid.vr)
+	{
+		if (vid_srgb.ival && GLDraw_WindowEncodesSRGB())
+			vid.flags |= VID_SRGB_FB_LINEAR;
+		else
+		{
+			vid.flags &= ~VID_SRGB_FB_LINEAR;
+			if (vid_srgb.ival)
+				Con_Printf(CON_WARNING"vid_srgb %s: this device gives no sRGB window, colours stay as they are\n", vid_srgb.string);
+		}
+	}
+	else
 	if ((vid.flags & VID_SRGB_CAPABLE) && gl_config.arb_framebuffer_srgb)
 	{	//srgb-capable
 		if (vid.vr)

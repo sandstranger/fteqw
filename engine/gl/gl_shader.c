@@ -744,6 +744,14 @@ static qboolean Shader_EvaluateCondition(shader_t *shader, const char **ptr)
 			lhs = false;
 #endif
 		}
+		else if (!Q_stricmp(token, "fbfetch"))
+		{
+#ifdef GLQUAKE
+			lhs = ((qrenderer == QR_OPENGL) && gl_config.fbfetch);
+#else
+			lhs = false;
+#endif
+		}
 		else if (!Q_stricmp(token, "nofixed"))
 			lhs = sh_config.progs_required;
 		else if (!Q_stricmp(token, "glsl"))
@@ -2268,6 +2276,13 @@ struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
 		Q_strlcatfz(defines, &offset, sizeof(defines), "#define SPECULAR\n#define SPECULAR_BASE_MUL %f\n#define SPECULAR_BASE_POW %f\n", 1.0*gl_specular.value, max(1,gl_specular_power.value));
 	if (r_glsl_pbr.ival)
 		Q_strlcatfz(defines, &offset, sizeof(defines), "#define PBR\n");
+#ifdef GLQUAKE
+	{	//tile gpus: r_dither in the surfaces' own shaders (sys/fog.h), not in a pass over the finished screen
+		extern cvar_t r_dither;
+		if (r_dither.ival && qrenderer == QR_OPENGL && GLBE_TileRenderer())
+			Q_strlcatfz(defines, &offset, sizeof(defines), (vid.flags & VID_SRGBAWARE)?"#define SCENEDITHER 2\n":"#define SCENEDITHER 1\n");
+	}
+#endif
 #ifdef RTLIGHTS
 	if (p & PERMUTATION_FAKESHADOWS)
 	{
@@ -2299,9 +2314,10 @@ struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
 			//when it is absent the layout is exactly the P110/P114 all-ortho one (byte-identical output).
 			//Perspective prop shadows only apply with slots==1, and (for Phase 1) force a SINGLE sun cell --
 			//they replace the cascades rather than coexisting yet (Phase 2 lifts that).
-			int fsslots = bound(1, r_shadows_slots.ival, 8);	/*direction-atlas layout max (must match Sh_FakeShadowChooseSlots)*/
-			int fscasc  = bound(1, r_shadows_cascades.ival, 4/*SH_MAX_CASCADES*/);
-			int fspersp = (fsslots <= 1 && r_shadows_propshadows.ival) ? bound(1, r_shadows_propshadows_max.ival, MAX_FAKESHADOW_SLOTS-1) : 0;
+			qboolean fitted = Sh_SunMapFitted();	//tile gpus: one map, fitted to what casts (Sh_GenerateSunMap)
+			int fsslots = fitted ? 1 : bound(1, r_shadows_slots.ival, 8);	/*direction-atlas layout max (must match Sh_FakeShadowChooseSlots)*/
+			int fscasc  = fitted ? 1 : bound(1, r_shadows_cascades.ival, 4/*SH_MAX_CASCADES*/);
+			int fspersp = (!fitted && fsslots <= 1 && r_shadows_propshadows.ival) ? bound(1, r_shadows_propshadows_max.ival, MAX_FAKESHADOW_SLOTS-1) : 0;
 			//Phase-2: cascades now COEXIST with prop cells.  Sun cells = direction slots (MULTI) OR cascades.
 			int fssun   = (fsslots > 1) ? fsslots : fscasc;
 			int fscells;
@@ -2321,6 +2337,8 @@ struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
 				if (fspersp > cap) fspersp = cap;
 			}
 			fscells = fssun + fspersp;
+			if (fitted)
+				Q_strlcatfz(defines, &offset, sizeof(defines), "#define SUNMAPFIT\n");
 			Q_strlcatfz(defines, &offset, sizeof(defines), "#define FAKESHADOWS_COUNT %i\n", fscells);
 			if (fsslots <= 1 && fscasc > 1)	//cascades (NOT direction slots) -- may now coexist with prop cells
 				Q_strlcatfz(defines, &offset, sizeof(defines), "#define FAKESHADOWS_CASCADE 1\n");
@@ -9477,7 +9495,11 @@ void Shader_DefaultSkin(parsestate_t *ps, const char *shortname, const void *arg
 		return;
 	}
 
-	if (r_tessellation.ival && sh_config.progs_supported)
+	if (r_tessellation.ival && sh_config.progs_supported
+#ifdef GLQUAKE
+		&& (qrenderer != QR_OPENGL || gl_config.arb_tessellation_shader)	//(without it: the plain script, whose passes carry the lighting)
+#endif
+		)
 	{
 		Shader_DefaultScript(ps, shortname,
 			"{\n"

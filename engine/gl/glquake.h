@@ -230,6 +230,8 @@ typedef struct {
 
 	qboolean geometryshaders;
 	qboolean arb_tessellation_shader;
+	qboolean depth_clamp;					//GL_DEPTH_CLAMP exists (gles: only as an extension)
+	int fbfetch;							//gles: shaders can read the pixel they write: 1 EXT_shader_framebuffer_fetch, 2 ARM_shader_framebuffer_fetch
 
 	qboolean ext_framebuffer_objects;
 	qboolean arb_framebuffer_srgb;
@@ -1241,6 +1243,7 @@ extern void (APIENTRY *qglProgramBinary)(GLuint program, GLenum binaryFormat, co
 void GLBE_InvalidateAttachments(unsigned int which);		//contents of the bound framebuffer's attachments are not needed any more
 void GLBE_DeferFullClear(unsigned int which, float r, float g, float b, float a);	//clear the bound fbo when the first real work hits it
 void GLBE_FlushPendingClear(void);							//issue a deferred clear now if its fbo is bound
+void GL_DepthClamp(qboolean on);								//where the driver has it
 qboolean GLBE_TileRenderer(void);							//gles: optimise for tile memory (clears/invalidates are free, loads/stores are not)
 void GLBE_PassStats_FrameEnd(void);							//rolls the per-frame render-pass counters
 void GLBE_InstallTileHooks(void);							//gl_vidcommon.c: wraps the draw entry points for the deferred clear

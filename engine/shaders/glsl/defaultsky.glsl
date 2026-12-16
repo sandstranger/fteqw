@@ -45,6 +45,6 @@ void main ()
 	sky.rgb = mix(sky.rgb, w_fogcolour, float(r_skyfog)*w_fogalpha);	//flat fog ignoring actual geometry
 	//sky = fog3(sky);													//fog according to actual geometry
 #endif
-	gl_FragColor = vec4(sky, 1.0);
+	gl_FragColor = scenedither(vec4(sky, 1.0));
 }
 #endif

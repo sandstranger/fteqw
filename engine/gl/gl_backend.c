@@ -245,6 +245,7 @@ static struct {
 		vec4_t wirecolour;						//FTESurf Patch 2303: this batch's part colour (e_colourident in BEM_WIREFRAME)
 		const shader_t *wiresmoothshader, *wiresmoothdepthshader;	//FTESurf Patch 2303: r_wireframe_smooth (filled triangles, edge band)
 		qboolean wiresmooth;					//FTESurf Patch 2303: this pass draws with the wiresmooth shaders
+		const shader_t *outlineshader;			//while GLBE_DrawOutlines runs
 
 		union programhandle_u	allblackshader;
 		int allblack_mvp;
@@ -1980,6 +1981,16 @@ qboolean GLBE_CopyShadowRect(int srcid, int sx, int sy, int dstid, int dx, int d
 	qglCopyImageSubData(s->num, GL_TEXTURE_2D, 0, sx, sy, 0, d->num, GL_TEXTURE_2D, 0, dx, dy, 0, w, h, 1);
 	return true;
 }
+//the fitted sun map (Sh_GenerateSunMap): where in it the plain map's centre would be, and its size as a share of the plain
+//map's. pcf.h fades the shadows by them (l_shadowmapproj, which an ortho light has no other use for).
+void GLBE_SetSunMapFade(const vec3_t centre, float share)
+{
+	const float *m = shaderstate.lightprojmatrix;
+	int i;
+	for (i = 0; i < 3; i++)
+		shaderstate.lightshadowmapproj[i] = 0.5f + 0.5f*(m[0+i]*centre[0] + m[4+i]*centre[1] + m[8+i]*centre[2] + m[12+i]);
+	shaderstate.lightshadowmapproj[3] = share;
+}
 void GLBE_UseShadowAtlas(int id)
 {
 	if ((unsigned)id < countof(shadowmap) && TEXVALID(shadowmap[id]) && shadowmap[id]->status == TEX_LOADED)
@@ -2209,13 +2220,16 @@ static struct
 	unsigned int binds, clears, deferred, deferreddropped, invalidates, resolves, blits, copies, reads;
 } be_pass, be_passlast, be_passtotal;
 static unsigned int be_passframes;
-static struct
+//clears that wait for the first draw into their target: the window, the scene's own target, a water capture can all
+//wait at once (one slot for all of them made the scene clear at once whenever the window was still waiting, and a
+//shadow map or a capture drawn next then cost the scene a store and a load of its colour and depth)
+static struct bependingclear_s
 {
-	qboolean pending;
 	int fbo;
 	unsigned int which;
 	float col[4];
-} be_pendingclear;
+} be_pendingclear[8];
+static unsigned int be_numpendingclears;
 static qboolean be_scissoron;	//GL_SCISSOR_TEST as BE_Scissor last set it: blits are scissored
 static qboolean be_fbodrawn;		//something was drawn/copied into the bound framebuffer since it was bound
 static qboolean be_tilehooks;		//the gl entry points below are wrapped
@@ -2227,6 +2241,20 @@ qboolean GLBE_TileRenderer(void)
 	if (gl_tilerenderer.ival >= 0)
 		return gl_tilerenderer.ival > 0 && gl_config.ext_framebuffer_objects;
 	return gl_config.gles && gl_config.ext_framebuffer_objects;
+}
+
+static struct bependingclear_s *GLBE_PendingClear(int fbo)
+{
+	unsigned int i;
+	for (i = 0; i < be_numpendingclears; i++)
+		if (be_pendingclear[i].fbo == fbo)
+			return &be_pendingclear[i];
+	return NULL;
+}
+static void GLBE_DropPendingClear(struct bependingclear_s *pc)
+{
+	if (pc)
+		*pc = be_pendingclear[--be_numpendingclears];
 }
 
 static void GLBE_DoInvalidate(GLenum target, qboolean defaultfb, unsigned int which)
@@ -2260,8 +2288,12 @@ void GLBE_InvalidateAttachments(unsigned int which)
 {
 	if (!GLBE_TileRenderer())
 		return;
-	if (be_pendingclear.pending && be_pendingclear.fbo == shaderstate.fbo_current)
-		be_pendingclear.which &= ~which;	//what is invalidated needs no clear either... the rest still does
+	if (be_numpendingclears)
+	{
+		struct bependingclear_s *pc = GLBE_PendingClear(shaderstate.fbo_current);
+		if (pc)
+			pc->which &= ~which;	//what is invalidated needs no clear either... the rest still does
+	}
 	GLBE_DoInvalidate(GL_FRAMEBUFFER_EXT, !shaderstate.fbo_current, which);
 }
 
@@ -2302,30 +2334,33 @@ static void GLBE_FullClear(unsigned int which, const float *col)
 void GLBE_DeferFullClear(unsigned int which, float r, float g, float b, float a)
 {
 	float col[4] = {r,g,b,a};
-	if (!be_tilehooks || !GLBE_TileRenderer() || (be_pendingclear.pending && be_pendingclear.fbo != shaderstate.fbo_current))
-	{	//no way to catch the first draw (or another target is already waiting): clear now
+	struct bependingclear_s *pc = be_numpendingclears?GLBE_PendingClear(shaderstate.fbo_current):NULL;
+	if (!be_tilehooks || !GLBE_TileRenderer() || (!pc && be_numpendingclears == countof(be_pendingclear)))
+	{	//no way to catch the first draw (or too many targets are waiting): clear now
 		GLBE_FullClear(which, col);
 		return;
 	}
-	if (be_pendingclear.pending)
-		be_pendingclear.which |= which;
-	else
+	if (!pc)
 	{
-		be_pendingclear.pending = true;
-		be_pendingclear.fbo = shaderstate.fbo_current;
-		be_pendingclear.which = which;
+		pc = &be_pendingclear[be_numpendingclears++];
+		pc->fbo = shaderstate.fbo_current;
+		pc->which = 0;
 	}
-	memcpy(be_pendingclear.col, col, sizeof(col));
+	pc->which |= which;
+	if (which & BEPASS_COLOUR)
+		memcpy(pc->col, col, sizeof(col));
 	be_pass.deferred++;
 }
 void GLBE_FlushPendingClear(void)
 {
-	if (!be_pendingclear.pending || be_pendingclear.fbo != shaderstate.fbo_current)
+	struct bependingclear_s pc, *p;
+	if (!be_numpendingclears || !(p = GLBE_PendingClear(shaderstate.fbo_current)))
 		return;
-	be_pendingclear.pending = false;
-	GLBE_FullClear(be_pendingclear.which, be_pendingclear.col);
+	pc = *p;
+	GLBE_DropPendingClear(p);	//first: the clear below comes back here through its hook
+	GLBE_FullClear(pc.which, pc.col);
 }
-#define BE_TILECHECK() do { if (be_pendingclear.pending && be_pendingclear.fbo == shaderstate.fbo_current) GLBE_FlushPendingClear(); be_fbodrawn = true; } while(0)
+#define BE_TILECHECK() do { if (be_numpendingclears) GLBE_FlushPendingClear(); be_fbodrawn = true; } while(0)
 
 //all framebuffer binds of the backend go through here: counts passes, and spots a multisampled
 //render-to-texture pass being interrupted (its depth would be lost)
@@ -2394,7 +2429,7 @@ static void APIENTRY BE_Hook_ReadPixels(GLint x, GLint y, GLsizei width, GLsizei
 }
 static void APIENTRY BE_Hook_Clear(GLbitfield mask)
 {
-	if (be_pendingclear.pending && be_pendingclear.fbo == shaderstate.fbo_current)
+	if (be_numpendingclears)
 		GLBE_FlushPendingClear();
 	be_pass.clears++;
 	be_real_Clear(mask);
@@ -2463,11 +2498,9 @@ void GLBE_InstallTileHooks(void)
 
 void GLBE_PassStats_FrameEnd(void)
 {
-	if (be_pendingclear.pending)
-	{	//nothing drew into it this frame: nothing to clear either
-		be_pendingclear.pending = false;
-		be_pass.deferreddropped++;
-	}
+	//nothing drew into these this frame: nothing to clear either
+	be_pass.deferreddropped += be_numpendingclears;
+	be_numpendingclears = 0;
 	be_passlast = be_pass;
 	be_passtotal.binds += be_pass.binds;
 	be_passtotal.clears += be_pass.clears;
@@ -3829,7 +3862,7 @@ void GLBE_Shutdown(void)
 	GLBE_DestroyFBOs();
 	GLRT_Shutdown(true);	//the context is still current here (GLDraw_DeInit, GLBE_Init)
 	GLBE_ES32_Shutdown();
-	be_pendingclear.pending = false;
+	be_numpendingclears = 0;
 
 	for (u = 0; u < countof(shaderstate.programfixedemu); u++)
 	{
@@ -3940,6 +3973,70 @@ static int BE_MidFrameFlushMask(void)
 #endif
 	return 0;
 }
+//framebuffer fetch is asked to prove itself: a pixel is cleared to a known colour and a shader writes it back with its
+//channels turned. A driver that names the extension and answers something else gets the copy of the screen as before
+//(the brightness and the menu's tint would be a black screen otherwise).
+static void GLBE_TestFramebufferFetch(void)
+{
+	static const float tri[] = {-1,-1, 3,-1, -1,3};
+	const char *defs[] = {NULL};
+	union programhandle_u prog;
+	GLuint tex = 0, fbo = 0;
+	GLint attr;
+	qbyte px[4] = {0};
+	if (!gl_config.fbfetch || !qglReadPixels)
+		return;
+	prog = GLSlang_CreateProgram(NULL, "fbfetchtest", min(sh_config.maxver, gl_config.maxglslversion), defs,
+		"attribute vec2 v_fetchpos;\nvoid main(){gl_Position = vec4(v_fetchpos, 0.0, 1.0);}", NULL, NULL, NULL,
+		"void main(){gl_FragColor = vec4(fte_lastfragment.gbr, 1.0);}", true, NULL);
+	if (prog.glsl.handle)
+	{
+		while (qglGetError())
+			;
+		qglGenTextures(1, &tex);
+		qglBindTexture(GL_TEXTURE_2D, tex);
+		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		qglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		qglGenFramebuffersEXT(1, &fbo);
+		qglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo);
+		qglFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, tex, 0);
+		qglViewport(0, 0, 4, 4);
+		qglDisable(GL_SCISSOR_TEST);
+		qglDisable(GL_BLEND);
+		qglDisable(GL_DEPTH_TEST);
+		qglDisable(GL_CULL_FACE);
+		qglColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+		qglClearColor(1, 0.5, 0, 1);
+		qglClear(GL_COLOR_BUFFER_BIT);
+		qglUseProgramObjectARB(prog.glsl.handle);
+		attr = qglGetAttribLocationARB(prog.glsl.handle, "v_fetchpos");
+		if (attr >= 0)
+		{
+			qglBindBufferARB(GL_ARRAY_BUFFER_ARB, 0);
+			qglEnableVertexAttribArray(attr);
+			qglVertexAttribPointer(attr, 2, GL_FLOAT, GL_FALSE, 0, tri);
+			qglDrawArrays(GL_TRIANGLES, 0, 3);
+			qglDisableVertexAttribArray(attr);
+			qglReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+		}
+		qglUseProgramObjectARB(0);
+		qglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0);
+		qglDeleteFramebuffersEXT(1, &fbo);
+		qglBindTexture(GL_TEXTURE_2D, 0);
+		qglDeleteTextures(1, &tex);
+		qglDeleteProgramObject_(prog.glsl.handle);
+		while (qglGetError())
+			;
+	}
+	//1, 0.5, 0 turned: 0.5, 0, 1
+	if (abs(px[0]-128) > 4 || px[1] > 4 || px[2] < 251)
+	{
+		Con_DPrintf("framebuffer fetch does not work here (%i %i %i): screen copies instead\n", px[0], px[1], px[2]);
+		gl_config.fbfetch = 0;
+	}
+}
+
 void GLBE_Init(void)
 {
 	Cvar_Register(&r_gl_midframeflush, "Graphical Nicaties");	//FTESurf Patch 2147
@@ -3981,12 +4078,13 @@ void GLBE_Init(void)
 	GLRT_Init();
 	GLSC_Init();
 	memset(&be_pass, 0, sizeof(be_pass));
-	memset(&be_pendingclear, 0, sizeof(be_pendingclear));
+	be_numpendingclears = 0;
 	be_fbodrawn = false;
 
 	memset(&shaderstate, 0, sizeof(shaderstate));
 	GLBE_InstanceReset();	//FTESurf Patch 831
 	GLBE_ES32_Init();	//gles3.2: vertex attrib binding (a new context: its objects are new)
+	GLBE_TestFramebufferFetch();
 #ifdef RTLIGHTS
 	GLBE_LampReset();	//FTESurf Patch 2166: the same for the lamp table
 	{	//FTESurf Patch 2171: before the first map loads, so the hl2 plugin knows not to bake the fill lights
@@ -5788,12 +5886,51 @@ static void BE_SubmitMeshChainMultiDraw(int batchtype)
 	DRAWCALL("BE_SubmitMeshChain MultiDraw");
 }
 
+static qboolean be_aslines;	//OpenGL ES has no glPolygonMode: the triangles go down as the lines of their edges
+static qboolean BE_SubmitMeshChainLines(void)
+{
+	index_t *lines, *o;
+	int m, i, n = 0;
+	for (m = 0; m < shaderstate.meshcount; m++)
+	{
+		if (!shaderstate.meshes[m]->indexes)
+			return false;
+		n += shaderstate.meshes[m]->numindexes;
+	}
+	if (!n)
+		return true;
+	o = lines = BZ_Malloc(n*2*sizeof(*lines));
+	for (m = 0; m < shaderstate.meshcount; m++)
+	{
+		const mesh_t *mesh = shaderstate.meshes[m];
+		for (i = 0; i+2 < mesh->numindexes; i += 3)
+		{
+			index_t a = mesh->vbofirstvert+mesh->indexes[i], b = mesh->vbofirstvert+mesh->indexes[i+1], c = mesh->vbofirstvert+mesh->indexes[i+2];
+			*o++ = a; *o++ = b;
+			*o++ = b; *o++ = c;
+			*o++ = c; *o++ = a;
+		}
+	}
+	if (be_es32.vao && shaderstate.currentvao == (int)be_es32.vao)
+		BE_EnableShaderAttributes(be_es32.progattrmask, 0);	//its index list would have to be a buffer
+	GL_SelectEBO(0);
+	qglDrawElements(GL_LINES, o-lines, GL_INDEX_TYPE, lines);
+	RQuantAdd(RQUANT_DRAWS, 1);
+	DRAWCALL("BE_SubmitMeshChain lines");
+	BZ_Free(lines);
+	return true;
+}
+
 static void BE_SubmitMeshChainDraw(qboolean usetesselation)
 {
 	int startv, starti, endv, endi;
 	int m;
 	mesh_t *mesh;
 	int batchtype;
+
+	if (be_aslines && !(shaderstate.flags & BEF_LINES) && !usetesselation && be_instancecount <= 1 && !shaderstate.streamvbo[0])
+		if (BE_SubmitMeshChainLines())
+			return;
 
 	if (usetesselation)
 	{
@@ -5996,6 +6133,14 @@ GLSLONLY) the surface draws filled, as do rtlight shadow-map casters (GLBE_Rende
 */
 static void BE_SubmitMeshChain(qboolean usetesselation)
 {
+	if (shaderstate.curshader && shaderstate.curshader->wireframe && !qglPolygonMode && gl_config_gles && !be_aslines)
+	{
+		qglLineWidth(1);
+		be_aslines = true;
+		BE_SubmitMeshChainDraw(usetesselation);
+		be_aslines = false;
+		return;
+	}
 #ifdef GL_LINE
 	if (shaderstate.curshader && shaderstate.curshader->wireframe && qglPolygonMode &&
 		!(shaderstate.flags & BEF_LINES) && !shaderstate.polymodeowned)
@@ -7067,7 +7212,7 @@ static void BE_RenderMeshProgram(const shader_t *shader, const shaderpass_t *pas
 	if (be_instancecount > 1 && !be_instancefailed)
 		perm |= PERMUTATION_INSTANCED;
 #ifdef RTLIGHTS
-	if (r_fakeshadows && shaderstate.mode == BEM_STANDARD)
+	if (r_fakeshadows && shaderstate.mode == BEM_STANDARD && Sh_SunMapLive())
 		perm |= PERMUTATION_FAKESHADOWS;
 #endif
 	perm &= p->supportedpermutations;
@@ -8385,6 +8530,11 @@ static void DrawMeshes_Passes(void)
 		break;
 	}
 	case BEM_DEPTHDARK:
+		if (shaderstate.outlineshader)
+		{	//gl_outline without glPolygonMode (GLBE_DrawOutlines): the far side of the model, a little larger, in black
+			BE_RenderMeshProgram(shaderstate.outlineshader, shaderstate.outlineshader->passes, shaderstate.outlineshader->prog);
+			break;
+		}
 		if ((shaderstate.curshader->flags & (SHADER_HASLIGHTMAP|SHADER_NODLIGHT))==SHADER_HASLIGHTMAP && !TEXVALID(shaderstate.curtexnums->fullbright))
 		{
 			if (gl_config.arb_shader_objects)
@@ -9046,7 +9196,7 @@ static void GLBE_SubmitMeshesPortals(batch_t **worldlist, batch_t *dynamiclist)
 		if (r_portaldebug.ival == 2)	//P206 bisect: no mask at all
 			return;	// FTESurf Patch 1465: before the clamp, which this return left on for the rest of the view
 		if (gl_config.arb_depth_clamp)
-			qglEnable(GL_DEPTH_CLAMP_ARB);
+			GL_DepthClamp(true);
 		/*draw depth only, to mask it off*/
 		GLBE_SelectMode(BEM_DEPTHONLY);
 		for (i = 0; i < 2; i++)
@@ -9105,7 +9255,7 @@ static void GLBE_SubmitMeshesPortals(batch_t **worldlist, batch_t *dynamiclist)
 		}
 		GLBE_SelectMode(BEM_STANDARD);
 		if (gl_config.arb_depth_clamp)
-			qglDisable(GL_DEPTH_CLAMP_ARB);
+			GL_DepthClamp(false);
 	}
 }
 
@@ -9788,6 +9938,11 @@ static void GLBE_WaterViewsBegin(batch_t **worldbatches)
 	wv->chosen = slot->b;
 	wv->plane = slot->p;
 	GLBE_WaterGather(wv, slot->b, &slot->p, r_waterviews.ival == 1, &wv->combined, &wv->mesh, &wv->maxmesh, &wv->need);
+}
+//does this view draw a reflection or refraction of its own?
+qboolean GLBE_WaterViewChosen(void)
+{
+	return r_refdef.recurse < R_MAX_RECURSE && be_waterview[r_refdef.recurse].chosen;
 }
 //the end of the view that chose: nothing after it may share its targets
 static void GLBE_WaterViewsEnd(void)
@@ -11240,9 +11395,9 @@ static void GLBE_SubmitMeshesOrdered(batch_t *sortlist, batch_t *end, batch_t **
 
 			if ((bs->flags&SHADER_HASPORTAL) && shaderstate.mode != BEM_DEPTHONLY && gl_config.arb_depth_clamp)
 			{	//this little bit of code is meant to prevent issues when the near clip plane intersects the portal surface, allowing us to be that little bit closer to the portal.
-				qglEnable(GL_DEPTH_CLAMP_ARB);
+				GL_DepthClamp(true);
 				GLBE_SubmitBatch(batch);
-				qglDisable(GL_DEPTH_CLAMP_ARB);
+				GL_DepthClamp(false);
 				continue;
 			}
 		}
@@ -15630,6 +15785,71 @@ static qboolean GLBE_DrawSkyroomScaled(shader_t *skyshader)
 #endif
 }
 
+//gl_outline where lines cannot follow culling (OpenGL ES: GL_LINES have no back face, and no glPolygonMode). The models'
+//far sides are drawn again in black, pushed outwards by the outline's width in pixels: what shows past the near side is
+//its outline. One pass over the models, in the scene's own render pass.
+static void GLBE_DrawOutlines(void)
+{
+	int oc = r_refdef.flipcull;
+	float w = bound(0.1, r_outline_width.value, 8.0);
+	unsigned int pw = max(1, r_refdef.pxrect.width), ph = max(1, r_refdef.pxrect.height);
+	shader_t *s = R_RegisterShader(va("outline_%ux%u_%g", pw, ph, w), SUF_NONE, va(
+		"{\n"
+			"glslprogram\n{\n"
+				"!!ver 100 450\n!!permu FRAMEBLEND\n!!permu SKELETAL\n"
+				"#include \"sys/defs.h\"\n"
+				"#ifdef VERTEX_SHADER\n"
+				"#include \"sys/skeletal.h\"\n"
+				"void main()\n{\n"
+					"vec3 n;\n"
+					"gl_Position = skeletaltransform_n(n);\n"
+					"vec2 px = vec2(%u.0, %u.0);\n"
+					"vec2 d = (m_modelviewprojection * vec4(n, 0.0)).xy * px;\n"
+					"gl_Position.xy += d * (2.0 * %f / max(length(d), 0.0001)) / px * gl_Position.w;\n"
+				"}\n#endif\n"
+				"#ifdef FRAGMENT_SHADER\n"
+				"void main()\n{\ngl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);\n}\n#endif\n"
+			"}\n"
+			"{\n"
+			"}\n"
+		"}\n", pw, ph, w));
+	if (!s || !s->prog || !s->numpasses)
+		return;
+	r_refdef.flipcull ^= SHADER_CULL_FLIP;
+	GLBE_SelectMode(BEM_DEPTHDARK);
+	shaderstate.outlineshader = s;
+	GLBE_SubmitMeshes(NULL, SHADER_SORT_PORTAL, SHADER_SORT_OPAQUE+1);
+	shaderstate.outlineshader = NULL;
+	r_refdef.flipcull = oc;
+	GLBE_SelectMode(BEM_STANDARD);
+}
+//r_wireframe and its parts without glPolygonMode
+static void GLBE_DrawWireframeLines(batch_t **worldbatches)
+{
+	BE_SelectMode(BEM_WIREFRAME);
+	shaderstate.wiresmooth = false;
+	be_aslines = true;
+	GLBE_SubmitMeshes(worldbatches, SHADER_SORT_PORTAL, SHADER_SORT_NEAREST);
+	be_aslines = false;
+	BE_SelectMode(BEM_STANDARD);
+	if (qglLineWidth)
+		qglLineWidth(1);
+}
+
+static qboolean GLBE_GenerateBatchTextures(batch_t *batch, shader_t *bs);
+//tile gpus: the view's water (one plane, shared by all of it: GLBE_WaterViewsBegin) is captured before the scene's first
+//draw. Captured when its batch came up it cut the scene in two: everything drawn so far stored and loaded again, depth too.
+static void GLBE_WaterViewsPrecapture(void)
+{
+	bewaterview_t *wv = &be_waterview[0];
+	batch_t *b = wv->chosen;
+	if (r_refdef.recurse || !b || !GLBE_TileRenderer())
+		return;
+	if (!r_refract_fboival && !((wv->needall | wv->need) & SHADER_HASREFRACTDEPTH))
+		return;	//its refraction is a copy of the screen as drawn so far: that has to wait
+	GLBE_GenerateBatchTextures(b, b->shader);	//the batches after it find it done ("shared")
+	GLBE_SelectEntity(&r_worldentity);
+}
 void GLBE_DrawWorld (batch_t **worldbatches)
 {
 	int midflush = r_refdef.recurse ? 0 : BE_MidFrameFlushMask();	//FTESurf Patch 2147: the main view only
@@ -15797,6 +16017,8 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 				BE_SelectMode(BEM_DEPTHDARK);
 			else
 				BE_SelectMode(BEM_STANDARD);
+			if (worldbatches)
+				GLBE_WaterViewsPrecapture();
 
 			RSpeedRemark();
 			//FTESurf Patch 658: was SEETHROUGH+1. GLBE_SubmitMeshes INCLUDES its last bucket (the other
@@ -15828,6 +16050,8 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 #endif
 		}
 
+		if (r_outline.ival && !r_wireframe.ival && gl_config_gles && !r_refdef.recurse)
+			GLBE_DrawOutlines();
 #ifndef GLSLONLY
 		if (r_outline.ival && !r_wireframe.ival && qglPolygonMode && qglLineWidth)
 		{
@@ -15873,6 +16097,8 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 		}
 #endif
 
+		if (R_WireframeAny() && !qglPolygonMode && gl_config_gles)
+			GLBE_DrawWireframeLines(worldbatches);
 #ifdef GL_LINE	//no gles
 		if (R_WireframeAny() && qglPolygonMode)	//FTESurf Patch 2303: any part; GLBE_WireKind picks per batch
 		{

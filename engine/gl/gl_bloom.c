@@ -59,6 +59,7 @@ static shader_t *bloomfilter;
 static shader_t *bloomrescale;
 static shader_t *bloomblur;
 static shader_t *bloomfinal;
+static shader_t *bloomfilterhalf, *bloomblurboth;	//tile gpus
 
 #define MAXLEVELS 16
 texid_t pingtex[2][MAXLEVELS];
@@ -74,6 +75,7 @@ static void R_InitBloomTextures(void)
 	bloomfilter = NULL;
 	bloomblur = NULL;
 	bloomfinal = NULL;
+	bloomfilterhalf = bloomblurboth = NULL;
 	scrwidth = 0, scrheight = 0;
 
 	for (i = 0; i < MAXLEVELS; i++)
@@ -151,6 +153,22 @@ static void R_SetupBloomTextures(int w, int h)
 		"{\n"
 			"cull none\n"
 			"program bloom_blur\n"
+			"{\n"
+				"map $sourcecolour\n"
+			"}\n"
+		"}\n");
+	bloomfilterhalf = R_RegisterShader("bloom_filterhalf", SUF_NONE,
+		"{\n"
+			"cull none\n"
+			"program bloom_filter#HALFSIZE\n"
+			"{\n"
+				"map $sourcecolour\n"
+			"}\n"
+		"}\n");
+	bloomblurboth = R_RegisterShader("bloom_blurboth", SUF_NONE,
+		"{\n"
+			"cull none\n"
+			"program bloom_blur#BOTH\n"
 			"{\n"
 				"map $sourcecolour\n"
 			"}\n"
@@ -313,6 +331,57 @@ void VK_R_BloomShutdown(void)
 }
 #endif
 #ifdef GLQUAKE
+static int R_BloomLevel(int j, int i, texid_t from, shader_t *shader, float sx, float sy)
+{
+	char name[64];
+	int oldfbo;
+	if (!TEXVALID(pingtex[j][i]))
+	{
+		sprintf(name, "***bloom*%c*%i***", 'a'+j, i);
+		TEXASSIGN(pingtex[j][i], Image_CreateTexture(name, NULL, IF_CLAMP|IF_NOMIPMAP|IF_NOPICMIP|IF_LINEAR|IF_NOPURGE));
+		Image_Upload(pingtex[j][i], PTI_RGBA8, NULL, NULL, texwidth[i], texheight[i], 1, IF_CLAMP|IF_NOMIPMAP|IF_NOPICMIP|IF_LINEAR|IF_NOSRGB);
+	}
+	if (R2D_Flush)
+		R2D_Flush();
+	r_worldentity.glowmod[0] = sx;
+	r_worldentity.glowmod[1] = sy;
+	oldfbo = GLBE_FBO_Update(&fbo_bloom, 0, &pingtex[j][i], 1, r_nulltex, 0, 0, 0);
+	GLBE_InvalidateAttachments(BEPASS_COLOUR);	//a full-target pass: nothing to load from memory
+	GLBE_FBO_Sources(from, r_nulltex);
+	qglViewport (0, 0, texwidth[i], texheight[i]);
+	BE_SelectEntity(&r_worldentity);
+	R2D_ScalePic(0, vid.height, vid.width, -(int)vid.height, shader);
+	if (R2D_Flush)
+		R2D_Flush();
+	return oldfbo;
+}
+/*The same glow for a tile gpu, where a pass costs the target written out and read back whatever it computes. The blur's
+  two directions fit in one pass (the same nine products), so a level is one pass; r_bloom_downsize's copy is the bilinear
+  tap those make anyway. The full size levels (the filter, its blur) are only ever read by the half size one: its pass
+  filters the scene itself, with a kernel as wide as the three were together. 1920 wide: 4 passes over a third of the
+  screen's pixels instead of 11 over almost four screens.
+  returns the number of levels, as R_BloomBlend's loop leaves it*/
+static int R_BloomLevelsTiled(texid_t source, int targetpixels, int *oldfbo)
+{
+	int i = 1, levels = 0, pixels;
+	for (pixels = 1; pixels < targetpixels && levels < MAXLEVELS; pixels <<= 1)
+		levels++;
+	if (levels > 3 && texwidth[0] >= 8 && texheight[0] >= 8)
+	{	//level 0 is not among the three that are shown
+		*oldfbo = R_BloomLevel(0, 1, source, bloomfilterhalf, 2.83f/texwidth[0], 2.24f/texheight[0]);
+		i = 2;
+	}
+	else
+	{
+		*oldfbo = R_BloomLevel(levels?1:0, 0, source, bloomfilter, 0, 0);
+		if (levels)
+			R_BloomLevel(0, 0, pingtex[1][0], bloomblurboth, 2.0f/texwidth[0], 1.0f/texheight[0]);
+	}
+	for (; i < levels; i++)
+		R_BloomLevel(0, i, pingtex[0][i-1], bloomblurboth, 2.0f/texwidth[i-1], 1.0f/texheight[i]);
+	return levels;
+}
+
 void R_BloomBlend (texid_t source, int x, int y, int w, int h)
 {
 	int i;
@@ -330,6 +399,13 @@ void R_BloomBlend (texid_t source, int x, int y, int w, int h)
 
 	/*update textures if we need to resize them*/
 	R_SetupBloomTextures(r_refdef.pxrect.width, r_refdef.pxrect.height);
+
+	if (GLBE_TileRenderer())
+	{
+		i = R_BloomLevelsTiled(source, targetpixels, &oldfbo);
+		intex = pingtex[0][max(i, 1)-1];
+		goto combine;
+	}
 
 	/*filter the screen into a downscaled image*/
 	if (!TEXVALID(pingtex[0][0]))
@@ -413,6 +489,7 @@ void R_BloomBlend (texid_t source, int x, int y, int w, int h)
 	if (R2D_Flush)
 		R2D_Flush();
 
+combine:
 	r_worldentity.glowmod[0] = 0;
 	r_worldentity.glowmod[1] = 0;
 

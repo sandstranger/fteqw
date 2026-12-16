@@ -543,6 +543,12 @@ static texid_t R_SpeedBlur_Pass(texid_t sourcetex, texid_t sourcedepth, unsigned
 //FTESurf Patch 2365: r_upscale 1, AMD FSR 1 (shaders/glsl/ftesurf_fsr.glsl) in place of the bilinear stretch of a view
 //drawn below its output size. After r_taa and r_speedblur, before the other post passes (which ran at the output size
 //already): EASU to the output size, then RCAS unless r_upscale_sharpen is 0.
+static struct
+{
+	fbostate_t fbo;
+	unsigned int parity;
+	int frame;		//the frame its last image is from
+} mblur;	//R_MotionBlur_Pass
 extern cvar_t r_upscale, r_upscale_sharpen;
 static struct
 {
@@ -661,6 +667,7 @@ void GL_ShutdownPostProcessing(void)
 	taa.valid = false;
 	GLBE_FBO_Destroy(&speedblur.fbo);	//FTESurf Patch 2276
 	GLBE_FBO_Destroy(&fsr.fbo);	//FTESurf Patch 2365
+	GLBE_FBO_Destroy(&mblur.fbo);
 	GL_LateWarp2_Shutdown();	//FTESurf Patch 1928: the presenter stops and hands the window back first
 	GLBE_FBO_Destroy(&fbo_lwhud);	//FTESurf Patch 1914 (Destroy hands the window back first)
 	GLBE_FBO_Destroy(&fbo_lwscene);
@@ -1394,6 +1401,18 @@ static void R_RenderScene_Internal(void)
 		GL_SetShaderState2D(false);
 	}
 }
+//the depth a view starts from. On a tile gpu it waits for the view's first draw, with whatever else that target is still to
+//be cleared of: cleared here, the pass would end at the shadow map or capture drawn next, be stored, and be loaded again
+static void R_ClearViewDepth(void)
+{
+	if (GLBE_TileRenderer())
+		GLBE_DeferFullClear(BEPASS_DEPTH|BEPASS_STENCIL, 0, 0, 0, 1);
+	else
+	{
+		GL_ForceDepthWritable();
+		qglClear (GL_DEPTH_BUFFER_BIT);
+	}
+}
 static void R_RenderEyeScene (texid_t rendertarget, const pxrect_t *viewport, const vec4_t fovoverride, const float projmatrix[16], const float eyematrix[12])
 {
 	extern qboolean depthcleared;
@@ -1474,8 +1493,7 @@ static void R_RenderScene (const vec2_t crop)
 		;	//we drew something VR-ey
 	else if (stereomode == STEREO_OFF)
 	{
-		GL_ForceDepthWritable();
-		qglClear (GL_DEPTH_BUFFER_BIT);
+		R_ClearViewDepth();
 
 		R_SetupGL (NULL, NULL, NULL, NULL, NULL, crop);
 		R_RenderScene_Internal();
@@ -2734,7 +2752,7 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 		//portals to mask are relative to the old view still.
 		currententity = NULL;
 		if (gl_config.arb_depth_clamp)
-			qglEnable(GL_DEPTH_CLAMP_ARB);	//ignore the near clip plane(ish), this means nearer portals can still mask further ones.
+			GL_DepthClamp(true);	//ignore the near clip plane(ish), this means nearer portals can still mask further ones.
 		GL_ForceDepthWritable();
 		GLBE_SelectMode(BEM_DEPTHONLY);
 		for (i = 0; i < 2; i++)
@@ -2787,7 +2805,7 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 		}
 		GLBE_SelectMode(BEM_STANDARD);
 		if (gl_config.arb_depth_clamp)
-			qglDisable(GL_DEPTH_CLAMP_ARB);
+			GL_DepthClamp(false);
 
 		currententity = NULL;
 	}
@@ -3024,7 +3042,7 @@ void R_Clear (qboolean fbo)
 				qglClear (GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
 			}
 			else
-				qglClear (GL_DEPTH_BUFFER_BIT);
+				R_ClearViewDepth();
 		}
 		if (!fbo)
 			depthcleared = false;
@@ -3090,9 +3108,55 @@ void GLR_SetupFog (void)
 }
 #endif
 
+static shader_t *R_MotionBlurShader(void)
+{
+	return R_RegisterShader("postproc_motionblur", SUF_NONE,
+		"{\n"
+			"program default2d\n"
+			"{\n"
+				"map $sourcecolour\n"
+				"blendfunc blend\n"
+			"}\n"
+		"}\n"
+		);
+}
+//gl_motionblur on a tile gpu: the copy of the screen R_RenderMotionBlur keeps would end the window's pass before the hud and
+//load all of it back. The blurred picture is a target of its own instead, this frame's over the last one's.
+static texid_t R_MotionBlur_Pass(texid_t sourcetex)
+{
+	unsigned int w = sourcetex->width, h = sourcetex->height;
+	float s = 0.5f*gl_motionblurscale.value;
+	texid_t last = R2D_RT_Configure(mblur.parity?"rt/$mblur1":"rt/$mblur0", w, h, sourcetex->format, RT_IMAGEFLAGS);
+	texid_t out = R2D_RT_Configure(mblur.parity?"rt/$mblur0":"rt/$mblur1", w, h, sourcetex->format, RT_IMAGEFLAGS);
+	int oldfbo;
+	if (!TEXVALID(last) || !TEXVALID(out) || !scenepp_rescaled)
+		return sourcetex;
+	if (R2D_Flush)
+		R2D_Flush();
+	GLBE_FBO_Sources(sourcetex, r_nulltex);
+	oldfbo = GLBE_FBO_Update(&mblur.fbo, 0, &out, 1, r_nulltex, w, h, 0);
+	GLBE_InvalidateAttachments(BEPASS_COLOUR);	//a full-target pass: nothing to load from memory
+	qglViewport(0, 0, w, h);
+	R2D_Image(0, 0, vid.fbvwidth, vid.fbvheight, 0, 1, 1, 0, scenepp_rescaled);
+	if (R2D_Flush)
+		R2D_Flush();
+	if (mblur.frame == host_framecount-1)
+	{
+		GLBE_FBO_Sources(last, r_nulltex);
+		R2D_ImageColours(1, 1, 1, gl_motionblur.value);
+		R2D_Image(0, 0, vid.fbvwidth, vid.fbvheight, 0.5f-s, 0.5f+s, 0.5f+s, 0.5f-s, R_MotionBlurShader());
+		if (R2D_Flush)
+			R2D_Flush();
+		R2D_ImageColours(1, 1, 1, 1);
+	}
+	GLBE_FBO_Pop(oldfbo);
+	GL_ViewportUpdate();
+	mblur.parity ^= 1;
+	mblur.frame = host_framecount;
+	return out;
+}
 static void R_RenderMotionBlur(void)
 {
-#if !defined(ANDROID)
 	int vwidth = 1, vheight = 1;
 	float vs, vt, cs, ct;
 	shader_t *shader;
@@ -3119,15 +3183,7 @@ static void R_RenderMotionBlur(void)
 	vt *= gl_motionblurscale.value;
 
 	//render using our texture
-	shader = R_RegisterShader("postproc_motionblur", SUF_NONE,
-		"{\n"
-			"program default2d\n"
-			"{\n"
-				"map $sourcecolour\n"
-				"blendfunc blend\n"
-			"}\n"
-		"}\n"
-		);
+	shader = R_MotionBlurShader();
 	GLBE_FBO_Sources(sceneblur_texture, r_nulltex);
 	R2D_ImageColours(1, 1, 1, gl_motionblur.value);
 	R2D_Image(0, 0, vid.width, vid.height, cs-vs, ct+vt, cs+vs, ct-vt, shader);
@@ -3139,7 +3195,6 @@ static void R_RenderMotionBlur(void)
 	qglCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, vwidth, vheight, 0);
 	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-#endif
 }
 
 #if 1
@@ -3509,6 +3564,14 @@ static qboolean R_SceneGammaTenBits(void)
 	return GLBE_TileRenderer() && R_RTFormatRenderable(PTI_A2BGR10);
 }
 
+//vid_srgb on a tile gpu: the targets between the scene and the sRGB window hold linear light. gles3 encodes into an sRGB
+//target and decodes out of it by itself, so those are as precise as the window in 4 bytes a pixel, where plain 8 bits band
+//in the dark and half floats write and read twice as much.
+static qboolean R_SceneLinear8Bits(void)
+{
+	return GLBE_TileRenderer() && (vid.flags & VID_SRGBAWARE) && !(vid.flags & VID_FP16) && gl_config.glversion >= 3 && sh_config.texfmt[PTI_RGBA8_SRGB];
+}
+
 void GL_LateWarp2_SceneSize(unsigned int *w, unsigned int *h);
 texid_t R_RenderPostProcess (texid_t sourcetex, texid_t sourcedepth, int type, shader_t *shader, char *restexname)
 {
@@ -3540,6 +3603,8 @@ texid_t R_RenderPostProcess (texid_t sourcetex, texid_t sourcedepth, int type, s
 			// Keep the graded scene precise through exposure; never expand an 8-bit grade.
 			if (R_RTFormatRenderable(PTI_RGBA16F) && (sourcetex->format == PTI_RGBA16F || sourcetex->format == PTI_RGBA32F))
 				fmt = PTI_RGBA16F;	//a float scene stays float
+			else if (R_SceneLinear8Bits())
+				fmt = PTI_RGBA8_SRGB;
 			else if (((r_refdef.flags & RDF_SCENEGAMMA) || shader == scenepp_gamma) && R_SceneGammaTenBits())
 				fmt = PTI_A2BGR10;	//tile-based gpu: the gamma's 10 bits in half the bytes
 			else if (R_RTFormatRenderable(PTI_RGBA16F) && ((r_refdef.flags & RDF_SCENEGAMMA) || shader == scenepp_gamma))
@@ -3863,6 +3928,7 @@ void GLR_RenderView (void)
 	qboolean taaview = false;	//FTESurf Patch 2183: r_taa jitters and blends this view
 	qboolean sbview = false;	//FTESurf Patch 2276: r_speedblur blurs this view
 	qboolean fsrview = false;	//FTESurf Patch 2365: r_upscale's FSR upscales this view
+	qboolean mbview = false;	//gl_motionblur is this view's (tile gpus: R_MotionBlur_Pass)
 	int oldfbo = 0;
 	qboolean forcedfb = false;
 	qboolean fbdepth = false;
@@ -4123,7 +4189,8 @@ void GLR_RenderView (void)
 			fbdepth = forcedfb = true;
 		if (V_UseSceneGamma() && (v_gamma.value != 1 || v_contrast.value != 1 || v_contrastboost.value != 1 || v_brightness.value != 0 || v_shadows.value > 0))
 			r_refdef.flags |= RDF_SCENEGAMMA;
-		if (r_dither.ival)	//FTESurf Patch 1785: the pass that dithers, and with it a float scene
+		if (r_dither.ival && !GLBE_TileRenderer())	//FTESurf Patch 1785: the pass that dithers, and with it a float scene
+					//(a tile gpu would write and read back the whole screen for it: there the materials dither, SCENEDITHER)
 			r_refdef.flags |= RDF_SCENEGAMMA;
 	}
 
@@ -4177,6 +4244,11 @@ void GLR_RenderView (void)
 		fbdepth = forcedfb = true;
 		sbview = R_SpeedBlur_Begin() > 0;
 	}
+
+	mbview = gl_motionblur.value > 0 && gl_motionblur.value < 1 && GLBE_TileRenderer() && !rtview && !dofbo && !vid.vr &&
+		!(r_refdef.flags & RDF_NOWORLDMODEL) && r_refdef.stereomethod == STEREO_OFF;
+	if (mbview)
+		forcedfb = true;
 
 	fsrview = r_upscale.ival == 1 && renderscale > 0 && renderscale < 1 && !dofbo && !vid.vr &&
 		r_refdef.stereomethod == STEREO_OFF && r_refdef.useperspective && gl_config.arb_shader_objects &&
@@ -4331,6 +4403,8 @@ void GLR_RenderView (void)
 			//(renderable, not merely sampleable: see R_RTFormatRenderable)
 			if ((r_refdef.flags & RDF_SCENEGAMMA) && !(vid.flags&(VID_SRGBAWARE|VID_FP16)) && !r_hdr_framebuffer.ival && R_SceneGammaTenBits())
 				fmt = PTI_A2BGR10;	//only for the gamma: see R_SceneGammaTenBits
+			else if (R_SceneLinear8Bits() && !r_hdr_framebuffer.ival)
+				fmt = PTI_RGBA8_SRGB;	//linear light in the window's own 8 bits a channel
 			else if ((r_refdef.flags & RDF_SCENEGAMMA) && R_RTFormatRenderable(PTI_RGBA16F))
 				fmt = PTI_RGBA16F;
 			else if (R_RTFormatRenderable(PTI_B10G11R11F))
@@ -4521,6 +4595,8 @@ void GLR_RenderView (void)
 	}
 	if (sbview)
 		sourcetex = R_SpeedBlur_Pass(sourcetex, sourcedepth, rtflags);	//FTESurf Patch 2276: after r_taa (its history stays sharp)
+	if (mbview && TEXVALID(sourcetex))
+		sourcetex = R_MotionBlur_Pass(sourcetex);
 
 	// SCENE POST PROCESSING
 
@@ -4579,7 +4655,7 @@ void GLR_RenderView (void)
 	GLBE_FBO_Sources(r_nulltex, r_nulltex);
 	GLRT_ReleaseTexture(sourcetex);	//the post-process chain's last pooled target (bloom above has read it)
 
-	if (gl_motionblur.value>0 && gl_motionblur.value < 1 && qglCopyTexImage2D)
+	if (gl_motionblur.value>0 && gl_motionblur.value < 1 && qglCopyTexImage2D && !GLBE_TileRenderer())
 		R_RenderMotionBlur();
 
 	if (gl_screenangle.value)

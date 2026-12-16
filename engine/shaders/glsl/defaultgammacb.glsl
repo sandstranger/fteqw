@@ -22,7 +22,11 @@ uniform float cvar_shadows;
 uniform float cvar_r_dither;	//FTESurf Patch 1785: the noise always, not only when the picture changed
 void main ()
 {
+#ifdef FBFETCH
+	vec3 t = fte_lastfragment.rgb;	//the pixel as it stands in tile memory: no copy of the screen
+#else
 	vec3 t = texture2D(s_t0, tc).rgb;
+#endif
 	float y = max(dot(t, vec3(0.2126, 0.7152, 0.0722)), 0.0);
 	float lift = 0.14 * clamp(cvar_shadows, 0.0, 1.0) *
 		smoothstep(2.0/255.0, 0.04, y) * (1.0 - smoothstep(0.04, 0.65, y));

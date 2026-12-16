@@ -21,7 +21,11 @@
 		const vec3 invertvec = vec3(1.0, 1.0, 1.0);
 		void main(void)
 		{
+#ifdef FBFETCH
+			vec3 texcolor = fte_lastfragment.rgb;
+#else
 			vec3 texcolor = texture2D(s_t0, texcoord).rgb;
+#endif
 			float luminance = dot(lumfactors, texcolor);
 			texcolor = vec3(luminance, luminance, luminance);
 			texcolor *= r_menutint;

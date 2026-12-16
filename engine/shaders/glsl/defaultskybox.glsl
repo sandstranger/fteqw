@@ -49,6 +49,6 @@ void main ()
 		skybox.rgb = mix(skybox.rgb, fog3(skybox.rgb), float(r_skyfog));		//fog in terms of actual geometry distance
 	#endif
 #endif
-	gl_FragColor = vec4(skybox.rgb * cvar_r_autoexposure_sky, skybox.a);
+	gl_FragColor = scenedither(vec4(skybox.rgb * cvar_r_autoexposure_sky, skybox.a));
 }
 #endif

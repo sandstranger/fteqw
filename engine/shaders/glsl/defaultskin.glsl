@@ -78,6 +78,10 @@
 #define affine noperspective
 #else
 #define affine
+#if gl_affinemodels==1 && defined(GL_ES) && !defined(TESS)
+//glsl es cannot ask for it: tc*w over w, each interpolated as ever, comes out straight across the screen
+#define AFFINEW
+#endif
 #endif
 
 #if defined(ORM) || defined(SG)
@@ -97,7 +101,11 @@
 #ifdef VERTEX_SHADER
 #include "sys/skeletal.h"
 
+#ifdef AFFINEW
+varying vec3 tcw;
+#else
 affine varying vec2 tc;
+#endif
 varying vec4 light;
 #if defined(SPECULAR) || defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR)
 varying vec3 eyevector;
@@ -156,7 +164,11 @@ void main ()
 	invsurface = mat3(s, t, n);
 #endif
 
+#ifdef AFFINEW
+	tcw = vec3(v_texcoord * gl_Position.w, gl_Position.w);
+#else
 	tc = v_texcoord;
+#endif
 
 #ifdef VC
 	light *= v_colour;
@@ -301,7 +313,12 @@ uniform float cvar_gl_specular;
 #define s_colourmap s_t0
 #endif
 
+#ifdef AFFINEW
+varying vec3 tcw;
+#define tc (tcw.xy / tcw.z)
+#else
 affine varying vec2 tc;
+#endif
 varying vec4 light;
 #if defined(SPECULAR) || defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR)
 varying vec3 eyevector;

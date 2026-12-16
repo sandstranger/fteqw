@@ -466,7 +466,7 @@ cvar_t r_autoexposure_bright				= CVARD	("r_autoexposure_bright", "0.005", "Shar
 cvar_t r_autoexposure_minavg				= CVARD	("r_autoexposure_minavg", "0", "Automatic exposure brightens until the average pixel reaches this level. 0 off.");
 cvar_t r_autoexposure_hdrsat				= CVARD	("r_autoexposure_hdrsat", "1", "Makes very bright spots like windows count as at least this bright when measuring exposure.");
 cvar_t r_autoexposure_current				= CVARFD	("r_autoexposure_current", "1", CVAR_NOSET|CVAR_NOSAVE, "Read-only: the automatic exposure now in use.");
-cvar_t r_dither							= CVARFD	("r_dither", "1", CVAR_ARCHIVE, "Adds fine noise to the picture so dark gradients and glows do not show bands. 0 off, 1 on.");
+cvar_t r_dither							= CVARFD	("r_dither", "1", CVAR_ARCHIVE|CVAR_SHADERSYSTEM, "Adds fine noise to the picture so dark gradients and glows do not show bands. 0 off, 1 on.");
 cvar_t r_autoexposure_sky					= CVARFD	("r_autoexposure_sky", "1", CVAR_NOSET|CVAR_NOSAVE, "Set by the game; leave it alone. How much the sky is brightened by exposure.");
 float r_autoexposure_value = 1;			//FTESurf Patch 1764: the eased exposure in use (linear)
 cvar_t r_autoexposure_prebloom = CVARD("r_autoexposure_prebloom", "1", "Measure the view before bloom is added (as Source does). 0 = measure the finished view, including bloom.");

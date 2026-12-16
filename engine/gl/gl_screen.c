@@ -195,6 +195,9 @@ qboolean GLSCR_UpdateScreen (void)
 	{
 		vid_srgb.modified = false;
 
+		//OpenGL ES: the window itself is sRGB or not, for good, and the textures follow: all of it is made again.
+		if (gl_config.gles && !vid.vr && vid_srgb.ival != currentrendererstate.srgb)
+			Cbuf_AddText("vid_restart\n", RESTRICT_LOCAL);
 		//vid_srgb can be changed between 0 and 1, but other values need texture reloads. do that without too much extra weirdness.
 		if ((vid.flags & VID_SRGB_CAPABLE) && gl_config.arb_framebuffer_srgb)
 		{	//srgb-capable

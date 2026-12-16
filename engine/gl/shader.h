@@ -1219,6 +1219,10 @@ int Sh_FakeShadowFilter(int visedictindex);	//nettest P110: 1 = this visedict ca
 void Sh_CheckSettings(void);
 qboolean Sh_CanFakeShadows(void);
 void Sh_ShadowModeChanged(cvar_t *var);
+qboolean Sh_SunMapFitted(void);	//tile gpus: r_shadows 2 is one map fitted to its casters
+qboolean Sh_SunMapLive(void);	//and whether the current view has any
+void GLBE_SetSunMapFade(const vec3_t centre, float share);
+qboolean GLBE_WaterViewChosen(void);
 qboolean R_LitEffectsDefault(void);	//renderer.c: what r_shadows -1 and r_bloom -1 mean on the running renderer
 void SH_FreeShadowMesh(struct shadowmesh_s *sm);
 //frees all memory

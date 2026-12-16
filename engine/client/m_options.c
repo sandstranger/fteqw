@@ -243,6 +243,18 @@ static qboolean M_Options_Bloom (menucheck_t *option, struct emenu_s *menu, chk_
 }
 #endif
 
+//r_shadows also holds the blob shadows' strength (0 to 1, the slider below it): the box is its other meaning, 2.
+static qboolean M_Options_ModelShadows (menucheck_t *option, struct emenu_s *menu, chk_set_t set)
+{
+	extern cvar_t r_shadows;
+	extern qboolean R_LitEffectsDefault(void);	//renderer.c
+	qboolean on = (r_shadows.value == -1) ? R_LitEffectsDefault() : r_shadows.value == 2;
+	if (set == CHK_CHECKED)
+		return on;
+	Cvar_SetValue(&r_shadows, on?0:2);
+	return !on;
+}
+
 static qboolean M_Options_InvertMouse (menucheck_t *option, struct emenu_s *menu, chk_set_t set)
 {
 	if (set == CHK_CHECKED)
@@ -2121,6 +2133,9 @@ void M_Menu_Lighting_f (void)
 			MB_COMBOCVAR("Powerup Glow", r_powerupglow, powerupopts, powerupvalues, "Disables or enables the dynamic light effect for powerups. Non-self will disable the light only for the current player."),
 			MB_CHECKBOXCVAR("Powerup Shell", v_powerupshell, 0),
 			MB_SPACING(4),
+#ifdef RTLIGHTS
+			MB_CHECKBOXFUNC("Model Shadows", M_Options_ModelShadows, 0, "Monsters, players and items cast a shadow of their own shape on floors and walls."),
+#endif
 			MB_SLIDER("Blob Shadows", r_shadows, 0, 1, 0.05, "Small blobs underneath monsters and players, to add depth to the scene without excessive rendering."),
 			MB_SLIDER("Stains", r_stains, 0, 1, 0.05, "Allows discolouration of world surfaces, commonly used for blood trails."),
 			MB_CHECKBOXCVARTIP("No Light Direction", r_nolightdir, 0, "Disables shading calculations for uniform light levels on models from all directions."),

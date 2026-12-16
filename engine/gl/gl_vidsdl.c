@@ -459,8 +459,7 @@ static qboolean SDLVID_Init (rendererstate_t *info, unsigned char *palette, r_qr
 		if (info->stereo)
 			SDL_GL_SetAttribute(SDL_GL_STEREO, 1);
 
-		if (info->srgb)
-			SDL_GL_SetAttribute(SDL_GL_FRAMEBUFFER_SRGB_CAPABLE, 1);
+		SDL_GL_SetAttribute(SDL_GL_FRAMEBUFFER_SRGB_CAPABLE, info->srgb?1:0);	//said both ways: sdl keeps it for the next window too
 
 #ifndef ANDROID
 		//FIXME: this stuff isn't part of info.

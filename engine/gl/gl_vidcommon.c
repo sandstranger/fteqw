@@ -982,6 +982,15 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 		qglPNTrianglesfATI = (void *)getglext("glPNTrianglesfATI");
 		qglPNTrianglesiATI = (void *)getglext("glPNTrianglesiATI");
 	}
+	gl_config.depth_clamp = (!gl_config.gles && gl_config.glversion >= 3.2) || GL_CheckExtension("GL_ARB_depth_clamp") || GL_CheckExtension("GL_EXT_depth_clamp");
+	gl_config.fbfetch = 0;
+	if (gl_config.gles && !gl_config.angle)
+	{	//(ANGLE only emulates it, at the price of every render pass's layout)
+		if (GL_CheckExtension("GL_EXT_shader_framebuffer_fetch"))
+			gl_config.fbfetch = 1;
+		else if (GL_CheckExtension("GL_ARM_shader_framebuffer_fetch"))
+			gl_config.fbfetch = 2;
+	}
 	if (gl_config.gles)
 	{	//tessellation is gles3.2 core, but not used on gles: the TESS programs are desktop glsl 4.x, and on a tiler
 		//the extra stages cost more than the smoother models give.
@@ -2272,6 +2281,26 @@ static const char *glsl_hdrs[] =
 					"vec4 fog4additive(in vec4 regularcolour) { return regularcolour; }\n"
 					"vec4 fog4blend(in vec4 regularcolour) { return regularcolour; }\n"
 				"#endif\n"
+				//r_dither on tile gpus: defaultgammacb's noise (stable, under one step, none near black) as the surface is
+				//shaded at full precision, instead of a pass over the finished screen. 2: the target is sRGB, so one step of
+				//its 8 bits is the curve's slope in the linear values written here.
+				"#ifdef SCENEDITHER\n"
+					"vec4 scenedither(in vec4 c)\n"
+					"{\n"
+						"float y = max(dot(c.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0);\n"
+						"float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;\n"
+						"#if SCENEDITHER == 2\n"
+							"n *= 2.2 * sqrt(y);\n"
+						"#else\n"
+							"n *= smoothstep(2.0/255.0, 0.04, y);\n"
+						"#endif\n"
+						"return vec4(c.rgb + vec3(n / 255.0), c.a);\n"
+					"}\n"
+					"vec4 fogdither4(in vec4 c) { return scenedither(fog4(c)); }\n"
+					"#define fog4 fogdither4\n"
+				"#else\n"
+					"vec4 scenedither(in vec4 c) { return c; }\n"
+				"#endif\n"
 			"#endif\n"
 		,
 	"sys/offsetmapping.h",
@@ -2439,6 +2468,59 @@ static const char *glsl_hdrs[] =
 				"#endif\n"
 				"}\n"
 
+				//the tile gpus' sun map (gl_shadow.c Sh_GenerateSunMap): fitted to what casts, so outside it nothing is in
+				//shadow and nothing is read. l_shadowmapproj says where the plain map lies around it, whose edges the
+				//shadows fade to. The nine taps' weights are (1-f,1,1,f) texels each way: four bilinear taps fetch the same.
+				"#if defined(FAKESHADOWS) && defined(SUNMAPFIT)\n"
+				"float ShadowmapFilter(sampler2DShadow smap, vec4 cubeproj)\n"
+				"{\n"
+					"vec3 c = ShadowmapCoord(cubeproj);\n"
+					"vec3 e = c - l_shadowmapproj.xyz;\n"
+					"float d = max(e.z, max(abs(e.x), abs(e.y)) * l_shadowmapproj.w) + 0.5;\n"
+					"vec2 o = abs(c.xy - vec2(0.5));\n"
+					"if (d >= 0.8 || max(o.x, o.y) >= 0.5 || c.z <= 0.0)\n"
+						"return 1.0;\n"
+					"#ifdef USE_ARB_SHADOW\n"
+						"#define sunsamp(u,v,z) float(shadow2D(smap, vec3(u, v, z)))\n"
+					"#else\n"
+						"#define sunsamp(u,v,z) float(texture2D(smap, vec2(u, v)).r >= (z))\n"
+					"#endif\n"
+					"float s;\n"
+					"#if r_glsl_pcf < 5\n"
+						"s = sunsamp(c.x, c.y, c.z);\n"
+					"#elif r_glsl_pcf < 9 || !defined(USE_ARB_SHADOW)\n"
+						"vec2 t = l_shadowmapscale.xy;\n"
+						"s = sunsamp(c.x, c.y, c.z) + sunsamp(c.x-t.x, c.y, c.z) + sunsamp(c.x+t.x, c.y, c.z)"
+							" + sunsamp(c.x, c.y-t.y, c.z) + sunsamp(c.x, c.y+t.y, c.z);\n"
+						"#if r_glsl_pcf < 9\n"
+							"s /= 5.0;\n"
+						"#else\n"
+							"s += sunsamp(c.x-t.x, c.y-t.y, c.z) + sunsamp(c.x+t.x, c.y-t.y, c.z)"
+								" + sunsamp(c.x-t.x, c.y+t.y, c.z) + sunsamp(c.x+t.x, c.y+t.y, c.z);\n"
+							"s /= 9.0;\n"
+						"#endif\n"
+					"#else\n"
+						"vec2 p = c.xy / l_shadowmapscale.xy - vec2(0.5);\n"
+						"vec2 i = floor(p), f = p - i;\n"
+						"vec2 wa = vec2(2.0) - f, wb = vec2(1.0) + f;\n"
+						"vec2 a = (i - vec2(0.5) + vec2(1.0) / wa) * l_shadowmapscale.xy;\n"
+						"vec2 b = (i + vec2(1.5) + f / wb) * l_shadowmapscale.xy;\n"
+						"s = (sunsamp(a.x, a.y, c.z) * wa.x + sunsamp(b.x, a.y, c.z) * wb.x) * wa.y\n"
+							"+ (sunsamp(a.x, b.y, c.z) * wa.x + sunsamp(b.x, b.y, c.z) * wb.x) * wb.y;\n"
+						"s /= 9.0;\n"
+					"#endif\n"
+					"if (s > 0.999)\n"
+						"return 1.0;\n"
+					"if (d > 0.7)\n"
+						"s = mix(s, 1.0, min(1.0, 10.0*(d-0.7)));\n"
+					"#ifndef r_shadows_throwfade\n"
+						"#define r_shadows_throwfade 0.06\n"
+					"#endif\n"
+					"if (r_shadows_throwfade > 0.0)\n"	//a caster far in front (a floor above) throws nothing here: see below
+						"s = mix(1.0, s, sunsamp(c.x, c.y, c.z - r_shadows_throwfade));\n"
+					"return s*0.5+0.5;\n" //don't be completely black
+				"}\n"
+				"#else\n"
 				"float ShadowmapFilter(sampler2DShadow smap, vec4 cubeproj)\n"
 				"{\n"
 					"vec3 shadowcoord = ShadowmapCoord(cubeproj);\n"
@@ -2525,6 +2607,7 @@ static const char *glsl_hdrs[] =
 					"#endif\n"
 #endif
 				"}\n"
+				"#endif\n"
 				//FTESurf Patch 1762: the sun cascades for a receiver that passes its WORLD position (the hl2 plugin's vmt
 				//shaders).  Sh_GenerateCascadeAtlas draws nested camera-centred cascades into the cells of one depth
 				//texture; the tightest cascade holding the pixel (with a margin for the PCF) is sampled like the single
@@ -2811,6 +2894,15 @@ static qboolean GLSlang_BuildShaderSource (program_t *prog, const char *name, in
 
 	if (*verline)
 		GLSlang_GenerateInternal(&glsl, verline);
+	if (shadertype == GL_FRAGMENT_SHADER_ARB && gl_config_gles && gl_config.fbfetch && strstr(shadersource, "fte_lastfragment"))
+	{	//the program reads the pixel it is about to write (its FBFETCH variant)
+		if (gl_config.fbfetch == 2)
+			GLSlang_GenerateInternal(&glsl, "#extension GL_ARM_shader_framebuffer_fetch : require\n#define fte_lastfragment gl_LastFragColorARM\n");
+		else if (ver >= 300)
+			GLSlang_GenerateInternal(&glsl, "#extension GL_EXT_shader_framebuffer_fetch : require\n#define FTE_FRAGDATA0 inout\n#define fte_lastfragment fte_fragdata0\n");
+		else
+			GLSlang_GenerateInternal(&glsl, "#extension GL_EXT_shader_framebuffer_fetch : require\n#define fte_lastfragment gl_LastFragData[0]\n");
+	}
 	if (!gl_config_gles && ver < 130)	//shaders name precisions for tile-based gpus (varying mediump vec4 vc)
 		GLSlang_GenerateInternal(&glsl, "#define lowp\n#define mediump\n#define highp\n");
 	if (gl_config_gles && ver >= 300)
@@ -2876,7 +2968,10 @@ static qboolean GLSlang_BuildShaderSource (program_t *prog, const char *name, in
 				"#define shadow2D texture\n"
 				//gl_FragColor and gl_FragData got deprecated too, need to make manual outputs
 				"#if __VERSION__ >= 300\n"	//gl3.3, gles3 (gles3 requires layout stuff)
-					"layout(location=0) out vec4 fte_fragdata0;"
+					"\n#ifndef FTE_FRAGDATA0\n"
+						"#define FTE_FRAGDATA0 out\n"	//inout where the program reads the pixel (framebuffer fetch)
+					"#endif\n"
+					"layout(location=0) FTE_FRAGDATA0 vec4 fte_fragdata0;"
 					"layout(location=1) out vec4 fte_fragdata1;"
 					"layout(location=2) out vec4 fte_fragdata2;"
 					"layout(location=3) out vec4 fte_fragdata3;"
@@ -3509,6 +3604,16 @@ bool useGLes2_0Version(){
     return __atomic_load_n(&g_useGLES2_0, __ATOMIC_RELAXED);
 }
 #endif
+
+void GL_DepthClamp(qboolean on)
+{
+	if (!gl_config.depth_clamp)
+		return;
+	if (on)
+		qglEnable(GL_DEPTH_CLAMP_ARB);
+	else
+		qglDisable(GL_DEPTH_CLAMP_ARB);
+}
 
 qboolean GLSlang_ValidateProgramPermu(program_t *prog, struct programpermu_s *permu, qboolean noerrors, vfsfile_t *blobfile)
 {
