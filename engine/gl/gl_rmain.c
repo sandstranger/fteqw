@@ -3466,12 +3466,18 @@ qboolean R_RenderScene_Cubemap(void)
 		r_refdef.viewangles[1] = saveang[1]+ang[i][1];
 		r_refdef.viewangles[2] = saveang[2]+ang[i][2];
 
+		//FTESurf: TBDR: the face's colour too (the view covers it), with its depth at its first draw, as the plain view's
+		//(R_Clear cleared only the depth: a tile based gpu loaded each face's old colour back)
+		r_clearwholescene = usefbo && GLBE_TileRenderer();
 		R_Clear (usefbo);
+		r_clearwholescene = false;
 
 		GL_SetShaderState2D(false);
 
 		// render normal view
 		R_RenderScene (NULL);
+		if (usefbo)
+			GLBE_InvalidateAttachments(BEPASS_DEPTH|BEPASS_STENCIL);	//FTESurf: TBDR: the face's depth is not read: not stored
 
 		if (!usefbo)
 		{
@@ -3857,9 +3863,10 @@ void GL_LateWarp_FrameBegin(void)
 	hud = R2D_RT_Configure("rt/$latewarphud", vid.pixelwidth, vid.pixelheight, GL_LateWarp_Format(), RT_IMAGEFLAGS);
 	GLBE_FBO_Update(&fbo_lwhud, FBO_RB_DEPTH|(stencil?FBO_RB_STENCIL:0), &hud, 1, r_nulltex, vid.pixelwidth, vid.pixelheight, 0);
 	GLBE_FBO_SetWindow(&fbo_lwhud, true);
-	GL_ForceDepthWritable();	//(and the colour mask: alpha must clear too)
-	qglClearColor(0, 0, 0, 0);
-	qglClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | (stencil?GL_STENCIL_BUFFER_BIT:0));
+	//FTESurf: TBDR: cleared when the HUD first draws into it (GL_LateWarp_Composite makes sure): cleared at once, the cleared
+	//layer was a render pass of its own, stored, then loaded back for the HUD after the scene
+	GLBE_FBO_Push(&fbo_lwhud);
+	GLBE_DeferFullClear(BEPASS_COLOUR | BEPASS_DEPTH | (stencil?BEPASS_STENCIL:0), 0, 0, 0, 0);
 }
 static void GL_LateWarp_SceneBegin(texid_t depth, unsigned int w, unsigned int h, const vec2_t crop)
 {	//no clear: the qualifying view covers the whole target, and its first pass is opaque
@@ -3871,6 +3878,11 @@ static void GL_LateWarp_SceneBegin(texid_t depth, unsigned int w, unsigned int h
 	}
 	scene = R2D_RT_Configure("rt/$latewarpscene", vid.pixelwidth, vid.pixelheight, GL_LateWarp_Format(), RT_IMAGEFLAGS);
 	GLBE_FBO_Update(&fbo_lwscene, 0, &scene, 1, r_nulltex, vid.pixelwidth, vid.pixelheight, 0);
+	{	//FTESurf: TBDR: a clear at its first draw tells a tile based gpu not to load its old colour (the view covers it all)
+		int old = GLBE_FBO_Push(&fbo_lwscene);
+		GLBE_DeferFullClear(BEPASS_COLOUR, 0, 0, 0, 0);
+		GLBE_FBO_Pop(old);
+	}
 	GLBE_FBO_SetWindow(&fbo_lwscene, false);
 	lw_scenedepth = depth;
 }
@@ -3899,6 +3911,11 @@ void GL_LateWarp_Composite(void)
 		return;
 	if (R2D_Flush)
 		R2D_Flush();
+	//FTESurf: TBDR: the HUD layer's deferred clear, if nothing drew into it, before it is read; its depth and stencil are not
+	//read past here (not stored)
+	GLBE_FBO_Push(&fbo_lwhud);
+	GLBE_FlushPendingClear();
+	GLBE_InvalidateAttachments(BEPASS_DEPTH | BEPASS_STENCIL);
 	GLBE_FBO_SetWindow(NULL, false);
 	GLBE_FBO_Push(NULL);	//the real window, whatever was bound
 	GL_Set2D(false);
