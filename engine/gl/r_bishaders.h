@@ -14833,6 +14833,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 "#ifdef PCF\n"
 /*filter the light by the shadowmap. logically a boolean, but we allow fractions for softer shadows*/
+"if (colorscale > 0.0)\n"	//FTESurf: TBDR: no shadow taps beyond the light's reach (the product is 0 either way)
 "colorscale *= ShadowmapFilter(s_shadowmap, vtexprojcoord);\n"
 "#endif\n"
 "#if defined(SPOT)\n"
@@ -14842,6 +14843,19 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "float spotfront = step(0.0, vtexprojcoord.w);\n"
 "vec2 spot = ((vtexprojcoord.st)/max(abs(vtexprojcoord.w), 0.000001));\n"
 "colorscale *= spotfront * max(1.0-(dot(spot,spot)), 0.0);\n"
+"#endif\n"
+"#ifndef SOURCEGROUP\n"
+//FTESurf: TBDR: out of the light's reach (most of its scissor box) or in its shadow, the sum below adds nothing: what it would
+//write, without its texture reads
+"if (colorscale <= 0.0)\n"
+"{\n"
+"#if defined(SPOT)\n"
+"gl_FragColor = vec4(0.0, 0.0, 0.0, spotfront);\n"
+"#else\n"
+"gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);\n"
+"#endif\n"
+"return;\n"
+"}\n"
 "#endif\n"
 
 //read raw texture samples (offsetmapping munges the tex coords first)

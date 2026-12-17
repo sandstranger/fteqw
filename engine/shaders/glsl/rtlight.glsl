@@ -387,7 +387,8 @@ void main ()
 #endif
 #ifdef PCF
 	/*filter the light by the shadowmap. logically a boolean, but we allow fractions for softer shadows*/
-	colorscale *= ShadowmapFilter(s_shadowmap, vtexprojcoord);
+	if (colorscale > 0.0)	//FTESurf: TBDR: no shadow taps beyond the light's reach (the product is 0 either way)
+		colorscale *= ShadowmapFilter(s_shadowmap, vtexprojcoord);
 #endif
 #if defined(SPOT)
 	//filter the colour by the spotlight. nothing behind the light, so we don't get a mirror image: zeroed, not
@@ -396,6 +397,19 @@ void main ()
 	float spotfront = step(0.0, vtexprojcoord.w);
 	vec2 spot = ((vtexprojcoord.st)/max(abs(vtexprojcoord.w), 0.000001));
 	colorscale *= spotfront * max(1.0-(dot(spot,spot)), 0.0);
+#endif
+#ifndef SOURCEGROUP
+	//FTESurf: TBDR: out of the light's reach (most of its scissor box) or in its shadow, the sum below adds nothing: what it would
+	//write, without its texture reads
+	if (colorscale <= 0.0)
+	{
+	#if defined(SPOT)
+		gl_FragColor = vec4(0.0, 0.0, 0.0, spotfront);
+	#else
+		gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+	#endif
+		return;
+	}
 #endif
 
 //read raw texture samples (offsetmapping munges the tex coords first)
