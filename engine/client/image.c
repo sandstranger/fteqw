@@ -13873,9 +13873,50 @@ static qboolean Image_GenMip0(struct pendingtextureinfo *mips, unsigned int flag
 		case PTI_RGBA16:
 		case PTI_RGBA16F:
 		case PTI_RGBA32F:
+		//FTESurf: packed linear/float formats, chosen on purpose (render targets): nothing to convert
+		case PTI_A2BGR10:
+		case PTI_B10G11R11F:
+		case PTI_E5BGR9:
+		//FTESurf: already sRGB (a render target chosen as sRGB on purpose, R_SceneLinear8Bits): there is nothing to
+		//convert to, and failing here left the target with no storage at all (an incomplete fbo every frame)
+		case PTI_L8_SRGB:
+		case PTI_L8A8_SRGB:
+		case PTI_RGBA8_SRGB:
+		case PTI_RGBX8_SRGB:
+		case PTI_BGRA8_SRGB:
+		case PTI_BGRX8_SRGB:
+		case PTI_RGB8_SRGB:
+		case PTI_BGR8_SRGB:
+		case PTI_BC1_RGB_SRGB:
+		case PTI_BC1_RGBA_SRGB:
+		case PTI_BC2_RGBA_SRGB:
+		case PTI_BC3_RGBA_SRGB:
+		case PTI_BC7_RGBA_SRGB:
+		case PTI_ETC2_RGB8_SRGB:
+		case PTI_ETC2_RGB8A1_SRGB:
+		case PTI_ETC2_RGB8A8_SRGB:
+		case PTI_ASTC_4X4_SRGB:
+		case PTI_ASTC_5X4_SRGB:
+		case PTI_ASTC_5X5_SRGB:
+		case PTI_ASTC_6X5_SRGB:
+		case PTI_ASTC_6X6_SRGB:
+		case PTI_ASTC_8X5_SRGB:
+		case PTI_ASTC_8X6_SRGB:
+		case PTI_ASTC_10X5_SRGB:
+		case PTI_ASTC_10X6_SRGB:
+		case PTI_ASTC_8X8_SRGB:
+		case PTI_ASTC_10X8_SRGB:
+		case PTI_ASTC_10X10_SRGB:
+		case PTI_ASTC_12X10_SRGB:
+		case PTI_ASTC_12X12_SRGB:
 			nf = mips->encoding;
 			break;
 		default:
+			if (flags & IF_RENDERTARGET)
+			{	//FTESurf: a render target has no authored data to misread: it keeps the format its caller chose
+				nf = mips->encoding;
+				break;
+			}
 			if (freedata)
 				BZ_Free(rgbadata);
 			return false;
