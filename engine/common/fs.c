@@ -285,6 +285,12 @@ float fs_accessed_time;	//timestamp of read (does not include flocates, which sh
 //SPECIFIC game's copy of a same-named map loads (CS:S cs_assault over the higher-priority CS1.6 one) without
 //reordering/rebuilding the searchpaths.  Empty => today's plain highest-priority behaviour.
 char fs_preferhint[MAX_OSPATH];
+// Portal and Portal 2 ship a different model AND collision hull under
+// the same name. When both are required, honour mapdeps order within
+// that pair, even when a user's persistent mounts are in reverse order.
+static char fs_boxfirst[MAX_OSPATH], fs_boxsecond[MAX_OSPATH];
+static qboolean FS_Cache_IsOurDir(const char *syspath);
+static qboolean FS_Addon_IsFamily(const searchpath_t *sp, const char *syspath, size_t len);
 static char fs_knife_assets_path[MAX_OSPATH];
 static char fs_css_weapon_assets_path[MAX_OSPATH];
 static char fs_portal_pack[2][MAX_OSPATH];
@@ -3300,6 +3306,22 @@ Sets com_filesize and one of handle or file
 */
 //if loc is valid, loc->search is always filled in, the others are filled on success.
 //returns 0 if couldn't find.
+// Match the complete family boundary, never a sibling prop (metal_box2).
+// The render mesh UVs, skins and normal maps differ between the games.
+static qboolean FS_IsPortalCubeFile(const char *filename)
+{
+	static const char model[] = "models/props/metal_box";
+	static const char material[] = "materials/models/props/metal_box";
+	if (!Q_strncasecmp(filename, model, sizeof(model)-1))
+		return filename[sizeof(model)-1] == '.';
+	if (!Q_strncasecmp(filename, material, sizeof(material)-1))
+	{
+		const char *suffix = filename + sizeof(material)-1;
+		return (*suffix == '.' || *suffix == '_') && !strpbrk(suffix, "/\\");
+	}
+	return false;
+}
+
 static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, flocation_t *loc, qboolean readonly_asset)
 {
 	int depth=0;
@@ -3372,7 +3394,15 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 			else
 			{
 				const char *ext;
-				if (!css && !Q_strncasecmp(member, "v_pist_223.", 11)) ext = member + 10;
+				// P2412: mounted world props, not the first-person arm rigs.
+				// Keep the retail pack, suffix and pure-mode checks below.
+				if (css && !Q_strncasecmp(member, "w_knife_t.", 10)) ext = member + 9;
+				else if (css && !Q_strncasecmp(member, "w_pist_usp.", 11)) ext = member + 10;
+				else if (css && !Q_strncasecmp(member, "w_pist_usp_silencer.", sizeof("w_pist_usp_silencer"))) ext = member + sizeof("w_pist_usp_silencer") - 1;
+				else if (css && !Q_strncasecmp(member, "w_pist_glock18.", 15)) ext = member + 14;
+				else if (css && !Q_strncasecmp(member, "w_snip_scout.", 13)) ext = member + 12;
+				else if (!css && !Q_strncasecmp(member, "w_knife.", 8)) ext = member + 7;
+				else if (!css && !Q_strncasecmp(member, "v_pist_223.", 11)) ext = member + 10;
 				else if (!css && !Q_strncasecmp(member, "v_snip_ssg08.", 13)) ext = member + 12;
 				else if (!Q_strncasecmp(member, "v_pist_glock18.", 15)) ext = member + 14;
 				else goto fail;
@@ -3409,17 +3439,18 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 		{
 			const char *member = scope + 13;
 			static const char material[] = "models/weapons/v_models/v_portalgun/";
+			static const char held[] = "models/weapons/w_models/portalgun/";
 			const char *ext = COM_GetFileExtension(member, NULL);
 			int game = scope[11] - '1';
 			char asset[MAX_QPATH];
 			*asset = 0;
 			if (scope == filename + 6 && !Q_strncasecmp(filename, "models/", 7) &&
-				!Q_strncasecmp(member, "v_portalgun.", 12) &&
-				(!Q_strcasecmp(ext, ".mdl") || !Q_strcasecmp(ext, ".vvd") ||
-				 !Q_strcasecmp(member + 11, ".dx90.vtx") || !Q_strcasecmp(ext, ".ani")))
+				(!Q_strncasecmp(member, "v_portalgun.", 12) || !Q_strncasecmp(member, "w_portalgun.", 12)) &&
+				(!Q_strcasecmp(member + 11, ".mdl") || !Q_strcasecmp(member + 11, ".vvd") ||
+				 !Q_strcasecmp(member + 11, ".dx90.vtx") || !Q_strcasecmp(member + 11, ".ani")))
 				Q_snprintfz(asset, sizeof(asset), "models/weapons/%s", member);
 			else if (scope == filename + 9 && !Q_strncasecmp(filename, "materials/", 10) &&
-				!Q_strncasecmp(member, material, sizeof(material)-1) &&
+				(!Q_strncasecmp(member, material, sizeof(material)-1) || !Q_strncasecmp(member, held, sizeof(held)-1)) &&
 				(!Q_strcasecmp(ext, ".vmt") || !Q_strcasecmp(ext, ".vtf")))
 				Q_snprintfz(asset, sizeof(asset), "materials/%s", member);
 			else if (game == 1 && scope == filename + 5 && !Q_strncasecmp(filename, "sound/", 6) &&
@@ -3601,7 +3632,8 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 
 	if (((lflags & FSLF_IGNOREPURE) || fs_puremode < 2) && found == FF_NOTFOUND)
 	{
-		// optionally check the non-pure paths too.
+		// Only reconsider an addon hit, before committing references/depth.
+		int base = depth;
 		for (search = com_searchpaths ; search ; search = search->next)
 		{
 			if ((lflags & FSLF_SECUREONLY) && (search->flags & SPF_UNTRUSTED))
@@ -3610,6 +3642,32 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 				depth += ((search->flags & SPF_EXPLICIT) || (lflags & FSLF_DEPTH_INEXPLICIT));
 			fs_finds++;
 			found = search->handle->FindFile(search->handle, loc, filename, pf);
+			if (found == FF_FOUND && *fs_boxsecond && !*preferhint && !com_purepaths && fs_puremode < 2 &&
+				FS_IsPortalCubeFile(filename) &&
+				(FS_Addon_IsFamily(search, fs_boxsecond, strlen(fs_boxsecond)) ||
+				 // A previous map's copy may survive with fs_autounmount 0.
+				 ((search->flags & SPF_ADDON) && FS_Cache_IsOurDir(search->logicalpath))))
+			{
+				searchpath_t *alt;
+				for (alt = com_searchpaths; alt; alt = alt->next)
+				{
+					flocation_t candidate = {0};
+					if ((lflags & FSLF_SECUREONLY) && (alt->flags & SPF_UNTRUSTED))
+						continue;
+					if (!((lflags & FSLF_IGNOREBASEDEPTH) && (alt->flags & SPF_BASEPATH)))
+						base += ((alt->flags & SPF_EXPLICIT) || (lflags & FSLF_DEPTH_INEXPLICIT));
+					if ((alt->flags & (SPF_TEMPORARY|SPF_UNTRUSTED)) || !FS_Addon_IsFamily(alt, fs_boxfirst, strlen(fs_boxfirst)))
+						continue;
+					fs_finds++;
+					if (alt->handle->FindFile(alt->handle, &candidate, filename, NULL) == FF_FOUND)
+					{
+						*loc = candidate;
+						search = alt;
+						depth = base;
+						break;
+					}
+				}
+			}
 			if (found)
 			{
 				if (!(lflags & FSLF_DONTREFERENCE))
@@ -12044,6 +12102,7 @@ static void FS_SessionMounts_Forget(void)
 static void FS_AutoMount_Forget(void)	//ftesurf (P184): forward-declared at the top of the file, called from FS_FreePaths
 {
 	FS_GoldSrc_Forget();	//P1656
+	*fs_boxfirst = *fs_boxsecond = 0;
 	fs_numautomounted = 0;
 	fs_numautomountwant = 0;
 	FS_SessionMounts_Forget();
@@ -13686,6 +13745,7 @@ void FS_AutoMountForMapEx(const char *mapname, qboolean localimports)
 	Before the fs_automount early-out, because the previous map's harvest has to be flushed
 	even if the cvar was turned off in between. */
 	FS_Cache_EndMap();
+	*fs_boxfirst = *fs_boxsecond = 0;
 	fs_gswant = false;	//P1656
 
 	//ftesurf (P231): "I do not know" is the honest answer on every path that gives up below,
@@ -13830,7 +13890,16 @@ void FS_AutoMountForMapEx(const char *mapname, qboolean localimports)
 	There is no global cache mount any more, so a proven load mounts each pack's cache
 	DIRECTORY in that pack's place -- and the want-set has to name those directories, or
 	P184's drop pass would unmount them again on the very next map for not being wanted. */
-	cached = fs_assetcache.ival && numwant && !numgs && FS_Cache_MapIsComplete(want, wantpath, numwant);
+	// Older cache manifests prove an unordered pack set, not which game
+	// supplied the hull. Use the actual packs on this ambiguous pair.
+	for (i = 0; i < numwant; i++)
+	{
+		if (!*wantpath[i] || (Q_strcasecmp(wantspec[i], "steam:Portal 2/portal2") && Q_strcasecmp(wantspec[i], "steam:Portal/portal")))
+			continue;
+		if (!*fs_boxfirst) Q_strncpyz(fs_boxfirst, wantpath[i], sizeof(fs_boxfirst));
+		else if (Q_strcasecmp(wantpath[i], fs_boxfirst)) Q_strncpyz(fs_boxsecond, wantpath[i], sizeof(fs_boxsecond));
+	}
+	cached = fs_assetcache.ival && numwant && !numgs && !*fs_boxsecond && FS_Cache_MapIsComplete(want, wantpath, numwant);
 	for (i = 0; i < numwant; i++)
 	{
 		cachedir[i][0] = 0;

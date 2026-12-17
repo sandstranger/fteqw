@@ -1746,6 +1746,7 @@ MSV_OpenUserDatabase();
 		file = Mod_GetEntitiesString(sv.world.worldmodel);
 	if (!file)
 		file = "";
+	SV_SelectPortalMover(file);
 
 	switch(svs.gametype)
 	{

@@ -1,5 +1,275 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2435 — Keep the player clear of portal edges (engine, HL2 and recording reader)
+
+**Problem.** A doorway could carve away a side wall while a shoulder crossed it. Falling or strafing off a practice portal could strand the player in the backing wall. Cube paint could come from a different game than the mesh, and glass lights sampled a local image in screen space.
+
+**Change.** Mover 21 tests the whole width at upright jambs and stops at a refused exit. Select it for linked-door maps only; keep the old rolled-door selector for mover 20 recordings. At a gun portal, a move that would leave the oval before clearing the wall can instead back out along the normal, subject to a sweep and full hull fit. Match cube skins and normals to the model's mount. Use mesh coordinates for local Refract images, not for scene captures.
+
+**Verified.** Linux client, server and HL2 build. On noneuclidean the side wall stopped a walk 16 units from the face and the doorway still passed the player. The trapped wall shot settled on the floor, then jump and back worked without another crossing. OpenGL views showed matching cube rings and fixed lights at both angles. Vulkan programs compiled and validated, not visually checked. Native rim, jamb, landing, carve and mount tests passed. Reader results unchanged on 1617 files; 20 paired native verdicts unchanged, including five refusals.
+
+## Patch 2434 — Reuse small Vulkan texture uploads (client engine)
+
+**Problem.** The rolling snow mask updates an existing image. Allocating, mapping and freeing a staging buffer for every update could cost more than a frame even on a warm map. On Canals the allocator/map took 17.35 ms on one frame and freeing took 14.27 ms on another. Acquiring the display image was cheap on those frames.
+
+**Change.** Keep at most four coherent mappings of at most 64 KiB each for single-mip 2D updates. Only an upload's completed fence returns its buffer. Don't wait on a busy pool; use a transient buffer, as for larger and one-shot images. Drain before device shutdown. Secure storage before replacing a texture or recording its barriers, so allocation failure keeps the old image. Same copy, mask updates, filtering and effects.
+
+**Verified.** Linux client build, MinGW compilation of vk_init.c and a delayed-fence/failure test (`tools/test_vk_texture_stage.py`, also with ASan and UBSan). No validation errors in a moving Vulkan replay with renderer restarts. Warm 1080p Canals, 161.6 s, nested Wayland, RTX 2080 SUPER, vsync off, default full effects: 204 to 292 fps, 82 to 17 frames over 16 ms. The two halves' 0.1% lows went from 32/44 to 40/62 fps. OpenGL still led at 378 and 69/91; the worst individual hitch persisted. Boreas 39 s warm: 48 to 51 and 54 for the 0.1% low. These are local replay samples, not cold-cache or native Windows results.
+
+## Patch 2433 — Story and Events group presets and admin editor (menu QC and surfd)
+
+**Problem.** Authors were copying Group times manually and needed the in-game editor to publish changes. The group boundary includes ties while a Story time is strictly under its rule.
+
+**Change.** Offer a one-click Bronze nofail / Silver G6 / Gold G4 preset and alternate groups. Resolve the chosen track's full Clean cuts through the existing leaderboard calculation, format each limit plus one millisecond on the server, and leave Platinum alone. No groups means no draft change. The signed menu and the admin website use the same catalogue revision, writer and publication lock. Admin publishing requires the existing admin session and CSRF control; the public viewer has no edit access.
+
+**Verified.** Temporary catalogues only. The group, Story, editor and admin controls include a real imported bonus board, stale revisions and anonymous/CSRF denial. Chromium exercised login, both ladders, preset, manual edit, publish and missing groups. At 1080p and 1440p the native menu filled G6 and G4 on the Event track, previewed another group, saved the same three rules and left a missing-group Story draft alone. No engine, live catalogue or schema change.
+
+## Patch 2431 — Stand on the sill of a sideways door (client and server engine)
+
+**Problem.** A quarter-turn makes a side edge the floor. A centre-only check there let up to half the upright hull fall below the opening. A rejected crossing could then leave the player on the wrong side of the entry plane.
+
+**Change.** Source mover 20 uses the full standing or crouched hull on all four edges of a rolled door, including departure sweeps. Commit the remote endpoint only on acceptance; on refusal keep the local endpoint and stop just short of the plane. Pick 20 at spawn only on maps whose entity text calls for this orientation. Others retain 18 or 19, old recordings keep their own mover, and the portal gun's separate contact path is unchanged. Old native saves on affected maps require their original mover.
+
+**Verified.** On `noneuclidean` the centre approach previously stopped 31 units below the opening. It now stops at the sill, while two too-low approaches stop on the near side. Native landing, collision and carve tests include both quarter turns, both postures and refusal at each position check. The spawn parser consumes full values even beyond the token cap; `test_portal_landing.py` exercises long, escaped and nested entity text. Independent review caught the late-refusal endpoint case before landing. This review also closed P2430's retained cache edge (`fs_autounmount 0`); `tools/test_portal_cube.py` covers priority, cache hits, depth, references and unchanged fallbacks. Twenty paired native checks on other maps gave 15 passes and five unchanged missing/different zone refusals. No new holds.
+
+## Patch 2430 — Use the same cube on both sides (engine filesystem)
+
+**Problem.** Two games can supply different hulls for the same metal crate. With persistent mounts on one side and on-demand mounts on the other, one side saw a player on the floor as inside the crate, correcting the jump four units sideways every frame.
+
+**Change.** When the map explicitly asks for both, give the first of the two games in the map's list priority within this model family. Preserve map, mod and pure lookups, and use the ordinary result if the preferred file is absent. Mount the originals instead of trusting old caches that cannot prove which pack supplied the hull.
+
+**Verified.** On `noneuclidean`, approach the pair of angled cubes and jump at the seam. A paired client and dedicated server initially disagreed on the hull bounds and the stationary solid test at the same point. After the change the bounds matched and both tests were clear, including after the cache and search-depth review. No game files are distributed.
+
+## Patch 2429 — Follow Story and Events on the board (surfd, web and menu QC)
+
+**Problem.** The public board had course data, but no chapter guide or standings, and following one's own progress meant finding the profile again. On large screens the in-game editor stretched tiny fields across the full panel, far from their controls.
+
+**Change.** Serve one public ladder snapshot, distinguishing a level finish from earning a medal. Add chapter goals, trophy leaders, next unlock, filters, map links and a browser-local player preference independent of account authentication. The editor bounds its desktop workspace, gives the preview and list rows more room and places track and gate settings beside their labels. No engine or catalogue change.
+
+**Verification.** Story, board, course, public web and JS suites. Chromium on desktop and phone widths against local instances of both board prefixes: picker and profile, chapter jump, filters, standings, map and return, remembered selection and Clear. Linux menu build and frame check; native isolated editor interaction at 1024×720, 1920×1080 and 2560×1440 produced identical test catalogue edits. Public release must pair the new API and board files.
+
+## Patch 2428 — Keep the opening visible at arm's length (client QC)
+
+**Problem.** Standing inside a doorway could clip away the view of the room beyond it before the hull crossed. A near-plane adjustment already protected the gun's oval, not the map's rectangular openings.
+
+**Change.** Gather nearby linked doors in the root visibility pass. Use the actual final camera and its corner rays for the scene near plane. Keep that projection through the depth-based glow pass and restore it for subsequent views. No recursive camera or movement changes.
+
+**Verified.** Dedicated `noneuclidean` before/after, looking up through the opening above the grate at progressively smaller eye distances. The close views retained the table and chairs instead of switching to the backing surface. Client VM built with no new warnings. The earlier visibility fix alone did not prevent the cut.
+
+## Patch 2427 — Draw the destination room behind linked doors (HL2 plugin)
+
+**Problem.** An open door could show black or stray surfaces instead of its room. The virtual camera behind the exit and the visibility sample in front of the exit sometimes occupied disconnected areas.
+
+**Change.** For a portal scene, select the Source area from the same point as the visibility cluster. Retain the main eye and nested water capture rules. No entity budget or lifetime change.
+
+**Verified.** On `noneuclidean`, look through the three aligned door frames, first from across the hall and then from the opening. With recursion one, both views lost the rooms before and showed them after. Repeated on a fresh dedicated connection. Portal mesh-point tests passed.
+
+## Patch 2426 — Show outdated clients in Map Info (client QC and build scripts)
+
+**Problem.** A player can join a lobby with an older install and miss features or fixes. The corner showed the installed version but gave no indication that it was behind.
+
+**Change.** Stamp the HUD and menu with the same release target. Map Info compares the local release (or local menu fallback) with the newer of the HUD release and the engine's existing, consented update result. No new requests or changes to updating. Show the older number in red, the target beside it and a smaller launcher or package hint. Include the hint in the panel's measured bounds.
+
+**Verified.** Linux builds and frame checks, four compiler-argument and path controls. In isolated OpenGL captures with update checks off, a 0.1.100 HUD flagged 0.1.99 and the 0.1.9 menu fallback at two scales. The editor grew from 240x70 to 372x92 for 0.1.99. Current, newer, development, malformed and unknown version crops matched the previous HUD. No live feed, lobby or Windows test.
+
+## Patch 2425 — One set of Maps switches and compact Story pages (menu QC only)
+
+**Problem.** Maps, Story and Event repeated the navigation title. Filters mixed sizes, lowercase labels, underlines and knobs. Library's first choice still meant only two catalogues. Independently of the editor crash fixed in P2423, the first visit to Players could treat a zero timestamp as a fresh response and show no standings for a minute.
+
+**Change.** Move filters and tabs into the vacated space. Measure and draw Maps selectors and flags at one size. `ui_maps_switches` selects underlines (0, default) or draggable stops and toggles (1). All includes matching GoldSrc rows, retaining their own list actions. Request the initial rankings when idle, wrap ranking controls before the sidebar and keep the return button clear of the editor.
+
+**Verified.** NoDeploy build and qcframes passed; menu had no warnings. In a disposable Linux client with loopback Story data, P2422 reproduced the Players bounds error with the editor enabled, and the ordinary first visit showed zero players. With P2423 and this change, six standings appeared on the first visit. Switched rankings, opened a player, returned and opened the editor. Checked 1024x720 and 1366x768 captures. `cfg/test/p2425menu.cfg` exercised both layouts and styles: 1,029 Bhop rows on All, 556 on Momentum, 456 on GoldSrc. No live service, Windows or release test.
+
+## Patch 2424 — Inventory pages, reserve bank, paper hats and Ice outline
+
+**Problem.** The inventory was one fixed grid, with a matching sixteen-item ceiling in storage and delivery. The aura cut a half-size mask to a projected standing box even for tilted poses. Its blur could sample outside the written area. The paper crown needed simpler art and there was no pyramid cap.
+
+**Change.** WOS shares drag, swap and page controls between the menu and lobby. The local layout stores only item positions. The bank hides gear without unequipping it. Inventory v4 delivers the seventeenth item, a four-face cap granted once on linked lobby presence, while older clients still get their subset. The paper crown uses the owner's new drawing. Both GL and Vulkan keep solid coverage in red at view resolution, blur only the light at half size and fade green emission from 448 to 1152 units of view depth. No standing-box crop. Scene depth still rejects hidden fragments.
+
+**Verified.** Native Linux client and server, all three VMs and qcframes; Vulkan shaders regenerated and validated. In an isolated GL run, tilting the model retained the silhouette. Ice on/off peak blue differences at 180, 800 and 1300 units: 245, 156 and 0. Synthetic SUI input exercised click, swap, bank, page hover and config reload. Loopback lobby plus mock HTTP confirmed a full roster, two equip requests and revision 5 with the cap and aura on. Inventory, social and schema tests passed. Vulkan visuals, high-resolution cost and multiplayer look still need a human check.
+
+## Patch 2423 — Story and Events catalogue editor (menu QC only)
+
+**Problem.** Editing started at the first chapter instead of the selected level. A few text suggestions, crowded controls and a shared gate/bulk form made it hard to see what would change. QC evaluated the editor call even on Players, past the end of the ladder array for developers.
+
+**Change.** Open the selected chapter and slot. Browse the Maps library with thumbnails and course details. Distinguish reservations, appends and hidden slots. Preview the automatic trophy calculation and existing reward, separate gate edits from bulk rules, and show a review before publishing. Never address a ladder for Players. No catalogue, service or engine change.
+
+**Verified.** Linux QC build and frame check, 94 Story/editor/inventory tests. Native GL menu with a loopback fixture standing in for account authorization and the real catalogue writer on temporary data: Events 30 showed Gold finish and its thumbnail, duplicate blocked, automatic gate 26 changed to 23, retained through a bulk Silver edit and restored to automatic. Story 59 filled the reservation with surf_haze, Bronze finish and Silver nofail; chapter 8 showed Beta House. Players opened and returned. No production edit or Windows run.
+
+## Patch 2422 — Return to automatic crash views with firstperson (client engine and QC)
+
+**Problem.** `firstperson` archived `cl_surf_camera 2`, so leaving third person also disabled future crash views across restarts.
+
+**Change.** Select Auto (0) and tell CSQC to dismiss the current crash. Keep mode 2 as an explicit saved opt-out. Existing configs stay untouched until the player selects a mode.
+
+**Verified.** Native Linux client, server and three VMs built; qcframes passed, same two client warnings as the parent. Offline `surf_kitsune`, `cfg/test/p2422camera.cfg`: 0.1.98 registered the wall hits but stayed in mode 2. The updated pair cut to the body twice, returned to first person between hits, and skipped the third hit in mode 2. An isolated profile retained 2 on startup and 0 after `firstperson`, save and restart. No public lobby or Windows test.
+
+## Patch 2420 — Keep the look through a portal (client engine)
+
+**Problem.** A turn through a door could leave a negative pitch represented on the next turn. The next clamp read it as a look straight down. A separate two-turn yaw gap could put a command on the long arc between nearly identical headings.
+
+**Change.** Choose the starting turn before applying input, also for late warp. Preserve the ordinary one-turn interpolation and its half-turn tie. For a wider gap, use the short arc in command history and put the tick's starting heading on the equivalent nearby turn before recording and interpolating it. No recording format or server change.
+
+**Verified.** In the original paired playtest the old clamp flipped on all 19 wrapped transitions, the fix on none of seven. `tools/test_view_pitch.py` exercises real client functions, including predicted crossings, sent commands, fast looks, view handovers and late warp. The seeded yaw cases caught wrong headings in all four parent arms and none in the fix. The default test does not require game content.
+
+## Patch 2419 — Robot gear and the mounted USP variant (engine, HL2 plugin, client and server QC)
+
+**Problem.** The held USP stayed unsilenced and the robot lacked the corresponding hand motion. The knife used the wrong bind axis and a robot spark. Pistols were stretched out and the two long props shared much the same stance.
+
+**Change.** Admit the silenced USP through the same scoped CS:S world-model alias and bind pose as the plain USP. Publish the variant via the existing held-state key, fit it under the free hand and separate variant changes from reloads. Adjust grip, shade and movement per prop. Use mounted knife sounds and cosmetic cut marks. No new packet, gameplay change or bundled art.
+
+**Verified.** Isolated Linux engine and plugin, native codec test, NoDeploy, rig and pose checks, software GL on surf_pools and a loopback observer. Mounted model indices changed with both USP gestures. Human checks remain for hardware lighting and sound; knife effects approximate the original.
+
+## Patch 2418 — Robot shoulders and held props (client QC only)
+
+**Problem.** At steep pitch the arm barely moved, the Scout support hand slid back and the Portal props sat wide and dark. The original Portal prop was rolled sideways. Third-person flashes were crossed sparks.
+
+**Change.** Sweep the whole arm and ease out visual pitch, turn the support shoulder into the carry, and fit the two hands together. Correct the first Portal model's basis without rolling the second. Use the mounted first-person flash texture at the world model's flash bone. No native, gameplay or protocol changes. Native pin stays at patch-2417.
+
+**Verified.** Linux NoDeploy, qcframes, software GL model checks and an isolated loopback viewer. See WOS `cfg/test/p2418pose.cfg`. Desktop feel and lighting on other maps still need human checks.
+
+## Patch 2417 — Separate Story rewards for Black, Beta House and Rainbow (engine help, QC, surfd)
+
+**Correction.** Opening chapter 7 grants Black alone. The original model has its own milestone at 8, and Rainbow comes at 9. Keep the same item IDs, existing ownership and Events rewards. The Story rows, inventory, cards, settings and console help now agree.
+
+**Verified.** Linux client, NoDeploy QC and qcframes, inventory and Story tests including denial before each unlock. Offline GL inventory transitions showed three distinct non-preview cards, one at a time; both legacy model-off commands pointed to chapter 8. No changes to the crash simulation or protocol.
+
+## Patch 2416 — Shoulder view and surface effects (client QC and config)
+
+**Problem.** The live third-person sweep used a fixed offset, steep pitch sent the robot wrist through its chest, and normalizing a nearly cancelled strafe produced a full stride. Ordinary impacts had a generic concrete sound or a mechanical spark.
+
+**Change.** Sweep configurable offsets, keep the right grip clear of the torso and shorten opposing steps without touching movement. First- and third-person visuals share the render-surface lookup, locally mounted material decals, particles and sound selection. No retail assets, native changes or protocol additions. Native pin remains patch-2417.
+
+**Verified.** Linux NoDeploy and qcframes; isolated software GL on surf_pools, instrumented pose sweeps and material substitutions, including missing art. See WOS `cfg/test/p2416aim.cfg`. Hardware GPU and audio mix are still human checks.
+
+## Patch 2415 — Spray cans and the Beta House (engine, client/menu/server QC, surfd)
+
+**Problem.** The brush chose a free colour independently of the account. The original body was a base model without a crash rig. Neither could be earned from Story or Events.
+
+**Change.** Give everyone Red. Grant persistent chapter items from the worked ladder on authenticated presence, including prior progress, with separate can and model slots. Share the palette and icons across the brush, inventory, chapter rows and unlock cards. Treat legacy Stock and both model-off commands as Ragdoll Man. The equipped Beta House uses a tumbling swept hull and robot impact sounds in the cosmetic crash scene, not the mover.
+
+**Verified.** Built the Linux client and HL2 plugin, NoDeploy QC and qcframes. Isolated GL runs checked the starter, negotiated inventory updates, Black then House cards and equip request, Red/Black/changing Rainbow/Lilac strokes, wall rebound, repeated impact cues, and a robot crash after unequipping. Tested Story, inventory, social, playstats and account schema upgrades with local fixtures. No live services or listening test; peer appearance and audio balance still need human review.
+
+## Patch 2414 — Course progress in lobbies and leaderboard comparisons (client/menu QC, surfd and web)
+
+**Problem.** The first visible time could pass for the leader on a deep page or name search. Finding the next rank, switching courses on small screens and returning from a profile took repeated scrolling. Lobby player cards lacked the course breakdown.
+
+**Change.** Optional summaries use the unfiltered course, source, style and tie order. Show signed gaps to a named reference and the saving needed to pass the previous place. Add rank navigation, search and filtering to friends in loaded rows. Keep profile return state and defer lobby progress work during a timed run. Clear old web results on navigation and use a compact course picker. Underline text choices and give actions small corners. Preserve sliding switches. No engine or gameplay changes.
+
+**Verified.** Linux NoDeploy and qcframes, board navigation and service tests, JS controls, isolated Chromium at 320 to 1366 pixels, and loopback software GL with both score renderers. Synthetic rank 137 of 812, rank 812, name filter, comparison, player Back and Progress to empty Bonus 3 and back. Not tested against live accounts, Windows or hardware graphics. See WOS `cfg/test/p2414board.cfg`.
+
+## Patch 2413 — Planted robot turns and directional footwork (client QC only)
+
+**Problem.** Every glance turned the boots with the camera. Walking backwards still used a forward lean. Short render stalls could also reset a stationary stance.
+
+**Change.** Keep aim as the entity frame. Solve both legs and the seat in a separate pelvis frame, then turn the spine partway and let the neck take the remainder. Outside a 52° stance, open one boot then recover the other; fold backwards movement into the same continuous stride. Keep the earlier airborne, surf contact and two-handed prop solves. No engine, protocol, server or movement change; native pin stays patch-2412.
+
+**Verified.** Linux NoDeploy and qcframes. Instrumented pose tags at 20/60 Hz, a stationary 400 ms stall, both ramp sides and a walkable slope. Software GL and loopback checks, with manual review of feel still pending. See WOS `cfg/test/p2413turn.cfg`.
+
+## Patch 2412 — Flying robots and third-person gear (engine, HL2 plugin, client/server QC)
+
+**Problem.** The detached eye reset its pose clock every frame. Body shot events had no persistent carried item, and switching weapons could reuse the preceding shot serial. A slow listen host could expire an event before sending its first snapshot.
+
+**Change.** Filter travel for the arms and tail, with a breathing idle. Read seven world models through local Steam aliases, isolate the two portal material trees and expose the props in bind space rather than playing an arbitrary reference clip. No retail assets in the build. Solve the right wrist first and allow only the free left glove to brace. Publish cosmetic equip and reload state. Reuse the two-byte event with an independent serial, camera-specific sound, flashes and estimated wall FX. No new damage or ammo rules. See WOS tools/p2412-presentation.md for the SDK comparison and differences.
+
+**Verified.** Native Linux client and HL2 plugin, NoDeploy and isolated software GL on surf_pools. Side views caught a rotated prop and a failed Legacy load; verified the corrected seven models. Both flight directions and rest, eight local actions including both portals, three first-person reload clips, two-client equip, shot, wall and drop checks. No Windows, hardware GPU, audio mix or public lobby sign-off.
+
+## Patch 2411 — Maps and profile course progress (menu QC, surfd and web)
+
+**Problem.** A map finish hid which stages and bonuses were still open. Comparing times and finding a single missing course took repeated trips through individual boards.
+
+**Root cause.** The map picker and player pages did not share an exact-build course inventory. A leaderboard by itself cannot distinguish an open course from missing coverage, a checkpoint or a gap in bonus numbering.
+
+**Fix.** One paged WOS clean catalogue pairs numbered courses and ranked results. Maps > List, Profile > Progress and the web leaderboard expose personal progress, missing-course filters and exact board links. Auto, Web and Wide fit the existing menu shell. No native, protocol, movement or engine pin change.
+
+**Verified.** Linux NoDeploy build and QC frame check, real menu clicks against isolated synthetic data (421 maps, two pages, separate guest and outage runs), service and frontend tests, Chromium at 320 and 1080 px. With identical data both surfaces showed 9/15 maps, 13/24 stages, 6/14 bonuses and the same three maps with one course left. No live rollout.
+
+## Patch 2410 — Robot spills, braced hands and ramp sparks (client/menu QC and art)
+
+**Problem.** Oil always had a chance to scatter blue and green coolant. Noclip borrowed ghost opacity. The palm followed the rotating air pose, a duck could lose the face, and the particle ring index picked just one of two contacts.
+
+**Change.** Default the existing spill setting to oil only at 1; allow 0 off or 2 with coolant. Three generated oil films with baked edge highlights, droplet spread and stretch reflect the thickness setting. Keep the noclip mesh solid. Resolve the near glove and sole against the same face, allowing for the hull transition, with a fixed wrist orientation and a reach limit. Confirm both spark origins against geometry, with a shared budget and short additive cores in the main view. No lights, native renderer changes, movement edits or protocol changes. Keep patch-2409 pinned.
+
+**Verified.** Linux GL on surf_pools: new thin and thick spills; optional coolant; ordinary noclip at 1.00 vs ghost at 0.35; real crouch on a ramp. Instrumented surf_666 on both sides, standing and crouched, held wrist and ankle centres five and four model units off the plane, aligned to the normal, with paired emissions and none after detaching. NoDeploy, qcframes, qcprec and six generated rig/art tests passed. No Windows, multiplayer or GPU timing claim.
+
+## Patch 2409 — Private Source puzzle rooms (engine and server QC)
+
+- A server advertising `*puzzle_slots` lets SSQC give selected entities a `puzzle_slot` (one-based player edict number). Zero stays shared. Filter snapshots before PVS and CSQC emission, movement candidates before the physent budget, area-grid trigger contacts before the result cap, and traces, pushes and rotations before collision. This supplements the existing dimension checks. `puzzle_view` selects another room for a held spectator's snapshot without moving the spectator's body into it. A shared split-screen snapshot cannot represent multiple rooms: decline extra seats in private mode, or keep shared play if a split group is already connected at map change.
+- `stopsound` optionally accepts SOUNDFLAG_UNICAST like `sound`; tracked spectators use one-based target slots. QC sends per-viewer lamp styles and addresses the owner and followers for ambient sound. No new client wire format. Full rebuild required for the two extended edict fields. Existing server binaries keep the P2404 shared-room behavior.
+- First opt-in: the reviewed surf_lodypreview revision. `sv_puzzle.qc` stores inert brush/point templates, reuses live edicts on a restart, shares immutable output rows, and cancels delayed inputs on reset and disconnect. `sv_lody.qc` selects the mutable graph, links private train resets and restores initial FX states. No map edits or per-player BSP copies. Other maps remain shared.
+- Dedicated local server plus two separate clients: verified independent player rides and lamp/portal timing, doors, boiler damage and glass, staggered train hits, watching, and slot reuse. See `tools/p2409rooms.py` in WOS. This is not a claim about a full public lobby's capacity or support for arbitrary Source maps.
+
+## Patch 2407 — Friends links, history tables and map discovery (menu/client QC only)
+
+**Problem.** Friends was missing from the main-menu profile. Buttons dominated player rows; multi-line recent activity made comparison difficult. The map browser showed credits and course information but searched only titles and could not filter by course type.
+
+**Change.** Share underlined text links between the menu and lobby. Add Friends to the owner's profile and a shortcut on Your stats. Give the active list one scroll area and keep chat available alongside. Sort and filter a page of up to 32 history entries by indexing the original rows. Keep leaderboard, player, Play and Demo targets distinct. Match decoded mapper credits and folded build names. Default-mode searches span Surf, Bhop and Climb/KZ unless narrowed, without changing the saved mode. Classify main tracks from stage counts and explicit linear flags; only Any includes unknowns. No engine or service change.
+
+**Verified.** Linux NoDeploy and isolated GL. A fixture with synthetic friends exercised hover in both VMs, release off a name, profile navigation and chat. Loopback history covered scrolling, sort, filtering, page two, profile tabs and a board click. QCVM checked retries, stable ties and original indices. With the 0.1.97 catalogue, typing pLaR found eight credits plus a title-only match. Staged kept neither, Linear kept eight; surf_ace and surf_olivia were opposite controls. Verified mode and tier narrowing, a folded CS:S title and restoring Surf on clear. No Windows or live social actions tested.
+
+## Patch 2406 — Save missing content diagnostics automatically (HL2 plugin)
+
+**Problem.** P1460 saved a list of misses, but investigating an earlier warning still needed the player to run `assets report`. A material that failed to parse, a pack that failed to mount or a missing model could leave no useful record at all.
+
+**Change.** Extend `data/missing/<map>.txt` in the local client gamedir. Capture the P2400 mounted-path status, folder hints, face/prop and HUD counts, unparsed names, release, UTC load time and mount settings together. Preserve this world-owned snapshot when `mod_unresolved` changes; omit subsequent unrelated shader requests. No upload, HUD or reporting preference changes. Replace per load, remove on clean load, check write results and finish with `// end`. Existing name limits apply. `assets report` remains a live recheck, not a prerequisite.
+
+**Verified.** Linux m-rel, HL2 with Zstd, NoDeploy QC and isolated GL/llvmpipe clients (`cfg/test/p2406assetlog.cfg`, HUD and lobby reporting off). Surf_utopia with TF2 off then on: seven missing, then the stale file removed. A malformed loose material was recorded separately even with no missing names; a late model request updated a mixed report or created one on its own. Verified a failed configured addon, blocked write diagnostic, one unlisted surf_vertigo skin, quiet listed surf_ferros skins and unused surf_olivia texdata. No Windows, release or live tests.
+
+## Patch 2405 — Robot gait, surf contacts, idle gestures and ghost flight (client/menu/server QC only)
+
+**Problem.** The seat tracked the higher boot, including the lift of the passing foot. Surf contact looked like free fall. The ghost tail belonged to the runner rather than the detached camera, and the noclip bind moved a timed runner.
+
+**Change.** Use the planes under the hull and reserve reach through a shorter stance. On an actual surf contact, bank the near boot and reach with the near arm. Speed controls small, rate-limited sparks confirmed against the surface. At rest, blend in a glance, a shoulder scratch or a raised-boot brush. In third person draw a separate flyer, leave the runner opaque and use the tail on noclipping robots. Route noclip during a timed run through the existing ghost request, with a server check at execution. No mover, protocol or native engine changes. Keep the P2406 engine pin.
+
+**Verified.** Isolated Linux GL. In an instrumented 1:2 surf_pools walk/run, vertical hip excursion relative to the hull fell from 7.8–15.0 units to 0.55–0.92. Sampled stance soles stayed on the plane. A surf_666 probe on both sides of a 57.5 degree bank measured ankle and wrist centres four and three units from the face. No flecks at 180 u/s; more at 1500 than 480, none detached. Real surf_pools movement also entered and released the pose. `cfg/test/p2405ride.cfg`: ordinary noclip, ghost and return; timed noclip and direct server toggle both detached then returned with the timer running. No multiplayer, Windows or high-latency sign-off.
+
+## Patch 2404 — Moving puzzles and light styles on surf_lodypreview (QC only)
+
+- The server enables this layout only on the original BSP checksum. Style 33 defaults to black and the panel drives the flash; 32 stays on. The renderer was correctly adding both uninitialised layers. Do not change global exposure or bumped lightmap stride to fix this room.
+- The lift and four doors use solid pushers, and the solid rotator turns. Buttons and the timed boiler sequence can rearm for another attempt. The boiler's hazard ends with its fires. Four animated props keep static collision.
+- Ten fixed-orientation tracktrains now carry their reset triggers on the server using the client's path evaluator. Six trip beams operate the teleport for the touching player only. No prediction at the editor positions. The lone portal sprite uses its unused FX event byte for absolute scale. No engine, mover protocol or BSP change.
+- Isolated listen server: checked panel light levels and rendered frames, lift travel both ways, door motion, boiler cycle, a moving reset and two simultaneous players exchanging trip-beam roles. Same name with different bytes retains the previous behavior. Not an end-to-end completion or a claim that shared puzzles are instanced.
+
+## Patch 2403 — Follow CS:S bloom on Source maps (OpenGL, Vulkan, HL2 plugin and QC)
+
+**Problem.** Adding three thresholded blur levels after grading erased detail on bright surfaces. LDR-only maps glowed too, and the load-time scan missed relay-driven scales such as surf_pantheon's 0.1.
+
+**Change.** Based on Valve's public Source SDK 2013 viewpostprocess.cpp and the CSTRIKE path of Downsample_nohdr_ps2x.fxc: four linear-light, luminance-weighted samples per quarter-size pixel, one separable 13-tap blur (both steps use inverse width, as in BlurFilterY.cpp), then add before the grade. The meter still samples before bloom. Require HDR lighting in the map, scale by 0.3 when drawing its LDR bake, ease map strength 5% per frame. Server I/O handles SetBloomScale, SetBloomScaleRange and UseDefaultBloomScale through stat 216; older servers retain the lump fallback. Graphics > Bloom scales this independently. r_bloom_source 0 restores the old renderer; non-Source maps retain it.
+
+**Verified.** Linux software OpenGL and Vulkan, 640x360, paused bhop_canals at 60 s with snow, fixed exposure, shadows and Christmas grade off: pure-white pixels fell from 22.0% to 3.6% GL and 22.2% to 5.0% Vulkan. At 20 s the change was smaller (12.8% to 11.6%, 13.1% to 12.0%); snow can still clip. Checked Half, Off, post order on surf_tensor2, no Source pass on surf_beginner, surf_pantheon start relay, reset, range and LDR attenuation. See cfg/test/p2403bloom.cfg. Not a retail CS:S frame match or a hardware timing test.
+
+## Patch 2402 — Soften HDR cubemap replacements on LDR-lit maps (client, HL2 plugin)
+
+**Problem.** surf_olivia lights the world from its LDR bake. All 14 ordinary probes are black, so P1559/P1771 substitute detailed float HDR bakes. At full strength the reflection overwhelms dark marble. These are real probes, not P2320's unbuilt sky stand-in.
+
+**Change.** Mark only the black-to-float substitutions under selected LDR lighting, for both nearest and specifically named probes. Keep that image variant distinct from direct requests for the very same HDR file. `hl2_envmap_hdrfallback` scales the variant's linear RGB on load, before any gamma encoding; default 0.25, 0 off, 1 previous behaviour, apply with `vid_reload`. No per-frame work or edits to materials. D3D11 takes its depth-compare bit from the pass, not the image variant.
+
+**Checks.** Linux OpenGL, first ramp (`test/p2402hdrfallback.cfg`): shaded black strip at 52/255 vs 95 full and 19 off. A mixed test kept a direct HDR request at 95 while scaling the fallback and excluded a usable LDR probe. HDR-lit bhop_canals retained 411 substitutions without scaling. D3D11 MinGW syntax check only; no Windows or Vulkan runtime test.
+
+## Patch 2401 — Keep zone outlines visible against translucent scenery (client QC)
+
+**Problem.** The teal dome at the end of surf_1998 is a translucent model. At the default r_blendsort 1 it could blend over nearer zone edges. Turning off depth testing alone did not change that order.
+
+**Change.** cl_zones.qc gives normal lines and thick edge quads a CSQC-registered variant of fill_trans with sort nearest. It still depth-tests, and CSQC_RendererRestarted registers it again. Faces keep fill_trans. The separate zone_xray material, visibility checks and renderer defaults are unchanged. No engine binary change.
+
+**Verified.** Compared NoDeploy builds on the pinned Linux OpenGL client (llvmpipe), using cfg/test/p2401zoneorder.cfg. Against the dome, the sampled red channel rose from 30 to 230 for both edge styles, stayed 230 after vid_restart and dropped to 115 at half opacity. The fill-only and x-ray samples stayed at 17 and 30. With a test box extending into solid geometry, both normal styles hid the buried edges; only x-ray exposed them. qcframes and qcprec passed, with the same two pre-existing client compiler warnings.
+
+## Patch 2400 — One line for missing content, report the actual map and recover packed materials (client, HL2 plugin and QC)
+
+**Problem.** The TAB panel wrapped over the board, reported unused materials and attributed misses to games that merely shared a folder. Owning more games cannot fix a missed packed path, a repack without the original reflection patches or a ZIP name clipped at 127 bytes.
+
+**Change.** The temporary HUD and TAB share one floating, measured list of game and file names, with overflow counted. `assets report` shows automount and model results plus `hl2_missing map`: restrict the census to load time, distinguish unused, known unshipped, absent on mounted paths and files visible now. `hl2_missing` alone still includes later loads. No new telemetry or map exemptions. After a failed world VMT lookup, try the actual doubled materials prefix or a world-referenced base for a missing maps/<original map>/<material>_x_y_z patch. Exact hits and explicit includes keep priority. The ZIP index has room for the material prefix and extension; UTF-8 name conversion uses its own index.
+
+**Verified.** Linux `m-rel`, HL2 with Zstd, NoDeploy QC and local GL/llvmpipe `cfg/test/p2400assets.cfg`. Flagged materials on surf_olivia 2 to 0 (one unused name retained), ahop_outlands 4 to 0; surf_joutsenlaulu 0. On surf_vertigo the 128-byte packed path resolved, the absent Alpha prop skin still warned. Two known unshipped surf_ferros skins stayed reportable without a banner. Surf_utopia: seven flagged without automount, zero with TF2 mounted. Read a trailing test cfg after a UTF-8 ZIP entry. HUD/TAB/off checks, no Windows or live deployment test. A file lookup is not proof of a successful texture upload; an absent mounted path is not proof that no game ships the file.
+
+## Patch 2399 — Plant robot boots and slow wrecks in water (client, QC and art)
+
+**Problem.** The walking hull rides the high edge of a slope. The old boot targets only checked eight vertical units at touchdown and stayed level. Duck jumps tucked already folded legs, a wreck's discharge used live visor art, ghost mode kept the legs, and wrecks fell through water as if it were air.
+
+**Change.** Sample and reuse a support plane per boot, bank the sole and solve seat height before the two leg chains. A duck jump gathers the heels below the raised seat. Crashes only show Xs or a broken trace. The translucent ghost mesh uses the six unused leg joints for its tail. `doll ... interp water` opts CSQC robots into Box3D drag and one-fifth gravity for each submerged body. Check awake bodies on the main thread before handing off the batch; restore the original damping on exit. A hip crossing makes a burst in the existing particle pool. No mover, server, protocol or rigid-body plugin API change.
+
+**Verified.** Native Linux client, HL2 and UI plugins, NoDeploy, qcframes and generated rig tests. In an instrumented client on surf_pools, a 1:2 ramp gave 5.5 and 10.5 units of idle clearance across the slope with the old pose, zero to two decimals with the new one. A drop through the same pool took about 0.8 s for the first 120 submerged units against 0.28 s without drag. One splash; observed only X and zig-zag groups through settling with effects on, Xs at both final faults with them off. Software GL on surf_666 showed the duck jump and two different ghost tail poses. Not a Windows, multiplayer or all-map test.
+
 ## Patch 2397 — Recent history retries after service interruptions (menu/client QC)
 
 **Problem.** A server without recent history treats a feed request as a board without a map (HTTP 400), or a player's request as a normal profile. Refresh repeated the same failing request. The list stayed on the error even when the service came back.

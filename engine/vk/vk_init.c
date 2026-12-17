@@ -2103,20 +2103,107 @@ void *VK_AtFrameEnd(void (*frameended)(void *work), void *workdata, size_t works
 	return w+1;
 }
 
+// A rolling snow mask can change every frame. Keep up to four small coherent
+// mappings, including those still in flight. Only VK_FencedCheck's completion
+// callback can return a slot, never the submission thread or the frame end.
+#define VK_SMALL_TEXTURE_UPLOAD (64u * 1024u)
+struct texturestage
+{
+	VkBuffer buffer;
+	VkDeviceMemory memory;
+	VkDeviceSize capacity;
+	void *mapped;
+};
+static struct texturestage idle_stages[4];
+static unsigned int num_idle_stages, num_pooled_stages;
+
 struct texturefence
 {
 	struct vk_fencework w;
-
-	int mips;
-	VkBuffer stagingbuffer;
-	VkDeviceMemory stagingmemory;
+	struct texturestage stage;
 };
+
+static void VK_FreeTextureStage(struct texturestage *s)
+{
+	if (s->mapped)
+		vkUnmapMemory(vk.device, s->memory);
+	vkDestroyBuffer(vk.device, s->buffer, vkallocationcb);
+	vkFreeMemory(vk.device, s->memory, vkallocationcb);
+}
+
 static void VK_TextureLoaded(void *ctx)
 {
 	struct texturefence *w = ctx;
-	vkDestroyBuffer(vk.device, w->stagingbuffer, vkallocationcb);
-	vkFreeMemory(vk.device, w->stagingmemory, vkallocationcb);
+	if (w->stage.mapped)
+		idle_stages[num_idle_stages++] = w->stage;
+	else
+		VK_FreeTextureStage(&w->stage);
 }
+
+static void VK_FreeTextureStages(void)
+{
+	while (num_idle_stages)
+		VK_FreeTextureStage(&idle_stages[--num_idle_stages]);
+	num_pooled_stages = 0;
+}
+
+static qboolean VK_TextureStage(struct texturestage *s, const VkBufferCreateInfo *bci, qboolean reuse, void **data)
+{
+	VkMemoryRequirements req;
+	VkMemoryAllocateInfo alloc = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	unsigned int i;
+	reuse = reuse && bci->size <= VK_SMALL_TEXTURE_UPLOAD;
+	if (reuse)
+	{
+		for (i = 0; i < num_idle_stages; i++)
+			if (idle_stages[i].capacity >= bci->size)
+			{
+				*s = idle_stages[i];
+				idle_stages[i] = idle_stages[--num_idle_stages];
+				*data = s->mapped;
+				return true;
+			}
+	}
+
+	// Don't wait for a busy slot. As with mesh staging, require coherent
+	// memory: unmapping a non-coherent allocation wouldn't flush the copy.
+	if (vkCreateBuffer(vk.device, bci, vkallocationcb, &s->buffer) != VK_SUCCESS)
+		return false;
+	vkGetBufferMemoryRequirements(vk.device, s->buffer, &req);
+	alloc.allocationSize = req.size;
+	alloc.memoryTypeIndex = vk_find_memory_try(req.memoryTypeBits,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	if (alloc.memoryTypeIndex == ~0u || vkAllocateMemory(vk.device, &alloc, vkallocationcb, &s->memory) != VK_SUCCESS)
+	{
+		vkDestroyBuffer(vk.device, s->buffer, vkallocationcb);
+		return false;
+	}
+	DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)s->memory, "VK_LoadTextureMips");
+	s->mapped = NULL;
+	if (vkBindBufferMemory(vk.device, s->buffer, s->memory, 0) != VK_SUCCESS ||
+		vkMapMemory(vk.device, s->memory, 0, bci->size, 0, data) != VK_SUCCESS)
+	{
+		VK_FreeTextureStage(s);
+		return false;
+	}
+	s->capacity = bci->size;
+	if (reuse && req.size <= VK_SMALL_TEXTURE_UPLOAD)
+	{
+		// A prior smaller image must not permanently starve a larger one.
+		if (num_pooled_stages == countof(idle_stages) && num_idle_stages)
+		{
+			VK_FreeTextureStage(&idle_stages[--num_idle_stages]);
+			num_pooled_stages--;
+		}
+		if (num_pooled_stages < countof(idle_stages))
+		{
+			s->mapped = *data;
+			num_pooled_stages++;
+		}
+	}
+	return true;
+}
+
 //FTESURF_RENDERTARGETS_3D (pr_bgcmd.c): r_scenedepth's copy needs single-sampled scene depth
 qboolean VK_RenderTargets3DSupported(void)
 {
@@ -2216,10 +2303,10 @@ static qboolean VK_LoadDepthTarget(texid_t tex, uint32_t width, uint32_t height,
 qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 {
 	VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-	VkMemoryRequirements mem_reqs;
-	VkMemoryAllocateInfo memAllocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	qboolean updating;
 	void *mapdata;
 
+	struct texturestage stage;
 	struct texturefence *fence;
 	VkCommandBuffer vkloadcmd;
 	vk_image_t target;
@@ -2324,63 +2411,15 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 		tex->vkdescriptor = VK_NULL_HANDLE;
 		return true;
 	}
-	VKBE_RT2D_Forget(tex);
 
-	fence = VK_FencedBegin(VK_TextureLoaded, sizeof(*fence));
-	fence->mips = mipcount;
-	vkloadcmd = fence->w.cbuf;
-
-	//create our target image
-
-	if (tex->vkimage)
-	{
-		if (tex->vkimage->width != mips->mip[0].width ||
-			tex->vkimage->height != mips->mip[0].height ||
-			tex->vkimage->layers != layers ||
-			tex->vkimage->mipcount != mipcount ||
-			tex->vkimage->encoding != encoding ||
-			tex->vkimage->type != mips->type ||
-			(tex->vkimage->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != rtusage)
-		{
-			VK_AtFrameEnd(VK_DestroyVkTexture_Delayed, tex->vkimage, sizeof(*tex->vkimage));
-//			vkDeviceWaitIdle(vk.device);	//erk, we can't cope with a commandbuffer poking the texture while things happen
-//			VK_FencedCheck();
-//			VK_DestroyVkTexture(tex->vkimage);
-			Z_Free(tex->vkimage);
-			tex->vkimage = NULL;
-		}
-	}
-
-	if (tex->vkimage)
-	{
-		target = *tex->vkimage;	//can reuse it
-		Z_Free(tex->vkimage);
-		//we're meant to be replacing the entire thing, so we can just transition from undefined here
-//		set_image_layout(vkloadcmd, target.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT);
-
-		{
-			//images have weird layout representations.
-			//we need to use a side-effect of memory barriers in order to convert from one layout to another, so that we can actually use the image.
-			VkImageMemoryBarrier imgbarrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-			imgbarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-			imgbarrier.newLayout = target.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-			imgbarrier.image = target.image;
-			imgbarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-			imgbarrier.subresourceRange.baseMipLevel = 0;
-			imgbarrier.subresourceRange.levelCount = mipcount;
-			imgbarrier.subresourceRange.baseArrayLayer = 0;
-			imgbarrier.subresourceRange.layerCount = arraylayers;
-			imgbarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			imgbarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-			// A live mask may have been sampled in either shader, or uploaded
-			// twice before its first draw. Discarding contents doesn't order reuse.
-			imgbarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-			imgbarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-			vkCmdPipelineBarrier(vkloadcmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-				VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imgbarrier);
-		}
-	}
+	// Keep the published image intact until both the destination and staging
+	// storage exist. A failed allocation must not submit a layout transition.
+	updating = tex->vkimage && tex->vkimage->width == mips->mip[0].width &&
+		tex->vkimage->height == mips->mip[0].height && tex->vkimage->layers == layers &&
+		tex->vkimage->mipcount == mipcount && tex->vkimage->encoding == encoding &&
+		tex->vkimage->type == mips->type && (tex->vkimage->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == rtusage;
+	if (updating)
+		target = *tex->vkimage;
 	else
 	{
 		// This upload path uses a buffer-to-image copy even for textures
@@ -2391,26 +2430,6 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 		{
 			VK_DestroyVkTexture(&target);
 			return false;	// Don't publish a texture without allocated storage or a view.
-		}
-
-		{
-			//images have weird layout representations.
-			//we need to use a side-effect of memory barriers in order to convert from one layout to another, so that we can actually use the image.
-			VkImageMemoryBarrier imgbarrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-			imgbarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-			imgbarrier.newLayout = target.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-			imgbarrier.image = target.image;
-			imgbarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-			imgbarrier.subresourceRange.baseMipLevel = 0;
-			imgbarrier.subresourceRange.levelCount = mipcount;
-			imgbarrier.subresourceRange.baseArrayLayer = 0;
-			imgbarrier.subresourceRange.layerCount = arraylayers;
-			imgbarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			imgbarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-			imgbarrier.srcAccessMask = 0;
-			imgbarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-			vkCmdPipelineBarrier(vkloadcmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imgbarrier);
 		}
 	}
 
@@ -2430,24 +2449,40 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	bci.queueFamilyIndexCount = 0;
 	bci.pQueueFamilyIndices = NULL;
 
-	//FIXME: nvidia's vkCreateBuffer ends up calling NtYieldExecution.
-	//which is basically a waste of time, and its hurting framerates.
-
-	//create+map the staging buffer
-	VkAssert(vkCreateBuffer(vk.device, &bci, vkallocationcb, &fence->stagingbuffer));
-	vkGetBufferMemoryRequirements(vk.device, fence->stagingbuffer, &mem_reqs);
-	memAllocInfo.allocationSize = mem_reqs.size;
-	memAllocInfo.memoryTypeIndex = vk_find_memory_require(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-	if (VK_SUCCESS != vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &fence->stagingmemory))
+	if (!VK_TextureStage(&stage, &bci, updating && mips->type == PTI_2D && mipcount == 1, &mapdata))
 	{
-		VK_FencedSubmit(fence);
-		return false;	//some sort of oom error?
+		if (!updating)
+			VK_DestroyVkTexture(&target);
+		return false;
 	}
-	DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)fence->stagingmemory, "VK_LoadTextureMips");
-	VkAssert(vkBindBufferMemory(vk.device, fence->stagingbuffer, fence->stagingmemory, 0));
-	VkAssert(vkMapMemory(vk.device, fence->stagingmemory, 0, bci.size, 0, &mapdata));
-	if (!mapdata)
-		Sys_Error("Unable to map staging image\n");
+	if (updating)
+		VKBE_RT2D_Forget(tex);
+	else
+		VK_DestroyTexture(tex);	// defer the replaced image until its frame completes
+	fence = VK_FencedBegin(VK_TextureLoaded, sizeof(*fence));
+	fence->stage = stage;
+	vkloadcmd = fence->w.cbuf;
+	{
+		VkImageMemoryBarrier imgbarrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+		VkPipelineStageFlags src = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+		imgbarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		imgbarrier.newLayout = target.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		imgbarrier.image = target.image;
+		imgbarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		imgbarrier.subresourceRange.levelCount = mipcount;
+		imgbarrier.subresourceRange.layerCount = arraylayers;
+		imgbarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		imgbarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		if (updating)
+		{
+			// A live mask may have been sampled in either shader, or uploaded
+			// twice before its first draw. Discarding contents doesn't order reuse.
+			imgbarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+			src = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+		}
+		imgbarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		vkCmdPipelineBarrier(vkloadcmd, src, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imgbarrier);
+	}
 
 	bci.size = 0;
 	for (i = 0; i < mipcount; i++)
@@ -2484,10 +2519,11 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 		region.imageExtent.width = mips->mip[i].width;
 		region.imageExtent.height = mips->mip[i].height;
 		region.imageExtent.depth = volume ? mips->mip[i].depth : 1;
-		vkCmdCopyBufferToImage(vkloadcmd, fence->stagingbuffer, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+		vkCmdCopyBufferToImage(vkloadcmd, fence->stage.buffer, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 		bci.size += bytes;
 	}
-	vkUnmapMemory(vk.device, fence->stagingmemory);
+	if (!fence->stage.mapped)
+		vkUnmapMemory(vk.device, fence->stage.memory);
 
 	//layouts are annoying. and weird.
 	{
@@ -2519,7 +2555,8 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 
 	tex->vkdescriptor = VK_NULL_HANDLE;
 
-	tex->vkimage = Z_Malloc(sizeof(*tex->vkimage));
+	if (!updating)
+		tex->vkimage = Z_Malloc(sizeof(*tex->vkimage));
 	*tex->vkimage = target;
 
 	return true;
@@ -3729,6 +3766,41 @@ static struct vk_rendertarg *VK_PostProcessTarget(struct vk_rendertarg *source,
 	return target;
 }
 
+// P2403: finish all scratch passes before opening the composite's destination.
+static struct vk_rendertarg *VK_BloomPass(struct vk_rendertarg *rt, struct vk_rendertarg *screen,
+	const pxrect_t *rect, qboolean *sampleexposure)
+{
+	shader_t *composite;
+	r_refdef.flags &= ~RDF_BLOOM;
+	if (!r_refdef.vrect.width || !r_refdef.vrect.height)
+		return rt;
+	if (*sampleexposure && r_autoexposure_prebloom.ival && rt != screen)
+	{
+		if (rt->rpassflags & RP_FP16)
+		{
+			// Use a display-format preview only for the 8-bit exposure sampler.
+			shader_t *preview = R_RegisterShader("fte_ae_preview", 0,
+				"{ program default2d { map $sourcecolour nodepthtest } }");
+			vk.sourcecolour = &rt->q_colour;
+			R2D_ImageColours(1, 1, 1, 1);
+			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height,
+				0, 0, 1, 1, preview);
+			*sampleexposure = !VKAE_Copy(screen, screen, rect->x, rect->y, rect->width, rect->height);
+		}
+		else
+			*sampleexposure = !VKAE_Copy(screen, rt, 0, 0, rt->width, rt->height);
+	}
+	composite = VK_PrepareBloom(&rt->q_colour);
+	rt = VK_PostProcessTarget(rt, screen, rect, "bloom");
+	if (rt != screen)
+		VKBE_RT_Begin(rt);
+	R2D_ScalePic(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, composite);
+	R2D_Flush();
+	if (rt != screen)
+		VKBE_RT_End(rt);
+	return rt;
+}
+
 //FTESurf Patch 2371: r_upscale's FSR 1 (GL's Patch 2365) with shaders/vulkan/ftesurf_fsr.glsl. As GL: after r_taa (which
 //does not run at a render scale), before the other post passes, which already run at the output rect
 //(VK_PostProcessTarget): EASU to that rect, then RCAS unless r_upscale_sharpen is 0, straight to the screen if no post pass
@@ -4038,7 +4110,7 @@ void	VK_R_RenderView				(void)
 		if (r_fxaa.ival) //overlays will have problems.
 			r_refdef.flags |= RDF_ANTIALIAS;
 
-		if (R_CanBloom())
+		if (r_postprocess.ival && R_CanBloom())
 			r_refdef.flags |= RDF_BLOOM;
 
 		if (r_dither.ival || (use_scene_gamma && (v_gamma.value != 1 || v_contrast.value != 1 ||
@@ -4288,6 +4360,8 @@ void	VK_R_RenderView				(void)
 			if (rt != rtscreen)
 				VKBE_RT_End(rt);
 		}
+		if ((r_refdef.flags & RDF_BLOOM) && R_SourceBloom())
+			rt = VK_BloomPass(rt, rtscreen, &screenrect, &sampleexposure);
 		if (r_refdef.flags & RDF_COLOURCORRECT)
 		{
 			r_refdef.flags &= ~RDF_COLOURCORRECT;
@@ -4349,31 +4423,7 @@ void	VK_R_RenderView				(void)
 				VKBE_RT_End(rt);
 		}
 		if (r_refdef.flags & RDF_BLOOM)
-		{
-			if (sampleexposure && r_autoexposure_prebloom.ival && rt != rtscreen)
-			{
-				if (rt->rpassflags & RP_FP16)
-				{
-					// Read the same display-format pre-bloom picture as GL. Do not
-					// round the draw's HDR source merely to feed the 8-bit sampler.
-					shader_t *preview = R_RegisterShader("fte_ae_preview", 0,
-						"{ program default2d { map $sourcecolour nodepthtest } }");
-					vk.sourcecolour = &rt->q_colour;
-					R2D_ImageColours(1, 1, 1, 1);
-					R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height,
-						0, 0, 1, 1, preview);
-					sampleexposure = !VKAE_Copy(rtscreen, rtscreen, screenrect.x, screenrect.y, screenrect.width, screenrect.height);
-				}
-				else
-					sampleexposure = !VKAE_Copy(rtscreen, rt, 0, 0, rt->width, rt->height);
-			}
-			extern cvar_t r_capturelog;
-			if (r_capturelog.ival && !r_refdef.recurse)
-				Con_Printf("[capture] VK post bloom %ux%u -> %ix%i\n",
-					rt->width, rt->height, screenrect.width, screenrect.height);
-			VK_R_BloomBlend(&rt->q_colour, r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height);
-			rt = rtscreen;
-		}
+			rt = VK_BloomPass(rt, rtscreen, &screenrect, &sampleexposure);
 	}
 	else if ((r_refdef.flags & RDF_RENDERSCALE) && rt != rtscreen)
 	{
@@ -7160,6 +7210,7 @@ void VK_Shutdown(void)
 	// Queue cube destruction before the swapchain drains frame-end jobs.
 	VKBE_RT_Gen_Cube(&vk_rt_cubemap, 0);
 	VK_DestroySwapChain();
+	VK_FreeTextureStages();
 
 	for (i = 0; i < countof(postproc); i++)
 		VKBE_RT_Gen(&postproc[i], NULL, 0, 0, false, RT_IMAGEFLAGS);

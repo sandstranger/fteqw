@@ -832,6 +832,7 @@ static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trm
 	qboolean wasstartsolid = trace->startsolid;
 	vec3_t botcorner;	//P216: the player box's lowest corner along the aperture's up
 	float aperturebottom;	//P216: the opening's own bottom edge, with no box slop on it
+	qboolean rolled, jambs;
 	float feetdist;
 	// Contact portals are in front of their surface; they never carve a brush.
 	if (portal->isportal == PM_PORTAL_CONTACT)
@@ -928,6 +929,13 @@ static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trm
 	   deciding where the hole is.  This is the line the doorway FLOOR sits on, and
 	   no amount of player height may be allowed to move it. */
 	aperturebottom = planes[5][3];
+	// A quarter-turn puts the floor on a RIGHT edge, not local -up.
+	// Use the four actual supports for both stationary and swept tests. A
+	// backed wall may be carved along the normal, never through the rim.
+	rolled = linked && movevars.sourceversion >= 20 && fabs(planes[3][2]) > 0.99999f;
+	// An upright doorway can cut the backing wall but not the two
+	// perpendicular corridor walls. Keep P206's vertical jump clearance.
+	jambs = linked && movevars.sourceversion >= 21 && fabs(planes[5][2]) > 0.99999f;
 	for (plane = 0; plane < 3; plane++)
 		botcorner[plane] = (planes[5][plane] >= 0) ? trmin[plane] : trmax[plane];
 	VectorCopy(planes[5], planes[6]);
@@ -984,7 +992,7 @@ static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trm
 			   PLANE, the thing camera_transform mirrors about, and it does not
 			   belong to the box. */
 			for (k = 0; k < 3; k++)
-				corner[k] = (trmin[k] + trmax[k]) * 0.5;
+				corner[k] = (rolled || (jambs && plane <= 3)) ? (planes[plane][k] >= 0 ? trmin[k] : trmax[k]) : (trmin[k] + trmax[k]) * 0.5;
 			planes[plane][3] -= DotProduct(corner, planes[plane]);
 		}
 		if (d - planes[plane][3] >= 0)
@@ -1003,7 +1011,7 @@ static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trm
 		float ds = DotProduct(start, planes[plane]) - planes[plane][3];
 		float de = DotProduct(end, planes[plane]) - planes[plane][3];
 		float frac;
-		if (ds >= 0 && de < 0)
+		if ((ds >= 0 || (rolled && plane >= 2 && ds >= -(1/32.0) && de < ds)) && de < 0)
 		{
 			frac = (ds - (1/32.0)) / (ds - de);
 			if (frac < bestfrac)
@@ -1026,7 +1034,7 @@ static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trm
 	   through the sill: the ground probe found nothing and gravity's move ended
 	   inside the real floor, which the move check refused every tick. Only an
 	   upright door's bottom edge is a floor; tilted doors keep mover 4's sweep. */
-	if (linked && movevars.sourceversion >= 5 && planes[5][2] >= 0.7f)
+	if (linked && movevars.sourceversion >= 5 && planes[5][2] >= 0.7f && !rolled)
 	{
 		float ds = DotProduct(start, planes[6]) - planes[6][3];
 		float de = DotProduct(end, planes[6]) - planes[6][3];
@@ -1072,7 +1080,7 @@ static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trm
 	for (plane = 0; plane < 3; plane++)
 		botcorner[plane] = (planes[5][plane] >= 0) ? trmin[plane] : trmax[plane];
 	feetdist = DotProduct(worldpos, planes[5]) + DotProduct(botcorner, planes[5]);
-	if (feetdist < aperturebottom - (1/32.0))
+	if (!rolled && feetdist < aperturebottom - (1/32.0))
 	{
 		PM_PortalCSGReport(entnum, 5, feetdist - aperturebottom);
 		return;		//under the opening: that is the floor, not the wall it is set into
@@ -1521,6 +1529,8 @@ trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidm
 	trace_t		trace, total;
 	int			i, j;
 	physent_t	*pe;
+	vec3_t rimclear;
+	qboolean rim = false;
 
 	pm_carveexit_frac = -1;
 	if (contact)
@@ -1716,7 +1726,24 @@ trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidm
 						clearfrac = (PM_CONTACT_PLANE - front) / normalmove;
 						VectorInterpolate(start, clearfrac, end, nearend);
 					}
-					if (PM_ContactWallTrace(pe, gate, start, nearend, &reduced) && !reduced.startsolid && !reduced.allsolid)
+					if (!PM_ContactWallTrace(pe, gate, start, nearend, &reduced))
+					{
+						// The actual walk or fall leaves the oval before a transfer
+						// or full hull clearance. Spend this move backing out of
+						// the wall instead of pinning the player in startsolid.
+						// Never displace a ground probe or a speculative trace.
+						if (contact && trace.startsolid && front < 0)
+						{
+							vec3_t mins, maxs;
+							if (PM_ContactWallHull(gate, start, start, mins, maxs))
+							{
+								VectorMA(start, PM_CONTACT_PLANE - front, f, rimclear);
+								rim = true;
+							}
+						}
+						continue;
+					}
+					if (!reduced.startsolid && !reduced.allsolid)
 					{
 						if (clearfrac < 1 && reduced.fraction == 1)
 						{
@@ -1814,7 +1841,19 @@ trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidm
 
 //	//this is needed to avoid *2 friction. some id bug.
 	if (total.startsolid)
+	{
+		// Wait until the whole trace is done before reusing its memo.
+		// Ordinary trace includes props and cannot itself request rim
+		// recovery. The final position must also fit at full size.
+		if (rim && total.entnum == 0)
+		{
+			trace_t escape = PM_PlayerTrace(start, rimclear, solidmask);
+			if (escape.fraction == 1 && !escape.startsolid && !escape.allsolid &&
+				PM_TestPlayerPosition(rimclear, true))
+				return escape;
+		}
 		total.fraction = 0;
+	}
 	return PM_CarveExitRest(total, start, end, solidmask);
 }
 

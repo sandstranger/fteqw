@@ -1388,6 +1388,7 @@ typedef struct
 	*/
 	float refractamount, reflectamount;
 	float bluramount;	//FTESurf Patch 866
+	qboolean localrefract;	// a picture behind the glass, not the scene capture
 	qboolean blurrefract;	//FTESurf Patch 877: Water's BLURRY_REFRACT, the only path that applies $refracttint
 	qboolean nowritez;	//FTESurf Patch 878: Refract's $nowritez
 	qboolean alpha_set;	//FTESurf Patch 878: $alpha was given (alphaval 0 also means unset)
@@ -1769,6 +1770,7 @@ the default cubemap at 0.6. 147 HL2 and 9 CS:S materials carry these blocks (mos
 Returns 0..2 (lower wins) or -1.
 */
 qboolean vmt_hdrmap = true;	//Source enables HDR only on a map with HDR lighting; mod_vbsp.c sets it from usehdr
+qboolean vmt_ldrprobes;	//P2402: set alongside vmt_hdrmap before resolving named cubemaps
 static int VMT_FallbackRank(const char *type, const char *key)
 {
 	static const char *suffix[3] = {"hdr_dx9", "hdr", "dx9"};
@@ -2522,10 +2524,12 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 		if (pg)
 		{
 			static const char weapon[] = "models/weapons/v_models/v_portalgun/";
+			static const char held[] = "models/weapons/w_models/portalgun/";
 			char *p;
 			for (p = value; *p; ++p)
 				if (*p == '\\') *p = '/';
-			if (!Q_strncasecmp(value, weapon, sizeof(weapon)-1) && strlen(value) + 12 < sizeof(value))
+			if ((!Q_strncasecmp(value, weapon, sizeof(weapon)-1) || !Q_strncasecmp(value, held, sizeof(held)-1)) &&
+				strlen(value) + 12 < sizeof(value))
 			{
 				memmove(value + 12, value, strlen(value) + 1);
 				memcpy(value, pg, 12);
@@ -2959,6 +2963,8 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 			st->refractamount = atof(value);
 			st->refractamount_set = true;
 		}
+		else if (!Q_strcasecmp(key, "$localrefract"))
+			st->localrefract = !!atoi(value);
 		else if (!Q_strcasecmp(key, "$bluramount"))
 			st->bluramount = atof(value);	//FTESurf Patch 866: Refract's BLUR combo; water.glsl has no blur stage
 		else if (!Q_strcasecmp(key, "$nowritez"))
@@ -3301,7 +3307,7 @@ static void VMT_NoSnow(const vmtstate_t *st, char *progargs, size_t size)
   cubemap build makes -- the literal env_cubemap, and the names vbsp patches in for it: maps/<map>/c<x>_<y>_<z> and
   maps/<map>/cubemapdefault (".vtf" / ".hdr" optional). A map compiled without buildcubemaps ships vbsp's stand-in for
   all of them, a bright sky picture (surf_fruits: average ~200/255), and every such surface mirrors it at full tint.*/
-static qboolean VMT_EnvmapBuildDependent(const char *e)
+static qboolean VMT_EnvmapBuildDependent(const char *e, qboolean include_default)
 {
 	const char *b;
 	int n = 0;
@@ -3312,7 +3318,7 @@ static qboolean VMT_EnvmapBuildDependent(const char *e)
 	b = strrchr(e, '/');
 	b = b ? b + 1 : e;
 	if (!Q_strncasecmp(b, "cubemapdefault", 14))
-		return !b[14] || b[14] == '.';
+		return include_default && (!b[14] || b[14] == '.');
 	if (*b != 'c' && *b != 'C')
 		return false;
 	for (b++; ; b++)
@@ -3604,7 +3610,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 			//FTESurf Patch 2320: a cube that exists only once the mapper builds cubemaps. On a map that never did,
 			//the shaders scale it by hl2_envmap_unbuilt (read at draw time, so a material shared with a map that
 			//did build its cubemaps stays at full strength there).
-			if (VMT_EnvmapBuildDependent(st->envmap) && strlen(progargs) + 12 < sizeof(progargs))
+			if (VMT_EnvmapBuildDependent(st->envmap, true) && strlen(progargs) + 12 < sizeof(progargs))
 				Q_strlcat(progargs, "#ENVDEFAULT", sizeof(progargs));
 		}
 	}
@@ -5359,6 +5365,10 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 			}
 			if (*st->refracttinttexture)
 				Q_strlcat(args, "#TINTTEX", sizeof(args));
+			// Only a real base texture can use the pane's UVs. Never pin a
+			// $currentrender capture to a model when the texture is absent.
+			if (st->localrefract && !st->basedefaulted)
+				Q_strlcat(args, "#LOCALREFRACT", sizeof(args));
 			if ((int)st->bluramount >= 1)	//an integer combo clamped to 0..1 (refract_dx9_helper.cpp:92-105)
 				Q_strlcat(args, "#BLUR", sizeof(args));
 			if (!*nm)
@@ -5948,6 +5958,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		and a second only when the first misses.
 		*/
 		char cube[MAX_QPATH], hdr[MAX_QPATH];
+		const char *variant = "";
 		const char *pfx = strcmp(st->envmap, "materials/")?"materials/":"";
 		Q_snprintfz(cube, sizeof(cube), "%s%s.vtf", pfx, st->envmap);
 		Q_snprintfz(hdr, sizeof(hdr), "%s%s.hdr.vtf", pfx, st->envmap);
@@ -5955,6 +5966,9 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		{	//FTESurf Patch 1771: a map's named cubemap whose LDR file is VBSP's black placeholder and whose .hdr.vtf holds the
 			//bake (bhop_canals: all 412 .vtf black) -- Patch 1559's rule for the nearest cubemap, here for the 830 patched
 			//materials that name theirs, so the windows reflect the sky
+			// Only a rescued map bake, not an authored HDR texture or a missing LDR file.
+			if (vmt_ldrprobes && VMT_EnvmapBuildDependent(st->envmap, false))
+				variant = "$ldrcube:";
 			vmt_stat_hdrenvmap++;
 			Q_strlcpy(cube, hdr, sizeof(cube));
 		}
@@ -5969,7 +5983,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 				Q_strlcpy(cube, hdr, sizeof(cube));
 			}
 		}
-		Q_strlcatfz(script, &offset, sizeof(script),	"\treflectcube \"%s\"\n", cube);
+		Q_strlcatfz(script, &offset, sizeof(script),	"\treflectcube \"%s%s\"\n", variant, cube);
 	}
 	/*
 	FTESurf Patch 268 B: the literal $envmap "env_cubemap" -- the sentinel.
@@ -6106,6 +6120,46 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		plugfuncs->Free(st->sourcefile);
 	}
 }
+// P2400: Source bakes maps/<map>/<material>_x_y_z VMTs for reflections.
+// Some repacks drop the patches. Only reuse a base the world itself names;
+// a numeric suffix alone isn't proof that two materials are related.
+static char *VMT_WorldFallback(const char *name, const char *postfix)
+{
+	char key[MAX_QPATH], path[MAX_QPATH*2], *base, *p, *digits;
+	int i;
+
+	if (strlen(name) >= sizeof(key))
+		return NULL;
+	VMT_ColourKey(name, key, sizeof(key));
+	if (VMT_MapColourSlot(key, false) < 0)
+		return NULL;
+	// The prefix can be part of the texdata name AND the pack path.
+	if (!Q_strncasecmp(name, "materials/", 10) &&
+		!Q_snprintfz(path, sizeof(path), "materials/%s%s", name, postfix))
+	{
+		char *file = fsfuncs->LoadFile(path, NULL);
+		if (file)
+			return file;
+	}
+	if (strncmp(key, "maps/", 5) || !(base = strchr(key+5, '/')) || base == key+5)
+		return NULL;
+	// Repacked maps keep the original map's directory in their texdata.
+	base++;
+	for (i = 0; i < 3; i++)
+	{
+		if (!(p = strrchr(base, '_')))
+			return NULL;
+		digits = p + 1 + (p[1] == '-');
+		if (!*digits || digits[strspn(digits, "0123456789")])
+			return NULL;
+		*p = 0;
+	}
+	if (!strchr(base, '/') || VMT_MapColourSlot(base, false) < 0 ||
+		Q_snprintfz(path, sizeof(path), "materials/%s.vmt", base))
+		return NULL;
+	return fsfuncs->LoadFile(path, NULL);
+}
+
 static qboolean VMT_ReadVMT(const char *fname, vmtstate_t *st)
 {
 	char *line, *file = NULL;
@@ -6190,6 +6244,9 @@ static qboolean VMT_ReadVMT(const char *fname, vmtstate_t *st)
 	Q_snprintfz(token, sizeof(token), "%s%s%s", prefix, fname, postfix);
 
 	file = fsfuncs->LoadFile(token, NULL);
+	// Never replace a parse error or reinterpret a patch's explicit include.
+	if (!file && !st->filefound && (!Q_strncasecmp(fname, "materials/", 10) || !Q_strncasecmp(fname, "maps/", 5)))
+		file = VMT_WorldFallback(fname, postfix);
 	if (file)
 	{
 		st->filefound = true;	//FTESurf Patch 181, see the field's comment

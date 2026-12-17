@@ -917,7 +917,7 @@ static qboolean WPhys_PushAngles (world_t *w, wedict_t *pusher, vec3_t move, vec
 	for (e = 1; e < w->num_edicts; e++)
 	{
 		check = WEDICT_NUM_PB(w->progs, e);
-		if (ED_ISFREE(check))
+		if (ED_ISFREE(check) || !World_PuzzleAllows(pusher, check) || !World_PuzzleAllows(check, pusher))
 			continue;
 
 		if (check->v->movetype == MOVETYPE_PUSH
@@ -1128,7 +1128,7 @@ qboolean WPhys_Push (world_t *w, wedict_t *pusher, vec3_t move, vec3_t amove)
 	for (e=1 ; e<w->num_edicts ; e++)
 	{
 		check = WEDICT_NUM_PB(w->progs, e);
-		if (ED_ISFREE(check))
+		if (ED_ISFREE(check) || !World_PuzzleAllows(pusher, check) || !World_PuzzleAllows(check, pusher))
 			continue;
 		if (check->v->movetype == MOVETYPE_PUSH
 		|| check->v->movetype == MOVETYPE_NONE
@@ -3038,9 +3038,73 @@ void SV_ReportMoveVars(void)
   fixed by the BSP, unlike entity props (mover 17's review 1), so the run and its replay agree on which.*/
 int SV_SourceVersion(void)
 {
-	if (PMSRC_VERSION == 19 && !(sv.world.worldmodel && sv.world.worldmodel->scaledprops))
-		return 18;
+	if (PMSRC_VERSION == 21 && !sv.linkeddoors)
+		return sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18;
 	return PMSRC_VERSION;
+}
+
+/* Select once from the spawn text, not from the current set of open doors.
+   Include overrides and inactive doors. Never change the pin mid-run. */
+static void SV_ScanLinkedDoors(const char *entities)
+{
+	// Use the spawn reader: it consumes even an oversized or escaped value
+	// in full. COM_ParseOut can stop in its middle and lose key alignment.
+	char *QCC_COM_Parse(const char *data);
+	extern char qcc_token[];
+	qboolean linked = false, rolled = false;
+	int depth = 0;
+	while ((entities = QCC_COM_Parse(entities)))
+	{
+		if (!strcmp(qcc_token, "{"))
+		{
+			if (++depth == 1)
+				linked = rolled = false;
+		}
+		else if (!strcmp(qcc_token, "}"))
+		{
+			if (depth && !--depth && linked)
+			{
+				sv.linkeddoors = true;
+				if (rolled)
+				{
+					sv.rolleddoors = true;
+					return;
+				}
+			}
+		}
+		else if (depth == 1)
+		{
+			size_t len = strlen(qcc_token);
+			qboolean classname, angles;
+			while (len && qcc_token[len-1] == ' ')
+				qcc_token[--len] = 0;
+			classname = !Q_strcasecmp(qcc_token, "classname");
+			angles = !Q_strcasecmp(qcc_token, "angles");
+			if (!(entities = QCC_COM_Parse(entities)))
+				break;
+			if (classname)
+				linked = !Q_strcasecmp(qcc_token, "linked_portal_door");
+			else if (angles)
+			{
+				vec3_t ang, right;
+				rolled = false;
+				if (sscanf(qcc_token, "%f %f %f", &ang[0], &ang[1], &ang[2]) == 3)
+				{
+					AngleVectors(ang, NULL, right, NULL);
+					rolled = fabs(right[2]) > 0.99999f;
+				}
+			}
+		}
+	}
+}
+
+void SV_SelectPortalMover(const char *entities)
+{
+	sv.linkeddoors = sv.rolleddoors = false;
+	if (Q_strcasestr(entities, "linked_portal_door"))
+		SV_ScanLinkedDoors(entities);
+	Cvar_ForceSet(&pm_sourceversion, va("%d", SV_SourceVersion()));
+	SV_SetSourceMoveVars();
 }
 void SV_SetSourceMoveVars(void)
 {
