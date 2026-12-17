@@ -61,6 +61,8 @@ static shader_t *bloomrescale;
 static shader_t *bloomblur;
 static shader_t *bloomfinal;
 static shader_t *bloomfilterhalf, *bloomblurboth;	//tile gpus
+static shader_t *bloomfinalfxaa;	//FTESurf: TBDR: the composite with r_fxaa's antialias of the scene in it (r_bloomfxaa)
+qboolean r_bloomfxaa;	//FTESurf: TBDR: gl_rmain.c sets it for a composite that antialiases too
 
 #define MAXLEVELS 16
 texid_t pingtex[2][MAXLEVELS];
@@ -77,6 +79,7 @@ static void R_InitBloomTextures(void)
 	bloomfilter = NULL;
 	bloomblur = NULL;
 	bloomfinal = NULL;
+	bloomfinalfxaa = NULL;
 	bloomfilterhalf = bloomblurboth = NULL;
 	scrwidth = 0, scrheight = 0;
 
@@ -254,6 +257,28 @@ static void R_SetupBloomTextures(int w, int h)
 				"map $upperoverlay\n"
 			"}\n"
 		"}\n");
+	bloomfinalfxaa = R_RegisterShader("bloom_final_fxaa", SUF_NONE,
+		"{\n"
+			"cull none\n"
+			"program bloom_final#FXAA\n"
+			"{\n"
+				"map $sourcecolour\n"
+			"}\n"
+			"{\n"
+				"map $diffuse\n"
+			"}\n"
+			"{\n"
+				"map $loweroverlay\n"
+			"}\n"
+			"{\n"
+				"map $upperoverlay\n"
+			"}\n"
+		"}\n");
+}
+//FTESurf: TBDR: the composite can antialias (r_bloomfxaa): the legacy glow, its program built
+qboolean R_BloomFxaaReady(void)
+{
+	return !R_SourceBloom() && bloomfinalfxaa && bloomfinalfxaa->prog;
 }
 qboolean R_CanBloom(void)
 {
@@ -560,15 +585,18 @@ combine:
 	VectorCopy(saved, r_worldentity.glowmod);
 	BE_SelectEntity(&r_worldentity);
 
-	bloomfinal->defaulttextures->base			= intex;
-	bloomfinal->defaulttextures->loweroverlay	= (i >= 2)?pingtex[0][i-2]:0;
-	bloomfinal->defaulttextures->upperoverlay	= (i >= 3)?pingtex[0][i-3]:0;
+	{	//FTESurf: TBDR: or the composite that antialiases the scene as it adds the glow (r_bloomfxaa)
+		shader_t *fin = (r_bloomfxaa && R_BloomFxaaReady()) ? bloomfinalfxaa : bloomfinal;
+		fin->defaulttextures->base			= intex;
+		fin->defaulttextures->loweroverlay	= (i >= 2)?pingtex[0][i-2]:0;
+		fin->defaulttextures->upperoverlay	= (i >= 3)?pingtex[0][i-3]:0;
 
-	/*combine them onto the screen*/
-	GLBE_FBO_Pop(oldfbo);
-	GLBE_FBO_Sources(source, r_nulltex);
-	GL_Set2D(false);
-	return bloomfinal;
+		/*combine them onto the screen*/
+		GLBE_FBO_Pop(oldfbo);
+		GLBE_FBO_Sources(source, r_nulltex);
+		GL_Set2D(false);
+		return fin;
+	}
 }
 void R_BloomShutdown(void)
 {

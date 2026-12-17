@@ -96,7 +96,9 @@ extern	cvar_t	scr_fov;
 
 static shader_t *scenepp_rescaled;
 static shader_t *scenepp_antialias;
+static shader_t *scenepp_antialias_gamma;	//FTESurf: TBDR: fxaa with the scene gamma on its taps (r_postfuse)
 static shader_t *scenepp_waterwarp;
+static shader_t *scenepp_waterwarp_fxaa;	//FTESurf: TBDR: the warp with r_fxaa's antialias in it (r_postfuse)
 static shader_t *scenepp_gamma;
 
 // post processing stuff
@@ -633,6 +635,7 @@ static texid_t R_FSR_Pass(texid_t sourcetex, qboolean *rcaslast)
 static void GL_InitSceneProcessingShaders_WaterWarp (void)
 {
 	scenepp_waterwarp = NULL;
+	scenepp_waterwarp_fxaa = NULL;
 	if (gl_config.arb_shader_objects)
 	{
 		scenepp_waterwarp = R_RegisterShader("waterwarp", SUF_NONE,
@@ -651,6 +654,22 @@ static void GL_InitSceneProcessingShaders_WaterWarp (void)
 			);
 		scenepp_waterwarp->defaulttextures->upperoverlay = scenepp_texture_warp;
 		scenepp_waterwarp->defaulttextures->loweroverlay = scenepp_texture_edge;
+		scenepp_waterwarp_fxaa = R_RegisterShader("waterwarp_fxaa", SUF_NONE,
+			"{\n"
+				"program underwaterwarp#FXAA\n"
+				"{\n"
+					"map $sourcecolour\n"
+				"}\n"
+				"{\n"
+					"map $upperoverlay\n"
+				"}\n"
+				"{\n"
+					"map $loweroverlay\n"
+				"}\n"
+			"}\n"
+			);
+		scenepp_waterwarp_fxaa->defaulttextures->upperoverlay = scenepp_texture_warp;
+		scenepp_waterwarp_fxaa->defaulttextures->loweroverlay = scenepp_texture_edge;
 	}
 }
 
@@ -708,6 +727,16 @@ void GL_InitSceneProcessingShaders (void)
 	scenepp_antialias = R_RegisterShader("fte_ppantialias", 0, 
 		"{\n"
 			"program fxaa\n"
+			"affine\n"
+			"{\n"
+				"map $sourcecolour\n"
+				"nodepthtest\n"
+			"}\n"
+		"}\n"
+		);
+	scenepp_antialias_gamma = R_RegisterShader("fte_ppantialias_gamma", 0, 
+		"{\n"
+			"program fxaa#GAMMA\n"
 			"affine\n"
 			"{\n"
 				"map $sourcecolour\n"
@@ -3977,6 +4006,7 @@ void GLR_RenderView (void)
 	qboolean lwcapture = false;	//FTESurf Patch 1914: r_latewarp takes this view's finished picture
 	qboolean lw2view, lwguard = false, scene_depth_drawn = false;
 	qboolean aebloomed = false;	//FTESurf Patch 2196: bloom drew over this view where the exposure could read before it
+	qboolean gammaaa = false;	//FTESurf: TBDR: the antialias takes the scene gamma (r_postfuse)
 	unsigned int lwoutw = vid.pixelwidth, lwouth = vid.pixelheight, vieww = 0, viewh = 0;
 	unsigned int rtflags = IF_NOMIPMAP|IF_CLAMP|IF_RENDERTARGET|IF_NOSRGB;
 	vec2_t lwcrop;
@@ -4657,24 +4687,49 @@ void GLR_RenderView (void)
 	{
 		if (fsrview)
 			sourcetex = R_FSR_Pass(sourcetex, NULL);	//FTESurf Patch 2365: the passes below get the output size
+		//FTESurf: TBDR: r_fxaa under water with nothing between them: the antialias in the warp's pass (underwaterwarp#FXAA)
+		if (r_postfuse.ival && GLBE_TileRenderer() && uwpostproc == scenepp_waterwarp && scenepp_waterwarp_fxaa && scenepp_waterwarp_fxaa->prog &&
+			(r_refdef.flags & (RDF_WATERWARP|RDF_ANTIALIAS)) == (RDF_WATERWARP|RDF_ANTIALIAS) &&
+			!(r_refdef.flags & (RDF_CUSTOMPOSTPROC|RDF_COLOURCORRECT|RDF_SCENEGAMMA|RDF_BLOOM)))
+		{
+			uwpostproc = scenepp_waterwarp_fxaa;
+			r_refdef.flags &= ~RDF_ANTIALIAS;
+		}
 		sourcetex = R_RenderPostProcess (sourcetex, sourcedepth, RDF_WATERWARP, uwpostproc, "rt/$waterwarped");
 		sourcetex = R_RenderPostProcess (sourcetex, sourcedepth, RDF_CUSTOMPOSTPROC, custompostproc, "rt/$postproced");
 		if ((r_refdef.flags & RDF_BLOOM) && R_SourceBloom())
 			sourcetex = GLR_BloomPass(sourcetex, sourcedepth, rtview, lwguard ? lwcrop : NULL, &aebloomed);
 		// Author grade sees Source bloom; display controls still follow the grade.
 		sourcetex = R_RenderPostProcess (sourcetex, sourcedepth, RDF_COLOURCORRECT, ccpostproc, "rt/$colourcorrected");
+		//FTESurf: TBDR: r_fxaa straight after the scene gamma (no glow after them): the gamma on the antialias's taps, one pass
+		gammaaa = r_postfuse.ival && GLBE_TileRenderer() && (r_refdef.flags & (RDF_SCENEGAMMA|RDF_ANTIALIAS)) == (RDF_SCENEGAMMA|RDF_ANTIALIAS) &&
+			!(r_refdef.flags & RDF_BLOOM) && scenepp_antialias_gamma && scenepp_antialias_gamma->prog;
 		if (r_refdef.flags & RDF_SCENEGAMMA)
 		{
 			if (V_UseSceneGamma())
 				R2D_ImageColours (v_gammainverted.ival?v_gamma.value:(1/v_gamma.value), v_contrast.value, v_brightness.value, v_contrastboost.value);
 			else	//FTESurf Patch 1785: here only to dither; the hardware ramp does the gamma
 				R2D_ImageColours (1, 1, 0, 1);
-			sourcetex = R_RenderPostProcess (sourcetex, sourcedepth, RDF_SCENEGAMMA, scenepp_gamma, "rt/$gammaed");
-			R2D_ImageColours (1, 1, 1, 1);
+			if (gammaaa)
+				r_refdef.flags &= ~RDF_SCENEGAMMA;	//its colours stay set for the antialias below
+			else
+			{
+				sourcetex = R_RenderPostProcess (sourcetex, sourcedepth, RDF_SCENEGAMMA, scenepp_gamma, "rt/$gammaed");
+				R2D_ImageColours (1, 1, 1, 1);
+			}
 		}
-		sourcetex = R_RenderPostProcess (sourcetex, sourcedepth, RDF_ANTIALIAS, scenepp_antialias, "rt/$antialiased");
+		//FTESurf: TBDR: r_fxaa with the legacy glow: the antialias in the glow's composite into the window (bloom_final#FXAA)
+		//instead of a full screen pass of its own before it; the glow is taken from the scene before the antialias
+		r_bloomfxaa = (r_refdef.flags & (RDF_ANTIALIAS|RDF_BLOOM)) == (RDF_ANTIALIAS|RDF_BLOOM) && GLBE_TileRenderer() &&
+			r_postfuse.ival && R_BloomFxaaReady();
+		if (r_bloomfxaa)
+			r_refdef.flags &= ~RDF_ANTIALIAS;
+		sourcetex = R_RenderPostProcess (sourcetex, sourcedepth, RDF_ANTIALIAS, gammaaa ? scenepp_antialias_gamma : scenepp_antialias, "rt/$antialiased");
+		if (gammaaa)
+			R2D_ImageColours (1, 1, 1, 1);
 		if (r_refdef.flags & RDF_BLOOM)
 			GLR_BloomPass(sourcetex, sourcedepth, rtview, lwguard ? lwcrop : NULL, &aebloomed);
+		r_bloomfxaa = false;
 	}
 
 	if (R2D_Flush)

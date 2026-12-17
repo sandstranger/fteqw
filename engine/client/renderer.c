@@ -761,6 +761,7 @@ cvar_t r_stains								= CVARFC("r_stains", IFMINIMAL("0","0"),
 												Cvar_Limiter_ZeroToOne_Callback);
 cvar_t r_renderscale						= CVARFD("r_renderscale", "1", CVAR_ARCHIVE, "Provides a way to enable subsampling or super-sampling");
 cvar_t r_fxaa								= CVARFD("r_fxaa", "0", CVAR_ARCHIVE, "Runs a post-procesing pass to strip the jaggies.");
+cvar_t r_postfuse							= CVARD("r_postfuse", "1", "Tile based GPUs: fold post-processing passes into the ones next to them where that gives the same picture (fewer full screen passes). 0: each its own pass, to compare.");
 //FTESurf Patch 2183: temporal anti-aliasing (OpenGL)
 cvar_t r_taa								= CVARFD("r_taa", "0", CVAR_ARCHIVE, "Temporal anti-aliasing: smooths edges and shimmer by blending frames. 0 off, 1 on. Replaces FXAA.");
 cvar_t r_taa_blend							= CVARFD("r_taa_blend", "0.1", CVAR_ARCHIVE, "How much of the newest frame r_taa uses, 0.02 to 1. Lower is smoother but slower to react.");
@@ -2014,6 +2015,7 @@ void Renderer_Init(void)
 	LateWarp_Init();	//FTESurf Patch 1914: r_latewarp
 	Cvar_Register (&r_underwateroverlay, GRAPHICALNICETIES);	//FTESurf Patch 1013
 	Cvar_Register (&r_fxaa, GRAPHICALNICETIES);
+	Cvar_Register (&r_postfuse, GRAPHICALNICETIES);
 	Cvar_Register (&r_taa, GRAPHICALNICETIES);	//FTESurf Patch 2183
 	Cvar_Register (&r_taa_blend, GRAPHICALNICETIES);
 	Cvar_Register (&r_taa_sharpen, GRAPHICALNICETIES);

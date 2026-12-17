@@ -428,6 +428,9 @@ void R_BloomRegister(void);
 qboolean R_CanBloom(void);
 qboolean R_SourceBloom(void);
 shader_t *R_PrepareBloom(texid_t source);
+qboolean R_BloomFxaaReady(void);	//FTESurf: TBDR
+extern qboolean r_bloomfxaa;
+extern cvar_t r_postfuse;	//FTESurf: TBDR: fold post passes into their neighbours (client/renderer.c)
 void R_BloomShutdown(void);
 #endif
 
