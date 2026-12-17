@@ -1239,6 +1239,16 @@ static void PM_ContactWallAperture(const vec3_t up, vec3_t a, vec3_t b)
 	}
 }
 
+// The solid wall throat is a box, independent of the decorative oval.
+// PG_WalkAlign places the centre PG_HH + 8 above the walk-in floor.
+// Measure clearance for the current hull so ducking never moves the sill.
+static float PM_ContactBoxHeight(const physent_t *p, const vec3_t f, const vec3_t u)
+{
+	if (!p->portalshelf || !PM_CONTACT_WALL_AXIAL(f) || fabsf(u[2]) < 0.99999f)
+		return 0;
+	return max(0, p->portalhalf[1] + 8 - 0.5f * (pmove.player_maxs[2] - pmove.player_mins[2]));
+}
+
 static float PM_ContactWallInset(const physent_t *p, const vec3_t normal, float support)
 {
 	if (movevars.sourceversion < 6 || !PM_CONTACT_WALL_AXIAL(normal))
@@ -1254,7 +1264,7 @@ static float PM_ContactWallInset(const physent_t *p, const vec3_t normal, float 
 static qboolean PM_ContactWallHull(const physent_t *p, const vec3_t a, const vec3_t b, vec3_t mins, vec3_t maxs)
 {
 	vec3_t f, r, u, half, centre, d[2];
-	float front, inset, x, y, w, h;
+	float front, inset, x, y, w, h, box;
 	int axis, i;
 	if (p->isportal != PM_PORTAL_CONTACT || p->nonsolid || movevars.physicsmode != PHYSMODE_SOURCE ||
 		movevars.sourceversion < 6 || p->portalhalf[0] <= 0 || p->portalhalf[1] <= 0)
@@ -1276,7 +1286,9 @@ static qboolean PM_ContactWallHull(const physent_t *p, const vec3_t a, const vec
 	VectorSubtract(d[0], p->origin, d[0]);
 	VectorAdd(b, centre, d[1]);
 	VectorSubtract(d[1], p->origin, d[1]);
-	PM_ContactWallAperture(u, d[0], d[1]);
+	box = PM_ContactBoxHeight(p, f, u);
+	if (box) h = box;
+	else PM_ContactWallAperture(u, d[0], d[1]);
 	for (i = 0; i < 2; ++i)
 	{
 		front = DotProduct(d[i], f) - half[axis];
@@ -1284,7 +1296,7 @@ static qboolean PM_ContactWallHull(const physent_t *p, const vec3_t a, const vec
 			return false;
 		x = DotProduct(d[i], r) / w;
 		y = DotProduct(d[i], u) / h;
-		if (x*x + y*y > 1)
+		if (box ? (fabsf(x) > 1 || fabsf(y) > 1) : x*x + y*y > 1)
 			return false;
 	}
 	VectorCopy(pmove.player_mins, mins);
@@ -1301,9 +1313,44 @@ static qboolean PM_ContactWallTrace(physent_t *world, const physent_t *p, vec3_t
 		return false;
 	// A fresh native trace: the ordinary trace memo keys the full hull.
 	world->model->funcs.NativeTrace(world->model, 0, NULL, NULL, a, b, mins, maxs, pmove.capsule, MASK_PLAYERSOLID, trace);
-	// A downward ground probe can aim past the bottom of the oval, but
+	// A downward ground probe can aim past the bottom of the opening, but
 	// actually stop on the floor still inside it. Check the real endpoint.
-	return PM_ContactWallHull(p, a, trace->endpos, mins, maxs);
+	if (PM_ContactWallHull(p, a, trace->endpos, mins, maxs))
+		return true;
+	if (p->portalshelf && !trace->startsolid && !trace->allsolid)
+	{
+		// Only clip the clear prefix, and only while leaning into the
+		// wall. The first crossed face wins, even on a diagonal.
+		vec3_t f, r, u, d, step;
+		float w, h, dx, dz, side, height;
+		int axis;
+		AngleVectors(p->angles, f, r, u);
+		axis = fabsf(f[0]) > 0.5f ? 0 : 1;
+		VectorSubtract(a, p->origin, d);
+		h = PM_ContactBoxHeight(p, f, u);
+		if (!h || DotProduct(d, f) + min(f[axis]*pmove.player_mins[axis], f[axis]*pmove.player_maxs[axis]) >= 0)
+			return false;
+		w = PM_CONTACT_APERTURE * p->portalhalf[0];
+		VectorSubtract(b, a, step);
+		VectorMA(d, 0.5f, pmove.player_mins, d);
+		VectorMA(d, 0.5f, pmove.player_maxs, d);
+		dx = DotProduct(step, r);
+		dz = step[2];
+		side = dx ? ((dx < 0 ? -w : w) - DotProduct(d, r)) / dx : 2;
+		height = dz ? ((dz < 0 ? -h : h) - d[2]) / dz : 2;
+		if (min(side, height) > trace->fraction)
+			return false;
+		memset(trace, 0, sizeof(*trace));
+		if (height <= side)
+			trace->plane.normal[2] = dz < 0 ? 1 : -1;
+		else
+			VectorScale(r, dx < 0 ? 1 : -1, trace->plane.normal);
+		trace->fraction = max(0, min(side, height));
+		VectorMA(a, trace->fraction, step, trace->endpos);
+		trace->plane.dist = DotProduct(trace->endpos, trace->plane.normal);
+		return true;
+	}
+	return false;
 }
 
 qboolean PM_TestPlayerPosition (vec3_t pos, qboolean ignoreportals)
@@ -1370,6 +1417,8 @@ qboolean PM_TestPlayerPosition (vec3_t pos, qboolean ignoreportals)
 					  and that is a trap waiting for the next edit.
 					*/
 					int jstart = pm_portalcsg_scanall.ival ? 0 : i+1;
+					if (i && movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 22)
+						return false; // never carve a packet solid at the exit
 					for (j = jstart; j < pmove.numphysent && trace.allsolid; j++)
 					{
 						physent_t *pp = &pmove.physents[j];
@@ -1489,6 +1538,17 @@ static qboolean PM_ContactPortalHit (const physent_t *pe, const vec3_t a, const 
 {
 	float w = PM_CONTACT_APERTURE * pe->portalhalf[0], h = PM_CONTACT_APERTURE * pe->portalhalf[1];
 	vec3_t entry, end;
+	float box = PM_ContactBoxHeight(pe, f, u);
+	if (box)
+	{
+		// Use exactly the same opening as the wall cut. In particular a
+		// walker in either lower corner must be able to cross back out.
+		if (db >= 0 || da < -PM_CONTACT_BAND || (da < 0 && da - db < 0.001f))
+			return false;
+		*frac = da > 0 ? da / (da - db) : 0;
+		VectorInterpolate(a, *frac, b, entry);
+		return fabsf(DotProduct(entry, r)) <= w && fabsf(entry[2]) <= box;
+	}
 	VectorCopy(a, entry);
 	VectorCopy(b, end);
 	if (movevars.sourceversion >= 6 && PM_CONTACT_WALL_AXIAL(f))
@@ -1524,13 +1584,17 @@ static qboolean PM_ContactPortalHit (const physent_t *pe, const vec3_t a, const 
 	return *frac >= 0 && *frac <= 1;
 }
 
-trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidmask, qboolean *contact)
+static trace_t PM_TraceHullInternal(vec3_t start, vec3_t end, unsigned int solidmask, qboolean *contact, const physent_t *fit)
 {
 	trace_t		trace, total;
 	int			i, j;
 	physent_t	*pe;
 	vec3_t rimclear;
 	qboolean rim = false;
+	qboolean worldonly = movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 22;
+	trace_t obstacle;
+	obstacle.startsolid = false;
+	obstacle.fraction = 1;
 
 	pm_carveexit_frac = -1;
 	if (contact)
@@ -1575,6 +1639,15 @@ trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidm
 		if (pe->forcecontentsmask && !(pe->forcecontentsmask & solidmask))
 			continue;
 
+		if (fit && pe->isportal)
+		{
+			// A fit is clearance up to one aperture, not a traversal. Only
+			// the backing world may be carved. In particular a portal after
+			// a packet solid must never erase that solid's nearer hit.
+			if (pe == fit && total.entnum == 0)
+				PM_PortalCSG(pe, i, pmove.player_mins, pmove.player_maxs, start, end, &total);
+			continue;
+		}
 		if (pe->isportal)
 		{
 			/* FTESurf Patch 203: the portal test now comes FIRST, and splits on
@@ -1686,7 +1759,7 @@ trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidm
 			if (!PM_TransformedHullCheck (pe->model, PE_FRAMESTATE, start, end, pmove.player_mins, pmove.player_maxs, &trace, pe->origin, pe->angles, pe->scale))
 				continue;
 
-			if (i == 0 && (trace.startsolid || trace.fraction < 1))
+			if (!fit && i == 0 && (trace.startsolid || trace.fraction < 1))
 			{
 				for (j = 1; j < pmove.numphysent; ++j)
 				{
@@ -1728,7 +1801,7 @@ trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidm
 					}
 					if (!PM_ContactWallTrace(pe, gate, start, nearend, &reduced))
 					{
-						// The actual walk or fall leaves the oval before a transfer
+						// The actual walk or fall leaves the opening before a transfer
 						// or full hull clearance. Spend this move backing out of
 						// the wall instead of pinning the player in startsolid.
 						// Never displace a ground probe or a speculative trace.
@@ -1772,7 +1845,7 @@ trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidm
 					}
 				}
 			}
-			if (trace.allsolid)
+			if (!fit && trace.allsolid && (!i || !worldonly))
 			{
 				/*
 				  FTESurf Patch 283 -- THE ORDER-DEPENDENT PORTAL CARVE.
@@ -1821,12 +1894,33 @@ trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidm
 			}
 		}
 
+		// A world hit may currently be earlier and later carved away.
+		// Preserve *any* other obstruction regardless of physent order.
+		if (fit && i && (trace.allsolid || trace.startsolid || trace.fraction < 1))
+		{
+			trace.entnum = i;
+			return trace;
+		}
 		if (trace.allsolid)
 			trace.startsolid = true;
 		if (trace.startsolid && pe->isportal)
 			trace.startsolid = false;
 //		if (trace.startsolid)
 //			trace.fraction = 0;
+
+		// A world wall may still be carved. Save the nearest packet hit
+		// separately, even behind that wall: QC doors precede packet
+		// solids on the client but follow them on the server. A door must
+		// neither erase a prop nor hide one by erasing an earlier wall.
+		if (worldonly && i && !pe->isportal)
+		{
+			if (trace.startsolid || (!obstacle.startsolid && trace.fraction < obstacle.fraction))
+			{
+				obstacle = trace;
+				obstacle.entnum = i;
+			}
+			continue;
+		}
 
 	// did we clip the move?
 		// P1929: the surface a contact portal is on stops the hull at the same fraction; the opening wins that tie
@@ -1837,6 +1931,12 @@ trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidm
 			total = trace;
 			total.entnum = i;
 		}
+	}
+
+	if (worldonly && (obstacle.startsolid || (!total.startsolid && obstacle.fraction < 1 && obstacle.fraction <= total.fraction)))
+	{
+		if (obstacle.startsolid) obstacle.fraction = 0;
+		return obstacle;
 	}
 
 //	//this is needed to avoid *2 friction. some id bug.
@@ -1854,7 +1954,17 @@ trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidm
 		}
 		total.fraction = 0;
 	}
-	return PM_CarveExitRest(total, start, end, solidmask);
+	return fit ? total : PM_CarveExitRest(total, start, end, solidmask);
+}
+
+trace_t PM_TurnTrace(vec3_t start, vec3_t end, const physent_t *door)
+{
+	return PM_TraceHullInternal(start, end, MASK_PLAYERSOLID, NULL, door);
+}
+
+trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidmask, qboolean *contact)
+{
+	return PM_TraceHullInternal(start, end, solidmask, contact, NULL);
 }
 
 trace_t PM_PlayerTrace (vec3_t start, vec3_t end, unsigned int solidmask)

@@ -1,5 +1,45 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2441 — Replay cameras and turn estimates, ladder tabs and stick swings (QC only)
+
+**Problem.** Space paused instead of changing demo perspective, playback controls crowded long titles and the replay did not show turn speeds. The ladder count used a fixed offset. Players wanted harmless melee ragdolls and a longer admin stick.
+
+**Change.** Separate spectator eye, collision-limited orbit and free flight from the recorded HUD and playback clock. Enter toggles playback. Measure the transport first, truncate names and move the ladder count below the tabs if needed. Estimate signed degrees per second from a bounded median cluster of recorded yaw steps. Only a recorded turn bit earns the Bind label; Steady is not proof of a key. Add two-sided stick swings, server contact at 160/320 units, checked admin access and cosmetic remote ragdolls, not damage or movement. No engine, protocol or recording changes.
+
+**Verified.** Linux isolated three-VM build and frame check. OpenGL replay probes covered camera cycle, orbit, paused free flight, seek, 4x playback and mouse-contaminated 140/210 turns; stationary, conflicting, erratic and unmarked CS:S turns stayed blank. Both menu tabs checked against overlapping controls at two sizes. Two clients saw the held stick and the attacker saw two ragdolls. Checked wall blocking, local host access and remote denial; longer reach, timed protection and revocation used a synthetic server fixture, not a real linked account. No deployment.
+
+## Patch 2440 — Search and change settings before loading a map (client and menu)
+
+**Problem.** Settings pointed players to an in-game key editor. Graphics and Christmas options also needed a map or the console, and finding an option meant knowing its page.
+
+**Change.** Share action definitions, the graphics table and first-map Christmas migrations between the game and the menu. Search filters the editable rows across all sections. The local menu checks the renderer and water loader, uses the same bounded LateWarp choices, and captures function keys only while rebinding. Keep the fixed Patch notes shortcut usable on reset or reassignment.
+
+**Verified.** Linux client, plugins, server, QC and frame check. In a nested Wayland software GL session, tested search, narrow layout, keyboard and mouse binding, scroll and reset, including native F2 capture and Patch notes on F2 and F5. A restart and local test map read back bindings, turn speed, render scale, LateWarp, snow and an explicit Christmas Off. No Windows or hardware-renderer test.
+
+## Patch 2439 — Walk through the turn and carry the pose through the wall
+
+**Problem.** On noneuclidean a stationary player could look airborne off-centre on a cube, or plant both feet on the lower floor. A quarter-turn fit spent a move on a sideways correction. A practice wall portal used the curved rim as its floor, displaced the external pose and could force chase into first person.
+
+**Change.** The pose uses stationary server support or a footprint probe, rejects boot planes more than a step below the supporting hull, and carries stride through nearby upright crossings. On linked maps Source mover 23 keeps a checked jamb adjustment tentative until that command also crosses and lands. Preserve previous pins and the ordinary 18/19 map selection. Use the same rectangular clearance for solid upright gun openings and their transfer tests, leaving eject mode optional. CSQC submits complementary posed alias surfaces at the two mouths and traces the chase arm through a linked wall. Rebuild client, server and plugins together (entity_t changed); pair with updated QC and reader.
+
+**Verified.** Linux native and three VM builds; on noneuclidean seven stationary edge positions changed from air to planted, the jump still acted, and the hips no longer dropped 36 units. A slow jamb approach kept its lateral position until crossing. Same chase distance at six positions across an elevated link under software GL. Dedicated loopback: one crossing, level exit, then gravity beyond the wall. Extracted C checks include blocked turns, old pins, crouched and standing floor/roof sweeps and 130 complementary mesh cuts. Recording reader tests passed and the local corpus report was unchanged. Hardware GL/Vulkan and a separate spectator under latency still need playtesting.
+
+## Patch 2438 — Fit quarter turns, stand inside gun portals and see your legs
+
+**Problem.** A player hard against the side of a doorway could have enough clearance to enter but not enough height after a quarter turn. A practice portal ejected a player falling inside the mouth. In a long chain of rooms the end view could close, or show an empty room depending on door order. The local model was either hidden or clipped by the exit wall.
+
+**Change.** On linked maps mover 22 checks a sideways approach against the partner's actual width and sweeps the correction before the existing guarded exit. Preserve non-world obstacles in either prediction order. Older pins retain their old behavior. Practice pairs can stop at the rim instead of ejecting; share the mode with admitted movers. Bound visibility retries by the existing camera cap, offer terminal exit eyes to scene culling and allow an extra view where a map needs it at normal depth. Keep the local world pose clear of a gun portal and reuse the walking skeleton for a separate legs-only first-person mesh.
+
+**Verified.** Linux client, server, plugin and three VMs. Dedicated loopback with OpenGL: both corridor views show the far room and cubes, diagonal and straight approaches cross, a high gun portal holds until switched to eject, and first-person legs follow walking and crouching. Collision tests include both entity orders, unequal partners and older pins. Reader corpus and sampled native replay outcomes unchanged. No Windows or Vulkan runtime check. An intermittent single-frame flash on crossing was not reproduced reliably.
+
+## Patch 2437 — Separate snow streaks from video motion blur (OpenGL client, shaders and menu)
+
+**Problem.** Flakes simulated motion by stretching along their travel. Video capture could blur these trails a second time when it blended subframes. Zeroing the stretch duration also lost the player's normal tuning.
+
+**Change.** `r_snow_streaks 0` draws round flakes without changing `r_snow_streak` (seconds) or the snowfall. The replay recorder's Snow streaks (GL) row saves `capture_snow_streaks`: -1 Auto suppresses the stretch only if the actual ffmpeg shutter blends more than one sample; 0 Off suppresses it for every video; 1 As set leaves play settings in effect. Latch the override after successful capture start and clear it on stop. No changes to Vulkan, replay data or the encoder's blur.
+
+**Verified.** Linux build, VM frame checks, MinGW compilation of both changed C files. Live OpenGL menu clicks, normal play off/on and four 1280x720 H.264 exports with `p2437-snow-record.cfg`. Auto with two samples removes long trails; Auto with one sample keeps them. Off and As set worked independently of blur. Each file decoded to 75 frames at 30 fps. The override cleared after each take and the custom length survived. No native Windows run.
+
 ## Patch 2435 — Keep the player clear of portal edges (engine, HL2 and recording reader)
 
 **Problem.** A doorway could carve away a side wall while a shoulder crossed it. Falling or strafing off a practice portal could strand the player in the backing wall. Cube paint could come from a different game than the mesh, and glass lights sampled a local image in screen space.

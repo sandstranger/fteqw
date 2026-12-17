@@ -445,6 +445,8 @@ static void QDECL R_LightmapBicubic_Changed(struct cvar_s *var, char *oldvalue)
 }
 cvar_t r_lightmap_bicubic				= CVARFCD ("r_lightmap_bicubic", "1", CVAR_ARCHIVE, R_LightmapBicubic_Changed, "Smoother shadow and light edges on Source maps. 0 normal, 1 smooth. Applies to the next map loaded or after vid_restart.");
 cvar_t r_lightmap_bicubic_world			= CVARFD ("r_lightmap_bicubic_world", "0", CVAR_NOSAVE|CVAR_NOSET|CVAR_SHADERSYSTEM, "Set by the game; leave it alone. Remembers whether the current map's lighting suits smooth filtering.");
+static cvar_t r_snow_streaks			= CVARFD ("r_snow_streaks", "1", CVAR_ARCHIVE,
+	"OpenGL: stretch falling snow into motion streaks. 0 draws round flakes, 1 uses r_snow_streak seconds. See capture_snow_streaks for video.");
 cvar_t r_snowcover						= CVARFD ("r_snowcover", "0", CVAR_NOSAVE, "Snow on floors. From 0 (none) to 1 (every floor). Ramps and walls stay clear. OpenGL and Vulkan Source world materials.");
 cvar_t r_snowcover_slope				= CVARFD ("r_snowcover_slope", "0.73 0.78", CVAR_NOSAVE, "Two numbers setting how flat a surface must be to get snow: none below the first, full from the second.");
 cvar_t r_lightstylesmooth					= CVARF	("r_lightstylesmooth", "0", CVAR_ARCHIVE);
@@ -1117,6 +1119,12 @@ cvar_t dpcompat_smallerfonts				= CVARFD("dpcompat_smallerfonts", "0", 0, "Mimic
 cvar_t vid_triplebuffer						= CVARAFD ("vid_triplebuffer", "1", "gl_triplebuffer", CVAR_ARCHIVE, "Specifies whether the hardware is forcing tripplebuffering on us, this is the number of extra page swaps required before old data has been completely overwritten.");
 
 cvar_t r_portalrecursion					= CVARFD ("r_portalrecursion", "1", CVAR_ARCHIVE, "How many rooms deep you see through portals: 1 is the room behind a portal, 2 also shows the portal in that room open, and so on. Each level renders the scene again. 0 draws every portal closed.");
+static cvar_t r_portalextra = CVARD("r_portalextra", "0", "Allow the map to open a third linked room at the normal two-room setting. Does not affect water or change saved recursion.");
+int R_PortalDepth(void)
+{
+	return r_portalrecursion.ival == 2 && r_portalextra.ival == 1 ? 3 : r_portalrecursion.ival;
+}
+
 cvar_t r_portaldrawplanes					= CVARD  ("r_portaldrawplanes", "0", "Draw front and back planes in portals. Debug feature.");
 cvar_t r_portalonly							= CVARD  ("r_portalonly", "0", "Don't draw things which are not portals. Debug feature.");
 /* FTESurf Patch 206.  r_portalrecursion bounds the DEPTH of the portal tree and
@@ -1367,6 +1375,7 @@ void GLRenderer_Init(void)
 	Cvar_Register (&r_lerpmuzzlehack, GLRENDEREROPTIONS);
 	Cvar_Register (&r_noframegrouplerp, GLRENDEREROPTIONS);
 	Cvar_Register (&r_portalrecursion, GLRENDEREROPTIONS);
+	Cvar_Register (&r_portalextra, GLRENDEREROPTIONS);
 	Cvar_Register (&r_portaldrawplanes, GLRENDEREROPTIONS);
 	Cvar_Register (&r_portalonly, GLRENDEREROPTIONS);
 	Cvar_Register (&r_portalmaxviews, GLRENDEREROPTIONS);
@@ -2167,6 +2176,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_deluxemapping_cvar, GRAPHICALNICETIES);
 	Cvar_Register (&r_lightmap_bicubic, GRAPHICALNICETIES);	//FTESurf Patch 1275
 	Cvar_Register (&r_lightmap_bicubic_world, GRAPHICALNICETIES);
+	Cvar_Register (&r_snow_streaks, GRAPHICALNICETIES);
 	Cvar_Register (&r_snowcover, GRAPHICALNICETIES);	//FTESurf Patch 2287
 	Cvar_Register (&r_snowcover_slope, GRAPHICALNICETIES);
 	Cvar_Register (&r_max_gpu_bones, GRAPHICALNICETIES);
