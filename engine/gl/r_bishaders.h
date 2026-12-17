@@ -3457,6 +3457,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!permu TESS\n"
 "!!permu FRAMEBLEND\n"
 "!!permu SKELETAL\n"
+"!!permu INSTANCED\n"	// FTESurf: one draw for a run of shadow casters of one surface (gl_backend.c GLBE_SubmitDepthInstancedRun)
 "!!samps =ALPHASHADOW diffuse\n"	//FTESurf Patch 1768: an alpha-tested caster (#ALPHASHADOW#MASK=ref[#MASKLT]) leaves its holes out of the depth map
 "!!cvardf r_tessellation_level=5\n"
 
@@ -3468,6 +3469,21 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 //the vertex shader is responsible for calculating lighting values.
 
 "#ifdef VERTEX_SHADER\n"
+"#ifdef INSTANCED\n"
+//FTESurf: one draw for a run of shadow casters of one surface (gl_backend.c GLBE_SubmitDepthInstancedRun), 5 vec4s each in
+//the fte_instances block: the model-view-projection's columns, then the pose - the first texels of its two frames in
+//s_posedata and their weights (e_vblend's), or x below 0 for the run's own vertex attributes (brush models, bones, one pose)
+"layout(std140) uniform fte_instances\n"
+"{\n"
+"vec4 inst_data[INST_UBO_MAX*18];\n"
+"};\n"
+"uniform highp sampler2D s_posedata;\n"
+"#define m_modelviewprojection mat4(inst_data[gl_InstanceID*5], inst_data[gl_InstanceID*5+1], inst_data[gl_InstanceID*5+2], inst_data[gl_InstanceID*5+3])\n"
+"vec3 instpose(int t)\n"
+"{\n"
+"return texelFetch(s_posedata, ivec2(t & 2047, t >> 11), 0).xyz;\n"
+"}\n"
+"#endif\n"
 "#include \"sys/skeletal.h\"\n"
 "#if defined(ALPHASHADOW) && !defined(TESS)\n"
 "varying vec2 tc;\n"
@@ -3482,7 +3498,15 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "skeletaltransform_n(normal);\n"
 "vertex = v_position;\n"
 "#else\n"
-"gl_Position = skeletaltransform();\n"
+"#if defined(INSTANCED) && !defined(SKELETAL)\n"
+"vec4 pose = inst_data[gl_InstanceID*5+4];\n"
+"vec3 p = v_position;\n"
+"if (pose.x >= 0.0)\n"	//as v_position: the first frame by the first weight, plus the second by the second
+"p = (instpose(int(pose.x) + gl_VertexID)*pose.z) + (instpose(int(pose.y) + gl_VertexID)*pose.w);\n"
+"gl_Position = m_modelviewprojection * vec4(p, 1.0);\n"
+"#else\n"
+"gl_Position = skeletaltransform();\n"	//(an instanced run with bones: its model-view-projection, m_modelviewprojection above)
+"#endif\n"
 "#ifdef ALPHASHADOW\n"
 "tc = v_texcoord;\n"
 "#endif\n"

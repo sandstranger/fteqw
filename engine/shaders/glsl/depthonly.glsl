@@ -2,6 +2,7 @@
 !!permu TESS
 !!permu FRAMEBLEND
 !!permu SKELETAL
+!!permu INSTANCED	// FTESurf: one draw for a run of shadow casters of one surface (gl_backend.c GLBE_SubmitDepthInstancedRun)
 !!samps =ALPHASHADOW diffuse
 !!cvardf r_tessellation_level=5
 
@@ -13,6 +14,21 @@
 //the vertex shader is responsible for calculating lighting values.
 
 #ifdef VERTEX_SHADER
+#ifdef INSTANCED
+//FTESurf: one draw for a run of shadow casters of one surface (gl_backend.c GLBE_SubmitDepthInstancedRun), 5 vec4s each in
+//the fte_instances block: the model-view-projection's columns, then the pose - the first texels of its two frames in
+//s_posedata and their weights (e_vblend's), or x below 0 for the run's own vertex attributes (brush models, bones, one pose)
+layout(std140) uniform fte_instances
+{
+	vec4 inst_data[INST_UBO_MAX*18];
+};
+uniform highp sampler2D s_posedata;
+#define m_modelviewprojection mat4(inst_data[gl_InstanceID*5], inst_data[gl_InstanceID*5+1], inst_data[gl_InstanceID*5+2], inst_data[gl_InstanceID*5+3])
+vec3 instpose(int t)
+{
+	return texelFetch(s_posedata, ivec2(t & 2047, t >> 11), 0).xyz;
+}
+#endif
 #include "sys/skeletal.h"
 #if defined(ALPHASHADOW) && !defined(TESS)
 varying vec2 tc;	//FTESurf Patch 1768: an alpha-tested caster (#ALPHASHADOW#MASK=ref[#MASKLT]) leaves its holes out of the depth map
@@ -27,7 +43,15 @@ void main ()
 	skeletaltransform_n(normal);
 	vertex = v_position;
 #else
-	gl_Position = skeletaltransform();
+#if defined(INSTANCED) && !defined(SKELETAL)
+	vec4 pose = inst_data[gl_InstanceID*5+4];
+	vec3 p = v_position;
+	if (pose.x >= 0.0)	//as v_position: the first frame by the first weight, plus the second by the second
+		p = (instpose(int(pose.x) + gl_VertexID)*pose.z) + (instpose(int(pose.y) + gl_VertexID)*pose.w);
+	gl_Position = m_modelviewprojection * vec4(p, 1.0);
+#else
+	gl_Position = skeletaltransform();	//(an instanced run with bones: its model-view-projection, m_modelviewprojection above)
+#endif
 #ifdef ALPHASHADOW
 	tc = v_texcoord;
 #endif

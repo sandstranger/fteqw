@@ -601,6 +601,9 @@ struct programpermu_s
 	unsigned int texmask;	//'standard' textures that are in use
 	unsigned int numparms;
 	shaderprogparm_t *parm;
+#ifdef GLQUAKE
+	int poseuniform;	//FTESurf: s_posedata, an instanced depth run's pose texture (gl_backend.c GLBE_InstancePoseTex)
+#endif
 };
 
 typedef struct programshared_s

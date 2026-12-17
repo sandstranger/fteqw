@@ -3788,6 +3788,7 @@ static void GLSlang_ProgAutoFields(program_t *prog, struct programpermu_s *pp, c
 	pp->instuniform[0] = qglGetUniformLocationARB(pp->h.glsl.handle, "s_instdata");	//FTESurf Patch 831
 	pp->instuniform[1] = qglGetUniformLocationARB(pp->h.glsl.handle, "s_instvc");
 	pp->instuniform[2] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_instbase");
+	pp->poseuniform = qglGetUniformLocationARB(pp->h.glsl.handle, "s_posedata");	//FTESurf: depthonly.glsl INSTANCED
 	//FTESurf Patch 831 on gles3: an INSTANCED permutation's fte_instances block, always on GL_INSTUBO_BINDING
 	//(program state, so set again for every program, whether compiled or loaded from a binary)
 	if (gl_instubo_max && (pp->permutation & PERMUTATION_INSTANCED))

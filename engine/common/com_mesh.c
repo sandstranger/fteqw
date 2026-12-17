@@ -4580,6 +4580,9 @@ static void Mod_DefaultMesh(galiasinfo_t *galias, const char *name, unsigned int
 	galias->surfaceid = index+1;
 }
 
+#ifndef SERVERONLY
+void (*Mod_PoseTexForget)(galiasinfo_t *galias);	//FTESurf: the GL backend's pose texture of a surface (GLBE_InstancePoseTex), while it runs
+#endif
 void Mod_DestroyMesh(galiasinfo_t *galias)
 {
 #ifndef SERVERONLY
@@ -4587,6 +4590,8 @@ void Mod_DestroyMesh(galiasinfo_t *galias)
 		return;
 	while(galias)
 	{
+		if (Mod_PoseTexForget)
+			Mod_PoseTexForget(galias);
 		if (galias->vbosharedverts)	//FTESurf Patch 1810: the vertex buffer is the twin's; free only our pad
 			BE_VBO_Destroy(&galias->vbosharedpad, galias->vbomem);
 		else

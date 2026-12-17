@@ -10,6 +10,7 @@ void DumpGLState(void);
 
 #include "glquake.h"
 #include "shader.h"
+#include "com_mesh.h"	//FTESurf: galiasinfo_t, for the pose textures of instanced shadow casters (GLBE_InstancePoseTex)
 
 // Match the scalar lighting cull, without changes in FP contraction or NaN handling.
 #if defined(RTLIGHTS) && defined(__x86_64__) && defined(__SSE2__) && !defined(__FMA__) && !defined(__FMA4__) && !defined(__FAST_MATH__)
@@ -54,6 +55,9 @@ static int be_instancecount;		//>1 while the batch being submitted stands for a 
 static int be_instancebase;		//its first texel in inst_buf
 static qboolean be_instancefailed;	//something in it drew for the first prop alone: the caller draws the rest
 static qboolean be_instdraw;		//the program BE_RenderMeshProgram just bound is the INSTANCED one
+#define INST_DEPTH_TEXELS	5			//FTESurf: a shadow caster's vec4s in an instanced depth run (depthonly.glsl INSTANCED)
+static texid_t be_instposetex;		//FTESurf: that run's pose texture (s_posedata), or none
+static void GLBE_InstancePoseShutdown(void);
 //FTESurf Patch 1732: r_exposure on model light (R_UpdateHDR puts it on the lightmap)
 static float BE_ModelExposureLinear(void)
 {
@@ -3861,6 +3865,7 @@ void GLBE_Shutdown(void)
 	GLBE_FBO_Destroy(&shaderstate.fbo_2dfbo);
 	GLBE_DestroyFBOs();
 	GLRT_Shutdown(true);	//the context is still current here (GLDraw_DeInit, GLBE_Init)
+	GLBE_InstancePoseShutdown();	//FTESurf: the same for the instanced casters' pose textures
 	GLBE_ES32_Shutdown();
 	be_numpendingclears = 0;
 
@@ -10848,6 +10853,7 @@ static float *inst_data;
 static size_t inst_cap;					//floats
 static qboolean inst_broken;			//a program had no INSTANCED permutation: off until a restart
 static qboolean inst_broken_skel;		//FTESurf Patch 1047: the same for a skinned run, which costs only those
+static qboolean inst_broken_depth;		//FTESurf: the same for the depth program's runs (GLBE_SubmitDepthInstancedRun)
 static int inst_refusals;	//FTESurf Patch 1237: refusal lines printed this report (512 at most)
 static int inst_report = -1;			//host_framecount whose runs print (r_instancing 2)
 static void GLBE_InstanceReset(void)
@@ -10857,6 +10863,7 @@ static void GLBE_InstanceReset(void)
 	inst_ubooffset = 0;
 	inst_broken = false;
 	inst_broken_skel = false;
+	inst_broken_depth = false;
 }
 extern int host_framecount;
 GLuint VertLightPool_Texture(void);
@@ -10957,6 +10964,11 @@ static void GLBE_BindInstanceData(const struct programpermu_s *permu)
 	if (gl_instubo_max)
 	{	//GLES: the whole range the block declares (INST_UBO_MAX models); the run's are at its start
 		qglBindBufferRange(GL_UNIFORM_BUFFER, GL_INSTUBO_BINDING, inst_buf, inst_ubooffset, (size_t)gl_instubo_max*INST_TEXELS*16);
+		if (permu->poseuniform != -1)
+		{	//FTESurf: an instanced depth run's frames (GLBE_SubmitDepthInstancedRun); its other runs read none of it
+			GL_LazyBind(INST_TMU_DATA, be_instposetex ? be_instposetex : r_blackimage);
+			qglUniform1iARB(permu->poseuniform, INST_TMU_DATA);
+		}
 		return;
 	}
 	GL_SelectTexture(INST_TMU_DATA);
@@ -11219,6 +11231,392 @@ joins:
 	return count;
 }
 
+
+/*FTESurf: INSTANCED SHADOW CASTERS (OpenGL ES 3.2 only). A shadow map's faces draw every caster in it again, one draw a
+model a face: a light's six, a sun's cascades. In a depth pass a model is nothing but its positions, so a run of one
+surface (GLBE_DepthInstanceSame: same model, surface and material, after r_batchsort) is one draw of the depth program's
+INSTANCED permutation (depthonly.glsl), INST_DEPTH_TEXELS vec4s a model in the fte_instances block: its
+model-view-projection (as SP_M_MODELVIEWPROJECTION multiplies it), then its pose.
+
+Unlike the colour pass's runs (GLBE_SubmitInstancedRun), the members need not share a frame: a vertex animated model's
+frames are copied, once, into a float texture (GLBE_InstancePoseTex), and each member reads its own frame pair from it by
+gl_VertexID - the surface's indices are local, the same for every frame - with the weights e_vblend would have. Monsters
+that walk out of step still go together. Brush models (ammo and health boxes) and skinned models in one pose (their bones
+are uniforms) take the run's own vertex attributes, as the colour pass does.*/
+#define POSETEX_W 2048	//texels a row (depthonly.glsl: t & 2047, t >> 11)
+typedef struct
+{
+	const void *addr;	//the frame's vertices in the surface's vertex buffer (galiaspose_t vboverts)
+	int first;			//its first texel
+} instposeframe_t;
+typedef struct
+{
+	const galiasinfo_t *surf;
+	texid_t tex;		//NULL: not possible for this surface (frames not in one vertex buffer, or too many): one pose a run
+	unsigned int vbo;
+	int numframes;
+	instposeframe_t *frames;	//sorted by addr
+} instposetex_t;
+static instposetex_t *inst_posetex;
+static int inst_numposetex, inst_maxposetex;
+static int QDECL GLBE_InstancePoseFrameCmp(const void *a, const void *b)
+{
+	const instposeframe_t *x = a, *y = b;
+	return (x->addr > y->addr) - (x->addr < y->addr);
+}
+//com_mesh.c Mod_DestroyMesh: the surface goes
+static void GLBE_InstancePoseForget(galiasinfo_t *surf)
+{
+	int i;
+	for (i = 0; i < inst_numposetex; i++)
+		if (inst_posetex[i].surf == surf)
+		{
+			if (inst_posetex[i].tex)
+				Image_DestroyTexture(inst_posetex[i].tex);
+			BZ_Free(inst_posetex[i].frames);
+			inst_posetex[i] = inst_posetex[--inst_numposetex];
+			return;
+		}
+}
+//GLBE_Shutdown: the context still current, before the images go
+static void GLBE_InstancePoseShutdown(void)
+{
+	while (inst_numposetex)
+		GLBE_InstancePoseForget((galiasinfo_t*)inst_posetex[0].surf);
+	BZ_Free(inst_posetex);
+	inst_posetex = NULL;
+	inst_maxposetex = 0;
+	Mod_PoseTexForget = NULL;
+}
+static instposetex_t *GLBE_InstancePoseTex(const galiasinfo_t *surf)
+{
+	instposetex_t *p;
+	const galiaspose_t *pose;
+	int i, a, k, v, n, rows;
+	size_t total;
+	float *data, *d;
+	const unsigned int flags = IF_NOMIPMAP|IF_NOPICMIP|IF_CLAMP|IF_NEAREST|IF_NOSRGB|IF_NOGAMMA|IF_NOPURGE|IF_NOWORKER;
+	for (i = 0; i < inst_numposetex; i++)
+		if (inst_posetex[i].surf == surf)
+			return inst_posetex[i].tex ? &inst_posetex[i] : NULL;
+	if (inst_numposetex == inst_maxposetex)
+	{
+		inst_maxposetex = inst_maxposetex*2 + 16;
+		inst_posetex = BZ_Realloc(inst_posetex, sizeof(*inst_posetex)*inst_maxposetex);
+	}
+	p = &inst_posetex[inst_numposetex++];
+	memset(p, 0, sizeof(*p));
+	p->surf = surf;
+	Mod_PoseTexForget = GLBE_InstancePoseForget;
+
+	for (n = 0, a = 0; a < surf->numanimations; a++)
+		if (surf->ofsanimations[a].poseofs)
+			n += surf->ofsanimations[a].numposes;
+	total = (size_t)n * surf->numverts;
+	rows = (int)((total + POSETEX_W-1) / POSETEX_W);
+	if (!n || surf->numverts <= 0 || rows > (int)min(sh_config.texture2d_maxsize, 2048))	//(at most 64 MB)
+		return NULL;
+	p->frames = BZ_Malloc(sizeof(*p->frames)*n);
+	d = data = BZ_Malloc(sizeof(float)*4*POSETEX_W*rows);
+	memset(data, 0, sizeof(float)*4*POSETEX_W*rows);
+	for (i = 0, a = 0; a < surf->numanimations; a++)
+	{
+		pose = surf->ofsanimations[a].poseofs;
+		if (!pose)
+			continue;
+		for (k = 0; k < surf->ofsanimations[a].numposes; k++, pose++, i++)
+		{
+			if (!pose->ofsverts || !pose->vboverts.gl.vbo || (i && pose->vboverts.gl.vbo != p->vbo))
+			{	//not the layout Alias_GAliasBuildMesh draws from
+				BZ_Free(data);
+				BZ_Free(p->frames);
+				p->frames = NULL;
+				return NULL;
+			}
+			p->vbo = pose->vboverts.gl.vbo;
+			p->frames[i].addr = pose->vboverts.gl.addr;
+			p->frames[i].first = i*surf->numverts;
+			for (v = 0; v < surf->numverts; v++, d += 4)
+			{
+				d[0] = pose->ofsverts[v][0];
+				d[1] = pose->ofsverts[v][1];
+				d[2] = pose->ofsverts[v][2];
+				d[3] = 1;
+			}
+		}
+	}
+	qsort(p->frames, n, sizeof(*p->frames), GLBE_InstancePoseFrameCmp);
+	p->numframes = n;
+	//nearest, no mips: an unfilterable float format is incomplete otherwise, and texelFetch reads zeroes
+	p->tex = Image_CreateTexture(va("***instpose %s %p***", surf->surfacename, (void*)surf), NULL, flags);
+	if (p->tex)
+		Image_Upload(p->tex, PTI_RGBA32F, data, NULL, POSETEX_W, rows, 1, flags);
+	BZ_Free(data);
+	if (p->tex && p->tex->status != TEX_LOADED)
+	{
+		Image_DestroyTexture(p->tex);
+		p->tex = NULL;
+	}
+	return p->tex ? p : NULL;
+}
+//a frame's first texel, by where its vertices sit in the surface's vertex buffer; -1 not one of the surface's frames
+static int GLBE_InstancePoseFirst(const instposetex_t *p, unsigned int vbo, const void *addr)
+{
+	int lo = 0, hi = p->numframes-1, mid;
+	if (vbo != p->vbo)
+		return -1;
+	while (lo <= hi)
+	{
+		mid = (lo+hi)/2;
+		if (p->frames[mid].addr == addr)
+			return p->frames[mid].first;
+		if (p->frames[mid].addr < addr)
+			lo = mid+1;
+		else
+			hi = mid-1;
+	}
+	return -1;
+}
+static qboolean GLBE_DepthInstancing(void)
+{
+	return r_instancing.ival && !inst_broken_depth && shaderstate.mode == BEM_DEPTHONLY && gl_instubo_max &&
+		gl_config.gles && gl_config.glversion >= 3.15 && qglDrawElementsInstanced && shaderstate.depthonlyshader;
+}
+//what DrawMeshes draws a batch's depth with
+static const shader_t *GLBE_DepthShader(const batch_t *b)
+{
+	const shader_t *s = b->shader->remapto;
+	return s->bemoverrides[bemoverride_depthonly] ? s->bemoverrides[bemoverride_depthonly] : shaderstate.depthonlyshader;
+}
+static qboolean GLBE_DepthInstanceCandidate(const batch_t *b)
+{
+	const shader_t *s, *d;
+	if (!b->ent || !b->shader || !b->shader->remapto || b->fog || (b->flags & BEF_NOSHADOWS) ||
+		(b->ent->flags & (RF_DEPTHHACK|RF_XFLIP)))
+		return false;
+	s = b->shader->remapto;
+	//the ones the walker skips or draws its own way in a depth pass; deforms move vertices on the cpu
+	if ((s->flags & (SHADER_NODRAW|SHADER_NOSHADOWS|SHADER_SKY|SHADER_HASREFLECT|SHADER_HASREFRACT|SHADER_HASRIPPLEMAP|SHADER_HASPORTAL)) ||
+		s->numdeforms)
+		return false;
+	d = GLBE_DepthShader(b);
+	if (!d || !d->prog || !(d->prog->supportedpermutations & PERMUTATION_INSTANCED) || d->prog->tess)
+		return false;
+	if (b->buildmeshes == R_GAlias_DrawBatch)
+		return true;
+	return !b->buildmeshes && b->ent != &r_worldentity && b->vbo && b->meshes == 1 && !b->firstmesh && b->mesh && b->mesh[0] &&
+		b->ent->model && b->ent->model->type == mod_brush && b->ent->model->submodelof != r_worldentity.model;	//as GLBE_BrushInstanceCandidate
+}
+//r_instancing 2: why a batch is not a depth run's candidate
+static const char *GLBE_DepthInstanceRefusal(const batch_t *b)
+{
+	const shader_t *s, *d;
+	if (!b->ent || !b->shader || !b->shader->remapto)
+		return "no entity or shader";
+	if (b->fog)
+		return "fog volume";
+	if (b->flags & BEF_NOSHADOWS)
+		return "casts no shadow";
+	if (b->ent->flags & (RF_DEPTHHACK|RF_XFLIP))
+		return "depthhack or xflip";
+	s = b->shader->remapto;
+	if (s->flags & (SHADER_NODRAW|SHADER_NOSHADOWS|SHADER_SKY|SHADER_HASREFLECT|SHADER_HASREFRACT|SHADER_HASRIPPLEMAP|SHADER_HASPORTAL))
+		return "nodraw, noshadows, sky or capture shader";
+	if (s->numdeforms)
+		return "vertex deforms";
+	d = GLBE_DepthShader(b);
+	if (!d || !d->prog)
+		return "no depth program";
+	if (!(d->prog->supportedpermutations & PERMUTATION_INSTANCED))
+		return "depth program without INSTANCED";
+	if (d->prog->tess)
+		return "tessellated depth program";
+	return "not a model or an item";
+}
+static qboolean GLBE_DepthInstanceSame(const batch_t *a, const batch_t *b)
+{
+	if (!GLBE_DepthInstanceCandidate(b) || b->buildmeshes != a->buildmeshes || b->shader != a->shader ||
+		b->ent->model != a->ent->model || b->flags != a->flags)
+		return false;
+	//the stock depth program reads no texture: another skin of the model changes nothing (a masked caster's does, #ALPHASHADOW)
+	if (b->skin != a->skin && GLBE_DepthShader(a) != shaderstate.depthonlyshader)
+		return false;
+	if (!a->buildmeshes)
+		return b->vbo == a->vbo && b->mesh[0]->vbofirstelement == a->mesh[0]->vbofirstelement && b->mesh[0]->numindexes == a->mesh[0]->numindexes;
+	return b->user.alias.surfrefs[0] == a->user.alias.surfrefs[0];
+}
+static const galiasinfo_t *GLBE_BatchAliasSurface(const batch_t *b)
+{
+	const galiasinfo_t *inf = Mod_Extradata(b->ent->model);
+	unsigned int n;
+	for (n = 0; inf && n < b->user.alias.surfrefs[0]; n++)
+		inf = inf->nextsurf;
+	return inf;
+}
+//GLES: the run's range of the fte_instances block, written without waiting (as GLBE_SubmitInstancedRun's)
+static void GLBE_InstanceWriteUBO(size_t bytes)
+{
+	size_t range = (size_t)gl_instubo_max*INST_TEXELS*16;
+	size_t ofs = (inst_bufused + gl_instubo_align-1) & ~(size_t)(gl_instubo_align-1);
+	void *map;
+	if (!inst_buf)
+		qglGenBuffersARB(1, &inst_buf);
+	qglBindBufferARB(GL_UNIFORM_BUFFER, inst_buf);
+	if (!inst_bufsize || ofs + range > inst_bufsize)
+	{	//a fresh store; the driver keeps the old one for draws still reading it
+		inst_bufsize = max(inst_bufsize, max(range*16, (size_t)1<<20));
+		qglBufferDataARB(GL_UNIFORM_BUFFER, inst_bufsize, NULL, GL_STREAM_DRAW_ARB);
+		ofs = 0;
+	}
+	map = qglMapBufferRange(GL_UNIFORM_BUFFER, ofs, bytes, GL_MAP_WRITE_BIT|GL_MAP_INVALIDATE_RANGE_BIT|GL_MAP_UNSYNCHRONIZED_BIT);
+	if (map)
+	{
+		memcpy(map, inst_data, bytes);
+		qglUnmapBufferARB(GL_UNIFORM_BUFFER);
+	}
+	else
+		qglBufferSubDataARB(GL_UNIFORM_BUFFER, ofs, bytes, inst_data);
+	qglBindBufferARB(GL_UNIFORM_BUFFER, 0);
+	inst_ubooffset = ofs;
+	inst_bufused = ofs + bytes;
+	be_instancebase = 0;
+}
+//the depth pass's GLBE_SubmitInstancedRun: count batches from first are the same surface (GLBE_DepthInstanceSame). Those that
+//can go together - all of a vertex animated model's with its pose texture, else the ones in the first's pose - are drawn as one
+//and moved to follow first; the others follow them for runs of their own. Returns how many it drew as one, or 0 with *alone.
+static int GLBE_SubmitDepthInstancedRun(batch_t *first, int count, int *alone)
+{
+	static batch_t **joinedlist, **otherlist;
+	static int listsize;
+	static float firstbones[256*12];
+	batch_t *b, *runend;
+	entity_t *e;
+	int i, joined, others, cap, firstnb = 0, nb, f1, f2;
+	float *d, m[16], mv[16];
+	const float *proj;
+	const qboolean brush = !first->buildmeshes;
+	instposetex_t *posetex = NULL;
+	instpose_t firstpose, pose;
+	size_t bytes;
+
+	*alone = 1;
+	if (count > listsize)
+	{
+		listsize = count;
+		joinedlist = BZ_Realloc(joinedlist, sizeof(*joinedlist)*listsize);
+		otherlist = BZ_Realloc(otherlist, sizeof(*otherlist)*listsize);
+	}
+	cap = min(count, gl_instubo_max*INST_TEXELS/INST_DEPTH_TEXELS);	//what the block holds at this stride
+	if (inst_cap < (size_t)cap*INST_DEPTH_TEXELS*4)
+	{
+		inst_cap = (size_t)cap*INST_DEPTH_TEXELS*4*2;
+		inst_data = BZ_Realloc(inst_data, inst_cap*sizeof(float));
+	}
+	proj = shaderstate.usingweaponviewmatrix ? r_refdef.m_projection_std : shaderstate.projectionmatrix;	//as GLBE_SubmitInstancedRun
+
+	joined = others = 0;
+	for (i = 0, b = first; i < count; i++, b = b->next)
+	{
+		d = inst_data + (size_t)joined*INST_DEPTH_TEXELS*4;
+		if (joined >= cap)
+		{
+			otherlist[others++] = b;
+			continue;
+		}
+		if (brush)
+			Vector4Set(d+16, -1, -1, 1, 0);	//its vertex attributes
+		else
+		{
+			b->buildmeshes(b);
+			if (b->meshes != 1 || !GLBE_InstancePose(b, &pose))
+			{	//posed on the cpu (no vertex buffer), or more than one mesh
+				if (!i)
+					return 0;
+				otherlist[others++] = b;
+				continue;
+			}
+			nb = (b->vbo && b->vbo->bones) ? b->vbo->numbones : 0;
+			if (!i)
+			{
+				firstpose = pose;
+				firstnb = nb;
+				if (nb > 256)
+					return 0;
+				if (nb)
+					memcpy(firstbones, b->vbo->bones, sizeof(float)*12*nb);
+				else if (pose.coordvbo)
+					posetex = GLBE_InstancePoseTex(GLBE_BatchAliasSurface(b));
+			}
+			f1 = f2 = -1;
+			if (nb != firstnb || (nb && memcmp(b->vbo->bones, firstbones, sizeof(float)*12*nb)))
+				;	//other bones: they are uniforms of the run
+			else if (posetex)
+			{
+				f1 = GLBE_InstancePoseFirst(posetex, pose.coordvbo, pose.coord);
+				f2 = (pose.coord2vbo || pose.coord2) ? GLBE_InstancePoseFirst(posetex, pose.coord2vbo, pose.coord2) : f1;
+			}
+			else if (GLBE_InstancePoseSame(&pose, &firstpose))
+				f1 = f2 = -2;	//the first's pose, from the run's vertex attributes
+			if (f1 == -1 || f2 == -1)
+			{
+				if (!i)
+					return 0;
+				if (inst_report == host_framecount)
+					Con_Printf("r_instancing: depth %s: member %i of %i draws apart (bones %i, pose)\n", first->shader->name, i, count, nb);
+				otherlist[others++] = b;
+				continue;
+			}
+			if (f1 >= 0 && (pose.coord2vbo || pose.coord2))
+				Vector4Set(d+16, f1, f2, b->mesh[0]->xyz_blendw[0], b->mesh[0]->xyz_blendw[1]);	//e_vblend's two weights
+			else if (f1 >= 0)
+				Vector4Set(d+16, f1, f1, 1, 0);	//one frame (no FRAMEBLEND: its weights are not even set): the frame alone
+			else
+				Vector4Set(d+16, -1, -1, 1, 0);
+		}
+		e = b->ent;
+		R_RotateForEntity(m, mv, e, e->model);
+		Matrix4_Multiply(proj, mv, d);
+		joinedlist[joined++] = b;
+	}
+	runend = b;
+	if (joined < 2)
+		return 0;
+
+	//relink as GLBE_SubmitInstancedRun: first and its run's members, then the others, then what followed
+	for (i = 0; i < joined-1; i++)
+		joinedlist[i]->next = joinedlist[i+1];
+	joinedlist[joined-1]->next = others ? otherlist[0] : runend;
+	for (i = 0; i < others-1; i++)
+		otherlist[i]->next = otherlist[i+1];
+	if (others)
+		otherlist[others-1]->next = runend;
+	count = joined;
+	if (!brush)
+	{	//the shared alias mesh now describes the last member; make it the first's again
+		first->buildmeshes(first);
+		if (first->meshes != 1)
+			return 0;
+	}
+
+	bytes = (size_t)count*INST_DEPTH_TEXELS*16;
+	GLBE_InstanceWriteUBO(bytes);
+	be_instposetex = posetex ? posetex->tex : NULL;
+	be_instancecount = count;
+	be_instancefailed = false;
+	GLBE_SubmitBatch(first);
+	be_instancecount = 0;
+	be_instposetex = NULL;
+	if (inst_report == host_framecount)
+		Con_Printf("r_instancing: depth %s x%i%s%s\n", first->shader->name, count, posetex ? " (pose texture)" : "",
+			be_instancefailed ? " -- NO INSTANCED PERMUTATION, drawn one by one" : "");
+	if (be_instancefailed)
+	{
+		inst_broken_depth = true;
+		return 1;
+	}
+	return count;
+}
+
 static void GLBE_SubmitMeshesSortRange(batch_t *sortlist, batch_t *end);
 static void GLBE_SubmitMeshesOrdered(batch_t *sortlist, batch_t *end, batch_t **ordered)
 {
@@ -11236,6 +11634,12 @@ static void GLBE_SubmitMeshesOrdered(batch_t *sortlist, batch_t *end, batch_t **
 #endif
 		);
 	int ncand = 0, nalias = 0, nruns = 0;
+	qboolean depthinst = GLBE_DepthInstancing();	//FTESurf: shadow casters (GLBE_SubmitDepthInstancedRun)
+	static int depthgatessaid = -1;
+	if (inst_report == host_framecount && shaderstate.mode == BEM_DEPTHONLY && depthgatessaid != host_framecount && (depthgatessaid = host_framecount) >= 0)
+		Con_Printf("r_instancing: depth gates: on %i broken %i gles %i version %g block %i DrawElementsInstanced %i depth program %s\n",
+			depthinst, inst_broken_depth, gl_config.gles, gl_config.glversion, gl_instubo_max, qglDrawElementsInstanced!=NULL,
+			shaderstate.depthonlyshader ? shaderstate.depthonlyshader->name : "none");
 	if (r_instancing.ival == 2)
 	{	//one frame's report, every view of it
 		inst_report = host_framecount;
@@ -11261,6 +11665,9 @@ static void GLBE_SubmitMeshesOrdered(batch_t *sortlist, batch_t *end, batch_t **
 					(batch->ent && batch->ent->model) ? batch->ent->model->name : "?");
 			}
 		}
+		if (depthinst && inst_report == host_framecount && !GLBE_DepthInstanceCandidate(batch) && inst_refusals++ < 512)
+			Con_Printf("r_instancing: depth: not a candidate (%s): %s on %s\n", GLBE_DepthInstanceRefusal(batch),
+				batch->shader ? batch->shader->name : "?", (batch->ent && batch->ent->model) ? batch->ent->model->name : "?");
 		if (noinst)
 			noinst--;
 		else if (instancing && !inst_broken && GLBE_InstanceCandidate(batch)
@@ -11286,6 +11693,22 @@ static void GLBE_SubmitMeshesOrdered(batch_t *sortlist, batch_t *end, batch_t **
 					continue;
 				}
 				noinst = alone-1;	//this one is drawn below
+			}
+		}
+		else if (depthinst && !inst_broken_depth && GLBE_DepthInstanceCandidate(batch))
+		{
+			for (run = 1, n = batch->next; n && n != end && run < 4096 && GLBE_DepthInstanceSame(batch, n); n = n->next)
+				run++;
+			if (run > 1)
+			{
+				used = GLBE_SubmitDepthInstancedRun(batch, run, &alone);
+				if (used)
+				{
+					while (--used)
+						batch = batch->next;
+					continue;
+				}
+				noinst = alone-1;
 			}
 		}
 

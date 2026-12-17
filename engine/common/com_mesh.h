@@ -292,6 +292,9 @@ typedef struct galiasinfo_s
 	qboolean haschecksum;
 	int mdlchecksum;
 } galiasinfo_t;
+#ifndef SERVERONLY
+extern void (*Mod_PoseTexForget)(galiasinfo_t *galias);	//FTESurf: com_mesh.c Mod_DestroyMesh calls it, set by the GL backend
+#endif
 
 struct terrainfuncs_s;
 struct bihleaf_s;
