@@ -515,6 +515,13 @@ typedef struct {
 		SP_LIGHTSHADOWMAPPROJ,
 		SP_LIGHTSHADOWMAPSCALE,
 		SP_LIGHTSHADOWMAPATLAS,	//FTESurf: TBDR: where the light's map lies in the shadow atlas (xy origin, zw size, GL bottom-origin UV)
+		SP_ML_COUNT,	//FTESurf: rtlightmulti.glsl: the lights of the draw (gl_backend.c GLBE_MultiLightBegin)
+		SP_ML_POS,
+		SP_ML_COL,
+		SP_ML_SCALE,
+		SP_ML_CUBE,
+		SP_ML_SMPROJ,
+		SP_ML_ATLAS,
 		SP_LIGHTCUBEWORLD,		//FTESurf Patch 1732: the light's projection alone (world space), for INSTANCED props whose model matrix is per instance
 		SP_FAKESHADOWMATRIX,	//nettest P110: mat4[N] - per-atlas-slot ortho proj*view for the multi-direction fake shadow. Composed with the model matrix at upload, exactly like SP_LIGHTCUBEMATRIX.
 		SP_FAKESHADOWCELL,		//nettest P110: vec4[N] - atlas cell remap per slot (xy = cell origin in GL bottom-origin UV, zw = cell scale).
@@ -1078,6 +1085,14 @@ void GLBE_ShadowAtlasFree(void);
 void GLBE_ShadowAtlasLightDone(void);
 void GLBE_ShadowAtlasAdd(const dlight_t *dl, int txsize, int x, int y, int w, int h);
 qboolean GLBE_PremadeShadowMap(const dlight_t *dl, int *txsize, qboolean bind);
+//FTESurf: world faces lit by several lights in one draw (gl_shadow.c Sh_MultiLightFlush, rtlightmulti.glsl)
+#define ML_FLOATS 40	//a light's snapshot: pos, col, scale, cube matrix, shadow map projection, atlas region
+#define ML_MAX 8
+qboolean GLBE_MultiLightAvailable(void);
+qboolean GLBE_MultiLightCapture(const dlight_t *dl, float *snapshot);
+qboolean GLBE_MultiLightShaderOK(const shader_t *shader);
+void GLBE_MultiLightBegin(const float *snapshots, int count);
+void GLBE_MultiLightEnd(void);
 
 //nettest P110: multi-direction fake shadows.  The single ortho depth map of r_shadows 2 carries ONE cast
 //direction by construction; these let gl_shadow.c render N of them into cells of the SAME texture, each

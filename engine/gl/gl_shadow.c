@@ -97,6 +97,7 @@ cvar_t r_shadow_raytrace					= CVARFD ("r_shadow_raytrace", "0", CVAR_ARCHIVE, "
 cvar_t r_shadow_shadowmapping				= CVARFD ("r_shadow_shadowmapping", "1", CVAR_ARCHIVE, "Enables soft shadows instead of stencil shadows.");
 cvar_t r_shadow_shadowmapping_precision		= CVARD ("r_shadow_shadowmapping_precision", "1", "Scales the shadowmap detail level up or down.");
 static cvar_t r_shadow_shadowmapping_depthbits		= CVARD ("r_shadow_shadowmapping_depthbits", "16", "Shadowmap depth bits. 16, 24, or 32.");
+static cvar_t r_shadow_multilight				= CVARD ("r_shadow_multilight", "1", "OpenGL ES 3: the world faces several realtime lights reach are drawn once for up to 8 of them (point and spot lights with shadow maps made before the view, or no shadows), not once a light. 0: a draw a light.");
 static cvar_t r_shadow_shadowmapping_premade		= CVARD ("r_shadow_shadowmapping_premade", "64", "OpenGL ES: make the realtime lights' shadow maps before drawing the view, in up to this many MB of depth textures of their own, so a tile based GPU draws the view in one go (0: each light makes its map just before its own pass, which on such a GPU stores the whole view and loads it back every light).");
 //nettest: default is the ericw-tools LIGHT default sun (worldspawn "_sun_mangle" "230 -65 0"
 //-> toward-sun), so the r_shadows 2 fake shadows fall the same way as the baked lightmap on
@@ -6563,6 +6564,191 @@ static void Sh_DrawShadowMapLight(dlight_t *l, vec3_t colour, vec3_t axis[3], qb
 }
 
 
+#ifdef GLQUAKE
+/*FTESurf: several lights' world faces in one draw. Sh_DrawEntLighting gives a light that rtlightmulti.glsl can draw (a point or
+spot light, its map in the shadow atlas or none, a cached shadow mesh, its faces' materials with no light program of their own)
+to Sh_MultiLightTake instead of drawing its world faces (its models still have their pass); Sh_DrawLights' end
+(Sh_MultiLightFlush) groups the lights whose scissor boxes overlap, up to ML_MAX, and draws each group's faces once a texture: the
+union of their faces, the group's box, the lights summed in the shader.*/
+#define SH_ML_LIGHTS 512
+static struct
+{
+	dlight_t *dl;
+	shadowmesh_t *sm;
+	srect_t rect;
+	int group;
+	float snap[ML_FLOATS];
+} sh_ml[SH_ML_LIGHTS];
+static int sh_mlcount;
+static qboolean sh_ml_stencilled;	//Sh_DrawStencilLight's light: its stencil test lights it, not with others'
+static qboolean Sh_MultiLightOn(void)
+{
+	extern cvar_t r_glsl_offsetmapping, r_lightmap, r_drawflat;
+	extern qboolean r_secondaryview;
+	return qrenderer == QR_OPENGL && r_shadow_multilight.ival && !r_refdef.recurse && !r_secondaryview &&
+		!r_glsl_offsetmapping.ival && !r_lightmap.ival && !r_drawflat.ival && GLBE_MultiLightAvailable();
+}
+static shader_t *Sh_MultiLightBatchShader(int tno)
+{
+	texture_t *tex = cl.worldmodel->shadowbatches[tno].tex;
+	if (cl.worldmodel->fromgame == fg_quake2)
+		return R_TextureAnimation_Q2(tex)->shader;
+	return R_TextureAnimation(false, tex)->shader;
+}
+//the light's world faces wait for Sh_MultiLightFlush: true if it took them
+static qboolean Sh_MultiLightTake(dlight_t *light, shadowmesh_t *sm)
+{
+	int tno;
+	shader_t *shader;
+	vec3_t mins, maxs;
+	if (sh_mlcount == SH_ML_LIGHTS || light->rebuildcache || sm != light->worldshadowmesh || sh_ml_stencilled || !Sh_MultiLightOn())
+		return false;
+	for (tno = 0; tno < sm->numbatches; tno++)
+	{
+		if (!sm->batches[tno].count)
+			continue;
+		shader = Sh_MultiLightBatchShader(tno);
+		if (shader->flags & (SHADER_NODLIGHT|SHADER_NODRAW|SHADER_SKY))
+			continue;
+		if (!GLBE_MultiLightShaderOK(shader))
+			return false;	//a light program of its own
+		if (GLBE_FillWorldSkip(shader, light))
+			return false;
+	}
+	if (!GLBE_MultiLightCapture(light, sh_ml[sh_mlcount].snap))
+		return false;
+	VectorSubtract(light->origin, vec3_origin, mins);
+	mins[0] -= light->radius;	mins[1] -= light->radius;	mins[2] -= light->radius;
+	maxs[0] = light->origin[0] + light->radius;	maxs[1] = light->origin[1] + light->radius;	maxs[2] = light->origin[2] + light->radius;
+	if (Sh_ScissorForBox(mins, maxs, &sh_ml[sh_mlcount].rect))
+		return true;	//not in view: nothing to draw
+	sh_ml[sh_mlcount].dl = light;
+	sh_ml[sh_mlcount].sm = sm;
+	sh_ml[sh_mlcount].group = -1;
+	sh_mlcount++;
+	return true;
+}
+static float Sh_RectArea(const srect_t *r)
+{
+	return max(0, r->width) * max(0, r->height);
+}
+static void Sh_RectUnion(srect_t *out, const srect_t *a, const srect_t *b)
+{
+	float x0 = min(a->x, b->x), y0 = min(a->y, b->y);
+	float x1 = max(a->x+a->width, b->x+b->width), y1 = max(a->y+a->height, b->y+b->height);
+	out->x = x0;
+	out->y = y0;
+	out->width = x1 - x0;
+	out->height = y1 - y0;
+	out->dmin = min(a->dmin, b->dmin);
+	out->dmax = max(a->dmax, b->dmax);
+}
+static void Sh_MultiLightFlush(void)
+{
+	static mesh_t **list;
+	static size_t listmax;
+	static const mesh_t **seen;
+	static size_t seenmax;
+	srect_t grect[SH_ML_LIGHTS], u;
+	float garea[SH_ML_LIGHTS];
+	int gcount[SH_ML_LIGHTS], members[ML_MAX];
+	float snaps[ML_MAX*ML_FLOATS];
+	int i, j, g, ngroups = 0, tno, k, n;
+	size_t total, mask, h;
+	shader_t *shader;
+
+	if (!sh_mlcount)
+		return;
+	//groups: a light joins the first group (of fewer than ML_MAX) whose box it overlaps enough
+	for (i = 0; i < sh_mlcount; i++)
+	{
+		for (g = 0; g < ngroups; g++)
+		{
+			if (gcount[g] >= ML_MAX)
+				continue;
+			Sh_RectUnion(&u, &grect[g], &sh_ml[i].rect);
+			if (Sh_RectArea(&u) <= 1.25f * (garea[g] + Sh_RectArea(&sh_ml[i].rect)))
+				break;
+		}
+		if (g == ngroups)
+		{
+			grect[g] = sh_ml[i].rect;
+			garea[g] = 0;
+			gcount[g] = 0;
+			ngroups++;
+		}
+		else
+			grect[g] = u;
+		garea[g] += Sh_RectArea(&sh_ml[i].rect);
+		gcount[g]++;
+		sh_ml[i].group = g;
+	}
+
+	BE_SelectMode(BEM_LIGHT);
+	BE_SelectEntity(&r_worldentity);
+	for (g = 0; g < ngroups; g++)
+	{
+		for (n = 0, i = 0; i < sh_mlcount && n < ML_MAX; i++)
+			if (sh_ml[i].group == g)
+			{
+				memcpy(snaps + n*ML_FLOATS, sh_ml[i].snap, sizeof(sh_ml[i].snap));
+				members[n++] = i;
+			}
+		GLBE_MultiLightBegin(snaps, n);
+		BE_Scissor(&grect[g]);
+		for (tno = 0; tno < cl.worldmodel->numshadowbatches; tno++)
+		{
+			//the union of the members' faces of this texture
+			for (total = 0, k = 0; k < n; k++)
+				if (tno < sh_ml[members[k]].sm->numbatches)
+					total += sh_ml[members[k]].sm->batches[tno].count;
+			if (!total)
+				continue;
+			shader = Sh_MultiLightBatchShader(tno);
+			if (shader->flags & (SHADER_NODLIGHT|SHADER_NODRAW|SHADER_SKY))
+				continue;
+			if (listmax < total)
+			{
+				listmax = total*2;
+				list = BZ_Realloc(list, sizeof(*list)*listmax);
+			}
+			for (mask = 16; mask < total*2; mask <<= 1)
+				;
+			if (seenmax < mask)
+			{
+				seenmax = mask;
+				seen = BZ_Realloc(seen, sizeof(*seen)*seenmax);
+			}
+			memset(seen, 0, sizeof(*seen)*mask);
+			mask--;
+			for (j = 0, k = 0; k < n; k++)
+			{
+				shadowmeshbatch_t *b;
+				int m;
+				if (tno >= sh_ml[members[k]].sm->numbatches)
+					continue;
+				b = &sh_ml[members[k]].sm->batches[tno];
+				for (m = 0; m < b->count; m++)
+				{
+					const mesh_t *mesh = b->s[m];
+					for (h = (((size_t)mesh) >> 4) & mask; seen[h] && seen[h] != mesh; h = (h+1) & mask)
+						;
+					if (seen[h])
+						continue;
+					seen[h] = mesh;
+					list[j++] = (mesh_t*)mesh;
+				}
+			}
+			BE_DrawMesh_List(shader, j, list, cl.worldmodel->shadowbatches[tno].vbo, NULL, 0);
+			RQuantAdd(RQUANT_LITFACES, j);
+		}
+		GLBE_MultiLightEnd();
+	}
+	BE_Scissor(NULL);
+	sh_mlcount = 0;
+}
+#endif
+
 /*
 draws faces facing the light
 Note: Backend mode must have been selected in advance, as must the light to light from
@@ -6584,7 +6770,12 @@ static void Sh_DrawEntLighting(dlight_t *light, vec3_t colour, qbyte *pvs, qbool
 		sm = &sh_tempshmesh;
 	if (sm)
 	{
-		for (tno = 0; tno < sm->numbatches; tno++)
+#ifdef GLQUAKE
+		qboolean multi = qrenderer == QR_OPENGL && Sh_MultiLightTake(light, sm);	//FTESurf: its world faces with others' (Sh_MultiLightFlush)
+#else
+		const qboolean multi = false;
+#endif
+		for (tno = 0; tno < sm->numbatches && !multi; tno++)
 		{
 			if (!sm->batches[tno].count)
 				continue;
@@ -7335,7 +7526,9 @@ static qboolean Sh_DrawStencilLight(dlight_t *dl, vec3_t colour, vec3_t axis[3],
 			//end stencil writing.
 
 			BE_SelectMode(BEM_LIGHT);
+			sh_ml_stencilled = true;	//FTESurf: drawn now, under its stencil test (Sh_MultiLightTake)
 			Sh_DrawEntLighting(dl, colour, vvis, false);
+			sh_ml_stencilled = false;
 			qglDisable(GL_STENCIL_TEST);
 			qglStencilFunc( GL_ALWAYS, 0, ~0 );
 		}
@@ -8171,7 +8364,10 @@ void Sh_DrawLights(qbyte *vis)
 
 #ifdef GLQUAKE
 	if (qrenderer == QR_OPENGL)
+	{
+		Sh_MultiLightFlush();	//FTESurf: the world faces of the lights that wait to share draws
 		GLBE_FlushSourceLights(vis);
+	}
 	if (gl_config.arb_shader_objects || qrenderer == QR_VULKAN)	//Vulkan: VKBE_DrawCrepuscularLight
 	{
 		dlight_t sun = {0};
@@ -8552,5 +8748,6 @@ void Sh_RegisterCvars(void)
 	Cvar_Register (&r_shadows_propshadows_worldmask,		REALTIMELIGHTING);
 	Cvar_Register (&r_shadow_shadowmapping_depthbits,	REALTIMELIGHTING);
 	Cvar_Register (&r_shadow_shadowmapping_premade,		REALTIMELIGHTING);
+	Cvar_Register (&r_shadow_multilight,				REALTIMELIGHTING);
 #endif
 }

@@ -3561,6 +3561,13 @@ struct shader_field_names_s shader_unif_names[] =
 /**/{"l_shadowmapproj",			SP_LIGHTSHADOWMAPPROJ},	//compacted projection matrix for shadowmaps
 /**/{"l_shadowmapscale",		SP_LIGHTSHADOWMAPSCALE},//should probably use a samplerRect instead...
 	{"l_shadowmapatlas",		SP_LIGHTSHADOWMAPATLAS},	//FTESurf: TBDR: the light's map's place in the shadow atlas (0 0 1 1: a map of its own)
+	{"l_ml_count",				SP_ML_COUNT},	//FTESurf: rtlightmulti.glsl's lights
+	{"l_ml_pos[0]",				SP_ML_POS},
+	{"l_ml_col[0]",				SP_ML_COL},
+	{"l_ml_scale[0]",			SP_ML_SCALE},
+	{"l_ml_cube[0]",			SP_ML_CUBE},
+	{"l_ml_smproj[0]",			SP_ML_SMPROJ},
+	{"l_ml_atlas[0]",			SP_ML_ATLAS},
 
 	{"e_sourcesize",			SP_SOURCESIZE},			//size of VF_SOURCECOLOUR image
 	{"e_rendertexturescale",	SP_RENDERTEXTURESCALE},	//scaler for $currentrender, when npot isn't supported.

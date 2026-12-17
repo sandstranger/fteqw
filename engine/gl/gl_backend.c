@@ -391,6 +391,12 @@ static struct {
 		vec4_t lightshadowmapinfo;
 		vec4_t lightshadowmapproj;
 		vec4_t lightshadowmapatlas;	//FTESurf: TBDR: SP_LIGHTSHADOWMAPATLAS
+		//FTESurf: rtlightmulti.glsl's lights (GLBE_MultiLightBegin)
+		qboolean ml_active;
+		int ml_count;
+		float ml_pos[ML_MAX][4], ml_col[ML_MAX][4], ml_scale[ML_MAX][4], ml_cube[ML_MAX][16], ml_smproj[ML_MAX][4], ml_atlas[ML_MAX][4];
+		shader_t *shader_lightmulti;
+		qboolean inited_lightmulti;
 	};
 
 	//nettest P110: per-slot fake-shadow projections.  Snapshots of lightprojmatrix taken as gl_shadow.c
@@ -2226,6 +2232,93 @@ qboolean GLBE_PremadeShadowMap(const dlight_t *dl, int *txsize, qboolean bind)
 	return false;
 }
 
+/*FTESurf: world faces lit by several realtime lights in one draw (gl_shadow.c Sh_MultiLightFlush). A light's world faces were a
+draw a texture a light, the light's pass reading the faces' textures again and blending into the view again; now the
+lights a group shares are summed in rtlightmulti.glsl. GLBE_MultiLightCapture takes the values the light's own rtlight.glsl
+draw would have from its GLBE_SelectDLight (and its premade map's place in the shadow atlas), GLBE_MultiLightBegin hands a
+group of them to the program for the draws until GLBE_MultiLightEnd. OpenGL ES 3 (r_shadow_multilight).*/
+static void Shader_LightPassMulti(struct shaderparsestate_s *ps, const char *shortname, const void *args);
+qboolean GLBE_MultiLightAvailable(void)
+{
+	if (!gl_config.gles || gl_config.glversion < 3 || !gl_config.arb_shader_objects)
+		return false;
+	if (!shaderstate.inited_lightmulti)
+	{
+		shaderstate.inited_lightmulti = true;
+		shaderstate.shader_lightmulti = R_RegisterCustom(NULL, gl_config.arb_shadow ? "rtlightmulti#USE_ARB_SHADOW" : "rtlightmulti",
+			SUF_NONE, Shader_LightPassMulti, NULL);
+	}
+	return shaderstate.shader_lightmulti && shaderstate.shader_lightmulti->prog;
+}
+//a material lit by the selected light that rtlightmulti.glsl may draw (none of its own light program for the light's mode)
+qboolean GLBE_MultiLightShaderOK(const shader_t *shader)
+{
+	const shader_t *s = shader->remapto ? shader->remapto : shader;
+	return !s->bemoverrides[shaderstate.lightmode];
+}
+//the selected light's values, if rtlightmulti.glsl can draw it: a point or spot light, with a map in the shadow atlas or none
+qboolean GLBE_MultiLightCapture(const dlight_t *dl, float *s)
+{
+	unsigned int mode = shaderstate.lightmode;
+	int txsize;
+	float kind;
+	if (shaderstate.curdlight != dl || shaderstate.source_light_shader || (mode & ~(LSHADER_SMAP|LSHADER_SPOT)))
+		return false;	//a cube filter, a sun, a ray query, a Source light
+	if (mode & LSHADER_SMAP)
+	{
+		if (!GLBE_PremadeShadowMap(dl, &txsize, false))
+			return false;	//its map is the shared one, made again by the next light
+		kind = (mode & LSHADER_SPOT) ? 2 : 1;
+	}
+	else
+		kind = (mode & LSHADER_SPOT) ? 3 : 0;
+	Vector4Set(s+0, shaderstate.lightorg[0], shaderstate.lightorg[1], shaderstate.lightorg[2], shaderstate.lightradius);
+	Vector4Set(s+4, shaderstate.lightcolours[0], shaderstate.lightcolours[1], shaderstate.lightcolours[2],
+		(dl->flags & LFLAG_LINEARFALLOFF) ? 64 : 0);	//SP_LIGHTLINEAR
+	Vector4Set(s+8, shaderstate.lightcolourscale[0], shaderstate.lightcolourscale[1], shaderstate.lightcolourscale[2], kind);
+	memcpy(s+12, shaderstate.lightprojmatrix, sizeof(float)*16);	//SP_LIGHTCUBEMATRIX with the world's (identity) model matrix
+	Vector4Copy(shaderstate.lightshadowmapproj, s+28);
+	if (kind == 1 || kind == 2)
+	{
+		GLBE_PremadeShadowMap(dl, &txsize, true);	//its region (and the atlas, current)
+		Vector4Copy(shaderstate.lightshadowmapatlas, s+32);
+	}
+	else
+		Vector4Set(s+32, 0, 0, 1, 1);
+	Vector4Set(s+36, 0, 0, 0, 0);
+	return true;
+}
+void GLBE_MultiLightBegin(const float *s, int count)
+{
+	int i;
+	count = bound(0, count, ML_MAX);
+	memset(shaderstate.ml_pos, 0, sizeof(shaderstate.ml_pos));
+	for (i = 0; i < count; i++, s += ML_FLOATS)
+	{
+		Vector4Copy(s+0, shaderstate.ml_pos[i]);
+		Vector4Copy(s+4, shaderstate.ml_col[i]);
+		Vector4Copy(s+8, shaderstate.ml_scale[i]);
+		memcpy(shaderstate.ml_cube[i], s+12, sizeof(float)*16);
+		Vector4Copy(s+28, shaderstate.ml_smproj[i]);
+		Vector4Copy(s+32, shaderstate.ml_atlas[i]);
+	}
+	shaderstate.ml_count = count;
+	shaderstate.ml_active = true;
+	if (be_smatlasmade && TEXVALID(be_smatlastex))
+	{	//the maps' atlas, its texel for the taps
+		shaderstate.curshadowmap = be_smatlastex;
+		shaderstate.lightshadowmapscale[0] = 1.0/be_smatlastex->width;
+		shaderstate.lightshadowmapscale[1] = 1.0/be_smatlastex->height;
+	}
+	shaderstate.lastuniform = 0;
+}
+void GLBE_MultiLightEnd(void)
+{
+	shaderstate.ml_active = false;
+	shaderstate.ml_count = 0;
+	shaderstate.lastuniform = 0;
+}
+
 static qboolean GLBE_BeginShadowMapIn(texid_t *slot, const char *name, int w, int h, uploadfmt_t encoding, int *restorefbo, qboolean clear)
 {
 	if (!gl_config.ext_framebuffer_objects)
@@ -3875,6 +3968,19 @@ static float *FTableForFunc ( unsigned int func )
 	}
 }
 
+//FTESurf: rtlightmulti.glsl's material: LIGHTPASS_SHADER's passes, its program (the shader's name brings USE_ARB_SHADOW)
+static void Shader_LightPassMulti(struct shaderparsestate_s *ps, const char *shortname, const void *args)
+{
+	char shadertext[8192*2];
+	char *p;
+	Q_strncpyz(shadertext, LIGHTPASS_SHADER, sizeof(shadertext));
+	p = strstr(shadertext, "program rtlight%s");
+	if (!p)
+		return;
+	memmove(p+strlen("program rtlightmulti"), p+strlen("program rtlight%s"), strlen(p+strlen("program rtlight%s"))+1);
+	memcpy(p, "program rtlightmulti", strlen("program rtlightmulti"));
+	Shader_DefaultScript(ps, shortname, shadertext);
+}
 void Shader_LightPass(struct shaderparsestate_s *ps, const char *shortname, const void *args)
 {
 	char shadertext[8192*2];
@@ -7156,6 +7262,27 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 		case SP_LIGHTSHADOWMAPATLAS:	//FTESurf: TBDR
 			qglUniform4fvARB(ph, 1, shaderstate.lightshadowmapatlas);
 			break;
+		case SP_ML_COUNT:	//FTESurf: rtlightmulti.glsl
+			qglUniform1iARB(ph, shaderstate.ml_count);
+			break;
+		case SP_ML_POS:
+			qglUniform4fvARB(ph, ML_MAX, shaderstate.ml_pos[0]);
+			break;
+		case SP_ML_COL:
+			qglUniform4fvARB(ph, ML_MAX, shaderstate.ml_col[0]);
+			break;
+		case SP_ML_SCALE:
+			qglUniform4fvARB(ph, ML_MAX, shaderstate.ml_scale[0]);
+			break;
+		case SP_ML_CUBE:
+			qglUniformMatrix4fvARB(ph, ML_MAX, false, shaderstate.ml_cube[0]);
+			break;
+		case SP_ML_SMPROJ:
+			qglUniform4fvARB(ph, ML_MAX, shaderstate.ml_smproj[0]);
+			break;
+		case SP_ML_ATLAS:
+			qglUniform4fvARB(ph, ML_MAX, shaderstate.ml_atlas[0]);
+			break;
 		//nettest P110: the N fake-shadow slot projections, composed with the model matrix exactly like
 		//SP_LIGHTCUBEMATRIX above (the shaders feed them model-space vertex positions).
 		//Upload ALL slots, not just the live count: the glsl loop bound (FAKESHADOWS_COUNT) is COMPILE
@@ -8593,7 +8720,9 @@ static void DrawMeshes_Passes(void)
 		break;
 #ifdef RTLIGHTS
 	case BEM_LIGHT:
-		if (gl_source_group_draw)
+		if (shaderstate.ml_active)
+			altshader = shaderstate.shader_lightmulti;	//FTESurf: several lights at once (GLBE_MultiLightBegin)
+		else if (gl_source_group_draw)
 			altshader = gl_source_shader;
 		else
 			altshader = shaderstate.curshader->bemoverrides[shaderstate.lightmode];
