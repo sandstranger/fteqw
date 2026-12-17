@@ -96,6 +96,7 @@ cvar_t r_shadow_raytrace					= CVARFD ("r_shadow_raytrace", "0", CVAR_ARCHIVE, "
 cvar_t r_shadow_shadowmapping				= CVARFD ("r_shadow_shadowmapping", "1", CVAR_ARCHIVE, "Enables soft shadows instead of stencil shadows.");
 cvar_t r_shadow_shadowmapping_precision		= CVARD ("r_shadow_shadowmapping_precision", "1", "Scales the shadowmap detail level up or down.");
 static cvar_t r_shadow_shadowmapping_depthbits		= CVARD ("r_shadow_shadowmapping_depthbits", "16", "Shadowmap depth bits. 16, 24, or 32.");
+static cvar_t r_shadow_shadowmapping_premade		= CVARD ("r_shadow_shadowmapping_premade", "64", "OpenGL ES: make the realtime lights' shadow maps before drawing the view, in up to this many MB of depth textures of their own, so a tile based GPU draws the view in one go (0: each light makes its map just before its own pass, which on such a GPU stores the whole view and loads it back every light).");
 //nettest: default is the ericw-tools LIGHT default sun (worldspawn "_sun_mangle" "230 -65 0"
 //-> toward-sun), so the r_shadows 2 fake shadows fall the same way as the baked lightmap on
 //maps without an env_sun (env_sun stuffs this per map when present).
@@ -2593,6 +2594,8 @@ extern int r_skyroomlevel;	//gl_warp.c, FTESurf Patch 1018: the recursion level 
 static qboolean sh_drawsunworld;
 static qboolean sh_cascade_batch;
 static qboolean sh_noents;	//FTESurf Patch 1885: a kept world-depth render draws the world alone
+static qboolean sh_premaking;	//FTESurf: TBDR: Sh_PrepareShadowMaps is making the maps into the bound shadow atlas
+static int sh_atlasx, sh_atlasy, sh_atlash;	//the light's region there (top-origin pixels) and the atlas's height
 static void Sh_GenShadowFace(dlight_t *l, vec3_t axis[3], int lighttype, shadowmesh_t *smesh, int face, int smsize, int txsize, float proj[16], const qbyte *lightpvs)
 {
 	vec3_t t1,t2,t3;
@@ -2686,6 +2689,12 @@ static void Sh_GenShadowFace(dlight_t *l, vec3_t axis[3], int lighttype, shadowm
 		r_refdef.pxrect.height = smsize;
 		r_refdef.pxrect.y = (((face<3)*txsize) + (txsize-smsize)/2);
 		r_refdef.pxrect.maxheight = txsize*2;
+	}
+	if (sh_premaking && !sh_fakecell_active)
+	{	//FTESurf: TBDR: the light's region of the shadow atlas (Sh_PrepareShadowMaps)
+		r_refdef.pxrect.x += sh_atlasx;
+		r_refdef.pxrect.y += sh_atlasy;
+		r_refdef.pxrect.maxheight = sh_atlash;
 	}
 
 	R_SetFrustum(proj, r_refdef.m_view);
@@ -2938,7 +2947,9 @@ qboolean Sh_GenShadowMap (dlight_t *l, int lighttype, vec3_t axis[3], qbyte *lvi
 		return false;
 #ifdef GLQUAKE
 	case QR_OPENGL:
-		if (!GLBE_BeginShadowMap(smapidx, twidth, theight, fmt, &restorefbo))
+		if (sh_premaking)
+			GLBE_ShadowAtlasLight();	//the atlas is bound already
+		else if (!GLBE_BeginShadowMap(smapidx, twidth, theight, fmt, &restorefbo))
 			return false;
 		break;
 #endif
@@ -2985,7 +2996,10 @@ qboolean Sh_GenShadowMap (dlight_t *l, int lighttype, vec3_t axis[3], qbyte *lvi
 #ifdef GLQUAKE
 	case QR_OPENGL:
 		/*end framebuffer*/
-		GLBE_EndShadowMap(restorefbo);
+		if (sh_premaking)
+			GLBE_ShadowAtlasLightDone();	//(Sh_PrepareShadowMaps leaves the atlas after the last light)
+		else
+			GLBE_EndShadowMap(restorefbo);
 		GL_ViewportUpdate();
 		break;
 #endif
@@ -6367,7 +6381,9 @@ void Sh_NestedViewDone(void)
 	Sh_CascadeEpilogue(&r_fakelight, sundir, txsize);
 }
 
-static void Sh_DrawShadowMapLight(dlight_t *l, vec3_t colour, vec3_t axis[3], qbyte *vvis)
+//what drawing a shadow mapped light decides before anything is drawn: whether it shows, its scissor, the leaves it lights, the
+//size of its faces and of its map (FTESurf: Sh_PrepareShadowMaps makes the map by it, Sh_DrawShadowMapLight draws by it)
+static qboolean Sh_ShadowMapLightSetup(dlight_t *l, qbyte *vvis, int *lighttypeout, srect_t *rectout, qbyte **lvisout, int *smsizeout, int *texwidthout, int *texheightout)
 {
 	vec3_t mins, maxs;
 	qbyte *lvis;
@@ -6388,7 +6404,7 @@ static void Sh_DrawShadowMapLight(dlight_t *l, vec3_t colour, vec3_t axis[3], qb
 	if (R_CullSphere(l->origin, l->radius))
 	{
 		RQuantAdd(RQUANT_RTLIGHT_CULL_FRUSTUM, 1);
-		return;	//this should be the more common case
+		return false;	//this should be the more common case
 	}
 
 	mins[0] = l->origin[0] - l->radius;
@@ -6402,7 +6418,7 @@ static void Sh_DrawShadowMapLight(dlight_t *l, vec3_t colour, vec3_t axis[3], qb
 	if (Sh_ScissorForBox(mins, maxs, &rect))
 	{
 		RQuantAdd(RQUANT_RTLIGHT_CULL_SCISSOR, 1);
-		return;
+		return false;
 	}
 
 	if (vvis)
@@ -6414,7 +6430,7 @@ static void Sh_DrawShadowMapLight(dlight_t *l, vec3_t colour, vec3_t axis[3], qb
 			if (!Sh_LeafInView(l->worldshadowmesh->litleaves, vvis))
 			{
 				RQuantAdd(RQUANT_RTLIGHT_CULL_PVS, 1);
-				return;
+				return false;
 			}
 		}
 		else
@@ -6429,7 +6445,7 @@ static void Sh_DrawShadowMapLight(dlight_t *l, vec3_t colour, vec3_t axis[3], qb
 			if (!Sh_VisOverlaps(lvis, vvis))	//The two viewing areas do not intersect.
 			{
 				RQuantAdd(RQUANT_RTLIGHT_CULL_PVS, 1);
-				return;
+				return false;
 			}
 		}
 	}
@@ -6464,12 +6480,41 @@ static void Sh_DrawShadowMapLight(dlight_t *l, vec3_t colour, vec3_t axis[3], qb
 		texwidth = smsize*3;
 		texheight = smsize*2;
 	}
+	*lighttypeout = lighttype;
+	*rectout = rect;
+	*lvisout = lvis;
+	*smsizeout = smsize;
+	*texwidthout = texwidth;
+	*texheightout = texheight;
+	return true;
+}
+//FTESurf: TBDR: the cells of a premade map are the light's face size rounded up to 16 - even, as SHADOWMAP_SIZE is, so a face
+//sits in its cell to the half texel as in the shared map - at most SHADOWMAP_SIZE; a spot light's map is the whole size
+static int Sh_PremadeCell(int lighttype, int smsize)
+{
+	if (lighttype & (LSHADER_SPOT|LSHADER_ORTHO))
+		return SHADOWMAP_SIZE;
+	return min(SHADOWMAP_SIZE, (smsize+15)&~15);
+}
+static void Sh_DrawShadowMapLight(dlight_t *l, vec3_t colour, vec3_t axis[3], qbyte *vvis)
+{
+	qbyte *lvis;
+	srect_t rect;
+	int smsize;
+	int lighttype;
+	int texwidth, texheight;
+	int txsize = SHADOWMAP_SIZE;
+	qboolean premade = false;
+
+	if (!Sh_ShadowMapLightSetup(l, vvis, &lighttype, &rect, &lvis, &smsize, &texwidth, &texheight))
+		return;
 
 	switch(qrenderer)
 	{
 #ifdef GLQUAKE
 	case QR_OPENGL:
-		GLBE_SetupForShadowMap(l, texwidth, texheight, (smsize-4) / (float)SHADOWMAP_SIZE);
+		premade = GLBE_PremadeShadowMap(l, &txsize, false);	//FTESurf: TBDR: Sh_PrepareShadowMaps made it, in cells of txsize
+		GLBE_SetupForShadowMap(l, texwidth, texheight, (smsize-4) / (float)txsize);
 		break;
 #endif
 #ifdef D3D11QUAKE
@@ -6490,6 +6535,17 @@ static void Sh_DrawShadowMapLight(dlight_t *l, vec3_t colour, vec3_t axis[3], qb
 
 	if (!BE_SelectDLight(l, colour, axis, lighttype))
 		return;
+#ifdef GLQUAKE
+	if (premade)
+	{
+		GLBE_PremadeShadowMap(l, &txsize, true);
+		//a light with no cache of its own (a dynamic one) left its lit faces in the shared temporary mesh, which the next
+		//premade light's made again: its own again, as Sh_GenShadowMap would have just made them
+		if (l->rebuildcache)
+			SHM_BuildShadowMesh(l, lvis, SMT_SHADOWMAP);
+	}
+	else
+#endif
 	if (!Sh_GenShadowMap(l, lighttype, axis, lvis, smsize, SHADOWMAP_SIZE))
 		return;
 
@@ -7910,6 +7966,245 @@ void Sh_DrawLights(qbyte *vis)
 //	Con_Printf("%i lights drawn, %i frustum culled, %i pvs culled, %i scissor culled\n", bench.numlights, bench.numfrustumculled, bench.numpvsculled, bench.numscissorculled);
 //	memset(&bench, 0, sizeof(bench));
 }
+
+/*FTESurf: TBDR. Every shadow mapped light's map, made before the top-level view's colour pass (GLBE_DrawWorld, ahead of the
+fake shadows' generator) as a region of one depth texture, in one render pass (GLBE_BeginShadowAtlas), so Sh_DrawLights then
+draws each light without leaving the view's render pass. The same lights and the same decisions as Sh_DrawLights and
+Sh_DrawShadowMapLight; a light's region is its own map - three by two cells of its faces' size rounded up (Sh_PremadeCell), a
+spot light's one cell - packed bottom-left on a skyline, tallest first, 4096 wide. The atlas is as tall as they need (within
+r_shadow_shadowmapping_premade's budget; start with the map's lights: 69 maps, 19 Mpx); ortho lights (they move with the view)
+and those past the budget make their maps as before.*/
+typedef struct
+{
+	dlight_t *dl;
+	vec3_t colour;
+	vec3_t axis[3];
+	int lighttype, smsize, texwidth, texheight, txsize;
+	int w, h, x, y;
+	qbyte *lvis;	//a copy (Sh_ShadowMapLightSetup's points at buffers the next light's fills), or NULL
+} sh_premade_t;
+static int QDECL Sh_PremadeCmp(const void *a, const void *b)
+{
+	const sh_premade_t *x = a, *y = b;
+	if (x->h != y->h)
+		return y->h - x->h;
+	return y->w - x->w;
+}
+void Sh_PrepareShadowMaps(qbyte *vis)
+{
+	static sh_premade_t *list;
+	static int listmax;
+	static qbyte *visbuf;
+	static size_t visbufsize;
+	vec3_t rotated[3];
+	vec3_t *axis;
+	vec3_t colour;
+	dlight_t *dl;
+	static struct {int x, y, w;} *sky;
+	static int skymax;
+	int i, n, j, k, count, nsky, lighttype, smsize, texwidth, texheight, aw, ah, maxh, used, best, besty, y, left, restorefbo = 0;
+	unsigned int ignoreflags;
+	size_t leafbytes, budget;
+	srect_t rect;
+	qbyte *lvis;
+	uploadfmt_t fmt;
+	sh_premade_t *p;
+
+	if (qrenderer != QR_OPENGL)
+		return;
+	if (r_shadow_shadowmapping_premade.value <= 0)
+	{
+		GLBE_ShadowAtlasFree();
+		return;
+	}
+	if (r_lightprepass || !GLBE_PremadeShadowMapsWanted() || !cl.worldmodel)
+		return;
+	//settings changing: Sh_DrawLights takes them in first, and makes this frame's maps itself
+	if (r_shadow_realtime_world.modified || r_shadow_realtime_world_shadows.modified ||
+		r_shadow_realtime_world_importlightentitiesfrommap.modified || r_source_rtlights.modified ||
+		r_shadow_realtime_dlight.modified || r_shadow_realtime_dlight_shadows.modified ||
+		r_shadow_shadowmapping.modified || r_shadow_raytrace.modified || r_shadow_raytrace.ival)
+		return;
+	ignoreflags = (r_shadow_realtime_world.ival?LFLAG_REALTIMEMODE:0)
+				| (r_shadow_realtime_dlight.ival?LFLAG_NORMALMODE:0)
+				| ((r_dynamic.ival&&!r_dlightlightmaps)?LFLAG_LIGHTMAP:0);
+	if (!ignoreflags || ignoreflags == LFLAG_LIGHTMAP)
+		return;
+
+	//the lights, and how big their maps are
+	leafbytes = (cl.worldmodel->numclusters+7)/8;
+	for (count = 0, dl = cl_dlights+rtlights_first, i=rtlights_first; i<rtlights_max; i++, dl++)
+	{
+		if (!dl->radius || !(dl->flags & ignoreflags))
+			continue;
+#ifdef GLQUAKE
+		if (GLBE_FillLightSkip(dl))
+			continue;
+#endif
+		if (!Sh_LightFrameColour(dl, i, colour))
+			continue;
+		if (dl->flags & (LFLAG_ORTHO|LFLAG_CREPUSCULAR|LFLAG_NOSHADOWS))
+			continue;
+		if ((i >= RTL_FIRST)?!r_shadow_realtime_world_shadows.ival:!r_shadow_realtime_dlight_shadows.ival)
+			continue;	//shadowless
+		if (!((dl->flags & LFLAG_SHADOWMAP) || r_shadow_shadowmapping.ival))
+			continue;	//stencil shadows
+		if (dl->rotation[0] || dl->rotation[1] || dl->rotation[2])
+		{	//as Sh_DrawLights
+			vec3_t rot;
+			vec3_t rotationaxis[3];
+			VectorScale(dl->rotation, cl.time, rot);
+			AngleVectorsFLU(rot, rotationaxis[0], rotationaxis[1], rotationaxis[2]);
+			Matrix3_Multiply(dl->axis, rotationaxis, rotated);
+			axis = rotated;
+		}
+		else
+			axis = dl->axis;
+		if (!Sh_ShadowMapLightSetup(dl, vis, &lighttype, &rect, &lvis, &smsize, &texwidth, &texheight))
+			continue;
+
+		if (count == listmax)
+		{
+			listmax = listmax*2 + 64;
+			list = BZ_Realloc(list, sizeof(*list)*listmax);
+		}
+		if (visbufsize < (size_t)listmax*leafbytes)
+		{
+			visbufsize = (size_t)listmax*leafbytes;
+			visbuf = BZ_Realloc(visbuf, visbufsize);
+		}
+		p = &list[count++];
+		p->dl = dl;
+		VectorCopy(colour, p->colour);
+		memcpy(p->axis, axis, sizeof(p->axis));
+		p->lighttype = lighttype;
+		p->smsize = smsize;
+		p->texwidth = texwidth;
+		p->texheight = texheight;
+		p->txsize = Sh_PremadeCell(lighttype, smsize);
+		if (lighttype & (LSHADER_SPOT|LSHADER_ORTHO))
+			p->w = p->h = p->txsize;
+		else
+		{
+			p->w = p->txsize*3;
+			p->h = p->txsize*2;
+		}
+		p->lvis = lvis ? (qbyte*)(size_t)((count-1)*leafbytes + 1) : NULL;	//an offset for now: visbuf may move
+		if (lvis)
+			memcpy(visbuf + (count-1)*leafbytes, lvis, leafbytes);
+	}
+	if (!count)
+		return;
+	for (i = 0; i < count; i++)
+		if (list[i].lvis)
+			list[i].lvis = visbuf + ((size_t)list[i].lvis - 1);
+
+	//packed in shelves, tallest first
+	if (r_shadow_shadowmapping_depthbits.ival >= 32 && sh_config.texfmt[PTI_DEPTH32])
+		fmt = PTI_DEPTH32;
+	else if (r_shadow_shadowmapping_depthbits.ival >= 24 && sh_config.texfmt[PTI_DEPTH24])
+		fmt = PTI_DEPTH24;
+	else if (r_shadow_shadowmapping_depthbits.ival >= 24 && sh_config.texfmt[PTI_DEPTH24_8])
+		fmt = PTI_DEPTH24_8;
+	else
+		fmt = PTI_DEPTH16;
+	budget = (size_t)(r_shadow_shadowmapping_premade.value*1024*1024);
+	aw = min(4096, sh_config.texture2d_maxsize);
+	maxh = min(sh_config.texture2d_maxsize, (int)min((size_t)0x7fffffff, budget / ((size_t)aw*((fmt == PTI_DEPTH16) ? 2 : 4))));
+	qsort(list, count, sizeof(*list), Sh_PremadeCmp);
+	//bottom-left on a skyline (y grows down here, as pxrect's): each region where its top is highest, then leftmost
+	if (skymax < count*2+2)
+	{
+		skymax = count*2+2;
+		sky = BZ_Realloc(sky, sizeof(*sky)*skymax);
+	}
+	nsky = 1;
+	sky[0].x = sky[0].y = 0;
+	sky[0].w = aw;
+	for (used = 0, n = 0; n < count; n++)
+	{
+		p = &list[n];
+		p->x = -1;	//no room: it makes its own map later
+		if (p->w > aw)
+			continue;
+		for (best = -1, besty = 0, i = 0; i < nsky; i++)
+		{
+			if (sky[i].x + p->w > aw)
+				break;
+			for (y = sky[i].y, left = p->w, j = i; left > 0; j++)
+			{
+				y = max(y, sky[j].y);
+				left -= sky[j].w;
+			}
+			if (y + p->h <= maxh && (best < 0 || y < besty))
+			{
+				best = i;
+				besty = y;
+			}
+		}
+		if (best < 0 || nsky+2 > skymax)
+			continue;
+		p->x = sky[best].x;
+		p->y = besty;
+		used = max(used, besty + p->h);
+		//the new segment over [x, x+w), what it covers cut away
+		for (left = p->x + p->w, j = best; j < nsky && sky[j].x < left; )
+		{
+			if (sky[j].x + sky[j].w <= left)
+			{	//covered whole
+				memmove(&sky[j], &sky[j+1], sizeof(*sky)*(nsky-j-1));
+				nsky--;
+			}
+			else
+			{	//its right part stays
+				sky[j].w -= left - sky[j].x;
+				sky[j].x = left;
+				break;
+			}
+		}
+		memmove(&sky[best+1], &sky[best], sizeof(*sky)*(nsky-best));
+		nsky++;
+		sky[best].x = p->x;
+		sky[best].y = besty + p->h;
+		sky[best].w = p->w;
+		for (k = 0; k+1 < nsky; )
+		{	//neighbours at one height are one segment
+			if (sky[k].y == sky[k+1].y)
+			{
+				sky[k].w += sky[k+1].w;
+				memmove(&sky[k+1], &sky[k+2], sizeof(*sky)*(nsky-k-2));
+				nsky--;
+			}
+			else
+				k++;
+		}
+	}
+	if (!used)
+		return;
+
+	GLBE_ShadowPoolBegin();
+	ah = GLBE_BeginShadowAtlas(aw, used, fmt, budget, &restorefbo);
+	if (!ah)
+		return;
+	sh_premaking = true;
+	sh_atlash = ah;
+	for (n = 0; n < count; n++)
+	{
+		p = &list[n];
+		if (p->x < 0)
+			continue;
+		GLBE_SetupForShadowMap(p->dl, p->texwidth, p->texheight, (p->smsize-4) / (float)p->txsize);
+		if (!BE_SelectDLight(p->dl, p->colour, p->axis, p->lighttype))
+			continue;
+		sh_atlasx = p->x;
+		sh_atlasy = p->y;
+		if (Sh_GenShadowMap(p->dl, p->lighttype, p->axis, p->lvis, p->smsize, p->txsize))
+			GLBE_ShadowAtlasAdd(p->dl, p->txsize, p->x, p->y, p->w, p->h);
+	}
+	sh_premaking = false;
+	GLBE_EndShadowMap(restorefbo);
+	GL_ViewportUpdate();
+}
 #endif
 
 //stencil shadows generally require that the farclip distance is really really far away
@@ -8008,5 +8303,6 @@ void Sh_RegisterCvars(void)
 	Cvar_Register (&r_shadows_propshadows_sunmask,		REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_propshadows_worldmask,		REALTIMELIGHTING);
 	Cvar_Register (&r_shadow_shadowmapping_depthbits,	REALTIMELIGHTING);
+	Cvar_Register (&r_shadow_shadowmapping_premade,		REALTIMELIGHTING);
 #endif
 }

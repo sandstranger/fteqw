@@ -514,6 +514,7 @@ typedef struct {
 		SP_LIGHTCUBEMATRIX,
 		SP_LIGHTSHADOWMAPPROJ,
 		SP_LIGHTSHADOWMAPSCALE,
+		SP_LIGHTSHADOWMAPATLAS,	//FTESurf: TBDR: where the light's map lies in the shadow atlas (xy origin, zw size, GL bottom-origin UV)
 		SP_LIGHTCUBEWORLD,		//FTESurf Patch 1732: the light's projection alone (world space), for INSTANCED props whose model matrix is per instance
 		SP_FAKESHADOWMATRIX,	//nettest P110: mat4[N] - per-atlas-slot ortho proj*view for the multi-direction fake shadow. Composed with the model matrix at upload, exactly like SP_LIGHTCUBEMATRIX.
 		SP_FAKESHADOWCELL,		//nettest P110: vec4[N] - atlas cell remap per slot (xy = cell origin in GL bottom-origin UV, zw = cell scale).
@@ -1064,6 +1065,16 @@ qboolean GLBE_BeginShadowMapEx(int id, int w, int h, uploadfmt_t encoding, int *
 void GLBE_ClearShadowCell(int x, int y, int w, int h);	//FTESurf Patch 1883: GL bottom-origin pixels of the bound shadow map
 void GLBE_EndShadowMap(int restorefbo);
 void GLBE_SetupForShadowMap(dlight_t *dl, int texwidth, int texheight, float shadowscale);
+//FTESurf: TBDR: the shadow maps made before the view's colour pass (gl_shadow.c Sh_PrepareShadowMaps)
+qboolean GLBE_PremadeShadowMapsWanted(void);
+void GLBE_ShadowPoolBegin(void);
+void GLBE_ShadowPoolEnd(void);
+int GLBE_BeginShadowAtlas(int w, int h, uploadfmt_t encoding, size_t budget, int *restorefbo);
+void GLBE_ShadowAtlasLight(void);
+void GLBE_ShadowAtlasFree(void);
+void GLBE_ShadowAtlasLightDone(void);
+void GLBE_ShadowAtlasAdd(const dlight_t *dl, int txsize, int x, int y, int w, int h);
+qboolean GLBE_PremadeShadowMap(const dlight_t *dl, int *txsize, qboolean bind);
 
 //nettest P110: multi-direction fake shadows.  The single ortho depth map of r_shadows 2 carries ONE cast
 //direction by construction; these let gl_shadow.c render N of them into cells of the SAME texture, each
@@ -1217,6 +1228,7 @@ void D3D11BE_BaseEntTextures(const qbyte *worldpvs, const int *worldareas);
 void Sh_PreGenerateLights(void);
 //Draws lights, called from the backend
 void Sh_DrawLights(qbyte *vis);
+void Sh_PrepareShadowMaps(qbyte *vis);	//FTESurf: TBDR
 void Sh_GenerateFakeShadows(void);
 void Sh_NestedViewDone(void);	//FTESurf Patch 2145: the main view's sun cascades again after a portal's view
 int Sh_FakeShadowFilter(int visedictindex);	//nettest P110: 1 = this visedict casts into the atlas cell currently being rendered. Always 1 outside the fake-shadow pass.

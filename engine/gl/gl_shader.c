@@ -3560,6 +3560,7 @@ struct shader_field_names_s shader_unif_names[] =
 /**/{"l_cubeworld",				SP_LIGHTCUBEWORLD},	//FTESurf Patch 1732: the projection alone, world space (INSTANCED props)
 /**/{"l_shadowmapproj",			SP_LIGHTSHADOWMAPPROJ},	//compacted projection matrix for shadowmaps
 /**/{"l_shadowmapscale",		SP_LIGHTSHADOWMAPSCALE},//should probably use a samplerRect instead...
+	{"l_shadowmapatlas",		SP_LIGHTSHADOWMAPATLAS},	//FTESurf: TBDR: the light's map's place in the shadow atlas (0 0 1 1: a map of its own)
 
 	{"e_sourcesize",			SP_SOURCESIZE},			//size of VF_SOURCECOLOUR image
 	{"e_rendertexturescale",	SP_RENDERTEXTURESCALE},	//scaler for $currentrender, when npot isn't supported.

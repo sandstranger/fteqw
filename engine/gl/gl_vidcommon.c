@@ -1920,6 +1920,7 @@ static const char *glsl_hdrs[] =
 				"uniform mat4	l_cubematrix;"
 				"uniform vec4	l_shadowmapproj;"
 				"uniform vec2	l_shadowmapscale;"
+				"uniform vec4	l_shadowmapatlas;"	//FTESurf: TBDR (sys/pcf.h)
 
 				"uniform vec2 e_rendertexturescale;\n"
 			"#endif\n"
@@ -2414,8 +2415,9 @@ static const char *glsl_hdrs[] =
 				"#ifndef DEFS_DEFINED\n"
 				"uniform vec4 l_shadowmapproj;\n" //light projection matrix info
 				"uniform vec2 l_shadowmapscale;\n"	//xy are the texture scale, z is 1, w is the scale.
+				"uniform vec4 l_shadowmapatlas;\n"	//FTESurf: TBDR: the light's map's place in the shadow atlas
 				"#endif\n"
-				"vec3 ShadowmapCoord(vec4 cubeproj)\n"
+				"vec3 ShadowmapCoordLocal(vec4 cubeproj)\n"
 				"{\n"
 				"#ifdef SPOT\n"
 					//bias it. don't bother figuring out which side or anything, its not needed
@@ -2467,6 +2469,17 @@ static const char *glsl_hdrs[] =
 					"return axis + ((l_shadowmapproj.xyz*t.xyz + vec3(0.0, 0.0, l_shadowmapproj.w)) / -t.z);\n"
 				"#endif\n"
 				"}\n"
+				//FTESurf: TBDR: a realtime light's map premade in the shadow atlas (gl_shadow.c Sh_PrepareShadowMaps) lies in a part
+				//of it; a map of its own is the whole texture (0 0 1 1: the same coordinates to the bit)
+				"#ifdef FAKESHADOWS\n"
+					"#define ShadowmapCoord ShadowmapCoordLocal\n"
+				"#else\n"
+					"vec3 ShadowmapCoord(vec4 cubeproj)\n"
+					"{\n"
+						"vec3 c = ShadowmapCoordLocal(cubeproj);\n"
+						"return vec3(l_shadowmapatlas.xy + c.xy*l_shadowmapatlas.zw, c.z);\n"
+					"}\n"
+				"#endif\n"
 
 				//the tile gpus' sun map (gl_shadow.c Sh_GenerateSunMap): fitted to what casts, so outside it nothing is in
 				//shadow and nothing is read. l_shadowmapproj says where the plain map lies around it, whose edges the

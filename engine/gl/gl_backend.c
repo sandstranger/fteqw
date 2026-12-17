@@ -386,6 +386,7 @@ static struct {
 		vec2_t lightshadowmapscale;
 		vec4_t lightshadowmapinfo;
 		vec4_t lightshadowmapproj;
+		vec4_t lightshadowmapatlas;	//FTESurf: TBDR: SP_LIGHTSHADOWMAPATLAS
 	};
 
 	//nettest P110: per-slot fake-shadow projections.  Snapshots of lightprojmatrix taken as gl_shadow.c
@@ -1844,6 +1845,7 @@ void GLBE_SetupForShadowMap(dlight_t *dl, int texwidth, int texheight, float sha
 
 	shaderstate.lightshadowmapscale[0] = 1.0/texwidth;
 	shaderstate.lightshadowmapscale[1] = 1.0/texheight;
+	Vector4Set(shaderstate.lightshadowmapatlas, 0, 0, 1, 1);	//FTESurf: a map of its own (GLBE_PremadeShadowMap: a part of the atlas)
 }
 
 //nettest P110 --------------------------------------------------------------------------------------
@@ -2019,17 +2021,146 @@ void GLBE_ClearShadowCell(int x, int y, int w, int h)
 	BE_Scissor(NULL);	//the backend's own idea of the scissor again
 }
 //FTESurf Patch 1883: clear = false keeps what the map holds (the caller clears the cells it draws again)
+static qboolean GLBE_BeginShadowMapIn(texid_t *slot, const char *name, int w, int h, uploadfmt_t encoding, int *restorefbo, qboolean clear);
 qboolean GLBE_BeginShadowMapEx(int id, int w, int h, uploadfmt_t encoding, int *restorefbo, qboolean clear)
+{
+	return GLBE_BeginShadowMapIn(&shadowmap[id], va("***shadowmap2d%i***", id), w, h, encoding, restorefbo, clear);
+}
+
+/*FTESurf: TBDR. The shadow atlas gl_shadow.c's Sh_PrepareShadowMaps makes before the view's colour pass, in one render pass.
+A shadow mapped light made its map in shadowmap[0] between the view's colour pass and its own light pass: on a tile based gpu
+every one of them stored the whole view and loaded it back (start with the map's lights: 139 render passes, 108 Mpx loaded a
+frame). Now every light's map is a region of one depth texture, made in one go before the view: its region and cells' size are
+recorded here (GLBE_ShadowAtlasAdd), and Sh_DrawShadowMapLight draws the light from it (GLBE_PremadeShadowMap: the shaders put
+its own coordinates into that region, sys/pcf.h l_shadowmapatlas). One atlas texture, kept while it is tall enough and not
+half as tall again as needed (a new one replaces it at once: the views' maps change size as the view moves), within the
+budget the caller gives. A round is open from GLBE_ShadowPoolBegin, in the top-level view before its colour pass, to
+GLBE_ShadowPoolEnd after its lights.*/
+#define BE_SMATLAS_MAX 1024
+static texid_t be_smatlastex;
+static qboolean be_smpoolopen, be_smatlasmade;
+static struct
+{
+	const dlight_t *dl;
+	int txsize;
+	vec4_t rect;		//GL bottom-origin UV
+} be_smatlaslights[BE_SMATLAS_MAX];
+static int be_smatlascount;
+//the top-level view, on GLES (where a render pass break costs a store and a load of the whole view)
+qboolean GLBE_PremadeShadowMapsWanted(void)
+{
+	return gl_config.gles && gl_config.ext_framebuffer_objects && !r_refdef.recurse && !r_secondaryview;
+}
+void GLBE_ShadowPoolBegin(void)
+{
+	be_smatlasmade = false;
+	be_smatlascount = 0;
+	be_smpoolopen = true;
+}
+void GLBE_ShadowPoolEnd(void)
+{
+	be_smpoolopen = false;
+	be_smatlasmade = false;
+	be_smatlascount = 0;
+}
+//GLBE_BeginShadowMap into the atlas, w wide and at least h tall: the height it has, or 0 (past the budget)
+int GLBE_BeginShadowAtlas(int w, int h, uploadfmt_t encoding, size_t budget, int *restorefbo)
+{
+	size_t bpp = (encoding == PTI_DEPTH16) ? 2 : 4;
+	int th = TEXVALID(be_smatlastex) ? be_smatlastex->height : 0;
+	if (!be_smpoolopen)
+		return 0;
+	if (!TEXVALID(be_smatlastex) || be_smatlastex->width != w || be_smatlastex->format != encoding || th < h || th > max(h*3/2, h+1024))
+	{	//a new size: a little taller than needed (as the budget allows), so a view moving about keeps it
+		size_t cap = budget / ((size_t)w*bpp);
+		th = min((h*5/4 + 255) & ~255, sh_config.texture2d_maxsize);
+		th = (int)min((size_t)th, cap);
+		th = max(th, h);
+	}
+	if ((size_t)w*th*bpp > budget)
+		return 0;
+	if (!GLBE_BeginShadowMapIn(&be_smatlastex, "***shadowatlas***", w, th, encoding, restorefbo, true))
+		return 0;
+	be_smatlasmade = true;
+	be_smatlascount = 0;
+	return th;
+}
+//r_shadow_shadowmapping_premade 0, or the context going: the atlas goes
+void GLBE_ShadowAtlasFree(void)
+{
+	if (be_smatlastex)
+		Image_DestroyTexture(be_smatlastex);
+	be_smatlastex = NULL;
+	be_smatlasmade = false;
+}
+//a light's faces into the bound atlas: the state GLBE_BeginShadowMap gives each map, without leaving the render pass
+void GLBE_ShadowAtlasLight(void)
+{
+	shaderstate.usingweaponviewmatrix = -1;		//make sure the projection matrix is updated.
+	while(shaderstate.lastpasstmus>0)
+		GL_LazyBind(--shaderstate.lastpasstmus, r_nulltex);
+	shaderstate.shaderbits &= ~SBITS_MISC_DEPTHWRITE;
+	BE_SelectMode(BEM_DEPTHONLY);
+	BE_Scissor(NULL);
+	GL_ForceDepthWritable();
+	if (be_smatlasmade)
+	{
+		shaderstate.curshadowmap = be_smatlastex;
+		shaderstate.lightshadowmapscale[0] = 1.0/be_smatlastex->width;
+		shaderstate.lightshadowmapscale[1] = 1.0/be_smatlastex->height;
+	}
+}
+//and what GLBE_EndShadowMap does besides leaving the render pass
+void GLBE_ShadowAtlasLightDone(void)
+{
+	shaderstate.usingweaponviewmatrix = -1;		//make sure the projection matrix is updated.
+}
+//the light's map is the atlas's region at x, y (top-origin pixels, as pxrect), w by h, in cells of txsize
+void GLBE_ShadowAtlasAdd(const dlight_t *dl, int txsize, int x, int y, int w, int h)
+{
+	float aw, ah;
+	if (!be_smatlasmade || be_smatlascount == BE_SMATLAS_MAX)
+		return;
+	aw = be_smatlastex->width;
+	ah = be_smatlastex->height;
+	be_smatlaslights[be_smatlascount].dl = dl;
+	be_smatlaslights[be_smatlascount].txsize = txsize;
+	Vector4Set(be_smatlaslights[be_smatlascount].rect, x/aw, (ah - y - h)/ah, w/aw, h/ah);
+	be_smatlascount++;
+}
+//the light's premade map this round, and its cells' size; bind: make it the current map, as GLBE_BeginShadowMap would have
+qboolean GLBE_PremadeShadowMap(const dlight_t *dl, int *txsize, qboolean bind)
+{
+	int i;
+	if (!be_smpoolopen || !be_smatlasmade || !GLBE_PremadeShadowMapsWanted() || !TEXVALID(be_smatlastex))
+		return false;
+	for (i = 0; i < be_smatlascount; i++)
+		if (be_smatlaslights[i].dl == dl)
+		{
+			*txsize = be_smatlaslights[i].txsize;
+			if (bind)
+			{
+				shaderstate.curshadowmap = be_smatlastex;
+				shaderstate.lightshadowmapscale[0] = 1.0/be_smatlastex->width;
+				shaderstate.lightshadowmapscale[1] = 1.0/be_smatlastex->height;
+				Vector4Copy(be_smatlaslights[i].rect, shaderstate.lightshadowmapatlas);
+			}
+			return true;
+		}
+	return false;
+}
+
+static qboolean GLBE_BeginShadowMapIn(texid_t *slot, const char *name, int w, int h, uploadfmt_t encoding, int *restorefbo, qboolean clear)
 {
 	if (!gl_config.ext_framebuffer_objects)
 		return false;
 
-	if (!TEXVALID(shadowmap[id]) || shadowmap[id]->width != w || shadowmap[id]->height != h || shadowmap[id]->format != encoding || shadowmap[id]->status != TEX_LOADED)
+	if (!TEXVALID(*slot) || (*slot)->width != w || (*slot)->height != h || (*slot)->format != encoding || (*slot)->status != TEX_LOADED)
 	{
 		texid_t tex;
-		if (shadowmap[id])
-			Image_DestroyTexture(shadowmap[id]);
-		tex = shadowmap[id] = Image_CreateTexture(va("***shadowmap2d%i***", id), NULL, IF_NOPURGE|IF_CLAMP|IF_NOMIPMAP|IF_RENDERTARGET);
+		if (*slot)
+			Image_DestroyTexture(*slot);
+		tex = *slot = Image_CreateTexture(name, NULL, IF_NOPURGE|IF_CLAMP|IF_NOMIPMAP|IF_RENDERTARGET);
 		tex->width = w;
 		tex->height = h;
 		tex->format = encoding;
@@ -2077,7 +2208,7 @@ qboolean GLBE_BeginShadowMapEx(int id, int w, int h, uploadfmt_t encoding, int *
 		}
 		tex->status = TEX_LOADED;
 	}
-	shaderstate.curshadowmap = shadowmap[id];
+	shaderstate.curshadowmap = *slot;
 	//pcf taps must step one real texel. cube faces are drawn at a lod-dependent size into fixed cells of this atlas,
 	//so GLBE_SetupForShadowMap's 1/(3*smsize) put them several texels apart on distant lights (gaps that shimmer as
 	//the lod changes, and leaks across face seams). vk and d3d11 step by the atlas size too. no-op for square maps.
@@ -3809,6 +3940,7 @@ void GLBE_DestroyFBOs(void)
 			shadowmap[i] = r_nulltex;
 		}
 	}
+	GLBE_ShadowAtlasFree();	//FTESurf: TBDR
 
 	//nuke deferred rendering stuff
 	for (i = 0; i < countof(shaderstate.tex_gbuf); i++)
@@ -6938,6 +7070,9 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 			break;
 		case SP_LIGHTSHADOWMAPSCALE:
 			qglUniform2fvARB(ph, 1, shaderstate.lightshadowmapscale);
+			break;
+		case SP_LIGHTSHADOWMAPATLAS:	//FTESurf: TBDR
+			qglUniform4fvARB(ph, 1, shaderstate.lightshadowmapatlas);
 			break;
 		//nettest P110: the N fake-shadow slot projections, composed with the model matrix exactly like
 		//SP_LIGHTCUBEMATRIX above (the shaders feed them model-space vertex positions).
@@ -16659,6 +16794,15 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 #endif
 		{
 #ifdef RTLIGHTS
+			//FTESurf: TBDR: the realtime lights' shadow maps, before anything is drawn into the view (Sh_DrawLights then draws
+			//each light from its own map without leaving the view's render pass); before the fake shadows' generator, which
+			//leaves its sun selected for the colour pass
+			if (worldbatches && !(r_refdef.flags & RDF_WORLDONLY))
+			{
+				budgetprev = GLBudget_Push(GPUB_SHADOWS);
+				Sh_PrepareShadowMaps(r_refdef.scenevis);
+				GLBudget_Pop(budgetprev);
+			}
 			if (r_fakeshadows)
 			{
 				//nettest: Sh_GenerateFakeShadows used to sit OUTSIDE every RSPEED_ bucket -- the
@@ -16708,6 +16852,7 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 				gl_source_group_view = r_gl_rt_lightgroups.ival > 0 && gl_config.glversion >= 3.3 && !gl_config.gles &&
 					!r_secondaryview && !r_refdef.recurse && cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP);
 				Sh_DrawLights(r_refdef.scenevis);
+				GLBE_ShadowPoolEnd();	//FTESurf: TBDR: the premade maps were this view's
 				gl_source_count = 0;
 				gl_source_group_view = false;
 				GLBudget_Pop(budgetprev);
