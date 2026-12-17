@@ -498,6 +498,61 @@ static qboolean R_BuildDlightMesh(dlight_t *light, float colscale, float radscal
 	return true;
 }
 
+/*FTESurf: the coronas and flashblends of a frame, one draw a kind: each was a draw of its own (BE_DrawMesh_Single of
+flashblend_mesh). R_FlashblendAdd copies the mesh R_BuildDlightMesh just built into the kind's merged mesh, R_FlashblendFlush
+draws them - the same triangles in the same order, so the additive blend sums the same.*/
+static struct
+{
+	vecV_t *xyz;
+	vec2_t *st;
+	avec4_t *col;
+	index_t *idx;
+	int n, max;
+	mesh_t mesh;
+} r_fbmerge[2];	//[0] flashblends, [1] coronas
+static void R_FlashblendAdd(int kind)
+{
+	int i, base;
+	index_t *out;
+	if ((r_fbmerge[kind].n+1)*(FLASHBLEND_VERTS+1) > MAX_INDICIES)
+		return;
+	if (r_fbmerge[kind].n == r_fbmerge[kind].max)
+	{
+		r_fbmerge[kind].max = r_fbmerge[kind].max*2 + 16;
+		r_fbmerge[kind].xyz = BZ_Realloc(r_fbmerge[kind].xyz, sizeof(*r_fbmerge[kind].xyz)*(FLASHBLEND_VERTS+1)*r_fbmerge[kind].max);
+		r_fbmerge[kind].st = BZ_Realloc(r_fbmerge[kind].st, sizeof(*r_fbmerge[kind].st)*(FLASHBLEND_VERTS+1)*r_fbmerge[kind].max);
+		r_fbmerge[kind].col = BZ_Realloc(r_fbmerge[kind].col, sizeof(*r_fbmerge[kind].col)*(FLASHBLEND_VERTS+1)*r_fbmerge[kind].max);
+		r_fbmerge[kind].idx = BZ_Realloc(r_fbmerge[kind].idx, sizeof(*r_fbmerge[kind].idx)*FLASHBLEND_VERTS*3*r_fbmerge[kind].max);
+	}
+	base = r_fbmerge[kind].n*(FLASHBLEND_VERTS+1);
+	memcpy(r_fbmerge[kind].xyz + base, flashblend_vcoords, sizeof(flashblend_vcoords));
+	memcpy(r_fbmerge[kind].st + base, flashblend_tccoords, sizeof(flashblend_tccoords));
+	memcpy(r_fbmerge[kind].col + base, flashblend_colours, sizeof(flashblend_colours));
+	out = r_fbmerge[kind].idx + r_fbmerge[kind].n*FLASHBLEND_VERTS*3;
+	for (i = 0; i < FLASHBLEND_VERTS*3; i++)
+		out[i] = base + flashblend_indexes[i];
+	r_fbmerge[kind].n++;
+}
+static void R_FlashblendFlush(unsigned int beflags)
+{
+	int kind;
+	for (kind = 0; kind < 2; kind++)
+	{
+		mesh_t *m = &r_fbmerge[kind].mesh;
+		if (!r_fbmerge[kind].n)
+			continue;
+		memset(m, 0, sizeof(*m));
+		m->numvertexes = r_fbmerge[kind].n*(FLASHBLEND_VERTS+1);
+		m->numindexes = r_fbmerge[kind].n*FLASHBLEND_VERTS*3;
+		m->xyz_array = r_fbmerge[kind].xyz;
+		m->st_array = r_fbmerge[kind].st;
+		m->colors4f_array[0] = r_fbmerge[kind].col;
+		m->indexes = r_fbmerge[kind].idx;
+		BE_DrawMesh_Single(flashblend_shader, m, NULL, (kind?BEF_FORCENODEPTH|BEF_FORCEADDITIVE:0)|beflags);
+		r_fbmerge[kind].n = 0;
+	}
+}
+
 /*
 =============
 R_RenderDlights
@@ -673,8 +728,9 @@ void R_RenderDlights (void)
 		if (!R_BuildDlightMesh (l, intensity, cscale, coronastyle) && !coronastyle)
 			AddLightBlend (l->color[0], l->color[1], l->color[2], l->radius * 0.0003);
 		else
-			BE_DrawMesh_Single(flashblend_shader, &flashblend_mesh, NULL, (coronastyle?BEF_FORCENODEPTH|BEF_FORCEADDITIVE:0)|beflags);
+			R_FlashblendAdd(coronastyle?1:0);	//FTESurf: drawn with the rest of its kind, below
 	}
+	R_FlashblendFlush(beflags);
 }
 
 
