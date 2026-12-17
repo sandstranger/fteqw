@@ -356,6 +356,7 @@ typedef struct shadowmesh_s
 #ifdef GLQUAKE
 	GLuint vefbo[3];
 	qboolean havefaceebo;
+	bemdislot_t mdislot;	//FTESurf: its place in the multi draw indirect pool (GLBE_ShadowWorldQueue)
 #endif
 #ifdef D3D9QUAKE
 	IDirect3DVertexBuffer9	*d3d9_vbuffer;
@@ -634,6 +635,7 @@ static void SH_FreeShadowMesh_(shadowmesh_t *sm)
 		sm->vefbo[0] = 0;
 		sm->vefbo[1] = 0;
 		sm->vefbo[2] = 0;
+		sm->mdislot.epoch = 0;	//FTESurf
 		sm->havefaceebo = false;
 		break;
 #endif
@@ -850,6 +852,7 @@ static struct shadowmesh_s *SHM_FinishShadowMesh(dlight_t *dl)
 
 				if (!sh_shmesh->vefbo[0])
 					qglGenBuffersARB(3, sh_shmesh->vefbo);
+				sh_shmesh->mdislot.epoch = 0;	//FTESurf: new contents: the pool's copy is stale
 
 				GL_DeselectVAO();
 				GL_SelectVBO(sh_shmesh->vefbo[0]);
@@ -2729,14 +2732,24 @@ static void Sh_GenShadowFace(dlight_t *l, vec3_t axis[3], int lighttype, shadowm
 	{
 #ifdef GLQUAKE
 	case QR_OPENGL:
-		GL_ViewportUpdate();
+		{
+		qboolean queued;
 		if (lighttype & LSHADER_ORTHO)
 			GL_DepthClamp(true);
 		GL_CullFace(SHADER_CULL_FRONT);
+		//FTESurf: a cached light's world into the shadow atlas: queued for the multi draw indirect after the last light (its
+		//matrix, this face's cell and culling), and this face's viewport only if its models draw (GLBE_DeferViewport)
+		queued = smesh && sh_premaking && !sh_fakecell_active && smesh != &sh_tempshmesh && !(lighttype & (LSHADER_ORTHO|LSHADER_FAKESHADOWS)) &&
+			GLBE_ShadowWorldQueue(&smesh->mdislot, smesh->numverts, smesh->vefbo[0], smesh->numindicies, smesh->vefbo[1]);
+		if (queued)
+			GLBE_DeferViewport();
+		else
+			GL_ViewportUpdate();
 		if (sh_drawsunworld && (lighttype & LSHADER_FAKESHADOWS))
 			Sh_DrawSunWorldChunks(l);	//FTESurf Patch 1765: the world into a sun cascade, culled to it
-		if (smesh)
+		if (smesh && !queued)
 			GLBE_RenderShadowBuffer(smesh->numverts, smesh->vefbo[0], smesh->verts, smesh->numindicies, smesh->vefbo[1], smesh->indicies);
+		}
 		break;
 #endif
 #ifdef VKQUAKE
@@ -8783,6 +8796,7 @@ void Sh_PrepareShadowMaps(qbyte *vis)
 		if (Sh_GenShadowMap(p->dl, p->lighttype, p->axis, p->lvis, p->smsize, p->txsize))
 			GLBE_ShadowAtlasAdd(p->dl, p->txsize, p->x, p->y, p->w, p->h);
 	}
+	GLBE_ShadowWorldFlush();	//FTESurf: the queued world faces of every light, still in the atlas's render pass
 	sh_premaking = false;
 	GLBE_EndShadowMap(restorefbo);
 	GL_ViewportUpdate();

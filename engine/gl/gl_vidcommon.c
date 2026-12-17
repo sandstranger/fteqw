@@ -278,6 +278,9 @@ void (APIENTRY *qglDeleteVertexArraysES32)(GLsizei n, const GLuint *arrays);
 void (APIENTRY *qglVertexAttribFormat)(GLuint attribindex, GLint size, GLenum type, GLboolean normalized, GLuint relativeoffset);
 void (APIENTRY *qglVertexAttribBinding)(GLuint attribindex, GLuint bindingindex);
 void (APIENTRY *qglBindVertexBuffer)(GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride);
+void (APIENTRY *qglMultiDrawElementsIndirect)(GLenum mode, GLenum type, const void *indirect, GLsizei drawcount, GLsizei stride);	//FTESurf
+void (APIENTRY *qglVertexBindingDivisor)(GLuint bindingindex, GLuint divisor);
+void (APIENTRY *qglCopyBufferSubData)(GLenum readtarget, GLenum writetarget, GLintptr readoffset, GLintptr writeoffset, GLsizeiptr size);
 
 const GLubyte * (APIENTRY * qglGetStringi) (GLenum name, GLuint index);
 void (APIENTRY * qglGetPointerv) (GLenum pname, GLvoid **parms);
@@ -4214,6 +4217,11 @@ void GL_ForgetPointers(void)
 	qglVertexAttribFormat		= NULL;
 	qglVertexAttribBinding		= NULL;
 	qglBindVertexBuffer			= NULL;
+	qglMultiDrawElementsIndirect	= NULL;	//FTESurf
+	qglVertexBindingDivisor		= NULL;
+	qglCopyBufferSubData		= NULL;
+	gl_config.ext_base_instance = false;
+	gl_config.ext_clip_cull_distance = false;
 	qglTexStorage2D = NULL;
 	qglTexStorage3D = NULL;
 
@@ -4484,6 +4492,18 @@ qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name))
 				qglVertexAttribFormat = NULL;
 				qglVertexAttribBinding = NULL;
 				qglBindVertexBuffer = NULL;
+			}
+			else
+			{	//FTESurf: multi draw indirect - the context's own extension list, its entry points; GLBE_TestMultiDrawIndirect then
+				//draws with them and reads back before anything uses them (native drivers and ANGLE alike)
+				qglVertexBindingDivisor = (void *)getglext("glVertexBindingDivisor");
+				qglCopyBufferSubData = (void *)getglext("glCopyBufferSubData");	//(the pool copies the lights' meshes on the gpu)
+				if (GL_CheckExtension("GL_EXT_multi_draw_indirect"))
+					qglMultiDrawElementsIndirect = (void *)getglext("glMultiDrawElementsIndirectEXT");
+				gl_config.ext_base_instance = GL_CheckExtension("GL_EXT_base_instance");
+				gl_config.ext_clip_cull_distance = GL_CheckExtension("GL_EXT_clip_cull_distance");
+				if (!qglVertexBindingDivisor || !qglCopyBufferSubData)
+					qglMultiDrawElementsIndirect = NULL;
 			}
 		}
 	}

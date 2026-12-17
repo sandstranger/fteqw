@@ -258,6 +258,8 @@ typedef struct {
 	int defaultfb_samples;					//GL_SAMPLES of the window's own framebuffer (EGL multisample surface)
 	int mali_driver[2];						//Mali r<major>p<minor> from GL_VERSION, {-1,-1} when not a Mali driver
 	qboolean angle;							//the GLES driver is ANGLE (GL_RENDERER / GL_VERSION name it)
+	qboolean ext_base_instance;				//FTESurf: gles GL_EXT_base_instance listed (the indirect commands' baseInstance)
+	qboolean ext_clip_cull_distance;		//FTESurf: gles GL_EXT_clip_cull_distance listed (gl_ClipDistance)
 	int num_program_binary_formats;			//GL_NUM_PROGRAM_BINARY_FORMATS (0: binaries cannot be cached)
 	qboolean program_binary_core;			//glProgramBinary/glProgramParameteri core (gles3/gl4.1), else OES_get_program_binary
 
@@ -1183,6 +1185,10 @@ extern void (APIENTRY *qglDeleteVertexArraysES32)(GLsizei n, const GLuint *array
 extern void (APIENTRY *qglVertexAttribFormat)(GLuint attribindex, GLint size, GLenum type, GLboolean normalized, GLuint relativeoffset);
 extern void (APIENTRY *qglVertexAttribBinding)(GLuint attribindex, GLuint bindingindex);
 extern void (APIENTRY *qglBindVertexBuffer)(GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride);
+//FTESurf: multi draw indirect (gles 3.1+ GL_EXT_multi_draw_indirect; gl_backend.c GLBE_TestMultiDrawIndirect proves it before use)
+extern void (APIENTRY *qglMultiDrawElementsIndirect)(GLenum mode, GLenum type, const void *indirect, GLsizei drawcount, GLsizei stride);
+extern void (APIENTRY *qglVertexBindingDivisor)(GLuint bindingindex, GLuint divisor);	//gles 3.1
+extern void (APIENTRY *qglCopyBufferSubData)(GLenum readtarget, GLenum writetarget, GLintptr readoffset, GLintptr writeoffset, GLsizeiptr size);	//gles 3.0
 
 extern void (APIENTRY *qglTexStorage2D)(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height);		//gl4.2
 extern void (APIENTRY *qglTexStorage3D)(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth);	//gl4.2

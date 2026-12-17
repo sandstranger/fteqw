@@ -1726,6 +1726,509 @@ static void GL_DeSelectProgram(void)
 }
 
 
+static texid_t be_smatlastex;	//FTESurf: the shadow atlas (GLBE_BeginShadowAtlas)
+/*FTESurf: MULTI DRAW INDIRECT for the shadow atlas (GLES 3.1+ with GL_EXT_multi_draw_indirect, GL_EXT_base_instance and
+GL_EXT_clip_cull_distance, where GLBE_TestMultiDrawIndirect found them drawing right at start-up). Each premade map's world
+faces - the light's cached shadow mesh, once a face the light draws - were a draw each: its viewport, its matrix, its buffers.
+Now the meshes sit in one pool (vertexes and indexes, copied from the mesh's own buffers on the gpu - its cpu copy is gone; a
+mesh goes in once and keeps its place while its slot's epoch is the pool's), Sh_GenShadowFace queues each face (GLBE_ShadowWorldQueue: the matrix it would have drawn with, its cell of the atlas,
+its culling) and after the last light GLBE_ShadowWorldFlush draws them: a command a mesh and culling, an instance a face
+(baseInstance: its matrix and cell in the instance buffer), the face's viewport done in the vertex shader - clip space scaled and
+moved into the cell, gl_ClipDistance cutting at the cell's edges as the viewport's clipping did. One draw for each culling (faces
+1, 2 and 3 of a cube flip it): two for every light's world in the atlas. (ANGLE's stale index offset after an indexed multi draw
+indirect stays inside the vertex array object it drew from - checked on ANGLE's Vulkan backend: this one has its own, and every
+other draw binds another, so nothing needs its element buffer bound again.)*/
+cvar_t gl_multidrawindirect = CVARD("gl_multidrawindirect", "1", "Multi draw indirect (GLES 3.1+ with GL_EXT_multi_draw_indirect, GL_EXT_base_instance and GL_EXT_clip_cull_distance, where the start-up test draws them right): every realtime light's world shadow faces in the shadow atlas in two draws, instead of a draw, a viewport and a matrix a face.");
+#ifndef GL_COPY_WRITE_BUFFER
+#define GL_COPY_WRITE_BUFFER 0x8F37
+#endif
+#ifndef GL_COPY_READ_BUFFER
+#define GL_COPY_READ_BUFFER 0x8F36
+#endif
+#ifndef GL_DRAW_INDIRECT_BUFFER
+#define GL_DRAW_INDIRECT_BUFFER 0x8F3F
+#endif
+#ifndef GL_DRAW_INDIRECT_BUFFER_BINDING
+#define GL_DRAW_INDIRECT_BUFFER_BINDING 0x8F43
+#endif
+#ifndef GL_MAX_CLIP_DISTANCES_EXT
+#define GL_MAX_CLIP_DISTANCES_EXT 0x0D32
+#endif
+#ifndef GL_CLIP_DISTANCE0_EXT
+#define GL_CLIP_DISTANCE0_EXT 0x3000
+#endif
+typedef struct
+{	//GL_EXT_multi_draw_indirect's DrawElementsIndirectCommand
+	GLuint count;
+	GLuint instancecount;
+	GLuint firstindex;
+	GLint basevertex;
+	GLuint baseinstance;	//GL_EXT_base_instance
+} bemdicmd_t;
+#define BE_MDI_INSTFLOATS 20	//a face: its matrix (4 vec4) and its cell (scale x y, offset x y)
+static const char *be_mdi_vs =
+	"#version 320 es\n"
+	"#extension GL_EXT_clip_cull_distance : require\n"
+	"layout(location = 0) in vec3 v_pos;\n"
+	"layout(location = 1) in vec4 i_m0;\n"
+	"layout(location = 2) in vec4 i_m1;\n"
+	"layout(location = 3) in vec4 i_m2;\n"
+	"layout(location = 4) in vec4 i_m3;\n"
+	"layout(location = 5) in vec4 i_cell;\n"
+	"#ifdef MDITEST\n"
+	"flat out float t_val;\n"
+	"#endif\n"
+	"void main()\n"
+	"{\n"
+	"	vec4 p = mat4(i_m0, i_m1, i_m2, i_m3) * vec4(v_pos, 1.0);\n"
+	"	gl_ClipDistance[0] = p.w + p.x;\n"	//the face's own viewport's edges
+	"	gl_ClipDistance[1] = p.w - p.x;\n"
+	"	gl_ClipDistance[2] = p.w + p.y;\n"
+	"	gl_ClipDistance[3] = p.w - p.y;\n"
+	"	gl_Position = vec4(p.x*i_cell.x + p.w*i_cell.z, p.y*i_cell.y + p.w*i_cell.w, p.z, p.w);\n"
+	"#ifdef MDITEST\n"
+	"	t_val = v_pos.z;\n"
+	"#endif\n"
+	"}\n";
+static const char *be_mdi_fs =
+	"#version 320 es\n"
+	"precision mediump float;\n"
+	"#ifdef MDITEST\n"
+	"flat in float t_val;\n"
+	"#endif\n"
+	"layout(location = 0) out vec4 o_col;\n"
+	"void main()\n"
+	"{\n"
+	"#ifdef MDITEST\n"
+	"	o_col = vec4(t_val, 0.0, 0.0, 1.0);\n"
+	"#else\n"
+	"	o_col = vec4(0.0);\n"
+	"#endif\n"
+	"}\n";
+static struct
+{
+	qboolean ok;		//GLBE_TestMultiDrawIndirect: listed, loaded, and its commands drew right
+	GLuint prog, vao, vbo, ebo, inst, cmd;
+	size_t vbosize, ebosize, vboused, eboused;	//bytes
+	int epoch;
+	struct bemdiface_s
+	{
+		unsigned int firstidx, count, cull;
+		int basevert;
+		float inst[BE_MDI_INSTFLOATS];
+	} *q;
+	size_t nq, maxq;
+	bemdicmd_t *cmds;
+	size_t maxcmds;
+	float *insts;
+	size_t maxinsts;
+} be_mdi;
+
+//a program of the vertex and fragment sources with the first line (the version) and then the defines
+static GLuint GLBE_MDIShader(GLenum type, const char *source, const char *defines)
+{
+	const char *nl = strchr(source, '\n');
+	const GLchar *parts[3];
+	GLint lens[3];
+	GLint ok = 0;
+	GLuint s;
+	if (!nl)
+		return 0;
+	parts[0] = source;	lens[0] = nl+1 - source;
+	parts[1] = defines;	lens[1] = strlen(defines);
+	parts[2] = nl+1;	lens[2] = strlen(nl+1);
+	s = qglCreateShaderObjectARB(type);
+	if (!s)
+		return 0;
+	qglShaderSourceARB(s, 3, parts, lens);
+	qglCompileShaderARB(s);
+	qglGetShaderParameteriv_(s, GL_OBJECT_COMPILE_STATUS_ARB, &ok);
+	if (!ok)
+	{
+		char log[512];
+		log[0] = 0;
+		qglGetShaderInfoLog_(s, sizeof(log), NULL, log);
+		Con_DPrintf("multi draw indirect: the shader did not compile: %s\n", log);
+		qglDeleteShaderObject_(s);
+		return 0;
+	}
+	return s;
+}
+static GLuint GLBE_MDIProgram(const char *defines)
+{
+	GLuint vs = GLBE_MDIShader(GL_VERTEX_SHADER_ARB, be_mdi_vs, defines);
+	GLuint fs = GLBE_MDIShader(GL_FRAGMENT_SHADER_ARB, be_mdi_fs, defines);
+	GLuint prog = 0;
+	GLint ok = 0;
+	if (vs && fs)
+	{
+		prog = qglCreateProgramObjectARB();
+		qglAttachObjectARB(prog, vs);
+		qglAttachObjectARB(prog, fs);
+		qglLinkProgramARB(prog);
+		qglGetProgramParameteriv_(prog, GL_OBJECT_LINK_STATUS_ARB, &ok);
+		if (!ok)
+		{
+			qglDeleteProgramObject_(prog);
+			prog = 0;
+		}
+	}
+	if (vs)
+		qglDeleteShaderObject_(vs);
+	if (fs)
+		qglDeleteShaderObject_(fs);
+	return prog;
+}
+//the vertex array object the draws use: positions from binding 0 (vecV_t), a face's matrix and cell from binding 1 (an instance
+//each), the element buffer bound in it. Made with the vertex array object bound; GL_SetVAO's caches stay right (it is neither 0
+//nor the backend's own, and nothing calls GL_SelectEBO while it is bound).
+static void GLBE_MDIVertexArray(GLuint vao, GLuint vbo, GLuint ebo, GLuint inst)
+{
+	int k;
+	qglBindVertexArray(vao);
+	qglVertexAttribFormat(0, 3, GL_FLOAT, GL_FALSE, 0);
+	qglVertexAttribBinding(0, 0);
+	qglEnableVertexAttribArray(0);
+	for (k = 0; k < 5; k++)
+	{
+		qglVertexAttribFormat(1+k, 4, GL_FLOAT, GL_FALSE, 16*k);
+		qglVertexAttribBinding(1+k, 1);
+		qglEnableVertexAttribArray(1+k);
+	}
+	qglVertexBindingDivisor(1, 1);
+	qglBindVertexBuffer(0, vbo, 0, sizeof(vecV_t));
+	qglBindVertexBuffer(1, inst, 0, sizeof(float)*BE_MDI_INSTFLOATS);
+	qglBindBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB, ebo);
+}
+static void GLBE_MDICell(float *cell, int px, int py, int w, int h, float aw, float ah)
+{	//GL's viewport at px,py (bottom-up) w by h, in a target aw by ah: clip space scaled and moved there
+	cell[0] = w/aw;
+	cell[1] = h/ah;
+	cell[2] = (2.0f*px + w)/aw - 1.0f;
+	cell[3] = (2.0f*py + h)/ah - 1.0f;
+}
+
+/*FTESurf: whether the context draws multi draw indirect right, before anything uses it: a context that lists
+GL_EXT_multi_draw_indirect and hands out its entry point may still get the commands' offsets wrong (a native driver), or
+emulate them on a Vulkan device without multiDrawIndirect / drawIndirectFirstInstance (ANGLE). It draws the program the shadow
+atlas uses (with MDITEST: a varying to see what drew) into an 8 by 1 target and reads it back: two commands in one draw, one
+with firstIndex and baseVertex, two instances and a baseInstance, the other a third instance - each instance a big triangle
+that gl_ClipDistance must keep inside its own pixel (the atlas cell). Indexes of the backend's own type. It leaves the GL state
+as GLBE_Init expects it.*/
+static void GLBE_TestMultiDrawIndirect(void)
+{
+	const char *why = NULL;
+	GLuint prog = 0, tex = 0, fbo = 0, vao = 0, bufs[4] = {0};
+	GLint maxclip = 0;
+	BZ_Free(be_mdi.q);	//(a new context: the old one's objects went with it)
+	BZ_Free(be_mdi.cmds);
+	BZ_Free(be_mdi.insts);
+	memset(&be_mdi, 0, sizeof(be_mdi));
+	if (!gl_config_gles || gl_config.glversion < 3.1)
+		return;
+	if (!qglMultiDrawElementsIndirect || !qglVertexBindingDivisor)
+		why = "GL_EXT_multi_draw_indirect is not listed or has no entry point";
+	else if (!gl_config.ext_base_instance)
+		why = "GL_EXT_base_instance is not listed";
+	else if (!gl_config.ext_clip_cull_distance)
+		why = "GL_EXT_clip_cull_distance is not listed";
+	else if (!be_es32.vao || !qglGenVertexArraysES32 || !qglReadPixels || !qglGenFramebuffersEXT || !qglCheckFramebufferStatusEXT)
+		why = "no vertex attrib binding or framebuffer objects";
+	else
+	{
+		qglGetIntegerv(GL_MAX_CLIP_DISTANCES_EXT, &maxclip);
+		if (maxclip < 4)
+			why = "fewer than 4 clip distances";
+	}
+	while (qglGetError())
+		;
+	if (!why && !(prog = GLBE_MDIProgram("#define MDITEST\n")))
+		why = "the test program did not build";
+	if (!why)
+	{
+		//vertexes 0-2 a big triangle at z 0.2, 3-5 the same at z 0.6 (what the pixel shows: which vertexes drew)
+		static const vecV_t verts[7] = {{-1,-1,0.2}, {3,-1,0.2}, {-1,3,0.2}, {-1,-1,0.6}, {3,-1,0.6}, {-1,3,0.6}, {0,0,0}};
+		static const index_t idx[6] = {0,1,2, 0,1,2};
+		//instance i: the identity matrix and a cell, pixel pix[i]: what an instance draws shows which instance it read
+		static const int pix[8] = {0, 7, 3, 4, 2, 1, 6, 5};
+		static const bemdicmd_t cmd[2] = {
+			{3, 2, 3, 3, 5},	//indexes 3-5 from vertex 3 (z 0.6), instances 5 and 6: pixels 1 and 6
+			{3, 1, 0, 0, 2},	//indexes 0-2 (z 0.2), instance 2: pixel 3
+		};
+		static const int expect[8] = {0, 153, 0, 51, 0, 0, 153, 0};	//0.6 and 0.2 of 255
+		float inst[8][BE_MDI_INSTFLOATS];
+		qbyte px[8*4] = {0};
+		int i;
+		for (i = 0; i < 8; i++)
+		{
+			memset(inst[i], 0, sizeof(inst[i]));
+			inst[i][0] = inst[i][5] = inst[i][10] = inst[i][15] = 1;
+			GLBE_MDICell(inst[i]+16, pix[i], 0, 1, 1, 8, 1);
+		}
+
+		qglGenTextures(1, &tex);
+		qglBindTexture(GL_TEXTURE_2D, tex);
+		qglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		qglGenFramebuffersEXT(1, &fbo);
+		qglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo);
+		qglFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, tex, 0);
+		if (qglCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT) != GL_FRAMEBUFFER_COMPLETE_EXT)
+			why = "the test target is incomplete";
+		else
+		{
+			qglGenBuffersARB(4, bufs);
+			qglBindBufferARB(GL_COPY_WRITE_BUFFER, bufs[0]);
+			qglBufferDataARB(GL_COPY_WRITE_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW_ARB);
+			qglBindBufferARB(GL_COPY_WRITE_BUFFER, bufs[1]);
+			qglBufferDataARB(GL_COPY_WRITE_BUFFER, sizeof(idx), idx, GL_STATIC_DRAW_ARB);
+			qglBindBufferARB(GL_COPY_WRITE_BUFFER, bufs[2]);
+			qglBufferDataARB(GL_COPY_WRITE_BUFFER, sizeof(inst), inst, GL_STATIC_DRAW_ARB);
+			qglBindBufferARB(GL_COPY_WRITE_BUFFER, bufs[3]);
+			qglBufferDataARB(GL_COPY_WRITE_BUFFER, sizeof(cmd), cmd, GL_STATIC_DRAW_ARB);
+			qglBindBufferARB(GL_COPY_WRITE_BUFFER, 0);
+			qglGenVertexArraysES32(1, &vao);
+			GLBE_MDIVertexArray(vao, bufs[0], bufs[1], bufs[2]);
+			qglBindBufferARB(GL_DRAW_INDIRECT_BUFFER, bufs[3]);
+
+			qglViewport(0, 0, 8, 1);
+			qglDisable(GL_SCISSOR_TEST);
+			qglDisable(GL_DEPTH_TEST);
+			qglDisable(GL_STENCIL_TEST);
+			qglDisable(GL_BLEND);
+			qglDisable(GL_CULL_FACE);
+			qglColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+			qglClearColor(0, 0, 0, 0);
+			qglClear(GL_COLOR_BUFFER_BIT);
+			qglUseProgramObjectARB(prog);
+			qglEnable(GL_CLIP_DISTANCE0_EXT);
+			qglEnable(GL_CLIP_DISTANCE0_EXT+1);
+			qglEnable(GL_CLIP_DISTANCE0_EXT+2);
+			qglEnable(GL_CLIP_DISTANCE0_EXT+3);
+			qglMultiDrawElementsIndirect(GL_TRIANGLES, GL_INDEX_TYPE, NULL, 2, sizeof(bemdicmd_t));
+			qglReadPixels(0, 0, 8, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+			if (qglGetError())
+				why = "it raised a GL error";
+			for (i = 0; i < 8 && !why; i++)
+			{
+				int r = px[i*4], a = px[i*4+3];
+				if (expect[i] ? (a != 255 || abs(r - expect[i]) > 2) : (a != 0))
+					why = (a && !expect[i] && (i == 0 || i == 2 || i == 7)) ? "a triangle left its cell (gl_ClipDistance)" :
+						"the commands drew the wrong vertexes or instances";
+			}
+			qglDisable(GL_CLIP_DISTANCE0_EXT);
+			qglDisable(GL_CLIP_DISTANCE0_EXT+1);
+			qglDisable(GL_CLIP_DISTANCE0_EXT+2);
+			qglDisable(GL_CLIP_DISTANCE0_EXT+3);
+		}
+	}
+
+	//as GLBE_Init has it (a fresh shaderstate: nothing bound)
+	qglBindVertexArray(0);
+	qglBindBufferARB(GL_ARRAY_BUFFER_ARB, 0);
+	qglBindBufferARB(GL_DRAW_INDIRECT_BUFFER, 0);
+	qglUseProgramObjectARB(0);
+	if (fbo)
+	{
+		qglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0);
+		qglDeleteFramebuffersEXT(1, &fbo);
+	}
+	if (tex)
+	{
+		qglBindTexture(GL_TEXTURE_2D, 0);
+		qglDeleteTextures(1, &tex);
+	}
+	if (vao)
+		qglDeleteVertexArraysES32(1, &vao);
+	if (bufs[0])
+		qglDeleteBuffersARB(4, bufs);
+	if (prog)
+		qglDeleteProgramObject_(prog);
+	while (qglGetError())
+		;
+	if (why)
+	{
+		if (qglMultiDrawElementsIndirect || gl_config.ext_base_instance)
+			Con_Printf("multi draw indirect: off (%s)\n", why);
+		return;
+	}
+	be_mdi.ok = true;
+	Con_Printf("multi draw indirect: on%s\n", gl_config.angle ? " (ANGLE)" : "");
+}
+
+//the mesh's place in the pool (appended there now if its slot is not of this epoch); false: no pool
+static qboolean GLBE_MDIPool(bemdislot_t *slot, unsigned int numverts, GLuint srcvbo, unsigned int numindicies, GLuint srcebo)
+{
+	size_t vb = (size_t)numverts*sizeof(vecV_t), ib = (size_t)numindicies*sizeof(index_t);
+	if (slot->epoch && slot->epoch == be_mdi.epoch)
+		return true;
+	if (!be_mdi.vbo || be_mdi.vboused + vb > be_mdi.vbosize || be_mdi.eboused + ib > be_mdi.ebosize)
+	{	//full: what is queued draws from the pool as it is, then it starts over (bigger, where this would not fit an empty one)
+		GLBE_ShadowWorldFlush();
+		if (!be_mdi.vbo)
+		{
+			qglGenBuffersARB(1, &be_mdi.vbo);
+			qglGenBuffersARB(1, &be_mdi.ebo);
+			qglGenBuffersARB(1, &be_mdi.inst);
+			qglGenBuffersARB(1, &be_mdi.cmd);
+			qglGenVertexArraysES32(1, &be_mdi.vao);
+			if (!be_mdi.vbo || !be_mdi.ebo || !be_mdi.inst || !be_mdi.cmd || !be_mdi.vao)
+			{
+				be_mdi.ok = false;
+				return false;
+			}
+		}
+		if (vb > be_mdi.vbosize || ib > be_mdi.ebosize || !be_mdi.vbosize)
+		{
+			be_mdi.vbosize = max(max(be_mdi.vbosize*2, vb), 4*1024*1024);
+			be_mdi.ebosize = max(max(be_mdi.ebosize*2, ib), 2*1024*1024);
+		}
+		qglBindBufferARB(GL_COPY_WRITE_BUFFER, be_mdi.vbo);
+		qglBufferDataARB(GL_COPY_WRITE_BUFFER, be_mdi.vbosize, NULL, GL_STATIC_DRAW_ARB);
+		qglBindBufferARB(GL_COPY_WRITE_BUFFER, be_mdi.ebo);
+		qglBufferDataARB(GL_COPY_WRITE_BUFFER, be_mdi.ebosize, NULL, GL_STATIC_DRAW_ARB);
+		be_mdi.vboused = be_mdi.eboused = 0;
+		if (++be_mdi.epoch <= 0)
+			be_mdi.epoch = 1;
+	}
+	qglBindBufferARB(GL_COPY_READ_BUFFER, srcvbo);
+	qglBindBufferARB(GL_COPY_WRITE_BUFFER, be_mdi.vbo);
+	qglCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, be_mdi.vboused, vb);
+	qglBindBufferARB(GL_COPY_READ_BUFFER, srcebo);
+	qglBindBufferARB(GL_COPY_WRITE_BUFFER, be_mdi.ebo);
+	qglCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, be_mdi.eboused, ib);
+	slot->vert = be_mdi.vboused / sizeof(vecV_t);
+	slot->idx = be_mdi.eboused / sizeof(index_t);
+	slot->epoch = be_mdi.epoch;
+	be_mdi.vboused += vb;
+	be_mdi.eboused += ib;
+	return true;
+}
+//the face Sh_GenShadowFace would draw now (GLBE_RenderShadowBuffer: its matrix, the viewport of r_refdef.pxrect, the culling it
+//set) goes to GLBE_ShadowWorldFlush instead; false: draw it yourself
+qboolean GLBE_ShadowWorldQueue(bemdislot_t *slot, unsigned int numverts, unsigned int vbo, unsigned int numindicies, unsigned int ebo)
+{
+	struct bemdiface_s *f;
+	if (!be_mdi.ok || !gl_multidrawindirect.ival || !TEXVALID(be_smatlastex) || !numverts || !numindicies || !vbo || !ebo)
+		return false;
+	if (!GLBE_MDIPool(slot, numverts, vbo, numindicies, ebo))
+		return false;
+	if (be_mdi.nq == be_mdi.maxq)
+	{
+		be_mdi.maxq = be_mdi.maxq*2 + 256;
+		be_mdi.q = BZ_Realloc(be_mdi.q, sizeof(*be_mdi.q)*be_mdi.maxq);
+	}
+	f = &be_mdi.q[be_mdi.nq++];
+	f->firstidx = slot->idx;
+	f->count = numindicies;
+	f->basevert = slot->vert;
+	f->cull = shaderstate.curcull;
+	Matrix4_Multiply(shaderstate.projectionmatrix, shaderstate.modelviewmatrix, f->inst);
+	GLBE_MDICell(f->inst+16, r_refdef.pxrect.x, r_refdef.pxrect.maxheight-(r_refdef.pxrect.y+r_refdef.pxrect.height),
+		r_refdef.pxrect.width, r_refdef.pxrect.height, be_smatlastex->width, be_smatlastex->height);
+	RQuantAdd(RQUANT_SHADOWINDICIES, numindicies);
+	return true;
+}
+void GLBE_ShadowWorldFlush(void)
+{
+	unsigned int cullsdone = 0, cull, oldcull = shaderstate.curcull, oldflip = r_refdef.flipcull, oldflags = shaderstate.flags;
+	size_t i, n, ncmd, first;
+	if (!be_mdi.nq)
+		return;
+	if (be_mdi.maxinsts < be_mdi.nq)
+	{
+		be_mdi.maxinsts = be_mdi.nq*2;
+		be_mdi.insts = BZ_Realloc(be_mdi.insts, sizeof(float)*BE_MDI_INSTFLOATS*be_mdi.maxinsts);
+	}
+	if (be_mdi.maxcmds < be_mdi.nq)
+	{
+		be_mdi.maxcmds = be_mdi.nq*2;
+		be_mdi.cmds = BZ_Realloc(be_mdi.cmds, sizeof(*be_mdi.cmds)*be_mdi.maxcmds);
+	}
+	if (!be_mdi.prog)
+	{
+		be_mdi.prog = GLBE_MDIProgram("");
+		if (!be_mdi.prog)
+		{	//(the test built it; a second build failing: draw them the old way from now on)
+			be_mdi.ok = false;
+			be_mdi.nq = 0;
+			return;
+		}
+		GLBE_MDIVertexArray(be_mdi.vao, be_mdi.vbo, be_mdi.ebo, be_mdi.inst);
+		qglBindVertexArray(shaderstate.currentvao);
+	}
+
+	//the instances in order of culling, each culling's consecutive faces of one mesh one command
+	struct { unsigned int cull; size_t first, count; } groups[4];
+	int ngroups = 0;
+	for (n = 0, ncmd = 0; n < be_mdi.nq && ngroups < (int)countof(groups); )
+	{
+		for (i = 0; i < be_mdi.nq; i++)
+			if (!(cullsdone & (1u<<(be_mdi.q[i].cull&31))))
+				break;
+		if (i == be_mdi.nq)
+			break;
+		cull = be_mdi.q[i].cull;
+		cullsdone |= 1u<<(cull&31);
+		first = ncmd;
+		for (; i < be_mdi.nq; i++)
+		{
+			const struct bemdiface_s *f = &be_mdi.q[i];
+			bemdicmd_t *c;
+			if (f->cull != cull)
+				continue;
+			memcpy(be_mdi.insts + n*BE_MDI_INSTFLOATS, f->inst, sizeof(f->inst));
+			c = ncmd > first ? &be_mdi.cmds[ncmd-1] : NULL;
+			if (c && c->firstindex == f->firstidx && c->count == f->count && c->basevertex == f->basevert && c->baseinstance + c->instancecount == n)
+				c->instancecount++;
+			else
+			{
+				c = &be_mdi.cmds[ncmd++];
+				c->count = f->count;
+				c->instancecount = 1;
+				c->firstindex = f->firstidx;
+				c->basevertex = f->basevert;
+				c->baseinstance = n;
+			}
+			n++;
+		}
+		groups[ngroups].cull = cull;
+		groups[ngroups].first = first;
+		groups[ngroups].count = ncmd - first;
+		ngroups++;
+	}
+
+	qglBindBufferARB(GL_COPY_WRITE_BUFFER, be_mdi.inst);
+	qglBufferDataARB(GL_COPY_WRITE_BUFFER, sizeof(float)*BE_MDI_INSTFLOATS*n, be_mdi.insts, GL_STREAM_DRAW_ARB);
+	qglBindBufferARB(GL_DRAW_INDIRECT_BUFFER, be_mdi.cmd);
+	qglBufferDataARB(GL_DRAW_INDIRECT_BUFFER, sizeof(bemdicmd_t)*ncmd, be_mdi.cmds, GL_STREAM_DRAW_ARB);
+
+	GL_SetVAO(be_mdi.vao);
+	GL_SelectProgram(be_mdi.prog);
+	shaderstate.lastuniform = 0;
+	GLBE_PolyOffsetShadowMap();
+	qglViewport(0, 0, be_smatlastex->width, be_smatlastex->height);
+	for (i = 0; i < 4; i++)
+		qglEnable(GL_CLIP_DISTANCE0_EXT+i);
+	r_refdef.flipcull = 0;
+	shaderstate.flags = 0;
+	for (i = 0; i < (size_t)ngroups; i++)
+	{
+		GL_CullFace(groups[i].cull);
+		qglMultiDrawElementsIndirect(GL_TRIANGLES, GL_INDEX_TYPE, (void*)(groups[i].first*sizeof(bemdicmd_t)), groups[i].count, sizeof(bemdicmd_t));
+		RQuantAdd(RQUANT_DRAWS, 1);
+		DRAWCALL("GLBE_ShadowWorldFlush");
+	}
+	for (i = 0; i < 4; i++)
+		qglDisable(GL_CLIP_DISTANCE0_EXT+i);
+	GL_CullFace(oldcull);
+	r_refdef.flipcull = oldflip;
+	shaderstate.flags = oldflags;
+	GL_ViewportUpdate();	//(a flush from GLBE_MDIPool is in the middle of a face: its models still draw)
+	be_mdi.nq = 0;
+}
+
 void GLBE_RenderShadowBuffer(unsigned int numverts, int vbo, vecV_t *verts, unsigned numindicies, int ibo, index_t *indicies)
 {
 	shaderstate.pendingvertexvbo = vbo;
@@ -2119,7 +2622,6 @@ half as tall again as needed (a new one replaces it at once: the views' maps cha
 budget the caller gives. A round is open from GLBE_ShadowPoolBegin, in the top-level view before its colour pass, to
 GLBE_ShadowPoolEnd after its lights.*/
 #define BE_SMATLAS_MAX 1024
-static texid_t be_smatlastex;
 static qboolean be_smpoolopen, be_smatlasmade;
 static struct
 {
@@ -4390,6 +4892,7 @@ void GLBE_Init(void)
 			Cvar_Register(&r_msaa_backend, "GL Renderer Options");
 			Cvar_Register(&gl_workaround_mali3809560, "GL Renderer Options");
 			Cvar_Register(&gl_fbo_depth16, "GL Renderer Options");
+			Cvar_Register(&gl_multidrawindirect, "GL Renderer Options");	//FTESurf
 		}
 	}
 	GLRT_Init();
@@ -4402,6 +4905,7 @@ void GLBE_Init(void)
 	GLBE_InstanceReset();	//FTESurf Patch 831
 	GLBE_ES32_Init();	//gles3.2: vertex attrib binding (a new context: its objects are new)
 	GLBE_TestFramebufferFetch();
+	GLBE_TestMultiDrawIndirect();	//FTESurf: multi draw indirect, proven by drawing with it
 #ifdef RTLIGHTS
 	GLBE_LampReset();	//FTESurf Patch 2166: the same for the lamp table
 	{	//FTESurf Patch 2171: before the first map loads, so the hl2 plugin knows not to bake the fill lights
@@ -8274,8 +8778,16 @@ static void GLBE_HeightFog(float *out)
   clhl_game.c -- each of which sets a scissor and may cross a GL_Set2D -- behave
   as they always did.
 */
+static qboolean be_viewportdeferred;	//FTESurf: GLBE_DeferViewport
+//FTESurf: the viewport of r_refdef.pxrect only once something draws there (GLBE_BaseEntTextures): a shadow face whose world went
+//to the multi draw indirect (GLBE_ShadowWorldQueue) sets none at all unless models cast into it
+void GLBE_DeferViewport(void)
+{
+	be_viewportdeferred = true;
+}
 void GLBE_ViewportUpdate(void)
 {
+	be_viewportdeferred = false;
 	qglViewport(r_refdef.pxrect.x,
 				r_refdef.pxrect.maxheight-(r_refdef.pxrect.y+r_refdef.pxrect.height),
 				r_refdef.pxrect.width,
@@ -16006,6 +16518,15 @@ void GLBE_BaseEntTextures(const qbyte *worldpvs, const int *worldareas)
 	batch_t **ob = shaderstate.mbatches;
 	shaderstate.mbatches = batches;
 	BE_GenModelBatches(batches, shaderstate.curdlight, shaderstate.mode, worldpvs, worldareas);
+	if (be_viewportdeferred)
+	{	//FTESurf: GLBE_DeferViewport: there is something to draw
+		int s;
+		for (s = SHADER_SORT_PORTAL; s <= SHADER_SORT_SEETHROUGH; s++)
+			if (batches[s])
+				break;
+		if (s <= SHADER_SORT_SEETHROUGH || batches[SHADER_SORT_BLEND])
+			GL_ViewportUpdate();
+	}
 	GLBE_SubmitMeshes(NULL, SHADER_SORT_PORTAL, SHADER_SORT_SEETHROUGH+1);
 	if (shaderstate.mode == BEM_DEPTHONLY)
 	{	//FTESurf Patch 1802: a blended PROP material with the hl2 plugin's masked depth pass (Patch 1768's ALPHASHADOW)
