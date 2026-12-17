@@ -4700,6 +4700,17 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#define e_colourident inst_colourident\n"
 "#endif\n"
 "#define m_model mat4(vec4(instfetch(4).xyz,0.0), vec4(instfetch(5).xyz,0.0), vec4(instfetch(6).xyz,0.0), vec4(0.0,0.0,0.0,1.0))\n"
+//FTESurf: on GLES a vertex animated member's own frame pair (gl_backend.c GLBE_SubmitInstancedRun): texel 12 holds the
+//first vertices of its two frames in s_posedata (three texels a vertex: position and normal, s and t) and their
+//weights, or x below 0 for the run's own vertex attributes
+"#if defined(INST_UBO_MAX) && defined(VERTEX_SHADER) && !defined(SKELETAL)\n"
+"#define INSTPOSES\n"
+"uniform highp sampler2D s_posedata;\n"
+"vec4 instpose(int t)\n"
+"{\n"
+"return texelFetch(s_posedata, ivec2(t & 2047, t >> 11), 0);\n"
+"}\n"
+"#endif\n"
 "#endif\n"
 
 //standard shader used for models.
@@ -4758,9 +4769,26 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "vec3 n, w;\n"
 "gl_Position = skeletaltransform_w(w);\n"
 "n = vec3(0.0);\n"
+"#ifdef INSTPOSES\n"
+"vec4 pose = instfetch(12);\n"
+"if (pose.x >= 0.0)\n"	//as v_position: the first frame by the first weight, plus the second by the second
+"w = (instpose((int(pose.x) + gl_VertexID)*3).xyz*pose.z) + (instpose((int(pose.y) + gl_VertexID)*3).xyz*pose.w);\n"
+"#endif\n"
 "#else\n"
 "vec3 n, s, t, w;\n"
 "gl_Position = skeletaltransform_wnst(w,n,s,t);\n"
+"#ifdef INSTPOSES\n"
+"vec4 pose = instfetch(12);\n"
+"if (pose.x >= 0.0)\n"
+"{\n"	//as skeletaltransform_wnst: v_position's blend of the two frames, the first frame's vectors
+"int a = (int(pose.x) + gl_VertexID)*3;\n"
+"vec4 a0 = instpose(a), a1 = instpose(a+1), a2 = instpose(a+2);\n"
+"w = (a0.xyz*pose.z) + (instpose((int(pose.y) + gl_VertexID)*3).xyz*pose.w);\n"
+"n = vec3(a0.w, a1.xy);\n"
+"s = vec3(a1.zw, a2.x);\n"
+"t = a2.yzw;\n"
+"}\n"
+"#endif\n"
 "n = normalize(n);\n"
 "s = normalize(s);\n"
 "t = normalize(t);\n"

@@ -10841,7 +10841,10 @@ Texels: 0-3 the model-view-projection's columns, 4-6 the model matrix's first th
 Models (defaultskin.glsl has the INSTANCED permutation too): a vertex animated model's pose is its
 frame pair's vertex ranges and blend, uniforms of the run - so a run takes the members in the
 first's pose (GLBE_InstancePose), and moves the others behind it for runs of their own. The glow
-and player colours are uniforms as well (GLBE_InstanceSame).
+and player colours are uniforms as well (GLBE_InstanceSame). FTESurf: on GLES, with a program that
+reads s_posedata (GLBE_ShaderReadsPoses: defaultskin.glsl), texel 12 is instead the member's own
+frame pair in the surface's pose texture (GLBE_InstancePoseTex) and their weights, so monsters out
+of step go together (the ambient cube is vertexlit.glsl's alone).
 
 GLES uses no texture buffers (gl_vidcommon.c says why): there the values go into the fte_instances uniform block instead
 (gl_instubo_max models a draw, what GL_MAX_UNIFORM_BLOCK_SIZE holds, at most 256), each run a fresh
@@ -10890,6 +10893,30 @@ static qboolean GLBE_InstanceShader(const shader_t *s)
 	for (passno = 0; passno < s->numpasses; passno += max(1, s->passes[passno].numMergedPasses))
 		if (!s->passes[passno].prog || !(s->passes[passno].prog->supportedpermutations & PERMUTATION_INSTANCED) ||
 			s->passes[passno].prog->tess)
+			return false;
+	return true;
+}
+//FTESurf: every program the standard path draws this shader with reads each member's frames from the pose texture (its
+//INSTANCED permutation declares s_posedata: defaultskin.glsl on GLES), so a run may take members in other frames
+static qboolean GLBE_ProgReadsPoses(program_t *p)
+{
+	if (!p)
+		return false;
+	if (!p->hasposes)
+		p->hasposes = (p->shadertext && strstr(p->shadertext, "s_posedata")) ? 1 : -1;
+	return p->hasposes == 1;
+}
+static qboolean GLBE_ShaderReadsPoses(const shader_t *s)
+{
+	int passno;
+	if (s->remapto)
+		s = s->remapto;
+	if (s->prog)
+		return GLBE_ProgReadsPoses(s->prog);
+	if (!s->numpasses)
+		return false;
+	for (passno = 0; passno < s->numpasses; passno += max(1, s->passes[passno].numMergedPasses))
+		if (!GLBE_ProgReadsPoses(s->passes[passno].prog))
 			return false;
 	return true;
 }
@@ -11012,247 +11039,9 @@ static qboolean GLBE_InstancePoseSame(const instpose_t *a, const instpose_t *b)
 		a->normalsvbo == b->normalsvbo && a->normals == b->normals && a->blend == b->blend;
 }
 
-//count batches from first share model, surface, skin and material (GLBE_InstanceSame). The ones with the first's
-//pose (and bake, and bones) are drawn as one run - at most gl_instubo_max on GLES - and are moved to follow it
-//directly, in their order; the others follow them, in theirs, and get runs of their own. Returns how many it drew
-//as one (they now follow first), or 0 with *alone the batches from first the caller draws as usual.
-static int GLBE_SubmitInstancedRun(batch_t *first, int count, int *alone)
-{
-	static batch_t **joinedlist, **otherlist;
-	static int listsize;
-	batch_t *b, *runend;
-	entity_t *e;
-	int i, vc, joined, others, cap;
-	float *d, m[16], mv[16], inv[16];
-	const float *proj, *cube;
-	vec3_t eye;
-	size_t bytes;
-	qboolean baked = false;
-	const qboolean brush = !first->buildmeshes;
-	const int lampt = gl_instubo_max ? 0 : GL_LAMP_TEXELS;	//FTESurf Patch 2166: a prop's lamp texels after the run's own (GLBE_LampPackRun); none in the GLES fte_instances block (no lamps on GLES)
-	static float firstbones[256*12];	//the first member's pose: a run draws every member with it
-	int firstnb = 0;
-	instpose_t firstpose, pose;
-
-	*alone = 1;	//unless a run forms: first is drawn as usual, the ones after it try again
-	if (count > listsize)
-	{
-		listsize = count;
-		joinedlist = BZ_Realloc(joinedlist, sizeof(*joinedlist)*listsize);
-		otherlist = BZ_Realloc(otherlist, sizeof(*otherlist)*listsize);
-	}
-	cap = gl_instubo_max ? min(count, gl_instubo_max) : count;	//GLES: what the fte_instances block holds
-	if (inst_cap < (size_t)cap*(INST_TEXELS+lampt)*4)
-	{
-		inst_cap = (size_t)cap*(INST_TEXELS+lampt)*4*2;
-		inst_data = BZ_Realloc(inst_data, inst_cap*sizeof(float));
-	}
-	//GLBE_SelectEntity's projection for an entity with neither flag
-	proj = shaderstate.usingweaponviewmatrix ? r_refdef.m_projection_std : shaderstate.projectionmatrix;
-
-	joined = others = 0;
-	for (i = 0, b = first; i < count; i++, b = b->next)
-	{
-		if (brush)
-		{	//nothing of its mesh is the entity's
-			if (joined >= cap)
-			{
-				otherlist[others++] = b;
-				continue;
-			}
-			vc = 0;
-			goto joins;
-		}
-		b->buildmeshes(b);
-		vc = (b->meshes == 1) ? R_GAlias_InstanceColours(b) : -1;
-		//FTESurf Patch 1047: the run's permutation is the first member's, VC or not, so a member with
-		//the other bake state cannot share it (vertlightbytes means something only after buildmeshes)
-		if (i == 0)
-		{
-			if (vc < 0 || !GLBE_InstancePose(b, &firstpose))
-				return 0;	//a cpu posed one (no vbo) or more than one mesh: it cannot lead a run
-			baked = !!b->ent->vertlightbytes;
-			firstnb = (b->vbo && b->vbo->bones) ? b->vbo->numbones : 0;
-			if (firstnb > 256 || (firstnb && inst_broken_skel))
-				return 0;
-			if (firstnb)
-				memcpy(firstbones, b->vbo->bones, sizeof(float)*12*firstnb);
-		}
-		else if (vc < 0 || joined >= cap)
-			vc = -1;
-		else if (!!b->ent->vertlightbytes != baked)
-			vc = -1;
-		else if (((b->vbo && b->vbo->bones) ? b->vbo->numbones : 0) != firstnb)
-			vc = -1;
-		else if (firstnb && memcmp(b->vbo->bones, firstbones, sizeof(float)*12*firstnb))
-			vc = -1;	//posed otherwise (an animating prop_dynamic): the bones are one set of uniforms
-		else if (!GLBE_InstancePose(b, &pose) || !GLBE_InstancePoseSame(&pose, &firstpose))
-			vc = -1;	//another frame of a vertex animated model: the vertex ranges and e_vblend are the first's
-		if (vc < 0)
-		{
-			if (inst_report == host_framecount && joined < cap)
-				Con_Printf("r_instancing: %s: member %i of %i draws apart (meshes %u, bones %i, colours %p, pose)\n", first->shader->name, i, count, b->meshes, b->vbo?b->vbo->numbones:-1, (void*)b->ent->vertlightbytes);
-			otherlist[others++] = b;
-			continue;
-		}
-
-joins:
-		e = b->ent;
-		d = inst_data + (size_t)joined*INST_TEXELS*4;
-		R_RotateForEntity(m, mv, e, e->model);
-		Matrix4_Multiply(proj, mv, d);
-		//FTESurf Patch 1732: the origin in the three .w slots, for the shadow map's world position (vertexlit.glsl)
-		d[16] = m[0]; d[17] = m[1]; d[18] = m[2]; d[19] = m[12];
-		d[20] = m[4]; d[21] = m[5]; d[22] = m[6]; d[23] = m[13];
-		d[24] = m[8]; d[25] = m[9]; d[26] = m[10]; d[27] = m[14];
-		Matrix4_Invert(m, inv);
-		Matrix4x4_CM_Transform3(inv, r_origin, eye);
-		VectorCopy(eye, d+28); d[31] = vc;
-		VectorScale(e->light_avg, BE_ModelExposure(), d+32); d[35] = BE_NoShadowRecv(e);	//FTESurf Patch 1732
-		VectorCopy(e->light_dir, d+36); d[39] = 0;
-		VectorScale(e->light_range, BE_ModelExposure(), d+40); d[43] = 0;
-		if (b->flags & BEF_FORCECOLOURMOD)
-			Vector4Copy(e->shaderRGBAf, d+44);
-		else
-			Vector4Set(d+44, 1, 1, 1, e->shaderRGBAf[3]);
-		if (brush)
-		{
-			memset(d+48, 0, sizeof(*d)*24);
-			joinedlist[joined++] = b;
-			continue;
-		}
-		cube = BE_EntityAmbientCube(e, false);	//the counters stay the single-draw uploads'
-		for (vc = 0; vc < 6; vc++)
-		{
-			VectorCopy(cube+vc*3, d+48+vc*4);
-			d[48+vc*4+3] = 0;
-		}
-		joinedlist[joined++] = b;
-	}
-	runend = b;
-	if (joined < 2)
-		return 0;	//no other member has the first's pose: first alone, the rest try again
-
-	//relink: first and the members of its run, then the others, then what followed (first stays where it is,
-	//the caller walks the run through ->next)
-	for (i = 0; i < joined-1; i++)
-		joinedlist[i]->next = joinedlist[i+1];
-	joinedlist[joined-1]->next = others ? otherlist[0] : runend;
-	for (i = 0; i < others-1; i++)
-		otherlist[i]->next = otherlist[i+1];
-	if (others)
-		otherlist[others-1]->next = runend;
-	count = joined;
-
-	bytes = (size_t)count*INST_TEXELS*16;
-	//FTESurf Patch 2166: each member's lamps after the run's own texels, zero without a lamp table: a program with
-	//them reads them whenever it is bound
-#ifdef RTLIGHTS
-	if (gl_lamp_active && lampt)
-		GLBE_LampPackRun(inst_data + (size_t)count*INST_TEXELS*4, first, count);
-	else
-#endif
-		memset(inst_data + (size_t)count*INST_TEXELS*4, 0, (size_t)count*lampt*16);
-	bytes += (size_t)count*lampt*16;
-	//the shared alias mesh and colour slice now describe the last; make them the first's again
-	if (!brush)
-		first->buildmeshes(first);
-	if (first->meshes != 1)
-		return 0;
-
-	if (!inst_buf)
-	{
-		qglGenBuffersARB(1, &inst_buf);
-		if (!gl_instubo_max)
-			qglGenTextures(1, &inst_tex);
-	}
-	if (gl_instubo_max)
-	{	//GLES: the fte_instances uniform block. Each run takes a fresh range, written without waiting: no
-		//draw reads it yet, and the ranges before it are only read where their own runs' models are. The
-		//whole declared block is bound, so the store keeps room for it after the last run's start.
-		size_t range = (size_t)gl_instubo_max*INST_TEXELS*16;
-		size_t ofs = (inst_bufused + gl_instubo_align-1) & ~(size_t)(gl_instubo_align-1);
-		void *map;
-		qglBindBufferARB(GL_UNIFORM_BUFFER, inst_buf);
-		if (!inst_bufsize || ofs + range > inst_bufsize)
-		{	//a fresh store; the driver keeps the old one for draws still reading it
-			inst_bufsize = max(inst_bufsize, max(range*16, (size_t)1<<20));
-			qglBufferDataARB(GL_UNIFORM_BUFFER, inst_bufsize, NULL, GL_STREAM_DRAW_ARB);
-			ofs = 0;
-		}
-		map = qglMapBufferRange(GL_UNIFORM_BUFFER, ofs, bytes, GL_MAP_WRITE_BIT|GL_MAP_INVALIDATE_RANGE_BIT|GL_MAP_UNSYNCHRONIZED_BIT);
-		if (map)
-		{
-			memcpy(map, inst_data, bytes);
-			qglUnmapBufferARB(GL_UNIFORM_BUFFER);
-		}
-		else
-			qglBufferSubDataARB(GL_UNIFORM_BUFFER, ofs, bytes, inst_data);
-		qglBindBufferARB(GL_UNIFORM_BUFFER, 0);
-		inst_ubooffset = ofs;
-		inst_bufused = ofs + bytes;
-		be_instancebase = 0;
-	}
-	else
-	{
-		qglBindBufferARB(GL_TEXTURE_BUFFER_FTE, inst_buf);
-		if (inst_bufused + bytes > inst_bufsize)
-		{	//a fresh store; the driver keeps the old one for draws still reading it
-			inst_bufsize = max(inst_bufsize, max(bytes, (size_t)1<<20));
-			qglBufferDataARB(GL_TEXTURE_BUFFER_FTE, inst_bufsize, NULL, GL_STREAM_DRAW_ARB);
-			inst_bufused = 0;
-			GL_SelectTexture(INST_TMU_DATA);
-			qglBindTexture(GL_TEXTURE_BUFFER_FTE, inst_tex);
-			qglTexBuffer(GL_TEXTURE_BUFFER_FTE, GL_RGBA32F, inst_buf);
-		}
-		qglBufferSubDataARB(GL_TEXTURE_BUFFER_FTE, inst_bufused, bytes, inst_data);
-		qglBindBufferARB(GL_TEXTURE_BUFFER_FTE, 0);
-		be_instancebase = (int)(inst_bufused / 16);
-		inst_bufused += bytes;
-	}
-	be_instlampbase = be_instancebase + count*INST_TEXELS;
-	be_instfirst = first;
-	be_instcount = count;
-
-	be_instancecount = count;
-	be_instancefailed = false;
-	GLBE_SubmitBatch(first);
-	be_instancecount = 0;
-	be_instfirst = NULL;
-	be_instcount = 0;
-	if (inst_report == host_framecount)
-		Con_Printf("r_instancing: %s x%i%s\n", first->shader->name, count, be_instancefailed?" -- NO INSTANCED PERMUTATION, drawn one by one":"");
-	if (be_instancefailed)
-	{	//drawn as the first prop alone: the program could not take the run. Off until a restart --
-		//for skinned runs only when it was one (SKELETAL|INSTANCED is a combination P1047 added)
-		if (firstnb)
-			inst_broken_skel = true;
-		else
-			inst_broken = true;
-		return 1;
-	}
-	return count;
-}
-
-
-/*FTESurf: INSTANCED SHADOW CASTERS (OpenGL ES 3.2 only). A shadow map's faces draw every caster in it again, one draw a
-model a face: a light's six, a sun's cascades. In a depth pass a model is nothing but its positions, so a run of one
-surface (GLBE_DepthInstanceSame: same model, surface and material, after r_batchsort) is one draw of the depth program's
-INSTANCED permutation (depthonly.glsl), INST_DEPTH_TEXELS vec4s a model in the fte_instances block: its
-model-view-projection (as SP_M_MODELVIEWPROJECTION multiplies it), then its pose.
-
-Unlike the colour pass's runs (GLBE_SubmitInstancedRun), the members need not share a frame: a vertex animated model's
-frames are copied, once, into a float texture (GLBE_InstancePoseTex), and each member reads its own frame pair from it by
-gl_VertexID - the surface's indices are local, the same for every frame - with the weights e_vblend would have. Monsters
-that walk out of step still go together. Brush models (ammo and health boxes) and skinned models in one pose (their bones
-are uniforms) take the run's own vertex attributes, as the colour pass does.
-
-The light passes go the same way (GLBE_LightInstanceSame: and the same skin): a light draws every model it reaches once
-more, so a run of one surface under one light is one draw of rtlight.glsl's INSTANCED permutation, INST_LIGHT_TEXELS vec4s
-a model - the values its single draw's uniforms would have, worked out by the same calls (the light's position, direction
-and texture projection and the eye in the model's space, its rotation, its colours) - with the position the base pass
-draws, so it lands on that pass's depth. A frame's vertex in the pose texture is three texels: its position, then the
-normal and s and t vectors the light pass lights it by (the first frame's: Alias_GAliasBuildMesh never blends those).*/
+/*the pose textures of instanced runs (GLBE_InstancePoseTex): what the colour, depth and light passes' runs read a vertex
+animated member's own frame pair from; see INSTANCED SHADOW CASTERS below*/
+static const galiasinfo_t *GLBE_BatchAliasSurface(const batch_t *b);
 #define POSETEX_W 2048	//texels a row (depthonly.glsl and rtlight.glsl: t & 2047, t >> 11)
 #define POSETEX_TEXELS 3	//a vertex of a frame: position and normal x, normal yz and s xy, s z and t
 typedef struct
@@ -11403,6 +11192,283 @@ static int GLBE_InstancePoseFirst(const instposetex_t *p, unsigned int vbo, cons
 	}
 	return -1;
 }
+//count batches from first share model, surface, skin and material (GLBE_InstanceSame). The ones with the first's
+//pose (and bake, and bones) are drawn as one run - at most gl_instubo_max on GLES - and are moved to follow it
+//directly, in their order; the others follow them, in theirs, and get runs of their own. Returns how many it drew
+//as one (they now follow first), or 0 with *alone the batches from first the caller draws as usual.
+static int GLBE_SubmitInstancedRun(batch_t *first, int count, int *alone)
+{
+	static batch_t **joinedlist, **otherlist;
+	static int listsize;
+	batch_t *b, *runend;
+	entity_t *e;
+	int i, vc, joined, others, cap;
+	float *d, m[16], mv[16], inv[16];
+	const float *proj, *cube;
+	vec3_t eye;
+	size_t bytes;
+	qboolean baked = false;
+	const qboolean brush = !first->buildmeshes;
+	const int lampt = gl_instubo_max ? 0 : GL_LAMP_TEXELS;	//FTESurf Patch 2166: a prop's lamp texels after the run's own (GLBE_LampPackRun); none in the GLES fte_instances block (no lamps on GLES)
+	static float firstbones[256*12];	//the first member's pose: a run draws every member with it
+	int firstnb = 0, f1 = -1, f2 = -1;
+	instpose_t firstpose, pose;
+	//FTESurf: each member's own frames from the pose texture (texel 12, defaultskin.glsl on GLES)
+	const qboolean poses = !brush && gl_instubo_max && GLBE_ShaderReadsPoses(first->shader);
+	instposetex_t *posetex = NULL;
+
+	*alone = 1;	//unless a run forms: first is drawn as usual, the ones after it try again
+	if (count > listsize)
+	{
+		listsize = count;
+		joinedlist = BZ_Realloc(joinedlist, sizeof(*joinedlist)*listsize);
+		otherlist = BZ_Realloc(otherlist, sizeof(*otherlist)*listsize);
+	}
+	cap = gl_instubo_max ? min(count, gl_instubo_max) : count;	//GLES: what the fte_instances block holds
+	if (inst_cap < (size_t)cap*(INST_TEXELS+lampt)*4)
+	{
+		inst_cap = (size_t)cap*(INST_TEXELS+lampt)*4*2;
+		inst_data = BZ_Realloc(inst_data, inst_cap*sizeof(float));
+	}
+	//GLBE_SelectEntity's projection for an entity with neither flag
+	proj = shaderstate.usingweaponviewmatrix ? r_refdef.m_projection_std : shaderstate.projectionmatrix;
+
+	joined = others = 0;
+	for (i = 0, b = first; i < count; i++, b = b->next)
+	{
+		if (brush)
+		{	//nothing of its mesh is the entity's
+			if (joined >= cap)
+			{
+				otherlist[others++] = b;
+				continue;
+			}
+			vc = 0;
+			goto joins;
+		}
+		b->buildmeshes(b);
+		vc = (b->meshes == 1) ? R_GAlias_InstanceColours(b) : -1;
+		//FTESurf Patch 1047: the run's permutation is the first member's, VC or not, so a member with
+		//the other bake state cannot share it (vertlightbytes means something only after buildmeshes)
+		if (i == 0)
+		{
+			if (vc < 0 || !GLBE_InstancePose(b, &firstpose))
+				return 0;	//a cpu posed one (no vbo) or more than one mesh: it cannot lead a run
+			baked = !!b->ent->vertlightbytes;
+			firstnb = (b->vbo && b->vbo->bones) ? b->vbo->numbones : 0;
+			if (firstnb > 256 || (firstnb && inst_broken_skel))
+				return 0;
+			if (firstnb)
+				memcpy(firstbones, b->vbo->bones, sizeof(float)*12*firstnb);
+			if (poses && !firstnb && firstpose.coordvbo)
+			{
+				posetex = GLBE_InstancePoseTex(GLBE_BatchAliasSurface(b));
+				if (posetex && !posetex->nst)
+					posetex = NULL;	//nothing to light the other frames by: the first's pose only
+			}
+			pose = firstpose;
+		}
+		else if (vc < 0 || joined >= cap)
+			vc = -1;
+		else if (!!b->ent->vertlightbytes != baked)
+			vc = -1;
+		else if (((b->vbo && b->vbo->bones) ? b->vbo->numbones : 0) != firstnb)
+			vc = -1;
+		else if (firstnb && memcmp(b->vbo->bones, firstbones, sizeof(float)*12*firstnb))
+			vc = -1;	//posed otherwise (an animating prop_dynamic): the bones are one set of uniforms
+		else if (!GLBE_InstancePose(b, &pose))
+			vc = -1;
+		else if (!posetex && !GLBE_InstancePoseSame(&pose, &firstpose))
+			vc = -1;	//another frame of a vertex animated model: the vertex ranges and e_vblend are the first's
+		if (vc >= 0 && posetex)
+		{	//its frame pair's first vertices in the pose texture (one frame: the frame alone, its weights are not even set)
+			f1 = GLBE_InstancePoseFirst(posetex, pose.coordvbo, pose.coord);
+			f2 = (pose.coord2vbo || pose.coord2) ? GLBE_InstancePoseFirst(posetex, pose.coord2vbo, pose.coord2) : f1;
+			if (f1 < 0 || f2 < 0)
+			{
+				if (i == 0)
+					return 0;
+				vc = -1;
+			}
+		}
+		if (vc < 0)
+		{
+			if (inst_report == host_framecount && joined < cap)
+				Con_Printf("r_instancing: %s: member %i of %i draws apart (meshes %u, bones %i, colours %p, pose)\n", first->shader->name, i, count, b->meshes, b->vbo?b->vbo->numbones:-1, (void*)b->ent->vertlightbytes);
+			otherlist[others++] = b;
+			continue;
+		}
+
+joins:
+		e = b->ent;
+		d = inst_data + (size_t)joined*INST_TEXELS*4;
+		R_RotateForEntity(m, mv, e, e->model);
+		Matrix4_Multiply(proj, mv, d);
+		//FTESurf Patch 1732: the origin in the three .w slots, for the shadow map's world position (vertexlit.glsl)
+		d[16] = m[0]; d[17] = m[1]; d[18] = m[2]; d[19] = m[12];
+		d[20] = m[4]; d[21] = m[5]; d[22] = m[6]; d[23] = m[13];
+		d[24] = m[8]; d[25] = m[9]; d[26] = m[10]; d[27] = m[14];
+		Matrix4_Invert(m, inv);
+		Matrix4x4_CM_Transform3(inv, r_origin, eye);
+		VectorCopy(eye, d+28); d[31] = vc;
+		VectorScale(e->light_avg, BE_ModelExposure(), d+32); d[35] = BE_NoShadowRecv(e);	//FTESurf Patch 1732
+		VectorCopy(e->light_dir, d+36); d[39] = 0;
+		VectorScale(e->light_range, BE_ModelExposure(), d+40); d[43] = 0;
+		if (b->flags & BEF_FORCECOLOURMOD)
+			Vector4Copy(e->shaderRGBAf, d+44);
+		else
+			Vector4Set(d+44, 1, 1, 1, e->shaderRGBAf[3]);
+		if (brush)
+		{
+			memset(d+48, 0, sizeof(*d)*24);
+			joinedlist[joined++] = b;
+			continue;
+		}
+		cube = BE_EntityAmbientCube(e, false);	//the counters stay the single-draw uploads'
+		for (vc = 0; vc < 6; vc++)
+		{
+			VectorCopy(cube+vc*3, d+48+vc*4);
+			d[48+vc*4+3] = 0;
+		}
+		if (poses)
+		{	//FTESurf: texel 12 is the pose in programs that read s_posedata (defaultskin.glsl reads no ambient cube)
+			if (!posetex)
+				Vector4Set(d+48, -1, -1, 1, 0);	//the run's own vertex attributes
+			else if (pose.coord2vbo || pose.coord2)
+				Vector4Set(d+48, f1, f2, b->mesh[0]->xyz_blendw[0], b->mesh[0]->xyz_blendw[1]);	//e_vblend's two weights
+			else
+				Vector4Set(d+48, f1, f1, 1, 0);
+		}
+		joinedlist[joined++] = b;
+	}
+	runend = b;
+	if (joined < 2)
+		return 0;	//no other member has the first's pose: first alone, the rest try again
+
+	//relink: first and the members of its run, then the others, then what followed (first stays where it is,
+	//the caller walks the run through ->next)
+	for (i = 0; i < joined-1; i++)
+		joinedlist[i]->next = joinedlist[i+1];
+	joinedlist[joined-1]->next = others ? otherlist[0] : runend;
+	for (i = 0; i < others-1; i++)
+		otherlist[i]->next = otherlist[i+1];
+	if (others)
+		otherlist[others-1]->next = runend;
+	count = joined;
+
+	bytes = (size_t)count*INST_TEXELS*16;
+	//FTESurf Patch 2166: each member's lamps after the run's own texels, zero without a lamp table: a program with
+	//them reads them whenever it is bound
+#ifdef RTLIGHTS
+	if (gl_lamp_active && lampt)
+		GLBE_LampPackRun(inst_data + (size_t)count*INST_TEXELS*4, first, count);
+	else
+#endif
+		memset(inst_data + (size_t)count*INST_TEXELS*4, 0, (size_t)count*lampt*16);
+	bytes += (size_t)count*lampt*16;
+	//the shared alias mesh and colour slice now describe the last; make them the first's again
+	if (!brush)
+		first->buildmeshes(first);
+	if (first->meshes != 1)
+		return 0;
+
+	if (!inst_buf)
+	{
+		qglGenBuffersARB(1, &inst_buf);
+		if (!gl_instubo_max)
+			qglGenTextures(1, &inst_tex);
+	}
+	if (gl_instubo_max)
+	{	//GLES: the fte_instances uniform block. Each run takes a fresh range, written without waiting: no
+		//draw reads it yet, and the ranges before it are only read where their own runs' models are. The
+		//whole declared block is bound, so the store keeps room for it after the last run's start.
+		size_t range = (size_t)gl_instubo_max*INST_TEXELS*16;
+		size_t ofs = (inst_bufused + gl_instubo_align-1) & ~(size_t)(gl_instubo_align-1);
+		void *map;
+		qglBindBufferARB(GL_UNIFORM_BUFFER, inst_buf);
+		if (!inst_bufsize || ofs + range > inst_bufsize)
+		{	//a fresh store; the driver keeps the old one for draws still reading it
+			inst_bufsize = max(inst_bufsize, max(range*16, (size_t)1<<20));
+			qglBufferDataARB(GL_UNIFORM_BUFFER, inst_bufsize, NULL, GL_STREAM_DRAW_ARB);
+			ofs = 0;
+		}
+		map = qglMapBufferRange(GL_UNIFORM_BUFFER, ofs, bytes, GL_MAP_WRITE_BIT|GL_MAP_INVALIDATE_RANGE_BIT|GL_MAP_UNSYNCHRONIZED_BIT);
+		if (map)
+		{
+			memcpy(map, inst_data, bytes);
+			qglUnmapBufferARB(GL_UNIFORM_BUFFER);
+		}
+		else
+			qglBufferSubDataARB(GL_UNIFORM_BUFFER, ofs, bytes, inst_data);
+		qglBindBufferARB(GL_UNIFORM_BUFFER, 0);
+		inst_ubooffset = ofs;
+		inst_bufused = ofs + bytes;
+		be_instancebase = 0;
+	}
+	else
+	{
+		qglBindBufferARB(GL_TEXTURE_BUFFER_FTE, inst_buf);
+		if (inst_bufused + bytes > inst_bufsize)
+		{	//a fresh store; the driver keeps the old one for draws still reading it
+			inst_bufsize = max(inst_bufsize, max(bytes, (size_t)1<<20));
+			qglBufferDataARB(GL_TEXTURE_BUFFER_FTE, inst_bufsize, NULL, GL_STREAM_DRAW_ARB);
+			inst_bufused = 0;
+			GL_SelectTexture(INST_TMU_DATA);
+			qglBindTexture(GL_TEXTURE_BUFFER_FTE, inst_tex);
+			qglTexBuffer(GL_TEXTURE_BUFFER_FTE, GL_RGBA32F, inst_buf);
+		}
+		qglBufferSubDataARB(GL_TEXTURE_BUFFER_FTE, inst_bufused, bytes, inst_data);
+		qglBindBufferARB(GL_TEXTURE_BUFFER_FTE, 0);
+		be_instancebase = (int)(inst_bufused / 16);
+		inst_bufused += bytes;
+	}
+	be_instlampbase = be_instancebase + count*INST_TEXELS;
+	be_instfirst = first;
+	be_instcount = count;
+
+	be_instancecount = count;
+	be_instancefailed = false;
+	be_instposetex = posetex ? posetex->tex : NULL;
+	GLBE_SubmitBatch(first);
+	be_instposetex = NULL;
+	be_instancecount = 0;
+	be_instfirst = NULL;
+	be_instcount = 0;
+	if (inst_report == host_framecount)
+		Con_Printf("r_instancing: %s x%i%s%s\n", first->shader->name, count, posetex ? " (pose texture)" : "",
+			be_instancefailed?" -- NO INSTANCED PERMUTATION, drawn one by one":"");
+	if (be_instancefailed)
+	{	//drawn as the first prop alone: the program could not take the run. Off until a restart --
+		//for skinned runs only when it was one (SKELETAL|INSTANCED is a combination P1047 added)
+		if (firstnb)
+			inst_broken_skel = true;
+		else
+			inst_broken = true;
+		return 1;
+	}
+	return count;
+}
+
+
+/*FTESurf: INSTANCED SHADOW CASTERS (OpenGL ES 3.2 only). A shadow map's faces draw every caster in it again, one draw a
+model a face: a light's six, a sun's cascades. In a depth pass a model is nothing but its positions, so a run of one
+surface (GLBE_DepthInstanceSame: same model, surface and material, after r_batchsort) is one draw of the depth program's
+INSTANCED permutation (depthonly.glsl), INST_DEPTH_TEXELS vec4s a model in the fte_instances block: its
+model-view-projection (as SP_M_MODELVIEWPROJECTION multiplies it), then its pose.
+
+Unlike the colour pass's runs (GLBE_SubmitInstancedRun), the members need not share a frame: a vertex animated model's
+frames are copied, once, into a float texture (GLBE_InstancePoseTex), and each member reads its own frame pair from it by
+gl_VertexID - the surface's indices are local, the same for every frame - with the weights e_vblend would have. Monsters
+that walk out of step still go together. Brush models (ammo and health boxes) and skinned models in one pose (their bones
+are uniforms) take the run's own vertex attributes. (On GLES the colour pass's runs do the same now, with programs that
+read s_posedata - defaultskin.glsl - GLBE_ShaderReadsPoses.)
+
+The light passes go the same way (GLBE_LightInstanceSame: and the same skin): a light draws every model it reaches once
+more, so a run of one surface under one light is one draw of rtlight.glsl's INSTANCED permutation, INST_LIGHT_TEXELS vec4s
+a model - the values its single draw's uniforms would have, worked out by the same calls (the light's position, direction
+and texture projection and the eye in the model's space, its rotation, its colours) - with the position the base pass
+draws, so it lands on that pass's depth. A frame's vertex in the pose texture is three texels: its position, then the
+normal and s and t vectors the light pass lights it by (the first frame's: Alias_GAliasBuildMesh never blends those).*/
 static qboolean GLBE_DepthInstancing(void)
 {
 	return r_instancing.ival && !inst_broken_depth && shaderstate.mode == BEM_DEPTHONLY && gl_instubo_max &&
@@ -11762,9 +11828,12 @@ static void GLBE_SubmitMeshesOrdered(batch_t *sortlist, batch_t *end, batch_t **
 	//FTESurf Patch 1732: r_shadows 2 no longer refuses it: vertexlit.glsl's INSTANCED path projects each prop's own world
 	//position (texels 4-6, origin in .w) through l_cubeworld
 	qboolean anylight = Sh_AnyLightToDraw();
-	//FTESurf Patch 2166: with lights, only props whose every light their own pass draws (no light pass to depth-test equal)
+	//FTESurf Patch 2166: with lights, only props whose every light their own pass draws (no light pass to depth-test equal).
+	//FTESurf: on GLES (no lamps there) whatever the lights: a run's members get the values their single draws' uniforms
+	//have, the position by the same expression, so their light passes - in runs or alone - land on the same depth
+	qboolean lightsok = !anylight || gl_instubo_max;
 	qboolean instancing = r_instancing.ival && !inst_broken && shaderstate.mode == BEM_STANDARD &&
-		qglDrawElementsInstanced && (qglTexBuffer || gl_instubo_max) && (!anylight
+		qglDrawElementsInstanced && (qglTexBuffer || gl_instubo_max) && (lightsok
 #ifdef RTLIGHTS
 		|| gl_lamp_allcovered
 #endif
@@ -11815,13 +11884,13 @@ static void GLBE_SubmitMeshesOrdered(batch_t *sortlist, batch_t *end, batch_t **
 			noinst--;
 		else if (instancing && !inst_broken && GLBE_InstanceCandidate(batch)
 #ifdef RTLIGHTS
-			&& (!anylight || GLBE_LampInstanceOK(batch))
+			&& (lightsok || GLBE_LampInstanceOK(batch))
 #endif
 			)
 		{
 			for (run = 1, n = batch->next; n && n != end && run < 4096 && GLBE_InstanceSame(batch, n)
 #ifdef RTLIGHTS
-				&& (!anylight || GLBE_LampInstanceOK(n))
+				&& (lightsok || GLBE_LampInstanceOK(n))
 #endif
 				; n = n->next)
 				run++;

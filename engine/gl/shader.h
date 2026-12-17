@@ -628,6 +628,7 @@ typedef struct programshared_s
 	char *preshade;		//general prefixed #defines
 	char *shadertext;		//the glsl text
 	signed char haslamps;	//FTESurf Patch 2166: 0 not yet known, 1 its non-BUMP permutations sum lamps, -1 none
+	signed char hasposes;	//FTESurf: 0 not yet known, 1 its INSTANCED permutation reads each member's frames (s_posedata), -1 not
 	unsigned char failed[(PERMUTATIONS+7)/8];		//so we don't try recompiling endlessly
 	struct programpermu_s *permu[PERMUTATIONS];	//set once compiled.
 

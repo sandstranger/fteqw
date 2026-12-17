@@ -68,6 +68,17 @@
 		#define e_colourident inst_colourident
 	#endif
 	#define m_model mat4(vec4(instfetch(4).xyz,0.0), vec4(instfetch(5).xyz,0.0), vec4(instfetch(6).xyz,0.0), vec4(0.0,0.0,0.0,1.0))
+	//FTESurf: on GLES a vertex animated member's own frame pair (gl_backend.c GLBE_SubmitInstancedRun): texel 12 holds the
+	//first vertices of its two frames in s_posedata (three texels a vertex: position and normal, s and t) and their
+	//weights, or x below 0 for the run's own vertex attributes
+	#if defined(INST_UBO_MAX) && defined(VERTEX_SHADER) && !defined(SKELETAL)
+		#define INSTPOSES
+		uniform highp sampler2D s_posedata;
+		vec4 instpose(int t)
+		{
+			return texelFetch(s_posedata, ivec2(t & 2047, t >> 11), 0);
+		}
+	#endif
 #endif
 
 //standard shader used for models.
@@ -126,9 +137,26 @@ void main ()
 	vec3 n, w;
 	gl_Position = skeletaltransform_w(w);
 	n = vec3(0.0);
+	#ifdef INSTPOSES
+		vec4 pose = instfetch(12);
+		if (pose.x >= 0.0)	//as v_position: the first frame by the first weight, plus the second by the second
+			w = (instpose((int(pose.x) + gl_VertexID)*3).xyz*pose.z) + (instpose((int(pose.y) + gl_VertexID)*3).xyz*pose.w);
+	#endif
 #else
 	vec3 n, s, t, w;
 	gl_Position = skeletaltransform_wnst(w,n,s,t);
+	#ifdef INSTPOSES
+		vec4 pose = instfetch(12);
+		if (pose.x >= 0.0)
+		{	//as skeletaltransform_wnst: v_position's blend of the two frames, the first frame's vectors
+			int a = (int(pose.x) + gl_VertexID)*3;
+			vec4 a0 = instpose(a), a1 = instpose(a+1), a2 = instpose(a+2);
+			w = (a0.xyz*pose.z) + (instpose((int(pose.y) + gl_VertexID)*3).xyz*pose.w);
+			n = vec3(a0.w, a1.xy);
+			s = vec3(a1.zw, a2.x);
+			t = a2.yzw;
+		}
+	#endif
 	n = normalize(n);
 	s = normalize(s);
 	t = normalize(t);
