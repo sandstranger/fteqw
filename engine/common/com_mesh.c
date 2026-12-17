@@ -4322,6 +4322,28 @@ static void Mod_CompileTriangleNeighbours(model_t *loadmodel, galiasinfo_t *gali
 	}
 #endif
 }
+#ifndef SERVERONLY
+//FTESurf: a surface's triangle neighbours when first needed: a model loaded while stencil shadows were off has none
+//(Mod_CompileTriangleNeighbours), and so cast no stencil shadow once they were on (gl_shadow.c Sh_VolAlias)
+void Mod_EnsureTriangleNeighbours(model_t *mod, galiasinfo_t *galias)
+{
+	int i, *n;
+	index_t *index;
+	index_t *indexes = galias->ofs_indexes;
+	int numtris = galias->numindexes/3;
+	int *neighbours;
+	if (galias->ofs_trineighbours || !indexes || numtris < 1)
+		return;
+	neighbours = ZG_Malloc(&mod->memgroup, sizeof(int)*numtris*3);
+	for (i = 0, index = indexes, n = neighbours; i < numtris; i++, index += 3, n += 3)
+	{
+		n[0] = R_FindTriangleWithEdge (indexes, numtris, index[1], index[0], i);
+		n[1] = R_FindTriangleWithEdge (indexes, numtris, index[2], index[1], i);
+		n[2] = R_FindTriangleWithEdge (indexes, numtris, index[0], index[2], i);
+	}
+	galias->ofs_trineighbours = neighbours;
+}
+#endif
 #endif
 
 #define MAX_FRAMEINFO_POSES 256

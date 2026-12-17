@@ -1064,6 +1064,9 @@ qboolean GLBE_BeginShadowMap(int id, int w, int h, uploadfmt_t encoding, int *re
 qboolean GLBE_BeginShadowMapEx(int id, int w, int h, uploadfmt_t encoding, int *restorefbo, qboolean clear);	//FTESurf Patch 1883
 void GLBE_ClearShadowCell(int x, int y, int w, int h);	//FTESurf Patch 1883: GL bottom-origin pixels of the bound shadow map
 void GLBE_EndShadowMap(int restorefbo);
+//FTESurf: the models' stencil shadow volumes of a light, model space, each vertex's 4th float its model's slot in mvps
+int GLBE_StencilVolumesMax(void);
+void GLBE_RenderStencilVolumes(unsigned int numverts, vecV_t *verts, unsigned int numindicies, index_t *indicies, const float *mvps, int nummodels);
 void GLBE_SetupForShadowMap(dlight_t *dl, int texwidth, int texheight, float shadowscale);
 //FTESurf: TBDR: the shadow maps made before the view's colour pass (gl_shadow.c Sh_PrepareShadowMaps)
 qboolean GLBE_PremadeShadowMapsWanted(void);

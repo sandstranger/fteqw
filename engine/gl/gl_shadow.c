@@ -14,6 +14,7 @@ model meshes are interpolated multiple times per frame
 #include "../vk/vkrenderer.h"
 #endif
 #include "glquake.h"
+#include "com_mesh.h"	//FTESurf: Alias_GAliasBuildMesh, for the stencil volumes on GLES
 #ifdef GLQUAKE
 static void Sh_FakeAtlasSpoiled(void);	//FTESurf Patch 1882/1883 (review)
 #endif
@@ -6776,6 +6777,252 @@ static void Sh_DrawBrushModelShadow(dlight_t *dl, entity_t *e)
 /*when this is called, the gl state has been set up to draw the stencil volumes using whatever extensions we have
 if secondside is set, then the gpu sucks and we're drawing stuff the slow 2-pass way, and this is the second pass.
 */
+#ifdef GLQUAKE
+/*FTESurf: the models' stencil shadow volumes where there is no glBegin (GLES, core profiles): every model's of the light in
+one draw (GLBE_RenderStencilVolumes), model space vertexes with their model's slot in the 4th float, the same triangles the
+glBegin paths draw (R_DrawGAliasShadowVolume: front cap, back cap and the silhouette's sides of the triangles facing the
+light; Sh_DrawBrushModelShadow: each face facing the light, its edges' sides and its projection).*/
+static struct
+{
+	vecV_t *v;
+	index_t *idx;
+	int nv, ni, maxv, maxi;
+	int nm;
+	float mvp[64][16];
+} sh_vol;
+static qbyte *sh_volfacing;
+#define SH_ALIASPROJECTION 30000	//gl_alias.c's PROJECTION_DISTANCE (R_ProjectShadowVolume); the brush models' is this file's
+extern cvar_t r_noaliasshadows;
+static int sh_volfacingmax;
+static void Sh_VolFlush(void)
+{
+	if (sh_vol.ni)
+		GLBE_RenderStencilVolumes(sh_vol.nv, sh_vol.v, sh_vol.ni, sh_vol.idx, sh_vol.mvp[0], sh_vol.nm);
+	sh_vol.nv = sh_vol.ni = sh_vol.nm = 0;
+}
+//room for nv vertexes and ni indexes of the model's (after a flush if need be); its slot, or -1 (too big for one draw)
+static int Sh_VolModel(entity_t *e, int nv, int ni)
+{
+	float m[16], mv[16];
+	if (nv+1 > MAX_INDICIES)
+		return -1;
+	if (sh_vol.nm >= min(64, GLBE_StencilVolumesMax()) || sh_vol.nv + nv + 1 > MAX_INDICIES)
+		Sh_VolFlush();
+	if (sh_vol.nv + nv + 1 > sh_vol.maxv)
+	{
+		sh_vol.maxv = (sh_vol.nv + nv + 1)*2;
+		sh_vol.v = BZ_Realloc(sh_vol.v, sizeof(*sh_vol.v)*sh_vol.maxv);
+	}
+	if (sh_vol.ni + ni > sh_vol.maxi)
+	{
+		sh_vol.maxi = (sh_vol.ni + ni)*2;
+		sh_vol.idx = BZ_Realloc(sh_vol.idx, sizeof(*sh_vol.idx)*sh_vol.maxi);
+	}
+	//its colour pass's model-view-projection (GLBE_SelectEntity, SP_M_MODELVIEWPROJECTION)
+	R_RotateForEntity(m, mv, e, e->model);
+	Matrix4_Multiply(r_refdef.m_projection_std, mv, sh_vol.mvp[sh_vol.nm]);
+	return sh_vol.nm++;
+}
+static void Sh_VolAlias(entity_t *e, vec3_t lightpos, float radius)
+{
+	model_t *clmodel = e->model;
+	galiasinfo_t *inf;
+	mesh_t mesh;
+	vec3_t lightorg, d1, d2, norm;
+	int surfnum = 0, t, k, numtris, slot, base, nv, *nb;
+	float *a, *b, *c;
+	index_t *in, *out;
+	vecV_t *v;
+
+	if ((clmodel->engineflags & MDLF_NOSHADOWS) || r_noaliasshadows.ival)
+		return;
+	RotateLightVector((void *)e->axis, e->origin, lightpos, lightorg);
+	if (Length(lightorg) > radius + clmodel->radius)
+		return;
+	for (inf = Mod_Extradata(clmodel); inf; inf = inf->nextsurf, surfnum++)
+	{
+#ifdef NONSKELETALMODELS
+		Mod_EnsureTriangleNeighbours(clmodel, inf);
+#endif
+		if (!inf->ofs_trineighbours)
+			continue;
+		memset(&mesh, 0, sizeof(mesh));
+		Alias_GAliasBuildMesh(&mesh, NULL, inf, surfnum, e, false);
+		numtris = mesh.numindexes/3;
+		nv = mesh.numvertexes;
+		if (!numtris || !nv || !mesh.xyz_array || !mesh.trneighbors)
+			continue;
+		if (sh_volfacingmax < numtris)
+		{
+			sh_volfacingmax = numtris;
+			sh_volfacing = BZ_Realloc(sh_volfacing, numtris);
+		}
+		for (t = 0, in = mesh.indexes; t < numtris; t++, in += 3)
+		{	//as R_CalcFacing
+			a = mesh.xyz_array[in[0]];
+			b = mesh.xyz_array[in[1]];
+			c = mesh.xyz_array[in[2]];
+			VectorSubtract(a, b, d1);
+			VectorSubtract(c, b, d2);
+			CrossProduct(d1, d2, norm);
+			sh_volfacing[t] = ((lightorg[0] - a[0])*norm[0] + (lightorg[1] - a[1])*norm[1] + (lightorg[2] - a[2])*norm[2]) > 0;
+		}
+		slot = Sh_VolModel(e, nv*2, numtris*24);
+		if (slot < 0)
+			continue;
+		base = sh_vol.nv;
+		v = sh_vol.v + base;
+		for (k = 0; k < nv; k++)
+		{	//the model's vertexes, then their projections (R_ProjectShadowVolume)
+			a = mesh.xyz_array[k];
+			Vector4Set(v[k], a[0], a[1], a[2], slot);
+			Vector4Set(v[nv+k], a[0] + (a[0]-lightorg[0])*SH_ALIASPROJECTION, a[1] + (a[1]-lightorg[1])*SH_ALIASPROJECTION,
+				a[2] + (a[2]-lightorg[2])*SH_ALIASPROJECTION, slot);
+		}
+		sh_vol.nv += nv*2;
+		Vector4Set(sh_vol.v[sh_vol.nv], 0, 0, 0, slot);	//the padding vertex (not counted)
+		out = sh_vol.idx + sh_vol.ni;
+		nb = mesh.trneighbors;
+		for (t = 0, in = mesh.indexes; t < numtris; t++, in += 3)
+		{	//as R_DrawShadowVolume
+			int i0 = base+in[0], i1 = base+in[1], i2 = base+in[2], p0 = i0+nv, p1 = i1+nv, p2 = i2+nv;
+			if (!sh_volfacing[t])
+				continue;
+			*out++ = i0; *out++ = i1; *out++ = i2;	//front
+			*out++ = p1; *out++ = p0; *out++ = p2;	//back
+			if (nb[t*3+0] < 0 || !sh_volfacing[nb[t*3+0]])
+			{
+				*out++ = i1; *out++ = i0; *out++ = p0;
+				*out++ = i1; *out++ = p0; *out++ = p1;
+			}
+			if (nb[t*3+1] < 0 || !sh_volfacing[nb[t*3+1]])
+			{
+				*out++ = i2; *out++ = i1; *out++ = p1;
+				*out++ = i2; *out++ = p1; *out++ = p2;
+			}
+			if (nb[t*3+2] < 0 || !sh_volfacing[nb[t*3+2]])
+			{
+				*out++ = i0; *out++ = i2; *out++ = p2;
+				*out++ = i0; *out++ = p2; *out++ = p0;
+			}
+		}
+		sh_vol.ni = out - sh_vol.idx;
+	}
+}
+static void Sh_VolBrush(dlight_t *dl, entity_t *e)
+{
+	vec3_t lightorg, d;
+	model_t *model = e->model;
+	msurface_t *surf;
+	int i, k, n, slot, base;
+	float *a;
+	index_t *out;
+	vecV_t *v;
+
+	if (BE_LightCullModel(e->origin, e->model))
+		return;
+	RotateLightVector((void *)e->axis, e->origin, dl->origin, lightorg);
+	surf = model->surfaces+model->firstmodelsurface;
+	for (i = 0; i < model->nummodelsurfaces; i++, surf++)
+	{	//as Sh_DrawBrushModelShadow
+		if (surf->flags & SURF_PLANEBACK)
+		{//inverted normal.
+			if (DotProduct(surf->plane->normal, lightorg)-surf->plane->dist >= -0.1)
+				continue;
+		}
+		else
+		{
+			if (DotProduct(surf->plane->normal, lightorg)-surf->plane->dist <= 0.1)
+				continue;
+		}
+		if (surf->flags & (SURF_DRAWALPHA | SURF_DRAWTILED))
+			continue;
+		if (!surf->mesh || surf->mesh->numvertexes < 3)
+			continue;
+		n = surf->mesh->numvertexes;
+		slot = Sh_VolModel(e, n*2, (n-2)*6 + n*6);
+		if (slot < 0)
+			continue;
+		base = sh_vol.nv;
+		v = sh_vol.v + base;
+		for (k = 0; k < n; k++)
+		{
+			a = surf->mesh->xyz_array[k];
+			VectorSubtract(a, lightorg, d);
+			VectorNormalizeFast(d);
+			VectorScale(d, PROJECTION_DISTANCE, d);
+			Vector4Set(v[k], a[0], a[1], a[2], slot);
+			Vector4Set(v[n+k], a[0]+d[0], a[1]+d[1], a[2]+d[2], slot);
+		}
+		sh_vol.nv += n*2;
+		Vector4Set(sh_vol.v[sh_vol.nv], 0, 0, 0, slot);
+		out = sh_vol.idx + sh_vol.ni;
+		for (k = 1; k+1 < n; k++)
+		{	//the face (a polygon: a fan), and its projection the other way round
+			*out++ = base; *out++ = base+k; *out++ = base+k+1;
+			*out++ = base+n+(n-1); *out++ = base+n+(n-1-k); *out++ = base+n+(n-2-k);
+		}
+		for (k = 0; k < n; k++)
+		{	//each edge's quad (a quad strip: v1, v1 projected, v2, v2 projected)
+			int v1 = base+k, v2 = base+(k+1)%n;
+			*out++ = v1; *out++ = v1+n; *out++ = v2;
+			*out++ = v2; *out++ = v1+n; *out++ = v2+n;
+		}
+		sh_vol.ni = out - sh_vol.idx;
+	}
+}
+static void Sh_DrawStencilModelVolumes(dlight_t *dl)
+{
+	extern cvar_t gl_part_flame;
+	int i, pass;
+	entity_t *ent;
+	model_t *emodel;
+
+	BE_SelectEntity(&r_worldentity);	//(r_refdef.m_projection_std is the colour pass's projection)
+	for (pass = 0; pass < 2; pass++)
+	{	//the models, then the brush models (their volumes have their surfaces' push away from the walls)
+		for (i=r_refdef.firstvisedict ; i<cl_numvisedicts ; i++)
+		{
+			ent = &cl_visedicts[i];
+			if (ent->rtype != RT_MODEL)
+				continue;
+			if (ent->flags & (RF_NOSHADOW|Q2RF_BEAM))
+				continue;
+			if (ent->flags & (RF_DEPTHHACK|RF_XFLIP))
+				continue;	//the weapon's own projection (and a mirrored one turns the volume inside out)
+			if (ent->keynum == dl->key && ent->keynum)
+				continue;
+			emodel = ent->model;
+			if (!emodel)
+				continue;
+			if (cls.allow_anyparticles && (emodel->engineflags & MDLF_EMITREPLACE) && gl_part_flame.value)
+				continue;
+			if (emodel->loadstate == MLS_NOTLOADED)
+			{
+				if (!Mod_LoadModel(emodel, MLV_WARN))
+					continue;
+			}
+			if (emodel->loadstate != MLS_LOADED)
+				continue;
+			if (!pass && emodel->type == mod_alias && r_drawentities.ival != 3)
+				Sh_VolAlias(ent, dl->origin, dl->radius);
+			else if (pass && emodel->type == mod_brush && r_drawentities.ival != 2)
+				Sh_VolBrush(dl, ent);
+		}
+		if (pass)
+		{
+#ifdef BEF_PUSHDEPTH
+			GLBE_PolyOffsetStencilShadow(r_pushdepth);
+#else
+			GLBE_PolyOffsetStencilShadow();
+#endif
+		}
+		Sh_VolFlush();
+	}
+	BE_SelectEntity(&r_worldentity);
+}
+#endif
+
 static void Sh_DrawStencilLightShadows(dlight_t *dl, qbyte *lvis, qbyte *vvis, qboolean secondside)
 {
 	struct shadowmesh_s *sm;
@@ -6830,10 +7077,11 @@ static void Sh_DrawStencilLightShadows(dlight_t *dl, qbyte *lvis, qbyte *vvis, q
 #ifdef GLQUAKE
 	if (qrenderer != QR_OPENGL)
 		return;	//FIXME: still uses glBegin specifics.
-	if (gl_config_nofixedfunc)
-		return;	/*too lazy to use shaders*/
-	if (gl_config_gles)
-		return;	//FIXME: uses glBegin
+	if (gl_config_nofixedfunc || gl_config_gles)
+	{	//FTESurf: no glBegin: every model's volume in one draw
+		Sh_DrawStencilModelVolumes(dl);
+		return;
+	}
 
 	// draw sprites seperately, because of alpha blending
 	for (i=r_refdef.firstvisedict ; i<cl_numvisedicts ; i++)

@@ -392,6 +392,9 @@ void Alias_TransformVerticies(float *bonepose, galisskeletaltransforms_t *weight
 void QDECL Alias_ForceConvertBoneData(skeltype_t sourcetype, const float *sourcedata, size_t bonecount, galiasbone_t *bones, skeltype_t desttype, float *destbuffer, size_t destbonecount);
 #endif
 qboolean Alias_GAliasBuildMesh(mesh_t *mesh, vbo_t **vbop, galiasinfo_t *inf, int surfnum, entity_t *e, qboolean allowskel);
+#if defined(NONSKELETALMODELS) && !defined(SERVERONLY)
+void Mod_EnsureTriangleNeighbours(model_t *mod, galiasinfo_t *galias);	//FTESurf: the stencil volumes of models loaded without them
+#endif
 void Mod_DestroyMesh(galiasinfo_t *galias);
 void Alias_FlushCache(void);
 void Alias_Shutdown(void);

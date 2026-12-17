@@ -3309,6 +3309,9 @@ void R_DrawGAliasShadowVolume(entity_t *e, vec3_t lightpos, float radius)
 	inf = Mod_Extradata (clmodel);
 	while(inf)
 	{
+#ifdef NONSKELETALMODELS
+		Mod_EnsureTriangleNeighbours(clmodel, inf);	//FTESurf: a model loaded while stencil shadows were off had none
+#endif
 		if (inf->ofs_trineighbours)
 		{
 			Alias_GAliasBuildMesh(&mesh, NULL, inf, surfnum, e, false);

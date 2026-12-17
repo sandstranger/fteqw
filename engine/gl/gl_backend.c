@@ -253,6 +253,10 @@ static struct {
 		const shader_t *outlineshader;			//while GLBE_DrawOutlines runs
 
 		union programhandle_u	allblackshader;
+		union programhandle_u	volshader;	//FTESurf: GLBE_RenderStencilVolumes
+		int vol_mvp;
+		qboolean volfailed;
+		unsigned int volvbo, volebo;
 		int allblack_mvp;
 
 		program_t *programfixedemu[8];
@@ -1756,6 +1760,78 @@ void GLBE_RenderShadowBuffer(unsigned int numverts, int vbo, vecV_t *verts, unsi
 	RQuantAdd(RQUANT_DRAWS, 1);
 	DRAWCALL("GLBE_RenderShadowBuffer");
 	RQuantAdd(RQUANT_SHADOWINDICIES, numindicies);
+	shaderstate.dummyvbo.indicies.gl.vbo = 0;
+	shaderstate.sourcevbo = NULL;
+}
+
+/*FTESurf: the models' stencil shadow volumes on GLES (gl_shadow.c Sh_DrawStencilLightShadows). They were drawn with glBegin
+alone, so on GLES no model cast a stencil shadow at all. Now all of a light's models' volumes are one draw: model space
+vertexes, their model's slot in the 4th float (vecV_t has four; the second attribute reads it from 12 bytes on, a padding
+vertex after the last), and each model's model-view-projection - the one its colour pass draws it with, multiplied as
+SP_M_MODELVIEWPROJECTION does - in vol_mvp. The caps then land on the models' own depth (z-fail counts a cap behind its
+surface as a shadow).*/
+int GLBE_StencilVolumesMax(void)
+{
+	return (gl_config.glversion >= 3 && gl_config_gles) || !gl_config_gles ? 60 : 30;	//(GLES 2.0: 128 vertex uniform vectors)
+}
+void GLBE_RenderStencilVolumes(unsigned int numverts, vecV_t *verts, unsigned int numindicies, index_t *indicies, const float *mvps, int nummodels)
+{
+	if (!numindicies || !nummodels)
+		return;
+	if (!shaderstate.volshader.glsl.handle)
+	{
+		char maxdef[64];
+		const char *defs[] = {maxdef, NULL};
+		if (shaderstate.volfailed)
+			return;
+		Q_snprintfz(maxdef, sizeof(maxdef), "#define VOLS_MAX %i\n", GLBE_StencilVolumesMax());
+		shaderstate.volshader = GLSlang_CreateProgram(NULL, "stencilvolumes", sh_config.minver, defs,
+			"attribute vec3 v_position2;\n"	//x: the model's slot
+			"uniform mat4 vol_mvp[VOLS_MAX];\n"
+			"void main(){gl_Position = vol_mvp[int(v_position2.x)] * vec4(v_position1, 1.0);}",
+			NULL, NULL, NULL, "void main(){gl_FragColor=vec4(0.0,0.0,0.0,1.0);}", false, NULL);
+		if (!shaderstate.volshader.glsl.handle)
+		{
+			shaderstate.volfailed = true;
+			Con_Printf(CON_WARNING "stencil shadow volumes: no program, models cast no stencil shadows\n");
+			return;
+		}
+		shaderstate.vol_mvp = qglGetUniformLocationARB(shaderstate.volshader.glsl.handle, "vol_mvp[0]");
+		if (shaderstate.vol_mvp == -1)
+			shaderstate.vol_mvp = qglGetUniformLocationARB(shaderstate.volshader.glsl.handle, "vol_mvp");
+	}
+	if (nummodels > GLBE_StencilVolumesMax())
+		nummodels = GLBE_StencilVolumesMax();	//(the caller keeps within it)
+
+	GL_DeselectVAO();
+	if (!shaderstate.volvbo)
+	{
+		qglGenBuffersARB(1, &shaderstate.volvbo);
+		qglGenBuffersARB(1, &shaderstate.volebo);
+	}
+	GL_SelectVBO(shaderstate.volvbo);
+	qglBufferDataARB(GL_ARRAY_BUFFER_ARB, (numverts+1)*sizeof(vecV_t), verts, GL_STREAM_DRAW_ARB);
+	GL_SelectEBO(shaderstate.volebo);
+	qglBufferDataARB(GL_ELEMENT_ARRAY_BUFFER_ARB, numindicies*sizeof(index_t), indicies, GL_STREAM_DRAW_ARB);
+
+	GL_SelectProgram(shaderstate.volshader.glsl.handle);
+	qglUniformMatrix4fvARB(shaderstate.vol_mvp, nummodels, false, mvps);
+	shaderstate.lastuniform = 0;
+
+	shaderstate.pendingvertexvbo = shaderstate.volvbo;
+	shaderstate.pendingvertexpointer = NULL;
+	shaderstate.sourcevbo = &shaderstate.dummyvbo;
+	shaderstate.dummyvbo.coord2.gl.vbo = shaderstate.volvbo;
+	shaderstate.dummyvbo.coord2.gl.addr = (void*)(sizeof(float)*3);
+	shaderstate.dummyvbo.indicies.gl.vbo = shaderstate.volebo;
+	BE_EnableShaderAttributes((1u<<VATTR_VERTEX1)|(1u<<VATTR_VERTEX2), 0);
+	GL_SelectEBO(shaderstate.volebo);
+	qglDrawRangeElements(GL_TRIANGLES, 0, numverts - 1, numindicies, GL_INDEX_TYPE, NULL);
+	RQuantAdd(RQUANT_DRAWS, 1);
+	DRAWCALL("GLBE_RenderStencilVolumes");
+	RQuantAdd(RQUANT_SHADOWINDICIES, numindicies);
+	shaderstate.dummyvbo.coord2.gl.vbo = 0;
+	shaderstate.dummyvbo.coord2.gl.addr = NULL;
 	shaderstate.dummyvbo.indicies.gl.vbo = 0;
 	shaderstate.sourcevbo = NULL;
 }
@@ -3941,6 +4017,12 @@ void GLBE_DestroyFBOs(void)
 		}
 	}
 	GLBE_ShadowAtlasFree();	//FTESurf: TBDR
+	if (shaderstate.volvbo)
+	{	//FTESurf: GLBE_RenderStencilVolumes
+		qglDeleteBuffersARB(1, &shaderstate.volvbo);
+		qglDeleteBuffersARB(1, &shaderstate.volebo);
+		shaderstate.volvbo = shaderstate.volebo = 0;
+	}
 
 	//nuke deferred rendering stuff
 	for (i = 0; i < countof(shaderstate.tex_gbuf); i++)
