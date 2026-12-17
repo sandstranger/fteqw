@@ -3499,6 +3499,9 @@ void Surf_GenBrushBatches(batch_t **batches, entity_t *ent)
 }
 
 #ifdef THREADEDWORLD
+#define WES_CHUNKFACES 48	//FTESurf: a scene cache chunk's most faces (Surf_WorldEBOChunk)
+#define WES_CHUNKSIZE 768	//and widest box
+#define WES_GROUP 16		//chunks a group (Surf_CullWorldEBO)
 struct webostate_s
 {
 	char dbgid[12];
@@ -3523,6 +3526,20 @@ struct webostate_s
 
 	batch_t *rbatches[SHADER_SORT_COUNT];
 
+	struct weschunk_s
+	{	//FTESurf: the cache's faces in runs of BSP leaf order, with the box of each run's faces (and of each WES_GROUP runs)
+		vec3_t mins, maxs;
+	} *chunks, *groups;
+	size_t numchunks, maxchunks, numgroups, totalspans;
+	unsigned int chunkfaces;
+	qbyte *chunkvis;
+	struct
+	{	//the meshes each recursion level's views draw (a nested view's culling must leave its parent's alone)
+		mesh_t *m;
+		mesh_t **p;
+		size_t max;
+	} cull[R_MAX_RECURSE];
+
 	struct wesbatch_s
 	{
 		qboolean inefficient;	//this batch's shader needs special care with vertex data too
@@ -3536,6 +3553,12 @@ struct webostate_s
 		vbo_t vbo;
 
 		size_t maxverts;
+
+		struct wesspan_s
+		{	//FTESurf: its indexes by chunk, in order (Surf_CullWorldEBO); first is from the batch's own first index
+			unsigned int chunk, first, count;
+		} *spans;
+		size_t numspans, maxspans;
 	} batches[1];
 };
 static struct webostate_s *webostates;
@@ -3546,6 +3569,17 @@ static void R_DestroyWorldEBO(struct webostate_s *es)
 	int i;
 	if (!es)
 		return;
+
+	for (i = 0; i < es->numbatches; i++)
+		BZ_Free(es->batches[i].spans);	//FTESurf
+	BZ_Free(es->chunks);
+	BZ_Free(es->groups);
+	BZ_Free(es->chunkvis);
+	for (i = 0; i < R_MAX_RECURSE; i++)
+	{
+		BZ_Free(es->cull[i].m);
+		BZ_Free(es->cull[i].p);
+	}
 
 	for (i = 0; i < es->numbatches; i++)
 	{
@@ -3750,9 +3784,78 @@ void R_GeneratedWorldEBO(void *ctx, void *data, size_t a_, size_t b_)
 		}
 	}
 
+	{	//FTESurf: Surf_CullWorldEBO's groups of chunks and its space
+		size_t g, c;
+		webostate->numgroups = (webostate->numchunks + WES_GROUP-1) / WES_GROUP;
+		webostate->groups = BZ_Realloc(webostate->groups, sizeof(*webostate->groups)*max(1, webostate->numgroups));
+		for (g = 0; g < webostate->numgroups; g++)
+		{
+			ClearBounds(webostate->groups[g].mins, webostate->groups[g].maxs);
+			for (c = g*WES_GROUP; c < webostate->numchunks && c < (g+1)*WES_GROUP; c++)
+			{
+				AddPointToBounds(webostate->chunks[c].mins, webostate->groups[g].mins, webostate->groups[g].maxs);
+				AddPointToBounds(webostate->chunks[c].maxs, webostate->groups[g].mins, webostate->groups[g].maxs);
+			}
+		}
+		webostate->chunkvis = BZ_Realloc(webostate->chunkvis, max(1, webostate->numchunks));
+		for (webostate->totalspans = 0, i = 0; i < webostate->numbatches; i++)
+			webostate->totalspans += webostate->batches[i].numspans + 1;
+	}
+
 	r_loaderstalltime += Sys_DoubleTime() - starttime;
 }
 #ifdef Q1BSPS
+/*FTESurf: the face goes into the cache's current chunk (a new one past WES_CHUNKFACES faces or WES_CHUNKSIZE units), in its
+batch's span for that chunk. The leaves come in BSP order, so a chunk is a compact piece of the map; Surf_CullWorldEBO draws
+only the spans of the chunks the view sees.*/
+static void Surf_WorldEBOChunk(struct webostate_s *es, struct wesbatch_s *eb, const mesh_t *mesh)
+{
+	struct weschunk_s *c;
+	vec3_t mins, maxs;
+	int i, k;
+	ClearBounds(mins, maxs);
+	for (i = 0; i < mesh->numvertexes; i++)
+		AddPointToBounds(mesh->xyz_array[i], mins, maxs);
+	c = es->numchunks ? &es->chunks[es->numchunks-1] : NULL;
+	if (c && es->chunkfaces < WES_CHUNKFACES)
+	{
+		for (k = 0; k < 3; k++)
+			if (max(c->maxs[k], maxs[k]) - min(c->mins[k], mins[k]) > WES_CHUNKSIZE)
+				break;
+		if (k < 3)
+			c = NULL;
+	}
+	else
+		c = NULL;
+	if (!c)
+	{
+		if (es->numchunks == es->maxchunks)
+		{
+			es->maxchunks = es->maxchunks*2 + 256;
+			es->chunks = BZ_Realloc(es->chunks, sizeof(*es->chunks)*es->maxchunks);
+		}
+		c = &es->chunks[es->numchunks++];
+		ClearBounds(c->mins, c->maxs);
+		es->chunkfaces = 0;
+	}
+	AddPointToBounds(mins, c->mins, c->maxs);
+	AddPointToBounds(maxs, c->mins, c->maxs);
+	es->chunkfaces++;
+	if (!eb->numspans || eb->spans[eb->numspans-1].chunk != es->numchunks-1)
+	{
+		if (eb->numspans == eb->maxspans)
+		{
+			eb->maxspans = eb->maxspans*2 + 16;
+			eb->spans = BZ_Realloc(eb->spans, sizeof(*eb->spans)*eb->maxspans);
+		}
+		eb->spans[eb->numspans].chunk = es->numchunks-1;
+		eb->spans[eb->numspans].first = eb->numidx;
+		eb->spans[eb->numspans].count = 0;
+		eb->numspans++;
+	}
+	eb->spans[eb->numspans-1].count += mesh->numindexes;
+}
+
 static void Surf_SimpleWorld_Q1BSP(struct webostate_s *es, qbyte *pvs)
 {
 	mleaf_t		*leaf;
@@ -3786,6 +3889,7 @@ static void Surf_SimpleWorld_Q1BSP(struct webostate_s *es, qbyte *pvs)
 						eb->maxidx = eb->numidx + mesh->numindexes + 512;
 						eb->idxbuffer = BZ_Realloc(eb->idxbuffer, eb->maxidx * sizeof(index_t));
 					}
+					Surf_WorldEBOChunk(es, eb, mesh);	//FTESurf
 
 					if (eb->inefficient)
 					{	//slow path that needs to create new VBOs on the fly too.
@@ -3953,6 +4057,8 @@ void R_GenWorldEBO(void *ctx, void *data, size_t a, size_t b)
 			es->batches[i].maxverts = 0;
 			memset(&es->batches[i].m, 0, sizeof(es->batches[i].m));
 			memset(&es->batches[i].vbo, 0, sizeof(es->batches[i].vbo));
+			es->batches[i].spans = NULL;	//FTESurf
+			es->batches[i].numspans = es->batches[i].maxspans = 0;
 		}
 	}
 	else
@@ -3962,8 +4068,11 @@ void R_GenWorldEBO(void *ctx, void *data, size_t a, size_t b)
 			es->batches[i].firstidx = 0;
 			es->batches[i].numidx = 0;
 			es->batches[i].m.numvertexes = 0;
+			es->batches[i].numspans = 0;	//FTESurf
 		}
 	}
+	es->numchunks = 0;	//FTESurf: Surf_SimpleWorld_Q1BSP makes them again
+	es->chunkfaces = 0;
 
 	//set to 2 to reveal the inefficient surfaces...
 	for (sortid = 0; sortid < SHADER_SORT_COUNT; sortid++)
@@ -4273,6 +4382,138 @@ R_DrawWorld
 */
 
 static pvsbuffer_t surf_frustumvis[R_MAX_RECURSE];
+
+/*FTESurf: HIERARCHICAL FRUSTUM AND OCCLUSION CULLING OF THE SCENE CACHE. The cache (big maps) drew its whole PVS every frame,
+behind the camera included. Its faces are in chunks (Surf_WorldEBOChunk); a group of WES_GROUP chunks out of the frustum or
+hidden in the occlusion buffer drops all of them, a group inside every plane keeps the planes off its chunks' tests. Each batch
+then draws the index ranges of its spans in the chunks seen, a gap of up to WES_GAP indexes drawn through rather than split
+(and wider gaps while that is over WES_MAXRANGES ranges), so the draws stay about as few. The world walk without batches
+(q1walkonly) gives the view's leaves to the lights and entities, its own faces to the lights' passes and fills the occlusion
+buffer. The batches are the cache's own and shared by every view, so each view's lists are put back after it.*/
+cvar_t r_scenecache_cull = CVARD("r_scenecache_cull", "1", "The scene cache (r_temporalscenecache, on by itself for big maps) draws only the pieces of the world in the view and not hidden by nearer walls, instead of all the world the PVS has.");
+#define WES_GAP 192
+#define WES_MAXRANGES 12
+static struct wessave_s
+{
+	batch_t *b;
+	mesh_t **mesh;
+	unsigned int meshes, firstmesh;
+} *wes_save[R_MAX_RECURSE];
+static size_t wes_savemax[R_MAX_RECURSE], wes_numsave[R_MAX_RECURSE];
+static int Surf_CullBoxPlanes(const vec3_t mins, const vec3_t maxs, int planes)
+{	//-1 outside, else the planes it crosses
+	int i, side, out = 0;
+	for (i = 0; i < r_refdef.frustum_numplanes; i++)
+	{
+		if (!(planes & (1<<i)))
+			continue;
+		side = BOX_ON_PLANE_SIDE(mins, maxs, &r_refdef.frustum[i]);
+		if (side == 2)
+			return -1;
+		if (side == 3)
+			out |= 1<<i;
+	}
+	return out;
+}
+static void Surf_CullWorldEBO(struct webostate_s *es)
+{
+	int level = r_refdef.recurse, sortid;
+	size_t g, c, s, k, need;
+	batch_t *b;
+	if (level < 0 || level >= R_MAX_RECURSE)
+		return;
+	wes_numsave[level] = 0;
+	if (!r_scenecache_cull.ival || qrenderer != QR_OPENGL || !es->numchunks || !es->numgroups || !r_refdef.useperspective || r_refdef.frustum_numplanes <= 0)
+		return;
+	for (g = 0; g < es->numgroups; g++)
+	{
+		size_t c0 = g*WES_GROUP, c1 = min(es->numchunks, (g+1)*WES_GROUP);
+		int planes = Surf_CullBoxPlanes(es->groups[g].mins, es->groups[g].maxs, (1<<r_refdef.frustum_numplanes)-1);
+		if (planes < 0 || !R_Occlusion_BoxVisible(es->groups[g].mins, es->groups[g].maxs))
+		{
+			memset(es->chunkvis+c0, 0, c1-c0);
+			continue;
+		}
+		for (c = c0; c < c1; c++)
+			es->chunkvis[c] = (!planes || Surf_CullBoxPlanes(es->chunks[c].mins, es->chunks[c].maxs, planes) >= 0) && R_Occlusion_BoxVisible(es->chunks[c].mins, es->chunks[c].maxs);
+	}
+
+	need = es->totalspans;
+	if (es->cull[level].max < need)
+	{
+		es->cull[level].max = need;
+		es->cull[level].m = BZ_Realloc(es->cull[level].m, sizeof(*es->cull[level].m)*need);
+		es->cull[level].p = BZ_Realloc(es->cull[level].p, sizeof(*es->cull[level].p)*need);
+	}
+	for (k = 0, sortid = 0; sortid < SHADER_SORT_COUNT; sortid++)
+		for (b = es->rbatches[sortid]; b; b = b->next)
+		{
+			struct wesbatch_s *eb = (struct wesbatch_s*)((char*)b - offsetof(struct wesbatch_s, b));
+			mesh_t *m = es->cull[level].m + k;
+			mesh_t **p = es->cull[level].p + k;
+			size_t gap = WES_GAP, n;
+			if (eb->inefficient || !eb->numspans || k + eb->numspans + 1 > need)
+				continue;	//its shader reads the vertexes on the cpu: all of it, as before
+			for (;;)
+			{
+				for (n = 0, s = 0; s < eb->numspans; s++)
+				{
+					const struct wesspan_s *sp = &eb->spans[s];
+					size_t start = eb->firstidx + sp->first;
+					if (!es->chunkvis[sp->chunk] || !sp->count)
+						continue;
+					if (n && start - (m[n-1].vbofirstelement + m[n-1].numindexes) <= gap)
+						m[n-1].numindexes = start + sp->count - m[n-1].vbofirstelement;
+					else
+					{
+						m[n] = eb->m;
+						m[n].vbofirstelement = start;
+						m[n].numindexes = sp->count;
+						n++;
+					}
+				}
+				if (n <= WES_MAXRANGES)
+					break;
+				gap *= 4;
+			}
+			if (!n)
+			{	//nothing seen: no draw (a valid mesh still behind the pointer)
+				m[0] = eb->m;
+				m[0].numindexes = 0;
+			}
+			for (s = 0; s < max(n, 1); s++)
+				p[s] = &m[s];
+			if (wes_numsave[level] == wes_savemax[level])
+			{
+				wes_savemax[level] = wes_savemax[level]*2 + 64;
+				wes_save[level] = BZ_Realloc(wes_save[level], sizeof(*wes_save[level])*wes_savemax[level]);
+			}
+			wes_save[level][wes_numsave[level]].b = b;
+			wes_save[level][wes_numsave[level]].mesh = b->mesh;
+			wes_save[level][wes_numsave[level]].meshes = b->meshes;
+			wes_save[level][wes_numsave[level]].firstmesh = b->firstmesh;
+			wes_numsave[level]++;
+			b->mesh = p;
+			b->meshes = n;
+			b->firstmesh = 0;
+			k += max(n, 1);
+		}
+}
+static void Surf_UncullWorldEBO(void)
+{
+	int level = r_refdef.recurse;
+	size_t i;
+	if (level < 0 || level >= R_MAX_RECURSE)
+		return;
+	for (i = 0; i < wes_numsave[level]; i++)
+	{
+		batch_t *b = wes_save[level][i].b;
+		b->mesh = wes_save[level][i].mesh;
+		b->meshes = wes_save[level][i].meshes;
+		b->firstmesh = wes_save[level][i].firstmesh;
+	}
+	wes_numsave[level] = 0;
+}
 void Surf_DrawWorld (void)
 {
 	//surfvis vs entvis - the key difference is that surfvis is surfaces while entvis is volume. though surfvis should be frustum culled also for lighting. entvis doesn't care.
@@ -4515,6 +4756,10 @@ void Surf_DrawWorld (void)
 							memset(&webogenerating->ebo, 0, sizeof(webogenerating->ebo));
 							webogenerating->ebomem = NULL;
 							webogenerating->numbatches = 0;
+							webogenerating->chunks = webogenerating->groups = NULL;	//FTESurf
+							webogenerating->maxchunks = webogenerating->numchunks = webogenerating->numgroups = webogenerating->totalspans = 0;
+							webogenerating->chunkvis = NULL;
+							memset(webogenerating->cull, 0, sizeof(webogenerating->cull));
 						}
 						VectorCopy(r_refdef.vieworg, webogenerating->lastpos);
 						webogenerating->wmodel = currentmodel;
@@ -4577,9 +4822,22 @@ void Surf_DrawWorld (void)
 				else if (r_refdef.recurse && !(r_refdef.flags & (RDF_DISABLEPARTICLES|RDF_WORLDONLY)))
 					CL_PersistentDecals_PortalView (r_refdef.capturekind < 1 || r_refdef.capturekind > 3);	//FTESurf Patch 772
 
+				if (r_scenecache_cull.ival && qrenderer == QR_OPENGL && r_refdef.useperspective && currentmodel->funcs.PrepareFrame &&
+					(currentmodel->fromgame == fg_quake || currentmodel->fromgame == fg_halflife))
+				{	//FTESurf: the walk without batches: the view's leaves, faces and occlusion buffer (Surf_CullWorldEBO)
+					extern qboolean q1walkonly;
+					int clusters[2] = {r_viewcluster, r_viewcluster2};
+					qbyte *walkents;
+					q1walkonly = true;
+					currentmodel->funcs.PrepareFrame(currentmodel, &r_refdef, r_viewarea, clusters, &surf_frustumvis[r_refdef.recurse], &walkents, &surfvis);
+					q1walkonly = false;
+				}
+				Surf_CullWorldEBO(webostate);	//FTESurf
+
 				TRACE(("dbg: calling BE_DrawWorld\n"));
 				r_refdef.scenevis = surfvis;
 				BE_DrawWorld(webostate->rbatches);
+				Surf_UncullWorldEBO();	//FTESurf
 
 				/*FIXME: move this away*/
 				if (currentmodel->fromgame == fg_quake || currentmodel->fromgame == fg_halflife)

@@ -28,6 +28,20 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define	BOTTOM_RANGE	(BOTTOM_DEFAULT<<4)
 
 struct msurface_s;
+//FTESurf: occlusion culling and the view's own faces (client/renderer.c)
+void R_Occlusion_Begin(struct model_s *world);
+void R_Occlusion_Surface(struct msurface_s *surf);
+qboolean R_Occlusion_WalkBoxVisible(const vec3_t mins, const vec3_t maxs);
+qboolean R_Occlusion_BoxVisible(const vec3_t mins, const vec3_t maxs);
+qboolean R_Occlusion_SurfacesKnown(void);
+qboolean R_Occlusion_SurfaceVisible(const struct msurface_s *surf);
+qboolean R_ShadowRegionVisible(const vec3_t mins, const vec3_t maxs, const vec3_t lightorg, float radius);
+extern struct r_castercull_s
+{
+	qboolean on;	//a point or spot light's shadow map faces are being drawn: casters whose shadow cannot show are not
+	vec3_t org;
+	float radius;
+} r_castercull;
 struct batch_s;
 struct model_s;
 struct texnums_s;
@@ -1122,6 +1136,11 @@ enum {
 	RQUANT_RTLIGHT_CULL_SCISSOR,
 
 	RQUANT_MODELLIGHTSAMPLE,	//Patch 105: props that re-walked the world lightmap this frame (r_modellight_cache misses)
+
+	RQUANT_OCCLUDERS,			//FTESurf: world faces drawn into the occlusion buffer (client/renderer.c)
+	RQUANT_OCCLUDED,			//FTESurf: boxes it hid (BSP nodes, entities, lights, shadow regions)
+	RQUANT_RTLIGHT_CULL_UNSEEN,	//FTESurf: lights nothing seen receives (gl_shadow.c Sh_LightUnseen)
+	RQUANT_CASTERS_CULLED,		//FTESurf: shadow casters whose shadow cannot show (maps' faces and stencil volumes)
 
 	RQUANT_MAX
 };

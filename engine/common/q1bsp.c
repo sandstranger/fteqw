@@ -1874,6 +1874,8 @@ static void Q1BSP_StainNode (model_t *model, float *parms)
 static qbyte *q1frustumvis;	//temp use
 static int q1_visframecount;//temp use
 static int q1_framecount;	//temp use
+static qboolean q1occwalk;	//FTESurf: the primary view's walk: occlusion culling, the view's own faces (client/renderer.c)
+qboolean q1walkonly;		//FTESurf: the scene cache draws the world: the walk marks leaves and faces, makes no batches (r_surf.c)
 struct q1bspprv_s
 {
 	int visframecount;
@@ -1910,6 +1912,9 @@ start:
 		else if (clipped == 1)
 			clipflags -= (1<<c);	// node is entirely on screen
 	}
+	//FTESurf: hidden whole by the faces drawn so far (the walk goes front to back): not its leaves, faces nor entities
+	if (q1occwalk && !R_Occlusion_WalkBoxVisible(node->minmaxs, node->minmaxs + 3))
+		return;
 
 // if a leaf node, draw stuff
 	if (node->contents < 0)
@@ -1990,8 +1995,13 @@ start:
 						continue;		// wrong side
 				}
 
-				Surf_RenderDynamicLightmaps (surf);
-				surf->sbatch->mesh[surf->sbatch->meshes++] = surf->mesh;
+				if (!q1walkonly)
+				{
+					Surf_RenderDynamicLightmaps (surf);
+					surf->sbatch->mesh[surf->sbatch->meshes++] = surf->mesh;
+				}
+				if (q1occwalk)
+					R_Occlusion_Surface(surf);	//FTESurf: the view's, and what it hides
 			}
 		}
 	}
@@ -2742,7 +2752,11 @@ static void Q1BSP_PrepareFrame(model_t *model, refdef_t *refdef, int area, int c
 				}
 			}
 		}
+		q1occwalk = !r_refdef.recurse;	//FTESurf: the primary view (a nested one keeps the primary's buffer and faces)
+		if (q1occwalk)
+			R_Occlusion_Begin(model);
 		Q1BSP_RecursiveWorldNode (model->nodes, 0x1f);
+		q1occwalk = false;
 	}
 	else
 		Q1BSP_OrthoRecursiveWorldNode (model->nodes, 0x1f);

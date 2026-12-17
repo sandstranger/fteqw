@@ -338,6 +338,7 @@ extern	const char *gl_version;
 
 qboolean R_CullBox (vec3_t mins, vec3_t maxs);
 qboolean R_CullEntityBox(entity_t *e, vec3_t modmins, vec3_t modmaxs);
+void R_EntityWorldBox(entity_t *e, vec3_t modmins, vec3_t modmaxs, vec3_t wmin, vec3_t wmax);	//FTESurf
 qboolean R_CullSphere (vec3_t origin, float radius);
 void Sh_PreGenerateLights(void);
 void Sh_PurgeShadowMeshes(void);

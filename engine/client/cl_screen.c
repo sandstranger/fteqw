@@ -1953,6 +1953,10 @@ void RSpeedShow(void)
 	RQntNames[RQUANT_RTLIGHT_CULL_PVS]		= "Lights PVS Culled";
 	RQntNames[RQUANT_RTLIGHT_CULL_SCISSOR]	= "Lights Scissored";
 	RQntNames[RQUANT_MODELLIGHTSAMPLE]		= "ModelLight Samples";
+	RQntNames[RQUANT_OCCLUDERS]				= "Occluder faces";
+	RQntNames[RQUANT_OCCLUDED]				= "Occluded boxes";
+	RQntNames[RQUANT_RTLIGHT_CULL_UNSEEN]	= "Lights unseen";
+	RQntNames[RQUANT_CASTERS_CULLED]		= "Shadow casters culled";
 
 	memcpy(savedsamplerquant, rquant, sizeof(savedsamplerquant));
 	if (r_speeds.ival > 1)

@@ -97,6 +97,7 @@ cvar_t r_shadow_raytrace					= CVARFD ("r_shadow_raytrace", "0", CVAR_ARCHIVE, "
 cvar_t r_shadow_shadowmapping				= CVARFD ("r_shadow_shadowmapping", "1", CVAR_ARCHIVE, "Enables soft shadows instead of stencil shadows.");
 cvar_t r_shadow_shadowmapping_precision		= CVARD ("r_shadow_shadowmapping_precision", "1", "Scales the shadowmap detail level up or down.");
 static cvar_t r_shadow_shadowmapping_depthbits		= CVARD ("r_shadow_shadowmapping_depthbits", "16", "Shadowmap depth bits. 16, 24, or 32.");
+static cvar_t r_shadow_culling					= CVARD ("r_shadow_culling", "1", "Realtime lights draw only the world faces the view draws, skip the models whose shadow cannot show in the view and the lights nothing seen receives (out of the view, hidden by the world, or lighting nothing drawn).");
 static cvar_t r_shadow_multilight				= CVARD ("r_shadow_multilight", "1", "OpenGL ES 3: the world faces several realtime lights reach are drawn once for up to 8 of them (point and spot lights with shadow maps made before the view, or no shadows), not once a light. 0: a draw a light.");
 static cvar_t r_shadow_shadowmapping_premade		= CVARD ("r_shadow_shadowmapping_premade", "64", "OpenGL ES: make the realtime lights' shadow maps before drawing the view, in up to this many MB of depth textures of their own, so a tile based GPU draws the view in one go (0: each light makes its map just before its own pass, which on such a GPU stores the whole view and loads it back every light).");
 //nettest: default is the ericw-tools LIGHT default sun (worldspawn "_sun_mangle" "230 -65 0"
@@ -320,6 +321,7 @@ typedef struct {
 	texture_t *tex;
 	vbo_t *vbo;
 	mesh_t **s;
+	msurface_t **surf;	//FTESurf: s's faces (the view's own faces: R_Occlusion_SurfaceVisible)
 } shadowmeshbatch_t;
 typedef struct shadowmesh_s
 {
@@ -579,7 +581,9 @@ static void SHM_Shadow_Cache_Surface(msurface_t *surf)
 	{
 		sh_shmesh->batches[i].max += 64;
 		sh_shmesh->batches[i].s = BZ_Realloc(sh_shmesh->batches[i].s, sizeof(void*)*(sh_shmesh->batches[i].max));
+		sh_shmesh->batches[i].surf = BZ_Realloc(sh_shmesh->batches[i].surf, sizeof(void*)*(sh_shmesh->batches[i].max));
 	}
+	sh_shmesh->batches[i].surf[sh_shmesh->batches[i].count] = surf;
 	sh_shmesh->batches[i].s[sh_shmesh->batches[i].count] = surf->mesh;
 	sh_shmesh->batches[i].count++;
 	sh_shmesh->batches[i].faceidxcount += surf->mesh->numindexes;
@@ -597,7 +601,10 @@ static void SH_FreeShadowMesh_(shadowmesh_t *sm)
 {
 	unsigned int i;
 	for (i = 0; i < sm->numbatches; i++)
+	{
 		Z_Free(sm->batches[i].s);
+		Z_Free(sm->batches[i].surf);
+	}
 	sm->numbatches = 0;
 	Z_Free(sm->batches);
 	sm->batches = NULL;
@@ -766,7 +773,10 @@ static void SHM_BeginShadowMesh(dlight_t *dl, int type)
 		if (sh_shmesh->batches)
 		{
 			for (i = 0; i < sh_shmesh->numbatches; i++)
+			{
 				Z_Free(sh_shmesh->batches[i].s);
+				Z_Free(sh_shmesh->batches[i].surf);
+			}
 			Z_Free(sh_shmesh->batches);
 		}
 		sh_shmesh->batches = Z_Malloc(sizeof(shadowmeshbatch_t)*cl.worldmodel->numshadowbatches);
@@ -2972,6 +2982,10 @@ qboolean Sh_GenShadowMap (dlight_t *l, int lighttype, vec3_t axis[3], qbyte *lvi
 
 	r_refdef.externalview = true;	//never any viewmodels
 
+	//FTESurf: a model whose shadow cannot show in the view casts none into it (R_CullEntityBox); not the sun's
+	r_castercull.on = r_shadow_culling.ival && !r_refdef.recurse && !(lighttype & (LSHADER_ORTHO|LSHADER_FAKESHADOWS));
+	VectorCopy(l->origin, r_castercull.org);
+	r_castercull.radius = l->radius;
 	/*generate faces*/
 	for (f = 0; f < 6; f++)
 	{
@@ -2981,6 +2995,7 @@ qboolean Sh_GenShadowMap (dlight_t *l, int lighttype, vec3_t axis[3], qbyte *lvi
 			Sh_GenShadowFace(l, axis, lighttype, smesh, f, smsize, txsize, r_refdef.m_projection_std, lvis);
 		}
 	}
+	r_castercull.on = false;
 
 	memcpy(r_refdef.m_view, oview, sizeof(r_refdef.m_view));
 	memcpy(r_refdef.m_projection_std, oprojs, sizeof(r_refdef.m_projection_std));
@@ -6564,6 +6579,73 @@ static void Sh_DrawShadowMapLight(dlight_t *l, vec3_t colour, vec3_t axis[3], qb
 }
 
 
+/*FTESurf: LIGHT CULLING. A light nothing the view shows receives: its box hidden whole in the primary view's occlusion buffer,
+or (with a cached mesh, so its faces are known) none of its world faces drawn by the view and no model in its reach seen.
+Neither its shadow map is made nor its pass drawn (Sh_PrepareShadowMaps, Sh_DrawLights ask the same). And a light's pass draws
+only those of its faces the view draws (Sh_VisibleFaces): the others it lit behind walls, off the screen or facing away.*/
+static qboolean Sh_LightUnseen(dlight_t *dl)
+{
+	vec3_t mins, maxs, wmin, wmax;
+	shadowmesh_t *sm;
+	int i, tno;
+	unsigned int k;
+	if (!r_shadow_culling.ival || r_refdef.recurse || (dl->flags & (LFLAG_ORTHO|LFLAG_CREPUSCULAR)))
+		return false;
+	for (i = 0; i < 3; i++)
+	{
+		mins[i] = dl->origin[i] - dl->radius;
+		maxs[i] = dl->origin[i] + dl->radius;
+	}
+	if (!R_Occlusion_BoxVisible(mins, maxs))
+		return true;
+	sm = dl->worldshadowmesh;
+	if (dl->rebuildcache || !sm || !R_Occlusion_SurfacesKnown() || cl.worldmodel->terrain)
+		return false;
+	for (tno = 0; tno < sm->numbatches; tno++)
+		for (k = 0; k < sm->batches[tno].count; k++)
+			if (!sm->batches[tno].surf || R_Occlusion_SurfaceVisible(sm->batches[tno].surf[k]))
+				return false;
+	for (i = r_refdef.firstvisedict; i < cl_numvisedicts; i++)
+	{
+		entity_t *e = &cl_visedicts[i];
+		if (e->rtype != RT_MODEL || !e->model)
+			continue;
+		if (e->flags & (RF_WEAPONMODEL|RF_DEPTHHACK))
+			return false;	//drawn with a projection of its own: as good as seen
+		if (e->model->loadstate != MLS_LOADED)
+			return false;
+		R_EntityWorldBox(e, e->model->mins, e->model->maxs, wmin, wmax);
+		if (wmin[0] > maxs[0] || wmax[0] < mins[0] || wmin[1] > maxs[1] || wmax[1] < mins[1] || wmin[2] > maxs[2] || wmax[2] < mins[2])
+			continue;
+		if (R_CullBox(wmin, wmax) || !R_Occlusion_BoxVisible(wmin, wmax))
+			continue;
+		return false;
+	}
+	return true;
+}
+//the batch's faces the view draws, in list (all of them when that is not known); how many
+static int Sh_VisibleFaces(shadowmeshbatch_t *b, mesh_t ***list)
+{
+	static mesh_t **buf;
+	static size_t bufmax;
+	unsigned int k;
+	int n;
+	if (!r_shadow_culling.ival || !b->surf || !R_Occlusion_SurfacesKnown())
+	{
+		*list = b->s;
+		return b->count;
+	}
+	if (bufmax < b->count)
+	{
+		bufmax = b->count*2;
+		buf = BZ_Realloc(buf, sizeof(*buf)*bufmax);
+	}
+	for (n = 0, k = 0; k < b->count; k++)
+		if (R_Occlusion_SurfaceVisible(b->surf[k]))
+			buf[n++] = b->s[k];
+	*list = buf;
+	return n;
+}
 #ifdef GLQUAKE
 /*FTESurf: several lights' world faces in one draw. Sh_DrawEntLighting gives a light that rtlightmulti.glsl can draw (a point or
 spot light, its map in the shadow atlas or none, a cached shadow mesh, its faces' materials with no light program of their own)
@@ -6656,6 +6738,7 @@ static void Sh_MultiLightFlush(void)
 	int i, j, g, ngroups = 0, tno, k, n;
 	size_t total, mask, h;
 	shader_t *shader;
+	qboolean visonly = r_shadow_culling.ival && R_Occlusion_SurfacesKnown();	//FTESurf: the view's own faces only
 
 	if (!sh_mlcount)
 		return;
@@ -6731,6 +6814,8 @@ static void Sh_MultiLightFlush(void)
 				for (m = 0; m < b->count; m++)
 				{
 					const mesh_t *mesh = b->s[m];
+					if (visonly && !R_Occlusion_SurfaceVisible(b->surf[m]))
+						continue;	//not drawn by the view: nothing to light
 					for (h = (((size_t)mesh) >> 4) & mask; seen[h] && seen[h] != mesh; h = (h+1) & mask)
 						;
 					if (seen[h])
@@ -6739,7 +6824,9 @@ static void Sh_MultiLightFlush(void)
 					list[j++] = (mesh_t*)mesh;
 				}
 			}
-			BE_DrawMesh_List(shader, j, list, cl.worldmodel->shadowbatches[tno].vbo, NULL, 0);
+			if (!j)
+				continue;
+			BE_DrawMesh_List(shader, j, list, cl.worldmodel->shadowbatches[tno].vbo, NULL, visonly ? BEF_MERGEDRAW : 0);
 			RQuantAdd(RQUANT_LITFACES, j);
 		}
 		GLBE_MultiLightEnd();
@@ -6792,6 +6879,15 @@ static void Sh_DrawEntLighting(dlight_t *light, vec3_t colour, qbyte *pvs, qbool
 #endif
 			//FIXME: it should be worth building a dedicated ebo, for static ones
 #ifdef GLQUAKE
+			if (qrenderer == QR_OPENGL && r_shadow_culling.ival && sm->batches[tno].surf && R_Occlusion_SurfacesKnown())
+			{	//FTESurf: only the faces the view draws (Sh_VisibleFaces)
+				mesh_t **vis;
+				int nvis = Sh_VisibleFaces(&sm->batches[tno], &vis);
+				if (nvis)
+					BE_DrawMesh_List(shader, nvis, vis, cl.worldmodel->shadowbatches[tno].vbo, NULL, BEF_MERGEDRAW);
+				RQuantAdd(RQUANT_LITFACES, nvis);
+				continue;
+			}
 			if (qrenderer == QR_OPENGL && sm->batches[tno].faceidxcount && !(shader->flags & SHADER_NEEDSARRAYS) && sm->havefaceebo)
 			{
 				mesh_t unimesh = {0};
@@ -7100,12 +7196,29 @@ static void Sh_VolAlias(entity_t *e, vec3_t lightpos, float radius)
 		sh_vol.ni = out - sh_vol.idx;
 	}
 }
+//the brush model's face casts (it faces the light, as Sh_DrawBrushModelShadow)
+static qboolean Sh_VolBrushFace(msurface_t *surf, const vec3_t lightorg)
+{
+	if (surf->flags & SURF_PLANEBACK)
+	{//inverted normal.
+		if (DotProduct(surf->plane->normal, lightorg)-surf->plane->dist >= -0.1)
+			return false;
+	}
+	else
+	{
+		if (DotProduct(surf->plane->normal, lightorg)-surf->plane->dist <= 0.1)
+			return false;
+	}
+	if (surf->flags & (SURF_DRAWALPHA | SURF_DRAWTILED))
+		return false;
+	return surf->mesh && surf->mesh->numvertexes >= 3;
+}
 static void Sh_VolBrush(dlight_t *dl, entity_t *e)
 {
 	vec3_t lightorg, d;
 	model_t *model = e->model;
 	msurface_t *surf;
-	int i, k, n, slot, base;
+	int i, k, n, slot = -1, base, tv = 0, ti = 0;
 	float *a;
 	index_t *out;
 	vecV_t *v;
@@ -7113,26 +7226,28 @@ static void Sh_VolBrush(dlight_t *dl, entity_t *e)
 	if (BE_LightCullModel(e->origin, e->model))
 		return;
 	RotateLightVector((void *)e->axis, e->origin, dl->origin, lightorg);
+	//one slot for the whole model, its faces' volumes in one batch (a face's own slot only where they do not fit one)
+	surf = model->surfaces+model->firstmodelsurface;
+	for (i = 0; i < model->nummodelsurfaces; i++, surf++)
+		if (Sh_VolBrushFace(surf, lightorg))
+		{
+			n = surf->mesh->numvertexes;
+			tv += n*2;
+			ti += (n-2)*6 + n*6;
+		}
+	if (!tv)
+		return;
+	slot = Sh_VolModel(e, tv, ti);
 	surf = model->surfaces+model->firstmodelsurface;
 	for (i = 0; i < model->nummodelsurfaces; i++, surf++)
 	{	//as Sh_DrawBrushModelShadow
-		if (surf->flags & SURF_PLANEBACK)
-		{//inverted normal.
-			if (DotProduct(surf->plane->normal, lightorg)-surf->plane->dist >= -0.1)
-				continue;
-		}
-		else
-		{
-			if (DotProduct(surf->plane->normal, lightorg)-surf->plane->dist <= 0.1)
-				continue;
-		}
-		if (surf->flags & (SURF_DRAWALPHA | SURF_DRAWTILED))
-			continue;
-		if (!surf->mesh || surf->mesh->numvertexes < 3)
+		int fslot = slot;
+		if (!Sh_VolBrushFace(surf, lightorg))
 			continue;
 		n = surf->mesh->numvertexes;
-		slot = Sh_VolModel(e, n*2, (n-2)*6 + n*6);
-		if (slot < 0)
+		if (fslot < 0)
+			fslot = Sh_VolModel(e, n*2, (n-2)*6 + n*6);
+		if (fslot < 0)
 			continue;
 		base = sh_vol.nv;
 		v = sh_vol.v + base;
@@ -7142,11 +7257,11 @@ static void Sh_VolBrush(dlight_t *dl, entity_t *e)
 			VectorSubtract(a, lightorg, d);
 			VectorNormalizeFast(d);
 			VectorScale(d, PROJECTION_DISTANCE, d);
-			Vector4Set(v[k], a[0], a[1], a[2], slot);
-			Vector4Set(v[n+k], a[0]+d[0], a[1]+d[1], a[2]+d[2], slot);
+			Vector4Set(v[k], a[0], a[1], a[2], fslot);
+			Vector4Set(v[n+k], a[0]+d[0], a[1]+d[1], a[2]+d[2], fslot);
 		}
 		sh_vol.nv += n*2;
-		Vector4Set(sh_vol.v[sh_vol.nv], 0, 0, 0, slot);
+		Vector4Set(sh_vol.v[sh_vol.nv], 0, 0, 0, fslot);	//the padding vertex (not counted)
 		out = sh_vol.idx + sh_vol.ni;
 		for (k = 1; k+1 < n; k++)
 		{	//the face (a polygon: a fan), and its projection the other way round
@@ -7172,6 +7287,15 @@ static void Sh_DrawStencilModelVolumes(dlight_t *dl)
 	BE_SelectEntity(&r_worldentity);	//(r_refdef.m_projection_std is the colour pass's projection)
 	for (pass = 0; pass < 2; pass++)
 	{	//the models, then the brush models (their volumes have their surfaces' push away from the walls)
+		if (pass)
+		{	//before the first of their draws: a full batch draws in Sh_VolModel before the end (without the push the volumes'
+			//caps sit on the models' own faces and shadow them)
+#ifdef BEF_PUSHDEPTH
+			GLBE_PolyOffsetStencilShadow(r_pushdepth);
+#else
+			GLBE_PolyOffsetStencilShadow();
+#endif
+		}
 		for (i=r_refdef.firstvisedict ; i<cl_numvisedicts ; i++)
 		{
 			ent = &cl_visedicts[i];
@@ -7195,21 +7319,28 @@ static void Sh_DrawStencilModelVolumes(dlight_t *dl)
 			}
 			if (emodel->loadstate != MLS_LOADED)
 				continue;
+			if (r_shadow_culling.ival && !r_refdef.recurse)
+			{	//FTESurf: its shadow out of the view or hidden: no volume
+				vec3_t wmin, wmax;
+				R_EntityWorldBox(ent, emodel->mins, emodel->maxs, wmin, wmax);
+				if (!R_ShadowRegionVisible(wmin, wmax, dl->origin, dl->radius))
+				{
+					RQuantAdd(RQUANT_CASTERS_CULLED, 1);
+					continue;
+				}
+			}
 			if (!pass && emodel->type == mod_alias && r_drawentities.ival != 3)
 				Sh_VolAlias(ent, dl->origin, dl->radius);
 			else if (pass && emodel->type == mod_brush && r_drawentities.ival != 2)
 				Sh_VolBrush(dl, ent);
 		}
-		if (pass)
-		{
-#ifdef BEF_PUSHDEPTH
-			GLBE_PolyOffsetStencilShadow(r_pushdepth);
-#else
-			GLBE_PolyOffsetStencilShadow();
-#endif
-		}
 		Sh_VolFlush();
 	}
+#ifdef BEF_PUSHDEPTH
+	GLBE_PolyOffsetStencilShadow(false);	//as Sh_DrawBrushModelShadow leaves it
+#else
+	GLBE_PolyOffsetStencilShadow();
+#endif
 	BE_SelectEntity(&r_worldentity);
 }
 #endif
@@ -8310,6 +8441,11 @@ void Sh_DrawLights(qbyte *vis)
 
 		if (!Sh_LightFrameColour(dl, i, colour))
 			continue;
+		if (Sh_LightUnseen(dl))
+		{	//FTESurf: nothing seen receives it (Sh_PrepareShadowMaps skips it alike)
+			RQuantAdd(RQUANT_RTLIGHT_CULL_UNSEEN, 1);
+			continue;
+		}
 
 		if (dl->rotation[0] || dl->rotation[1] || dl->rotation[2])
 		{	//auto-rotating (static) rtlights
@@ -8487,6 +8623,8 @@ void Sh_PrepareShadowMaps(qbyte *vis)
 #endif
 		if (!Sh_LightFrameColour(dl, i, colour))
 			continue;
+		if (Sh_LightUnseen(dl))
+			continue;	//FTESurf: as Sh_DrawLights
 		if (dl->flags & (LFLAG_ORTHO|LFLAG_CREPUSCULAR|LFLAG_NOSHADOWS))
 			continue;
 		if ((i >= RTL_FIRST)?!r_shadow_realtime_world_shadows.ival:!r_shadow_realtime_dlight_shadows.ival)
@@ -8749,5 +8887,6 @@ void Sh_RegisterCvars(void)
 	Cvar_Register (&r_shadow_shadowmapping_depthbits,	REALTIMELIGHTING);
 	Cvar_Register (&r_shadow_shadowmapping_premade,		REALTIMELIGHTING);
 	Cvar_Register (&r_shadow_multilight,				REALTIMELIGHTING);
+	Cvar_Register (&r_shadow_culling,					REALTIMELIGHTING);
 #endif
 }

@@ -6301,9 +6301,12 @@ static void BE_SubmitMeshChainDraw(qboolean usetesselation)
 			RQuantAdd(RQUANT_PRIMITIVEINDICIES, mesh->numindexes);
 			return;
 		}
-		else if (r_multidraw.ival && qglMultiDrawElements && shaderstate.sourcevbo->indicies.gl.vbo)
+		else if (r_multidraw.ival && qglMultiDrawElements && shaderstate.sourcevbo->indicies.gl.vbo &&
+			!((shaderstate.flags & BEF_MERGEDRAW) && be_es32.vao && shaderstate.currentvao == (int)be_es32.vao && !be_es32.ibofailed))
 		{	//FTESurf Patch 831: straight from the index buffer. The list below copied every index on the CPU
 			//for every draw (5.4% of a surf_demise frame) and the driver copied it again.
+			//(FTESurf: not a light's few scattered faces, BEF_MERGEDRAW: merged into the streamed element buffer by
+			//BE_ES32_DrawMergedIndices they are one draw, rather than one in the driver per range)
 			BE_SubmitMeshChainMultiDraw(batchtype);
 			return;
 		}
