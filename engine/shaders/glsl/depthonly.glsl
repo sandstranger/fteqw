@@ -2,7 +2,7 @@
 !!permu TESS
 !!permu FRAMEBLEND
 !!permu SKELETAL
-!!permu INSTANCED	// FTESurf: one draw for a run of shadow casters of one surface (gl_backend.c GLBE_SubmitDepthInstancedRun)
+!!permu INSTANCED	// FTESurf: one draw for a run of shadow casters of one surface (gl_backend.c GLBE_SubmitPassInstancedRun)
 !!samps =ALPHASHADOW diffuse
 !!cvardf r_tessellation_level=5
 
@@ -15,8 +15,8 @@
 
 #ifdef VERTEX_SHADER
 #ifdef INSTANCED
-//FTESurf: one draw for a run of shadow casters of one surface (gl_backend.c GLBE_SubmitDepthInstancedRun), 5 vec4s each in
-//the fte_instances block: the model-view-projection's columns, then the pose - the first texels of its two frames in
+//FTESurf: one draw for a run of shadow casters of one surface (gl_backend.c GLBE_SubmitPassInstancedRun), 5 vec4s each in
+//the fte_instances block: the model-view-projection's columns, then the pose - the first vertices of its two frames in
 //s_posedata and their weights (e_vblend's), or x below 0 for the run's own vertex attributes (brush models, bones, one pose)
 layout(std140) uniform fte_instances
 {
@@ -24,8 +24,9 @@ layout(std140) uniform fte_instances
 };
 uniform highp sampler2D s_posedata;
 #define m_modelviewprojection mat4(inst_data[gl_InstanceID*5], inst_data[gl_InstanceID*5+1], inst_data[gl_InstanceID*5+2], inst_data[gl_InstanceID*5+3])
-vec3 instpose(int t)
+vec3 instpose(int v)
 {
+	int t = v*3;	//three texels a vertex: its position first (gl_backend.c GLBE_InstancePoseTex)
 	return texelFetch(s_posedata, ivec2(t & 2047, t >> 11), 0).xyz;
 }
 #endif

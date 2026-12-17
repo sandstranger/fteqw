@@ -56,6 +56,7 @@ static int be_instancebase;		//its first texel in inst_buf
 static qboolean be_instancefailed;	//something in it drew for the first prop alone: the caller draws the rest
 static qboolean be_instdraw;		//the program BE_RenderMeshProgram just bound is the INSTANCED one
 #define INST_DEPTH_TEXELS	5			//FTESurf: a shadow caster's vec4s in an instanced depth run (depthonly.glsl INSTANCED)
+#define INST_LIGHT_TEXELS	17			//FTESurf: a lit model's vec4s in an instanced light pass run (rtlight.glsl INSTANCED)
 static texid_t be_instposetex;		//FTESurf: that run's pose texture (s_posedata), or none
 static void GLBE_InstancePoseShutdown(void);
 //FTESurf Patch 1732: r_exposure on model light (R_UpdateHDR puts it on the lightmap)
@@ -10853,7 +10854,8 @@ static float *inst_data;
 static size_t inst_cap;					//floats
 static qboolean inst_broken;			//a program had no INSTANCED permutation: off until a restart
 static qboolean inst_broken_skel;		//FTESurf Patch 1047: the same for a skinned run, which costs only those
-static qboolean inst_broken_depth;		//FTESurf: the same for the depth program's runs (GLBE_SubmitDepthInstancedRun)
+static qboolean inst_broken_depth;		//FTESurf: the same for the depth program's runs (GLBE_SubmitPassInstancedRun)
+static qboolean inst_broken_light;		//FTESurf: and for the light program's
 static int inst_refusals;	//FTESurf Patch 1237: refusal lines printed this report (512 at most)
 static int inst_report = -1;			//host_framecount whose runs print (r_instancing 2)
 static void GLBE_InstanceReset(void)
@@ -10864,6 +10866,7 @@ static void GLBE_InstanceReset(void)
 	inst_broken = false;
 	inst_broken_skel = false;
 	inst_broken_depth = false;
+	inst_broken_light = false;
 }
 extern int host_framecount;
 GLuint VertLightPool_Texture(void);
@@ -10965,7 +10968,7 @@ static void GLBE_BindInstanceData(const struct programpermu_s *permu)
 	{	//GLES: the whole range the block declares (INST_UBO_MAX models); the run's are at its start
 		qglBindBufferRange(GL_UNIFORM_BUFFER, GL_INSTUBO_BINDING, inst_buf, inst_ubooffset, (size_t)gl_instubo_max*INST_TEXELS*16);
 		if (permu->poseuniform != -1)
-		{	//FTESurf: an instanced depth run's frames (GLBE_SubmitDepthInstancedRun); its other runs read none of it
+		{	//FTESurf: an instanced depth or light run's frames (GLBE_SubmitPassInstancedRun); its other runs read none of it
 			GL_LazyBind(INST_TMU_DATA, be_instposetex ? be_instposetex : r_blackimage);
 			qglUniform1iARB(permu->poseuniform, INST_TMU_DATA);
 		}
@@ -11242,8 +11245,16 @@ Unlike the colour pass's runs (GLBE_SubmitInstancedRun), the members need not sh
 frames are copied, once, into a float texture (GLBE_InstancePoseTex), and each member reads its own frame pair from it by
 gl_VertexID - the surface's indices are local, the same for every frame - with the weights e_vblend would have. Monsters
 that walk out of step still go together. Brush models (ammo and health boxes) and skinned models in one pose (their bones
-are uniforms) take the run's own vertex attributes, as the colour pass does.*/
-#define POSETEX_W 2048	//texels a row (depthonly.glsl: t & 2047, t >> 11)
+are uniforms) take the run's own vertex attributes, as the colour pass does.
+
+The light passes go the same way (GLBE_LightInstanceSame: and the same skin): a light draws every model it reaches once
+more, so a run of one surface under one light is one draw of rtlight.glsl's INSTANCED permutation, INST_LIGHT_TEXELS vec4s
+a model - the values its single draw's uniforms would have, worked out by the same calls (the light's position, direction
+and texture projection and the eye in the model's space, its rotation, its colours) - with the position the base pass
+draws, so it lands on that pass's depth. A frame's vertex in the pose texture is three texels: its position, then the
+normal and s and t vectors the light pass lights it by (the first frame's: Alias_GAliasBuildMesh never blends those).*/
+#define POSETEX_W 2048	//texels a row (depthonly.glsl and rtlight.glsl: t & 2047, t >> 11)
+#define POSETEX_TEXELS 3	//a vertex of a frame: position and normal x, normal yz and s xy, s z and t
 typedef struct
 {
 	const void *addr;	//the frame's vertices in the surface's vertex buffer (galiaspose_t vboverts)
@@ -11253,6 +11264,7 @@ typedef struct
 {
 	const galiasinfo_t *surf;
 	texid_t tex;		//NULL: not possible for this surface (frames not in one vertex buffer, or too many): one pose a run
+	qboolean nst;		//every frame has its normal and s and t vectors there (the light pass needs them; else one pose a run)
 	unsigned int vbo;
 	int numframes;
 	instposeframe_t *frames;	//sorted by addr
@@ -11312,10 +11324,11 @@ static instposetex_t *GLBE_InstancePoseTex(const galiasinfo_t *surf)
 	for (n = 0, a = 0; a < surf->numanimations; a++)
 		if (surf->ofsanimations[a].poseofs)
 			n += surf->ofsanimations[a].numposes;
-	total = (size_t)n * surf->numverts;
+	total = (size_t)n * surf->numverts * POSETEX_TEXELS;
 	rows = (int)((total + POSETEX_W-1) / POSETEX_W);
 	if (!n || surf->numverts <= 0 || rows > (int)min(sh_config.texture2d_maxsize, 2048))	//(at most 64 MB)
 		return NULL;
+	p->nst = true;
 	p->frames = BZ_Malloc(sizeof(*p->frames)*n);
 	d = data = BZ_Malloc(sizeof(float)*4*POSETEX_W*rows);
 	memset(data, 0, sizeof(float)*4*POSETEX_W*rows);
@@ -11335,13 +11348,26 @@ static instposetex_t *GLBE_InstancePoseTex(const galiasinfo_t *surf)
 			}
 			p->vbo = pose->vboverts.gl.vbo;
 			p->frames[i].addr = pose->vboverts.gl.addr;
-			p->frames[i].first = i*surf->numverts;
-			for (v = 0; v < surf->numverts; v++, d += 4)
-			{
+			p->frames[i].first = i*surf->numverts;	//(in vertices: the shaders take POSETEX_TEXELS a vertex)
+			if (!pose->ofsnormals || !pose->ofssvector || !pose->ofstvector)
+				p->nst = false;	//(the vectors then stay zero, unread)
+			for (v = 0; v < surf->numverts; v++, d += 4*POSETEX_TEXELS)
+			{	//the very values Mod_GenerateMeshVBO put in the frame's vertex buffers
 				d[0] = pose->ofsverts[v][0];
 				d[1] = pose->ofsverts[v][1];
 				d[2] = pose->ofsverts[v][2];
-				d[3] = 1;
+				if (pose->ofsnormals && pose->ofssvector && pose->ofstvector)
+				{
+					d[3] = pose->ofsnormals[v][0];
+					d[4] = pose->ofsnormals[v][1];
+					d[5] = pose->ofsnormals[v][2];
+					d[6] = pose->ofssvector[v][0];
+					d[7] = pose->ofssvector[v][1];
+					d[8] = pose->ofssvector[v][2];
+					d[9] = pose->ofstvector[v][0];
+					d[10] = pose->ofstvector[v][1];
+					d[11] = pose->ofstvector[v][2];
+				}
 			}
 		}
 	}
@@ -11445,6 +11471,88 @@ static qboolean GLBE_DepthInstanceSame(const batch_t *a, const batch_t *b)
 		return b->vbo == a->vbo && b->mesh[0]->vbofirstelement == a->mesh[0]->vbofirstelement && b->mesh[0]->numindexes == a->mesh[0]->numindexes;
 	return b->user.alias.surfrefs[0] == a->user.alias.surfrefs[0];
 }
+#ifdef RTLIGHTS
+//FTESurf: the light pass's runs (rtlight.glsl INSTANCED), on the path the depth pass's take; not the grouped source pass
+static qboolean GLBE_LightInstancing(void)
+{
+	return r_instancing.ival && !inst_broken_light && shaderstate.mode == BEM_LIGHT && !gl_source_group_draw && shaderstate.curdlight &&
+		gl_instubo_max && gl_config.gles && gl_config.glversion >= 3.15 && qglDrawElementsInstanced;
+}
+//what DrawMeshes lights a batch with
+static const shader_t *GLBE_LightShader(const batch_t *b)
+{
+	const shader_t *s = b->shader->remapto;
+	return s->bemoverrides[shaderstate.lightmode] ? s->bemoverrides[shaderstate.lightmode] : shaderstate.shader_light[shaderstate.source_light_shader][shaderstate.lightmode];
+}
+//why a batch cannot join a light pass's run (r_instancing 2), NULL: it can. The ones GLBE_SubmitMeshesOrdered skips or
+//draws its own way in a light pass are not candidates: their run would be drawn past those checks.
+static const char *GLBE_LightInstanceRefusal(const batch_t *b)
+{
+	const shader_t *s, *l;
+	if (!b->ent || !b->shader || !b->shader->remapto)
+		return "no entity or shader";
+	if (b->fog)
+		return "fog volume";
+	if (b->flags & BEF_NODLIGHT)
+		return "not lit by lights";
+	if (b->ent->flags & (RF_DEPTHHACK|RF_XFLIP))
+		return "depthhack or xflip";
+	s = b->shader->remapto;
+	if (s->flags & (SHADER_NODRAW|SHADER_NODLIGHT|SHADER_SKY|SHADER_HASREFLECT|SHADER_HASREFRACT|SHADER_HASRIPPLEMAP|SHADER_HASPORTAL))
+		return "nodraw, nodlight, sky or capture shader";
+	if (s->numdeforms)
+		return "vertex deforms";
+	if (GLBE_LampDrawn(b, shaderstate.curdlight))
+		return "lit by its own pass";
+	l = GLBE_LightShader(b);
+	if (!l || !l->prog)
+		return "no light program";
+	if (!(l->prog->supportedpermutations & PERMUTATION_INSTANCED))
+		return "light program without INSTANCED";
+	if (l->prog->tess)
+		return "tessellated light program";
+	if (b->buildmeshes == R_GAlias_DrawBatch)
+		return NULL;
+	if (!b->buildmeshes && b->ent != &r_worldentity && b->vbo && b->meshes == 1 && !b->firstmesh && b->mesh && b->mesh[0] &&
+		b->ent->model && b->ent->model->type == mod_brush && b->ent->model->submodelof != r_worldentity.model)
+		return NULL;	//as GLBE_BrushInstanceCandidate
+	return "not a model or an item";
+}
+static qboolean GLBE_LightInstanceCandidate(const batch_t *b)
+{
+	return !GLBE_LightInstanceRefusal(b);
+}
+//the program's inputs a run takes from its first member: its textures (skin, environment map, a material's own animation
+//by the entity's time - GLBE_SubmitBatch's curtexnums); bones and pose are the run's to sort out
+static qboolean GLBE_LightInstanceSame(const batch_t *a, const batch_t *b)
+{
+	if (!GLBE_LightInstanceCandidate(b) || b->buildmeshes != a->buildmeshes || b->shader != a->shader ||
+		b->ent->model != a->ent->model || b->flags != a->flags || b->skin != a->skin || b->envmap != a->envmap)
+		return false;
+	if (!b->skin && b->shader->remapto->numdefaulttextures > 1 && b->ent->shaderTime != a->ent->shaderTime)
+		return false;
+	if (!a->buildmeshes)
+		return b->vbo == a->vbo && b->mesh[0]->vbofirstelement == a->mesh[0]->vbofirstelement && b->mesh[0]->numindexes == a->mesh[0]->numindexes;
+	return b->user.alias.surfrefs[0] == a->user.alias.surfrefs[0];
+}
+#else
+static qboolean GLBE_LightInstancing(void)
+{
+	return false;
+}
+static const char *GLBE_LightInstanceRefusal(const batch_t *b)
+{
+	return "no lights";
+}
+static qboolean GLBE_LightInstanceCandidate(const batch_t *b)
+{
+	return false;
+}
+static qboolean GLBE_LightInstanceSame(const batch_t *a, const batch_t *b)
+{
+	return false;
+}
+#endif
 static const galiasinfo_t *GLBE_BatchAliasSurface(const batch_t *b)
 {
 	const galiasinfo_t *inf = Mod_Extradata(b->ent->model);
@@ -11481,10 +11589,11 @@ static void GLBE_InstanceWriteUBO(size_t bytes)
 	inst_bufused = ofs + bytes;
 	be_instancebase = 0;
 }
-//the depth pass's GLBE_SubmitInstancedRun: count batches from first are the same surface (GLBE_DepthInstanceSame). Those that
-//can go together - all of a vertex animated model's with its pose texture, else the ones in the first's pose - are drawn as one
-//and moved to follow first; the others follow them for runs of their own. Returns how many it drew as one, or 0 with *alone.
-static int GLBE_SubmitDepthInstancedRun(batch_t *first, int count, int *alone)
+//the depth and light passes' GLBE_SubmitInstancedRun: count batches from first are the same surface (GLBE_DepthInstanceSame,
+//GLBE_LightInstanceSame). Those that can go together - all of a vertex animated model's with its pose texture, else the ones
+//in the first's pose - are drawn as one and moved to follow first; the others follow them for runs of their own. Returns how
+//many it drew as one, or 0 with *alone.
+static int GLBE_SubmitPassInstancedRun(batch_t *first, int count, int *alone)
 {
 	static batch_t **joinedlist, **otherlist;
 	static int listsize;
@@ -11492,9 +11601,11 @@ static int GLBE_SubmitDepthInstancedRun(batch_t *first, int count, int *alone)
 	batch_t *b, *runend;
 	entity_t *e;
 	int i, joined, others, cap, firstnb = 0, nb, f1, f2;
-	float *d, m[16], mv[16];
+	float *d, m[16], mv[16], inv[16];
 	const float *proj;
 	const qboolean brush = !first->buildmeshes;
+	const qboolean light = shaderstate.mode == BEM_LIGHT;
+	const int stride = light ? INST_LIGHT_TEXELS : INST_DEPTH_TEXELS;
 	instposetex_t *posetex = NULL;
 	instpose_t firstpose, pose;
 	size_t bytes;
@@ -11506,10 +11617,10 @@ static int GLBE_SubmitDepthInstancedRun(batch_t *first, int count, int *alone)
 		joinedlist = BZ_Realloc(joinedlist, sizeof(*joinedlist)*listsize);
 		otherlist = BZ_Realloc(otherlist, sizeof(*otherlist)*listsize);
 	}
-	cap = min(count, gl_instubo_max*INST_TEXELS/INST_DEPTH_TEXELS);	//what the block holds at this stride
-	if (inst_cap < (size_t)cap*INST_DEPTH_TEXELS*4)
+	cap = min(count, gl_instubo_max*INST_TEXELS/stride);	//what the block holds at this stride
+	if (inst_cap < (size_t)cap*stride*4)
 	{
-		inst_cap = (size_t)cap*INST_DEPTH_TEXELS*4*2;
+		inst_cap = (size_t)cap*stride*4*2;
 		inst_data = BZ_Realloc(inst_data, inst_cap*sizeof(float));
 	}
 	proj = shaderstate.usingweaponviewmatrix ? r_refdef.m_projection_std : shaderstate.projectionmatrix;	//as GLBE_SubmitInstancedRun
@@ -11517,7 +11628,7 @@ static int GLBE_SubmitDepthInstancedRun(batch_t *first, int count, int *alone)
 	joined = others = 0;
 	for (i = 0, b = first; i < count; i++, b = b->next)
 	{
-		d = inst_data + (size_t)joined*INST_DEPTH_TEXELS*4;
+		d = inst_data + (size_t)joined*stride*4;
 		if (joined >= cap)
 		{
 			otherlist[others++] = b;
@@ -11545,7 +11656,11 @@ static int GLBE_SubmitDepthInstancedRun(batch_t *first, int count, int *alone)
 				if (nb)
 					memcpy(firstbones, b->vbo->bones, sizeof(float)*12*nb);
 				else if (pose.coordvbo)
+				{
 					posetex = GLBE_InstancePoseTex(GLBE_BatchAliasSurface(b));
+					if (posetex && light && !posetex->nst)
+						posetex = NULL;	//nothing to light the other frames by: the first's pose only
+				}
 			}
 			f1 = f2 = -1;
 			if (nb != firstnb || (nb && memcmp(b->vbo->bones, firstbones, sizeof(float)*12*nb)))
@@ -11576,6 +11691,24 @@ static int GLBE_SubmitDepthInstancedRun(batch_t *first, int count, int *alone)
 		e = b->ent;
 		R_RotateForEntity(m, mv, e, e->model);
 		Matrix4_Multiply(proj, mv, d);
+#ifdef RTLIGHTS
+		if (light)
+		{	//rtlight.glsl's per model uniforms, by BE_Program_Set_Attribute's own calls (SP_LIGHTCUBEMATRIX, SP_LIGHTPOSITION,
+			//SP_LIGHTDIRECTION, SP_E_EYEPOS with GLBE_SelectEntity's inverse, SP_M_MODEL's rotation, SP_E_TOP/BOTTOMCOLOURS)
+			Matrix4_Invert(m, inv);
+			Matrix4_Multiply(shaderstate.lightprojmatrix, m, d+20);
+			Matrix4x4_CM_Transform3(inv, shaderstate.lightorg, d+36);
+			Matrix4x4_CM_Transform3x3(inv, shaderstate.lightdir, d+40);
+			Matrix4x4_CM_Transform3(inv, r_origin, d+44);
+			d[39] = d[43] = d[47] = 0;
+			Vector4Set(d+48, m[0], m[1], m[2], 0);
+			Vector4Set(d+52, m[4], m[5], m[6], 0);
+			Vector4Set(d+56, m[8], m[9], m[10], 0);
+			R_FetchPlayerColour(e->topcolour, d+60);
+			R_FetchPlayerColour(e->bottomcolour, d+64);
+			d[63] = d[67] = 0;
+		}
+#endif
 		joinedlist[joined++] = b;
 	}
 	runend = b;
@@ -11598,7 +11731,7 @@ static int GLBE_SubmitDepthInstancedRun(batch_t *first, int count, int *alone)
 			return 0;
 	}
 
-	bytes = (size_t)count*INST_DEPTH_TEXELS*16;
+	bytes = (size_t)count*stride*16;
 	GLBE_InstanceWriteUBO(bytes);
 	be_instposetex = posetex ? posetex->tex : NULL;
 	be_instancecount = count;
@@ -11607,11 +11740,14 @@ static int GLBE_SubmitDepthInstancedRun(batch_t *first, int count, int *alone)
 	be_instancecount = 0;
 	be_instposetex = NULL;
 	if (inst_report == host_framecount)
-		Con_Printf("r_instancing: depth %s x%i%s%s\n", first->shader->name, count, posetex ? " (pose texture)" : "",
+		Con_Printf("r_instancing: %s %s x%i%s%s\n", light ? "light" : "depth", first->shader->name, count, posetex ? " (pose texture)" : "",
 			be_instancefailed ? " -- NO INSTANCED PERMUTATION, drawn one by one" : "");
 	if (be_instancefailed)
 	{
-		inst_broken_depth = true;
+		if (light)
+			inst_broken_light = true;
+		else
+			inst_broken_depth = true;
 		return 1;
 	}
 	return count;
@@ -11634,8 +11770,12 @@ static void GLBE_SubmitMeshesOrdered(batch_t *sortlist, batch_t *end, batch_t **
 #endif
 		);
 	int ncand = 0, nalias = 0, nruns = 0;
-	qboolean depthinst = GLBE_DepthInstancing();	//FTESurf: shadow casters (GLBE_SubmitDepthInstancedRun)
-	static int depthgatessaid = -1;
+	qboolean depthinst = GLBE_DepthInstancing();	//FTESurf: shadow casters (GLBE_SubmitPassInstancedRun)
+	qboolean lightinst = GLBE_LightInstancing();	//FTESurf: the models a light reaches (the same, rtlight.glsl)
+	static int depthgatessaid = -1, lightgatessaid = -1;
+	if (inst_report == host_framecount && shaderstate.mode == BEM_LIGHT && lightgatessaid != host_framecount && (lightgatessaid = host_framecount) >= 0)
+		Con_Printf("r_instancing: light gates: on %i broken %i gles %i version %g block %i DrawElementsInstanced %i\n",
+			lightinst, inst_broken_light, gl_config.gles, gl_config.glversion, gl_instubo_max, qglDrawElementsInstanced!=NULL);
 	if (inst_report == host_framecount && shaderstate.mode == BEM_DEPTHONLY && depthgatessaid != host_framecount && (depthgatessaid = host_framecount) >= 0)
 		Con_Printf("r_instancing: depth gates: on %i broken %i gles %i version %g block %i DrawElementsInstanced %i depth program %s\n",
 			depthinst, inst_broken_depth, gl_config.gles, gl_config.glversion, gl_instubo_max, qglDrawElementsInstanced!=NULL,
@@ -11665,6 +11805,9 @@ static void GLBE_SubmitMeshesOrdered(batch_t *sortlist, batch_t *end, batch_t **
 					(batch->ent && batch->ent->model) ? batch->ent->model->name : "?");
 			}
 		}
+		if (lightinst && inst_report == host_framecount && !GLBE_LightInstanceCandidate(batch) && inst_refusals++ < 512)
+			Con_Printf("r_instancing: light: not a candidate (%s): %s on %s\n", GLBE_LightInstanceRefusal(batch),
+				batch->shader ? batch->shader->name : "?", (batch->ent && batch->ent->model) ? batch->ent->model->name : "?");
 		if (depthinst && inst_report == host_framecount && !GLBE_DepthInstanceCandidate(batch) && inst_refusals++ < 512)
 			Con_Printf("r_instancing: depth: not a candidate (%s): %s on %s\n", GLBE_DepthInstanceRefusal(batch),
 				batch->shader ? batch->shader->name : "?", (batch->ent && batch->ent->model) ? batch->ent->model->name : "?");
@@ -11695,13 +11838,15 @@ static void GLBE_SubmitMeshesOrdered(batch_t *sortlist, batch_t *end, batch_t **
 				noinst = alone-1;	//this one is drawn below
 			}
 		}
-		else if (depthinst && !inst_broken_depth && GLBE_DepthInstanceCandidate(batch))
+		else if ((depthinst && !inst_broken_depth && GLBE_DepthInstanceCandidate(batch)) ||
+			(lightinst && !inst_broken_light && GLBE_LightInstanceCandidate(batch)))
 		{
-			for (run = 1, n = batch->next; n && n != end && run < 4096 && GLBE_DepthInstanceSame(batch, n); n = n->next)
+			for (run = 1, n = batch->next; n && n != end && run < 4096 &&
+				(depthinst ? GLBE_DepthInstanceSame(batch, n) : GLBE_LightInstanceSame(batch, n)); n = n->next)
 				run++;
 			if (run > 1)
 			{
-				used = GLBE_SubmitDepthInstancedRun(batch, run, &alone);
+				used = GLBE_SubmitPassInstancedRun(batch, run, &alone);
 				if (used)
 				{
 					while (--used)

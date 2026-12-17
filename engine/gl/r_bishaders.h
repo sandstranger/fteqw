@@ -3457,7 +3457,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!permu TESS\n"
 "!!permu FRAMEBLEND\n"
 "!!permu SKELETAL\n"
-"!!permu INSTANCED\n"	// FTESurf: one draw for a run of shadow casters of one surface (gl_backend.c GLBE_SubmitDepthInstancedRun)
+"!!permu INSTANCED\n"	// FTESurf: one draw for a run of shadow casters of one surface (gl_backend.c GLBE_SubmitPassInstancedRun)
 "!!samps =ALPHASHADOW diffuse\n"	//FTESurf Patch 1768: an alpha-tested caster (#ALPHASHADOW#MASK=ref[#MASKLT]) leaves its holes out of the depth map
 "!!cvardf r_tessellation_level=5\n"
 
@@ -3470,8 +3470,8 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 
 "#ifdef VERTEX_SHADER\n"
 "#ifdef INSTANCED\n"
-//FTESurf: one draw for a run of shadow casters of one surface (gl_backend.c GLBE_SubmitDepthInstancedRun), 5 vec4s each in
-//the fte_instances block: the model-view-projection's columns, then the pose - the first texels of its two frames in
+//FTESurf: one draw for a run of shadow casters of one surface (gl_backend.c GLBE_SubmitPassInstancedRun), 5 vec4s each in
+//the fte_instances block: the model-view-projection's columns, then the pose - the first vertices of its two frames in
 //s_posedata and their weights (e_vblend's), or x below 0 for the run's own vertex attributes (brush models, bones, one pose)
 "layout(std140) uniform fte_instances\n"
 "{\n"
@@ -3479,8 +3479,9 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "};\n"
 "uniform highp sampler2D s_posedata;\n"
 "#define m_modelviewprojection mat4(inst_data[gl_InstanceID*5], inst_data[gl_InstanceID*5+1], inst_data[gl_InstanceID*5+2], inst_data[gl_InstanceID*5+3])\n"
-"vec3 instpose(int t)\n"
+"vec3 instpose(int v)\n"
 "{\n"
+"int t = v*3;\n"	//three texels a vertex: its position first (gl_backend.c GLBE_InstancePoseTex)
 "return texelFetch(s_posedata, ivec2(t & 2047, t >> 11), 0).xyz;\n"
 "}\n"
 "#endif\n"
@@ -14424,6 +14425,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!permu UPPERLOWER\n"
 "!!permu FOG\n"
 "!!permu REFLECTCUBEMASK\n"
+"!!permu INSTANCED\n"	// FTESurf: one draw for a run of one surface lit by the light (gl_backend.c GLBE_SubmitPassInstancedRun)
 "!!cvarf r_glsl_offsetmapping_scale\n"
 "!!cvardf r_glsl_pcf\n"
 "!!cvardf r_tessellation_level=5\n"
@@ -14459,6 +14461,45 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#ifdef UPPERLOWER\n"
 "#define UPPER\n"
 "#define LOWER\n"
+"#endif\n"
+//FTESurf: one draw for a run of one surface lit by this light (gl_backend.c GLBE_SubmitPassInstancedRun), 17 vec4s a model
+//in the fte_instances block, the values its single draw's uniforms have: its model-view-projection's columns, its pose
+//(the first vertices of its two frames in s_posedata and their weights, or x below 0 for the run's vertex attributes), the
+//light's texture projection, the light's position and direction and the eye in the model's space, its rotation, its colours
+"#ifdef INSTANCED\n"
+"#ifdef VERTEX_SHADER\n"
+"layout(std140) uniform fte_instances\n"
+"{\n"
+"highp vec4 inst_data[INST_UBO_MAX*18];\n"
+"};\n"
+"uniform highp sampler2D s_posedata;\n"
+"#define instfetch(k) (inst_data[gl_InstanceID*17 + (k)])\n"
+"#define m_modelviewprojection mat4(instfetch(0), instfetch(1), instfetch(2), instfetch(3))\n"
+"#define l_cubematrix mat4(instfetch(5), instfetch(6), instfetch(7), instfetch(8))\n"
+"#define l_lightposition (instfetch(9).xyz)\n"
+"#define l_lightdirection (instfetch(10).xyz)\n"
+"#define e_eyepos (instfetch(11).xyz)\n"
+"#define m_model mat4(vec4(instfetch(12).xyz, 0.0), vec4(instfetch(13).xyz, 0.0), vec4(instfetch(14).xyz, 0.0), vec4(0.0, 0.0, 0.0, 1.0))\n"
+//three texels a vertex of a frame: its position and normal, then its s and t vectors
+"vec4 instpose(int t)\n"
+"{\n"
+"return texelFetch(s_posedata, ivec2(t & 2047, t >> 11), 0);\n"
+"}\n"
+"#endif\n"
+"#if defined(UPPER) || defined(LOWER)\n"
+"flat varying vec3 inst_uppercolour;\n"
+"flat varying vec3 inst_lowercolour;\n"
+"#ifdef FRAGMENT_SHADER\n"
+"#define e_uppercolour inst_uppercolour\n"
+"#define e_lowercolour inst_lowercolour\n"
+"#endif\n"
+"#endif\n"
+"#ifdef REFLECTCUBEMASK\n"
+"flat varying mat3 inst_rotation;\n"
+"#ifdef FRAGMENT_SHADER\n"
+"#define m_model mat4(inst_rotation)\n"
+"#endif\n"
+"#endif\n"
 "#endif\n"
 
 //if there's no vertex normals known, disable some stuff.
@@ -14499,7 +14540,39 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "void main ()\n"
 "{\n"
 "vec3 n, s, t, w;\n"
-"gl_Position = skeletaltransform_wnst(w,n,s,t);\n"
+"#if defined(INSTANCED) && !defined(SKELETAL)\n"
+//as skeletaltransform_wnst: the position the base pass draws (v_position: the first frame by the first weight, plus the
+//second by the second), the first frame's vectors
+"vec4 pose = instfetch(4);\n"
+"if (pose.x >= 0.0)\n"
+"{\n"
+"int a = (int(pose.x) + gl_VertexID)*3;\n"
+"vec4 a0 = instpose(a), a1 = instpose(a+1), a2 = instpose(a+2);\n"
+"w = (a0.xyz*pose.z) + (instpose((int(pose.y) + gl_VertexID)*3).xyz*pose.w);\n"
+"n = vec3(a0.w, a1.xy);\n"
+"s = vec3(a1.zw, a2.x);\n"
+"t = a2.yzw;\n"
+"}\n"
+"else\n"
+"{\n"
+"w = v_position;\n"
+"n = v_normal;\n"
+"s = v_svector;\n"
+"t = v_tvector;\n"
+"}\n"
+"gl_Position = m_modelviewprojection * vec4(w, 1.0);\n"
+"#else\n"
+"gl_Position = skeletaltransform_wnst(w,n,s,t);\n"	//(an instanced run with bones: its model-view-projection, m_modelviewprojection above)
+"#endif\n"
+"#ifdef INSTANCED\n"
+"#if defined(UPPER) || defined(LOWER)\n"
+"inst_uppercolour = instfetch(15).rgb;\n"
+"inst_lowercolour = instfetch(16).rgb;\n"
+"#endif\n"
+"#ifdef REFLECTCUBEMASK\n"
+"inst_rotation = mat3(instfetch(12).xyz, instfetch(13).xyz, instfetch(14).xyz);\n"
+"#endif\n"
+"#endif\n"
 "#if defined(SOURCERT) || defined(SOURCEGROUP)\n"
 "mat3 basis = mat3(m_model[0].xyz, m_model[1].xyz, m_model[2].xyz);\n"
 "vec3 lensq = vec3(dot(basis[0], basis[0]), dot(basis[1], basis[1]), dot(basis[2], basis[2]));\n"

@@ -6,6 +6,7 @@
 !!permu UPPERLOWER
 !!permu FOG
 !!permu REFLECTCUBEMASK
+!!permu INSTANCED	// FTESurf: one draw for a run of one surface lit by the light (gl_backend.c GLBE_SubmitPassInstancedRun)
 !!cvarf r_glsl_offsetmapping_scale
 !!cvardf r_glsl_pcf
 !!cvardf r_tessellation_level=5
@@ -41,6 +42,45 @@
 #ifdef UPPERLOWER
 #define UPPER
 #define LOWER
+#endif
+//FTESurf: one draw for a run of one surface lit by this light (gl_backend.c GLBE_SubmitPassInstancedRun), 17 vec4s a model
+//in the fte_instances block, the values its single draw's uniforms have: its model-view-projection's columns, its pose
+//(the first vertices of its two frames in s_posedata and their weights, or x below 0 for the run's vertex attributes), the
+//light's texture projection, the light's position and direction and the eye in the model's space, its rotation, its colours
+#ifdef INSTANCED
+	#ifdef VERTEX_SHADER
+		layout(std140) uniform fte_instances
+		{
+			highp vec4 inst_data[INST_UBO_MAX*18];
+		};
+		uniform highp sampler2D s_posedata;
+		#define instfetch(k) (inst_data[gl_InstanceID*17 + (k)])
+		#define m_modelviewprojection mat4(instfetch(0), instfetch(1), instfetch(2), instfetch(3))
+		#define l_cubematrix mat4(instfetch(5), instfetch(6), instfetch(7), instfetch(8))
+		#define l_lightposition (instfetch(9).xyz)
+		#define l_lightdirection (instfetch(10).xyz)
+		#define e_eyepos (instfetch(11).xyz)
+		#define m_model mat4(vec4(instfetch(12).xyz, 0.0), vec4(instfetch(13).xyz, 0.0), vec4(instfetch(14).xyz, 0.0), vec4(0.0, 0.0, 0.0, 1.0))
+		//three texels a vertex of a frame: its position and normal, then its s and t vectors
+		vec4 instpose(int t)
+		{
+			return texelFetch(s_posedata, ivec2(t & 2047, t >> 11), 0);
+		}
+	#endif
+	#if defined(UPPER) || defined(LOWER)
+		flat varying vec3 inst_uppercolour;
+		flat varying vec3 inst_lowercolour;
+		#ifdef FRAGMENT_SHADER
+			#define e_uppercolour inst_uppercolour
+			#define e_lowercolour inst_lowercolour
+		#endif
+	#endif
+	#ifdef REFLECTCUBEMASK
+		flat varying mat3 inst_rotation;
+		#ifdef FRAGMENT_SHADER
+			#define m_model mat4(inst_rotation)
+		#endif
+	#endif
 #endif
 
 //if there's no vertex normals known, disable some stuff.
@@ -81,7 +121,39 @@ varying vec3 vertex, normal;
 void main ()
 {
 	vec3 n, s, t, w;
-	gl_Position = skeletaltransform_wnst(w,n,s,t);
+#if defined(INSTANCED) && !defined(SKELETAL)
+	//as skeletaltransform_wnst: the position the base pass draws (v_position: the first frame by the first weight, plus the
+	//second by the second), the first frame's vectors
+	vec4 pose = instfetch(4);
+	if (pose.x >= 0.0)
+	{
+		int a = (int(pose.x) + gl_VertexID)*3;
+		vec4 a0 = instpose(a), a1 = instpose(a+1), a2 = instpose(a+2);
+		w = (a0.xyz*pose.z) + (instpose((int(pose.y) + gl_VertexID)*3).xyz*pose.w);
+		n = vec3(a0.w, a1.xy);
+		s = vec3(a1.zw, a2.x);
+		t = a2.yzw;
+	}
+	else
+	{
+		w = v_position;
+		n = v_normal;
+		s = v_svector;
+		t = v_tvector;
+	}
+	gl_Position = m_modelviewprojection * vec4(w, 1.0);
+#else
+	gl_Position = skeletaltransform_wnst(w,n,s,t);	//(an instanced run with bones: its model-view-projection, m_modelviewprojection above)
+#endif
+#ifdef INSTANCED
+	#if defined(UPPER) || defined(LOWER)
+		inst_uppercolour = instfetch(15).rgb;
+		inst_lowercolour = instfetch(16).rgb;
+	#endif
+	#ifdef REFLECTCUBEMASK
+		inst_rotation = mat3(instfetch(12).xyz, instfetch(13).xyz, instfetch(14).xyz);
+	#endif
+#endif
 #if defined(SOURCERT) || defined(SOURCEGROUP)
 	mat3 basis = mat3(m_model[0].xyz, m_model[1].xyz, m_model[2].xyz);
 	vec3 lensq = vec3(dot(basis[0], basis[0]), dot(basis[1], basis[1]), dot(basis[2], basis[2]));
