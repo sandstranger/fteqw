@@ -686,6 +686,15 @@ extern void   (APIENTRY *qglDeleteSync) (GLsync sync);
 extern GLsync gl_framepace_fence[GL_FRAMEPACE_SLOTS];
 extern int    gl_framepace_slot;
 extern void (APIENTRY *qglFlush) (void);
+#ifdef ANDROID
+/*The phone's tile GPU: no glFlush, no glFinish and no fence anywhere in the renderer. A flush ends the render pass
+  (every attachment written to memory and loaded again), a finish or a fence wait blocks the CPU on the GPU; the swap
+  hands the frame over by itself. gl_vidcommon.c does not even look them up, these keep every call site compiling.*/
+#undef qglFinish
+#undef qglFlush
+#define qglFinish() ((void)0)
+#define qglFlush() ((void)0)
+#endif
 extern void (APIENTRY *qglFrontFace) (GLenum mode);
 extern void (APIENTRY *qglGenTextures) (GLsizei n, GLuint *textures);
 extern void (APIENTRY *qglGenerateMipmap)(GLenum target);

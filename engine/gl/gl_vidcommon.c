@@ -4291,8 +4291,13 @@ qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name))
 //	qglDepthRangef		= (void *)getglcore("glDepthRangef");
 	qglDisable			= (void *)getglcore("glDisable");
 	qglEnable			= (void *)getglcore("glEnable");
+#ifdef ANDROID
+	qglFinish			= NULL;	//never on the phone's tile GPU (glquake.h)
+	qglFlush			= NULL;
+#else
 	qglFinish			= (void *)getglcore("glFinish");
 	qglFlush			= (void *)getglcore("glFlush");
+#endif
 	qglGenTextures		= (void *)getglcore("glGenTextures");
 	qglPixelStorei		= (void *)getglcore("glPixelStorei");
 	qglGetFloatv		= (void *)getglcore("glGetFloatv");
@@ -4318,9 +4323,15 @@ qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name))
 	qglScissor			= (void *)getglcore("glScissor");
 	qglPolygonOffset	= (void *)getglext("glPolygonOffset");
 	qglLineWidth		= (void *)getglcore("glLineWidth");
+#ifdef ANDROID
+	qglFenceSync		= NULL;	//no fence on the phone: nothing waits for the GPU nor polls it (glquake.h)
+	qglClientWaitSync	= NULL;
+	qglDeleteSync		= NULL;
+#else
 	qglFenceSync		= (void *)getglext("glFenceSync");		//GL_ARB_sync (3.2) — sys_framepacing 4; NULL-safe (gl_screen.c falls back to glFinish)
 	qglClientWaitSync	= (void *)getglext("glClientWaitSync");
 	qglDeleteSync		= (void *)getglext("glDeleteSync");
+#endif
 	//nettest: this runs on every context (re)creation, so it is the correct place to drop the
 	//framepacing fence ring.  Any GLsync still held here belongs to a context that no longer
 	//exists; waiting on or deleting one is undefined behaviour, so just forget them.

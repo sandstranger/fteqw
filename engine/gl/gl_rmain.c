@@ -3699,7 +3699,17 @@ r_refdef must be set before the first call
 #endif
 static GLuint ae_pbo;
 static size_t ae_pbosize;
+#ifdef ANDROID
+/*no fence on the phone (glquake.h): a read is mapped GLR_AE_READ_AGE frames after it was made. The swap chain keeps
+  fewer frames than that in flight, the GPU finished the read long before (were it not, the map waits for it once);
+  the exposure eases over hundreds of ms, the frames of latency change nothing visible.*/
+#define GLR_AE_READ_AGE 3
+#define GLR_AE_SYNC_AVAILABLE true
+static int ae_readframe;
+#else
+#define GLR_AE_SYNC_AVAILABLE (qglFenceSync && qglClientWaitSync)
 static GLsync ae_fence;
+#endif
 static int ae_pending, ae_width;
 static float ae_readexp = 1, ae_target = 1, ae_skyvalue = 1;
 static double ae_lastread, ae_lastframe;
@@ -3707,9 +3717,11 @@ static int ae_framecount = -1;
 static const model_t *ae_world;
 static void GLR_AutoExposureDrop(void)
 {	//forget a read in flight (a new map, off, or the context going away)
+#ifndef ANDROID
 	if (ae_fence && qglDeleteSync)
 		qglDeleteSync(ae_fence);
 	ae_fence = NULL;
+#endif
 	ae_pending = false;
 }
 static void GLR_AutoExposureReset(void)
@@ -3760,7 +3772,7 @@ static void GLR_AutoExposureFrame(qboolean rtview, const float *crop, qboolean m
 	int x, y, w, h, r;
 	//only a Source map drawn with its HDR lighting (the plugin's MDLF_SOURCEHDR): the cvar outlives the csprogs that set it
 	if (!r_autoexposure.ival || !cl.worldmodel || !(cl.worldmodel->engineflags & MDLF_SOURCEHDR) ||
-		!qglFenceSync || !qglClientWaitSync || !qglGenBuffersARB || !(qglMapBufferRange || qglMapBufferARB))
+		!GLR_AE_SYNC_AVAILABLE || !qglGenBuffersARB || !(qglMapBufferRange || qglMapBufferARB))
 	{
 		if (ae_pending || r_autoexposure_value != 1 || ae_skyvalue != 1)
 		{
@@ -3784,6 +3796,13 @@ static void GLR_AutoExposureFrame(qboolean rtview, const float *crop, qboolean m
 	ae_lastframe = now;
 	if (ae_pending)
 	{
+#ifdef ANDROID
+		if (host_framecount - ae_readframe >= GLR_AE_READ_AGE || now - ae_lastread > 1.0)
+		{
+			GLR_AutoExposureRead();
+			ae_pending = false;
+		}
+#else
 		/*FTESurf Patch 2218: map the PBO only once the GPU has passed the fence. P1764 also mapped it after 8 frames
 		  whatever the fence said, and that map waits for every frame queued ahead of the read: with explicit sync on and
 		  no fps cap nothing bounds that queue (dozens of frames at 500 fps), so the 0.1 s read became a 30-87 ms frame,
@@ -3799,6 +3818,7 @@ static void GLR_AutoExposureFrame(qboolean rtview, const float *crop, qboolean m
 			ae_fence = NULL;
 			ae_pending = false;
 		}
+#endif
 	}
 	if (mayread && !ae_pending && now - ae_lastread >= 0.1)
 	{
@@ -3830,8 +3850,13 @@ static void GLR_AutoExposureFrame(qboolean rtview, const float *crop, qboolean m
 			for (r = 0; r < SOURCE_AE_ROWS; r++)
 				qglReadPixels(x, y + (r*2+1) * h / (SOURCE_AE_ROWS*2), w, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void*)((size_t)r * w * 4));
 			qglBindBufferARB(GL_PIXEL_PACK_BUFFER_ARB, 0);
+#ifdef ANDROID
+			ae_pending = true;
+			ae_readframe = host_framecount;
+#else
 			ae_fence = qglFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 			ae_pending = !!ae_fence;
+#endif
 			ae_readexp = max(r_autoexposure_value * ((r_exposure.value > 0) ? r_exposure.value : 1), 0.01f);
 			if (vid.flags & VID_SRGBAWARE)	//linear shading: the 1/2.2 power R_UpdateHDR applies is a linear scale here
 				ae_readexp = pow(ae_readexp, 1/2.2);

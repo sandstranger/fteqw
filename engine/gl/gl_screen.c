@@ -142,6 +142,7 @@ static float GL_PipelineHud_End(void)
 		return 0;
 	qglQueryCounter(phg.q[s][1], GL_TIMESTAMP);
 	phg.pending[s] = true;
+#ifndef ANDROID	//no fence on the phone (glquake.h): the HUD shows no frames-behind count there
 	if (qglFenceSync && qglClientWaitSync && qglDeleteSync)
 	{
 		for (i = 0; i < PHG_RING; i++)
@@ -160,6 +161,7 @@ static float GL_PipelineHud_End(void)
 			qglDeleteSync(phg.fence[s]);
 		phg.fence[s] = qglFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 	}
+#endif
 	phg.slot = -1;
 	return behind;
 }
