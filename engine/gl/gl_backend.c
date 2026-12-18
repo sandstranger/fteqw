@@ -1637,7 +1637,10 @@ static qboolean BE_ES32_DrawMergedIndices(int batchtype)
 		be_es32.ibopos = 0;
 	}
 
-	out = qglMapBufferRange(GL_ELEMENT_ARRAY_BUFFER_ARB, be_es32.ibopos, bytes, GL_MAP_WRITE_BIT|GL_MAP_UNSYNCHRONIZED_BIT|GL_MAP_INVALIDATE_RANGE_BIT);
+	//no GL_MAP_INVALIDATE_RANGE_BIT: the range is fresh anyway (the ring never reuses a range before the orphan above),
+	//and Adreno's own driver took that bit on a buffer the GPU still read as a cue to give the buffer new storage and
+	//copy the whole old 2 MB into it, on every draw: 80% of Quake 2's frame in memcpy, explosions at 20 fps
+	out = qglMapBufferRange(GL_ELEMENT_ARRAY_BUFFER_ARB, be_es32.ibopos, bytes, GL_MAP_WRITE_BIT|GL_MAP_UNSYNCHRONIZED_BIT);
 	mapped = out != NULL;
 	if (!mapped)
 		out = alloca(bytes);
@@ -12254,7 +12257,8 @@ joins:
 			qglBufferDataARB(GL_UNIFORM_BUFFER, inst_bufsize, NULL, GL_STREAM_DRAW_ARB);
 			ofs = 0;
 		}
-		map = qglMapBufferRange(GL_UNIFORM_BUFFER, ofs, bytes, GL_MAP_WRITE_BIT|GL_MAP_INVALIDATE_RANGE_BIT|GL_MAP_UNSYNCHRONIZED_BIT);
+		//(no GL_MAP_INVALIDATE_RANGE_BIT, as BE_ES32_DrawMergedIndices: Adreno copied the whole store for it)
+		map = qglMapBufferRange(GL_UNIFORM_BUFFER, ofs, bytes, GL_MAP_WRITE_BIT|GL_MAP_UNSYNCHRONIZED_BIT);
 		if (map)
 		{
 			memcpy(map, inst_data, bytes);
@@ -12504,7 +12508,8 @@ static void GLBE_InstanceWriteUBO(size_t bytes)
 		qglBufferDataARB(GL_UNIFORM_BUFFER, inst_bufsize, NULL, GL_STREAM_DRAW_ARB);
 		ofs = 0;
 	}
-	map = qglMapBufferRange(GL_UNIFORM_BUFFER, ofs, bytes, GL_MAP_WRITE_BIT|GL_MAP_INVALIDATE_RANGE_BIT|GL_MAP_UNSYNCHRONIZED_BIT);
+	//(no GL_MAP_INVALIDATE_RANGE_BIT, as BE_ES32_DrawMergedIndices: Adreno copied the whole store for it)
+	map = qglMapBufferRange(GL_UNIFORM_BUFFER, ofs, bytes, GL_MAP_WRITE_BIT|GL_MAP_UNSYNCHRONIZED_BIT);
 	if (map)
 	{
 		memcpy(map, inst_data, bytes);
