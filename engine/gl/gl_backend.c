@@ -17262,6 +17262,9 @@ static qboolean GLBE_DrawSkyroomScaled(shader_t *skyshader)
 	if ((r_refdef.flags & RDF_SCENEGAMMA) && !r_hdr_framebuffer.ival && !(vid.flags & (VID_SRGBAWARE|VID_FP16)) &&
 		GLBE_TileRenderer() && sh_config.texfmt[PTI_A2BGR10] && (!gl_config.gles || gl_config.glversion >= 3))
 		ifmt = GL_RGB10_A2;	//FTESurf: the scene's own format there (R_SceneGammaTenBits): 10 bits for the gamma, 4 bytes a pixel
+	else if ((vid.flags & VID_SRGBAWARE) && !(vid.flags & VID_FP16) && !r_hdr_framebuffer.ival && GLBE_TileRenderer() &&
+		gl_config.glversion >= 3 && sh_config.texfmt[PTI_RGBA8_SRGB])
+		ifmt = GL_SRGB8_ALPHA8_EXT;	//FTESurf: as the scene there (R_SceneLinear8Bits): linear light in sRGB's 8 bits, half a float's bytes
 	else if (((r_refdef.flags & RDF_SCENEGAMMA) || r_hdr_framebuffer.ival || (vid.flags & (VID_SRGBAWARE|VID_FP16))) && sh_config.texfmt[PTI_RGBA16F])
 		ifmt = GL_RGBA16F;
 	else

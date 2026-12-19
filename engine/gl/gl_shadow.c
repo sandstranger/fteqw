@@ -112,6 +112,7 @@ static cvar_t r_shadow_shadowmapping_premade		= CVARD ("r_shadow_shadowmapping_p
 //azimuth 115/elev 50 — the mangle wrongly read as Quake pitch=230/yaw=-65 through AngleVectors.)
 cvar_t r_sun_dir							= CVARFD("r_sun_dir", "0.271654 0.323744 0.906308", CVAR_SHADERSYSTEM, "Direction toward the sun (the r_shadows 2 fake shadows are thrown opposite this unless r_shadows_throwdirection is set; also drives the model sun-shade).");
 cvar_t r_sun_colour							= CVARFD ("r_sun_colour", "0 0 0", CVAR_ARCHIVE, "Specifies the colour of sunlight that appears in the form of crepuscular rays.");
+static cvar_t r_sun_crepuscular_scale		= CVARD ("r_sun_crepuscular_scale", "0.25", "Size of the crepuscular rays' sky mask, a fraction of the view a side. The rays smear the mask over 100 samples, so a quarter a side (a sixteenth of the pixels to draw and to read) looks the same. 1 full size.");
 cvar_t r_sun_occludedepth					= CVARFD ("r_sun_occludedepth", "0.65", CVAR_ARCHIVE, "Crepuscular god rays are depth-occluded by geometry NEARER than this window-depth (0..1), so the near first-person viewmodel blocks the rays while the farther scene still glows. Raise if the gun still shows rays; lower if near walls stop glowing. 0 = rays over everything.");
 
 //nettest: console names de-"fake"d (r_shadows_distance/res/bias); the old fake* names
@@ -7845,6 +7846,9 @@ void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
 	{
 	int oldfbo;
 	int cwidth, cheight;
+	float cscale;
+	vrect_t crep_orect;
+	pxrect_t crep_oprect;
 	static int crep_w = 0, crep_h = 0;
 	static mesh_t mesh;
 	image_t *oldsrccol;
@@ -7895,8 +7899,10 @@ void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
 	//size the mask FBO to the SCENE render target (r_refdef.pxrect), NOT the window
 	//(vid.pixelwidth).  With r_renderscale>1 the scene is rendered larger, so a
 	//window-sized mask lands offset/scaled from the geometry ("god rays way off").
-	cwidth  = r_refdef.pxrect.width;
-	cheight = r_refdef.pxrect.height;
+	//FTESurf: at r_sun_crepuscular_scale of it (the rays blur the mask over 100 samples: a smaller one is as smooth)
+	cscale = bound(0.0625, r_sun_crepuscular_scale.value, 1);
+	cwidth  = r_refdef.pxrect.width * cscale;
+	cheight = r_refdef.pxrect.height * cscale;
 	if (cwidth  < 1) cwidth  = 1;
 	if (cheight < 1) cheight = 1;
 
@@ -7927,6 +7933,17 @@ void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
 	BE_Scissor(NULL);
 
 	oldfbo = GLBE_FBO_Update(&crepuscular_fbo, FBO_RB_DEPTH, &crepuscular_texture_id, 1, r_nulltex, cwidth, cheight, 0);
+	//the view drawn at the mask's size (as the ripple map does it): the same projection, a smaller viewport
+	crep_orect = r_refdef.vrect;
+	crep_oprect = r_refdef.pxrect;
+	r_refdef.vrect.x = r_refdef.vrect.y = 0;
+	r_refdef.vrect.width = max(1, crep_orect.width * cscale);
+	r_refdef.vrect.height = max(1, crep_orect.height * cscale);
+	r_refdef.pxrect.x = r_refdef.pxrect.y = 0;
+	r_refdef.pxrect.width = cwidth;
+	r_refdef.pxrect.height = cheight;
+	r_refdef.pxrect.maxheight = crepuscular_fbo.rb_size[1];
+	GL_ViewportUpdate();
 
 	GL_ForceDepthWritable();
 //	qglClearColor(0, 0, 0, 1);
@@ -7937,6 +7954,9 @@ void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
 	GLBE_SubmitMeshes(cl.worldmodel->batches, SHADER_SORT_PORTAL, SHADER_SORT_BLEND);
 
 	GLBE_FBO_Pop(oldfbo);
+	r_refdef.vrect = crep_orect;
+	r_refdef.pxrect = crep_oprect;
+	GL_ViewportUpdate();
 
 	oldsrccol = NULL;//shaderstate.tex_sourcecol;
 	GLBE_FBO_Sources(crepuscular_texture_id, NULL);
@@ -8843,6 +8863,7 @@ void Sh_RegisterCvars(void)
 	Cvar_Register (&r_sun_dir,							REALTIMELIGHTING);
 	Cvar_Register (&r_sun_colour,						REALTIMELIGHTING);
 	Cvar_Register (&r_sun_occludedepth,					REALTIMELIGHTING);
+	Cvar_Register (&r_sun_crepuscular_scale,			REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_distance,					REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_bias,						REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_worldbias,			REALTIMELIGHTING);	//FTESurf Patch 1918

@@ -54,7 +54,12 @@ cvar_t		r_bloom_filter = CVARD("r_bloom_filter", "0.7 0.7 0.7", "Controls how br
 static cvar_t	r_bloom_luma = CVARD("r_bloom_luma", "1", "Filter bloom by luminance to preserve hue. 0 uses the legacy per-channel cut.");
 cvar_t		r_bloom_size = CVARD("r_bloom_size", "4", "Target bloom kernel size (assuming a video width of 320).");
 cvar_t		r_bloom_downsize = CVARD("r_bloom_downsize", "0", "Technically more correct with a value of 1, but you probably won't notice.");
+#ifdef ANDROID	//FTESurf: its first level at half the screen a side (a quarter of the pixels, one level less): the glow measured
+				//the same but for a thin rim around the brightest lights; a quarter a side hazes the whole picture
+cvar_t		r_bloom_initialscale = CVARD("r_bloom_initialscale", "0.5", "Initial scaling factor for bloom. should be either 1 or 0.5");
+#else
 cvar_t		r_bloom_initialscale = CVARD("r_bloom_initialscale", "1", "Initial scaling factor for bloom. should be either 1 or 0.5");
+#endif
 
 static shader_t *bloomfilter;
 static shader_t *bloomrescale;

@@ -291,12 +291,14 @@ static shader_t *R_TAA_Shader(unsigned int parity)
 			"}\n", !parity));
 	return taa.shader[parity];
 }
-//the pass: right after the scene resolve, before any other post-processing. Returns the blended frame (an RGBA16F target).
+static qboolean R_RTFormatRenderable(uploadfmt_t fmt);
+//the pass: right after the scene resolve, before any other post-processing. Returns the blended frame (RGB10A2 or RGBA16F).
 static texid_t R_TAA_Pass(texid_t sourcetex, texid_t sourcedepth, qboolean lw2view)
 {
 	unsigned int w = sourcetex->width, h = sourcetex->height, parity = taa.parity & 1;
 	shader_t *sh;
 	texid_t out;
+	uploadfmt_t fmt;
 	vec3_t moved;
 	qboolean reset;
 	double inv[16], r[16];
@@ -306,9 +308,15 @@ static texid_t R_TAA_Pass(texid_t sourcetex, texid_t sourcedepth, qboolean lw2vi
 		taastats.skipwhy = "no camera for the offset (the view was not set up as a plain camera)";
 		return sourcetex;
 	}
+	//the history (and this frame's result): a scene in display space (8 or 10 bits unorm, gamma encoded) keeps 10 bits,
+	//4 bytes a pixel - a blend of r_taa_blend 0.1 a frame stays within about one 8-bit level of where half floats put
+	//it. Linear light (an sRGB scene) and float scenes keep half floats: 10 linear bits band the darks, and 8 bits or
+	//packed floats stop the blend several levels short of the picture.
+	fmt = (sourcetex->format == PTI_RGBA8 || sourcetex->format == PTI_RGBX8 || sourcetex->format == PTI_BGRA8 ||
+		sourcetex->format == PTI_BGRX8 || sourcetex->format == PTI_A2BGR10) && R_RTFormatRenderable(PTI_A2BGR10) ? PTI_A2BGR10 : PTI_RGBA16F;
 	//both targets first: the shader maps the other one by name
-	R2D_RT_Configure(parity ? "rt/$taa0" : "rt/$taa1", w, h, PTI_RGBA16F, RT_IMAGEFLAGS);
-	out = R2D_RT_Configure(parity ? "rt/$taa1" : "rt/$taa0", w, h, PTI_RGBA16F, RT_IMAGEFLAGS);
+	R2D_RT_Configure(parity ? "rt/$taa0" : "rt/$taa1", w, h, fmt, RT_IMAGEFLAGS);
+	out = R2D_RT_Configure(parity ? "rt/$taa1" : "rt/$taa0", w, h, fmt, RT_IMAGEFLAGS);
 	sh = R_TAA_Shader(parity);
 	if (!TEXVALID(out) || !sh || !sh->prog)
 	{

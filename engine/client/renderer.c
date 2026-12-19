@@ -344,7 +344,12 @@ static void R_ViewStats_f(void)
 }
 cvar_t r_nestedents						= CVARD ("r_nestedents", "1", "Skips drawing the same entities twice in reflections, portals and the 3D sky. 0 off, 1 on. Saves frames.");
 cvar_t r_skyroomneed						= CVARD ("r_skyroomneed", "2", "When the 3D sky is drawn. 0 always, 1 only in water reflections and refractions that can see sky, 2 also in the main view.");
+#ifdef ANDROID	//FTESurf: a quarter of the view a side (it was half): the water's ripples smear the reflections and refractions,
+				//which measured about 2 levels of 255 apart over the water
+cvar_t r_refractreflect_scale				= CVARD ("r_refractreflect_scale", "0.25", "Use a different scale for refraction and reflection texturemaps. Because $reasons.");
+#else
 cvar_t r_refractreflect_scale				= CVARD ("r_refractreflect_scale", "0.5", "Use a different scale for refraction and reflection texturemaps. Because $reasons.");
+#endif
 //FTESurf Patch 868: Source's water views (viewrender.cpp CAboveWaterView::CReflectionView::Setup, :5690-5700).
 cvar_t r_watertargetsize					= CVARD ("r_watertargetsize", "1024", "Biggest size of a water reflection or refraction image, in pixels. Lower is faster but blurrier. 0 for no limit.");
 cvar_t r_waterskyroomcapture				= CVARD ("r_waterskyroomcapture", "0", "Whether water inside the 3D sky draws its own reflections. 0 reuse the main water's (faster), 1 draw its own, 2 share when recent.");
