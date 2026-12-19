@@ -1698,6 +1698,20 @@ qboolean SVFTE_EmitPacketEntities(client_t *client, packet_entities_t *to, sizeb
 			if (client->edict && j == client->edict->entnum)
 				client->pendingdeltabits[j] |= UF_PREDINFO|UF_SV_MOVETYPE;
 
+			// A lost warp to rest leaves no further origin delta until the loss is acknowledged.
+			// Refresh each local seat, not the player a spectator is tracking.
+			if (j <= sv.allocated_client_slots)
+			{
+				client_t *seat;
+				unsigned int split;
+				for (split = 0, seat = client; split < MAX_SPLITS && seat; split++, seat = seat->controlled)
+					if (seat->edict && j == seat->edict->entnum)
+					{
+						client->pendingdeltabits[j] |= UF_ORIGINXY | UF_ORIGINZ;
+						break;
+					}
+			}
+
 			//spectators(and mvds) should be told the actual view angles of the person they're trying to track
 			if (j <= sv.allocated_client_slots && (!client->edict || j == client->spec_track))
 //				if (client->pendingentbits[j])
@@ -4478,8 +4492,9 @@ static void SV_AddPortalCameras(pvscamera_t *camera, wedict_t *player)
 {
 #ifdef USEAREAGRID
 	link_t *l;
-	wedict_t *p;
+	wedict_t *p, *owners[2];
 	unsigned int i;
+	int o, nowners;
 
 	int pass, before;
 
@@ -4498,17 +4513,16 @@ static void SV_AddPortalCameras(pvscamera_t *camera, wedict_t *player)
 		if (camera->numents == before)
 			break;
 	}
-	player = SV_ContactMoverOwner(player);
-	if (!player)
-		return;
-	for (i = 0; i < SV_MAX_CONTACT_GATES && camera->numents < SV_PVS_CAMERAS; ++i)
-	{
-		p = SV_ContactGateAt(i, player);
-		if (!p || ED_ISFREE(p) || !p->xv->camera_transform)
-			continue;
-		if (!SV_AddPortalCamera(camera, p))
-			return;
-	}
+	nowners = SV_ContactMoverOwners(player, owners);	// P2466: own pair and a shared one
+	for (o = 0; o < nowners; ++o)
+		for (i = 0; i < SV_MAX_CONTACT_GATES && camera->numents < SV_PVS_CAMERAS; ++i)
+		{
+			p = SV_ContactGateAt(i, owners[o]);
+			if (!p || ED_ISFREE(p) || !p->xv->camera_transform)
+				continue;
+			if (!SV_AddPortalCamera(camera, p))
+				return;
+		}
 #endif
 }
 

@@ -30,7 +30,7 @@ static cvar_t	cl_lerp_driftbias = CVARD("cl_lerp_driftbias", "0", "Additional bi
 static cvar_t	cl_lerp_driftfrac = CVARD("cl_lerp_driftfrac", "0", "Proportion of the latest time vs the older time to favour drifting towards.");
 cvar_t	cl_nopred = CVARD("cl_nopred","0", "Disables clientside movement prediction.");
 static cvar_t	cl_showmiss = CVARD("cl_showmiss","0", "Quake II: print where the server's player position differs from what was predicted for it.");
-static cvar_t cl_source_practice_lerp = CVARD("cl_source_practice_lerp", "1", "Blend the slow-practice camera across completed authoritative Source poses, with one scaled physics tick of presentation delay. Leaves shared body state, physics, timers and eligibility unchanged. 0 restores the classic view.");
+static cvar_t cl_source_practice_lerp = CVARD("cl_source_practice_lerp", "1", "Pace the slow-practice camera by completed Source ticks, buffering one scaled tick plus a packet. No change to body, physics, timers or eligibility. 0 restores the classic view.");
 /*FTESurf Patch 269.  The instrument that found the standing-still velocity
   flicker.  CSQC's hud_veltrace can see that pmove_vel moves between rendered
   frames while pmove_org does not, but it cannot see WHY, because everything
@@ -161,6 +161,75 @@ static pring_t pring[MAX_SPLITS][PRING_MAX];
 static int pring_head[MAX_SPLITS], pring_n[MAX_SPLITS], pring_lastseq[MAX_SPLITS], pring_dumps, pring_firsti;
 static int pring_server[MAX_SPLITS];	//cl.servercount the rows belong to
 
+// P2455: the previous prediction's completed-command bracket, before eye and camera adjustments.
+typedef struct
+{
+	int server, player, seed, to;
+	double fromtime, totime;
+	float frac;
+	vec3_t simorg;
+} pred_diag_view_t;
+static pred_diag_view_t pred_view[MAX_SPLITS];
+
+#define PRED_DETAIL_MAX 96
+typedef struct
+{
+	int ack, snapshot, mask, oldseed, to;
+	float frac, distance;
+} pred_detail_t;
+static pred_detail_t pred_detail[MAX_SPLITS][PRED_DETAIL_MAX];
+static int pred_detail_head[MAX_SPLITS];
+
+extern int CL_PredictionOriginMask(int frame, int seat, int entnum);
+static pred_detail_t *CL_PredictionDetail(int seat, int entnum, int snapshot, const pring_t *r)
+{
+	const inframe_t *in = &cl.inframes[snapshot & UPDATE_MASK];
+	pred_detail_t *d;
+	vec3_t delta;
+	float error2;
+	VectorSubtract(r->sorg, r->porg, delta);
+	error2 = DotProduct(delta, delta);
+	if (IS_NAN(error2) || error2 < 8*8)
+		return NULL;
+	d = &pred_detail[seat][pred_detail_head[seat]];
+	pred_detail_head[seat] = (pred_detail_head[seat]+1) % PRED_DETAIL_MAX;
+	d->ack = r->seq;
+	d->snapshot = d->mask = d->oldseed = d->to = -1;
+	d->frac = d->distance = -1;
+	if (snapshot > 0 && in->frameid == snapshot && !in->invalid && in->ackframe == r->seq)
+	{
+		d->snapshot = snapshot;
+		if (cls.fteprotocolextensions2 & PEXT2_REPLACEMENTDELTAS)
+			d->mask = CL_PredictionOriginMask(snapshot, seat, entnum);
+	}
+	return d;
+}
+
+// Re-sample the ordinary origin blend (including its teleport cut) at the OLD fraction.
+// Not frame-to-frame travel, a camera measurement or an attribution to the ACK alone.
+static void CL_PredictionReblend(pred_detail_t *d, const pred_diag_view_t *old,
+	double fromtime, double totime, const vec3_t from, const vec3_t to)
+{
+	vec3_t move, delta;
+	float f = old->frac, dist2;
+	int i;
+	if (old->seed >= d->ack || old->fromtime != fromtime || old->totime != totime)
+		return;
+	VectorSubtract(to, from, move);
+	if (DotProduct(move, move) > 128*128)
+		VectorSubtract(to, old->simorg, delta);
+	else
+		for (i = 0; i < 3; i++)
+			delta[i] = ((1-f)*from[i] + f*to[i]) - old->simorg[i];
+	dist2 = DotProduct(delta, delta);
+	if (IS_NAN(dist2))
+		return;
+	d->oldseed = old->seed;
+	d->to = old->to;
+	d->frac = f;
+	d->distance = sqrt(dist2);
+}
+
 /* P1301: each full predicted command's Source eye height after P916's roof clip, by sequence.
    A rendered frame lerps the feet between two ticks; the clipped eye must follow, or under a
    sloping roof it holds one tick's limit and then steps (surf_classics: 2-13 units at 66 Hz). */
@@ -193,6 +262,8 @@ void CL_PropRingClear (void)	//CL_ClearState: a reconnect to the same map keeps 
 {
 	memset(cl_propring, 0, sizeof(cl_propring));
 	memset(cl_propring_last, 0, sizeof(cl_propring_last));
+	memset(pred_view, 0, sizeof(pred_view));
+	memset(pred_detail, 0, sizeof(pred_detail));
 }
 static void CL_PropRingKeep (int seat, const struct playerpredprop_s *prop)
 {
@@ -1662,6 +1733,33 @@ static void CL_PredictUsercmdPart (int pnum, int entnum, player_state_t *from, p
 			return;
 		}
 	}
+	// P2462: match SV_RunCmdPart's CS16 native parts (a Source map on a cs16 lobby). The lobby checks
+	// velocity and touches triggers at each 10 ms step; one whole-command move skipped those checks.
+	if (cl_pred_localchain && !later && movevars.physicsmode == PHYSMODE_AG && movevars.ticrate == 0.01f &&
+		(cl.gamespeed > 0 ? cl.gamespeed : 1) == 1 && !cl.playerview[pnum].spectator &&
+		*InfoBuf_ValueForKey(&cl.serverinfo, "*lobby_cs16_source") &&
+		strtol(InfoBuf_ValueForKey(&cl.serverinfo, "fs_tickparts"), NULL, 10) > 0)
+	{
+		float parts[8];
+		int n = PMAg_CS16CommandParts(from->pmsrc.msec_carry, u->msec, parts);
+		if (n >= 2)
+		{
+			player_state_t work[2], *src = from, *dst;
+			usercmd_t part = *u;
+			float off = offsetmsec;
+			int k;
+			for (k = 0; k < n; k++)
+			{
+				part.msec = parts[k];
+				dst = (k == n - 1) ? to : &work[k & 1];
+				CL_PredictUsercmdPart(pnum, entnum, src, dst, &part, off, carrier_cleared, k > 0);
+				src = dst;
+				part.impulse = 0;
+				off += parts[k];
+			}
+			return;
+		}
+	}
 	// split up very long moves
 	if (u->msec > 50 && !later && movevars.physicsmode != PHYSMODE_AG)
 	{
@@ -1703,7 +1801,24 @@ static void CL_PredictUsercmdPart (int pnum, int entnum, player_state_t *from, p
 	VectorClear (pmove.basevelocity);
 	VectorCopy (from->gravitydir, pmove.gravitydir);
 
-	if (IS_NAN(pmove.velocity[0]))
+	// P2455: SV_RunCmdPart checks the incoming body before PreThink and carrier cash-out, even on a
+	// zero-tick command; PMAg_Tick's later cap can use pm_maxvelocity instead. A CS16 lobby's native
+	// parts each come through here (P2462), so each part is checked as the lobby checks it.
+	if (cl_pred_localchain && movevars.physicsmode == PHYSMODE_AG && from->pm_type == PM_NORMAL &&
+		!cls.demoplayback && !cl.playerview[pnum].spectator && PMAg_ContextValid(&movevars))
+	{
+		const char *s = InfoBuf_ValueForKey(&cl.serverinfo, "sv_maxvelocity");
+		float cap = Q_atof(s);
+		int axis;
+		for (axis = 0; axis < 3; axis++)
+		{
+			if (IS_NAN(pmove.velocity[axis]))
+				pmove.velocity[axis] = 0;
+			else if (*s && cap >= 0 && !IS_NAN(cap))
+				pmove.velocity[axis] = bound(-cap, pmove.velocity[axis], cap);
+		}
+	}
+	else if (IS_NAN(pmove.velocity[0]))
 	{
 		Con_DPrintf("nan velocity!\n");
 		pmove.velocity[0] = 0;
@@ -2372,6 +2487,9 @@ typedef struct
 	qboolean blocked, hasoffset, haveview, releasing, seeded;
 	vec3_t vieworg, sampleorg, releaseoffset;
 	double viewtime, releasebegin, releaseduration;
+	double playtime, lastframe;
+	int poseack;
+	qboolean parked;
 	unsigned int sequence, effects;
 	const void *world;
 	float scale, tick, packettime, saveop, saveseq, viewheight;
@@ -2504,6 +2622,72 @@ static qboolean CL_SourcePracticeRebase(sourcepracticelerp_t *s, double time,
 	return true;
 }
 
+/* P2453: a packet is not a movement tick. Predict the presentation clock,
+   never a position. Jitter inside the spare packet doesn't change segment
+   lengths. Steer slowly back to the requested buffer when the two clocks
+   drift, and don't spend time stalled at an endpoint on the next segment. */
+static qboolean CL_SourcePracticeFrame(sourcepracticelerp_t *s, double now, double target,
+	float tick, float interval, int ack, int steps, const vec3_t origin,
+	const vec3_t velocity, float height, vec3_t sampled, float *sampleheight)
+{
+	const sourcepracticepose_t *p = &s->pose[(s->next + SOURCE_PRACTICE_POSES - 1) % SOURCE_PRACTICE_POSES];
+	double stamp, span, error, dt = now - s->lastframe;
+	qboolean first = s->seeded;
+	qboolean stopped = VectorCompare(p->velocity, vec3_origin);
+
+	if (dt < 0 && !first)
+		return false;
+	if (first || !VectorCompare(p->origin, origin) || !VectorCompare(p->velocity, velocity) || p->viewheight != height)
+	{
+		stamp = now;
+		if (first && s->parked)
+		{
+			/* Already looking at the held feet: begin the first confirmed
+			   segment immediately, not after another packet's idle time. */
+			if (!steps)
+			{
+				/* No tagged pair (parked NONE commands keep no ack): the
+				   first moved packet may already hold two ticks. Count them
+				   horizontally (duck shifts, landings), at most 2: walls and
+				   base velocity move feet that the sent velocity doesn't. */
+				double pertick = sqrt(velocity[0]*velocity[0] + velocity[1]*velocity[1]) * tick;
+				double moved = sqrt((origin[0]-p->origin[0])*(origin[0]-p->origin[0]) +
+					(origin[1]-p->origin[1])*(origin[1]-p->origin[1]));
+				steps = pertick > .01 ? bound(1, floor(moved / pertick + .5), 2) : 1;
+			}
+			stamp = target + steps * (double)interval;
+			s->parked = false;
+		}
+		else if (!first && stopped)
+			stamp = fmax(now, p->time + interval);
+		else if (!first)
+		{
+			/* No tagged pair (e.g. a missing stat): use the nearest
+			   plausible grid slot. Never invent intermediate positions. */
+			if (!steps)
+				steps = bound(1, floor((now - p->time) / interval + .5), 4);
+			span = steps * (double)interval;
+			stamp = p->time + span;
+			error = now - stamp;
+			/* Non-integral rates (e.g. .333) can complete up to one whole
+			   packet late even on loopback. Ignore that and ms rounding. */
+			if (fabs(error) > tick + .001)
+				stamp += bound(-span * .03, error * .1, span * .03);
+		}
+		if (!CL_SourcePracticePush(s, stamp, origin, velocity, interval, height))
+			return false;
+		s->poseack = ack;
+		/* A stop can last arbitrarily long. Push inserted a duplicate
+		   hold point, so skip the idle interval, not the incoming move. */
+		if (first || (stopped && target > p->time))
+			s->playtime = target;
+	}
+	p = &s->pose[(s->next + SOURCE_PRACTICE_POSES - 1) % SOURCE_PRACTICE_POSES];
+	s->lastframe = now;
+	s->playtime = fmin(p->time, fmin(target, s->playtime + fmax(0, dt) * 1.05));
+	return CL_SourcePracticeSample(s, s->playtime, sampled, sampleheight);
+}
+
 static void CL_SourcePracticeRelease(sourcepracticelerp_t *s, double time,
 	const vec3_t origin, const vec3_t gravity, float stair, float viewheight)
 {
@@ -2578,6 +2762,39 @@ static qboolean CL_SourcePracticeContext(const playerview_t *pv)
 		pv->statsf[STAT_FS_TASPAUSE] == 0;
 }
 
+/* SOURCEPHASE is tagged by command, not packet. The outgoing ring already
+   contains the integer durations *after* CSQC's fractional timescale carry.
+   Use that seat's two tagged remainders to count coalesced completed ticks.
+   Missing tags, a stale slot or a reset must not be treated as a long move. */
+static int CL_SourcePracticeSteps(int seat, int previous, int ack, float tick)
+{
+	unsigned int a = (unsigned int)previous & UPDATE_MASK, b = (unsigned int)ack & UPDATE_MASK;
+	int i, count;
+	double elapsed;
+	if (previous <= 0 || ack <= previous || ack - previous > UPDATE_MASK ||
+		previous <= cl.playerview[seat].source_return.minack ||
+		!cl.sourcephase[seat][a].valid || !cl.sourcephase[seat][b].valid ||
+		!(cl.sourcephase[seat][a].carry >= 0 && cl.sourcephase[seat][a].carry < tick) ||
+		!(cl.sourcephase[seat][b].carry >= 0 && cl.sourcephase[seat][b].carry < tick) ||
+		cl.sourcephase[seat][a].sequence != (unsigned int)previous ||
+		cl.sourcephase[seat][b].sequence != (unsigned int)ack ||
+		cl.sourcephase[seat][a].owner != (unsigned int)(cl.playerview[seat].playernum + 1) ||
+		cl.sourcephase[seat][b].owner != cl.sourcephase[seat][a].owner)
+		return 0;
+	elapsed = cl.sourcephase[seat][a].carry - cl.sourcephase[seat][b].carry;
+	for (i = ack; i > previous; --i)
+	{
+		const outframe_t *out = &cl.outframes[i & UPDATE_MASK];
+		if (out->cmd_sequence != i)
+			return 0;
+		elapsed += out->cmd[seat].msec * .001 * cl.gamespeed;
+	}
+	if (!(elapsed > 0 && elapsed <= tick * 4 + .0001))
+		return 0;
+	count = (int)floor(elapsed / tick + .5);
+	return fabs(elapsed - count * tick) < .0001 ? count : 0;
+}
+
 static void CL_UpdateSourcePracticeView(int seat, playerview_t *pv, qboolean nopred)
 {
 	sourcepracticelerp_t *s = &sourcepractice[seat];
@@ -2589,15 +2806,15 @@ static void CL_UpdateSourcePracticeView(int seat, playerview_t *pv, qboolean nop
 	double time, target;
 	float saveop = floor(pv->statsf[STAT_FS_SLOP] / 1000); /* Existing FS_SLOP_RADIX. */
 	unsigned int sequence = cl.validsequence;
-	int i;
+	int i, ack, steps;
+	qboolean parked;
 
 	if ((!nopred && scale != 1) || !CL_SourcePracticeContext(pv))
 		goto reset;
 	interval = tick / scale;
 	/* CL_CalcClientTime can hold cl.servertime at the newest packet. A
 	   delayed sample of that clock still freezes even inside a known segment.
-	   Timestamp received completed poses with the existing render realtime;
-	   packet time remains only a discontinuity check. No game clock changes. */
+	   Use realtime for playback and a separate grid for completed poses. */
 	time = realtime;
 	target = time - CL_SourcePracticeDelay(tick, scale);
 	pack = &cl.inframes[sequence & UPDATE_MASK].packet_entities;
@@ -2609,7 +2826,11 @@ static void CL_UpdateSourcePracticeView(int seat, playerview_t *pv, qboolean nop
 			ent = &pack->entities[i];
 			break;
 		}
-	if (!ent || (ent->u.q1.pmovetype & 0x3f) != MOVETYPE_WALK)
+	if (!ent)
+		goto reset;
+	parked = scale < 1 && pv->statsf[STAT_FS_HOLD] == 1 &&
+		(ent->u.q1.pmovetype & 0x3f) == MOVETYPE_NONE;
+	if (!parked && (ent->u.q1.pmovetype & 0x3f) != MOVETYPE_WALK)
 		goto reset;
 	VectorScale(ent->u.q1.velocity, 1/8.0f, velocity);
 	if (s->blocked && sequence == s->sequence)
@@ -2624,7 +2845,7 @@ static void CL_UpdateSourcePracticeView(int seat, playerview_t *pv, qboolean nop
 	if (s->haveview && !s->count && !s->releasing &&
 		(s->owner != pv->viewentity || s->world != cl.worldmodel || s->servercount != cl.servercount))
 		s->haveview = false;
-	if ((s->count || s->releasing) &&
+	if ((s->count || s->releasing || s->parked) &&
 		(s->owner != pv->viewentity || s->world != cl.worldmodel ||
 		s->servercount != cl.servercount ||
 		sequence - s->sequence > 0x7fffffffu || pack->servertime < s->packettime ||
@@ -2636,6 +2857,23 @@ static void CL_UpdateSourcePracticeView(int seat, playerview_t *pv, qboolean nop
 		CL_SourcePracticeSaveEpochChanged(s->saveseq, s->saveop,
 			pv->statsf[STAT_FS_SLSEQ], saveop)))
 		goto discontinuity;
+	/* A parked body is MOVETYPE_NONE. Do not fall through to classic
+	   interpolation between the pre-load and parked body, even on a short
+	   load. WALK can resume a command before the first tick moves the feet. */
+	if (parked)
+		goto discontinuity;
+	if (s->parked)
+	{
+		VectorSubtract(ent->origin, s->sampleorg, delta);
+		if (scale == 1 || !s->haveview || s->scale != scale || s->tick != tick ||
+			DotProduct(delta, delta) > 128 * 128)
+			goto discontinuity;
+		if (VectorCompare(ent->origin, s->sampleorg) && pv->viewheight == s->sampleheight)
+		{
+			parked = true;
+			goto discontinuity;
+		}
+	}
 	if (s->count)
 	{
 		VectorSubtract(ent->origin, s->pose[(s->next + SOURCE_PRACTICE_POSES - 1) % SOURCE_PRACTICE_POSES].origin, delta);
@@ -2666,9 +2904,21 @@ static void CL_UpdateSourcePracticeView(int seat, playerview_t *pv, qboolean nop
 	s->hasoffset = false;
 	if (scale < 1)
 	{
-		if (!CL_SourcePracticePush(s, time, ent->origin, velocity, interval, pv->viewheight) ||
-			!CL_SourcePracticeSample(s, target, sampled, &height))
+		ack = cl.inframes[sequence & UPDATE_MASK].ackframe;
+		steps = 0;
+		if (!s->seeded || s->parked)
+		{
+			if (sequence != s->sequence)
+				steps = CL_SourcePracticeSteps(seat, s->poseack, ack, tick);
+			else /* another render of this packet is not a new eye sample */
+				height = s->pose[(s->next + SOURCE_PRACTICE_POSES - 1) % SOURCE_PRACTICE_POSES].viewheight;
+		}
+		if (!CL_SourcePracticeFrame(s, time, target, tick, interval, ack, steps,
+			ent->origin, velocity, height, sampled, &height))
 			goto reset;
+		if (cl_predtrace.ival && seat == 0 && sequence != s->sequence)
+			Con_Printf("sourceview pace seq%u ack%d ticks%d buffer%.1f server%g view%g\n",
+				sequence, ack, steps, (time - s->playtime) * 1000, ent->origin[0], sampled[0]);
 		s->hasoffset = true;
 	}
 	else if (s->releasing)
@@ -2687,6 +2937,11 @@ discontinuity:
 	s->count = s->next = 0;
 	s->releasing = false;
 	s->blocked = s->hasoffset = s->haveview = true;
+	s->parked = parked;
+	/* Keep the last unchanged WALK ack through rebase: several completed
+	   ticks may arrive together after it. Parked NONE commands don't move. */
+	s->poseack = parked && (ent->u.q1.pmovetype & 0x3f) == MOVETYPE_WALK ?
+		cl.inframes[sequence & UPDATE_MASK].ackframe : 0;
 	VectorCopy(ent->origin, s->vieworg);
 	VectorCopy(ent->origin, s->sampleorg);
 	s->viewheight = s->sampleheight = pv->viewheight;
@@ -3119,9 +3374,12 @@ void CL_PredictMovePNum (int seat)
 	int			pt_rec = -1;		/*P1301: this frame's cl_predtrace record, if any*/
 	qboolean diag_phasehit;
 	pred_diag_seed_t diag = {0};
+	pred_diag_view_t previous = pred_view[seat];
+	pred_detail_t *detail = NULL;
 	qboolean rotatingview = CL_RotatingBrushViewContext(pv);
 	vec3_t rotatingerror = {0, 0, 0};
 
+	pred_view[seat].to = 0;	//early return, no prediction or a partial command breaks the pair
 	pv->simrampcontact = 0;
 	if (!rotatingview || pv->rotatingbrushview.player != pv->playernum ||
 		pv->rotatingbrushview.servercount != cl.servercount ||
@@ -3484,6 +3742,7 @@ void CL_PredictMovePNum (int seat)
 		  measured in play on bhop_mom_training_beta).*/
 		//Con_Printf("Pred %i to %i\n", to.frame+1, min(from.frame+UPDATE_BACKUP, cl.movesequence));
 
+		int snapshot = to.frame;	//selected inbound frame before conversion to its move ACK
 		//fix up sequence numbers for nq
 		int validsequence = cl.inframes[cl.validsequence&UPDATE_MASK].ackframe;
 		from.frame = cl.inframes[from.frame&UPDATE_MASK].ackframe;
@@ -3530,6 +3789,7 @@ void CL_PredictMovePNum (int seat)
 				if (i == pring_firsti && (pring_server[seat] != cl.servercount || from.frame + UPDATE_BACKUP < pring_lastseq[seat]))
 				{	//a new connection restarts the sequence (Netchan_Setup), and the old rows are another game's
 					pring_server[seat] = cl.servercount;
+					memset(pred_detail[seat], 0, sizeof(pred_detail[seat]));
 					pring_n[seat] = pring_head[seat] = pring_lastseq[seat] = 0;
 				}
 				if (i == pring_firsti && (from.frame > pring_lastseq[seat] || !pring_n[seat]))
@@ -3550,6 +3810,7 @@ void CL_PredictMovePNum (int seat)
 					r->pmtype = from.state->pm_type;
 					CL_PredictionDiagCopy(r, pv, from.frame,
 						cl.outframes[from.frame & UPDATE_MASK].cmd_sequence == from.frame);
+					detail = CL_PredictionDetail(seat, trackent, snapshot, r);
 					// Diagnostic inputs belong to this acknowledged move and local seat.
 					const outframe_t *cmdframe = &cl.outframes[from.frame & UPDATE_MASK];
 					const usercmd_t *reportcmd = cmdframe->cmd_sequence == from.frame ? &cmdframe->cmd[seat] : NULL;
@@ -3646,6 +3907,11 @@ void CL_PredictMovePNum (int seat)
 			cl_pred_localchain = false;
 			diag.parts += cl_pred_diag_parts;
 			diag.ticks += cl_pred_diag_ticks;
+			if (detail && previous.to == i && detail->snapshot > 0 && cl_pred_diag_parts &&
+				previous.server == cl.servercount &&
+				previous.player == pv->playernum && previous.seed >= pv->source_return.minack &&
+				trackent == pv->playernum+1 && !pv->spectator && !cls.demoplayback)
+				CL_PredictionReblend(detail, &previous, from.time, to.time, from.state->origin, to.state->origin);
 			pt_replays++;	//FTESurf Patch 269
 			if ((movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 11) || movevars.physicsmode == PHYSMODE_AG)
 				CL_SourceEyeKeep(seat, to.frame, to.state->origin);	//P1301 (P1628: and AG); extrapolated partial commands are not kept
@@ -3946,6 +4212,19 @@ void CL_PredictMovePNum (int seat)
 			if (!nopred && cl_predict_velblend.ival == 0)
 				VectorCopy(to.state->velocity, pv->simvel);
 		}
+	}
+	if (pt_replays && !pt_extrap && cl_pred_diag_parts && pt_f >= 0 && diag.sequence > 0 &&
+		trackent == pv->playernum+1 && !pv->spectator && !cls.demoplayback)
+	{
+		pred_diag_view_t *v = &pred_view[seat];
+		v->server = cl.servercount;
+		v->player = pv->playernum;
+		v->seed = diag.sequence;
+		v->to = to.frame;
+		v->fromtime = from.time;
+		v->totime = to.time;
+		v->frac = pt_f;
+		VectorCopy(pv->simorg, v->simorg);
 	}
 	/*FTESurf Patch 269: the dump.  Everything above is final by here -- simorg
 	  and simvel are what CSQC will be handed as pmove_org/pmove_vel.*/
@@ -4314,6 +4593,19 @@ static void CL_PredErrDump_f(void)
 			SHORT2ANGLE(r->ang[0]), SHORT2ANGLE(r->ang[1]), SHORT2ANGLE(r->ang[2]),
 			r->fm, r->sm, r->um, r->buttons, r->cmdvalid, r->predvalid, r->predpm,
 			r->seedseq, r->seedcarry, r->phasehit, r->parts, r->ticks);
+	}
+	// # 1 ack snapshot mask oldseed to fraction distance. -1 unknown; mask 1 XY, 2 Z, 4 delta, 8 reset.
+	// Only the latest large comparisons still in the ordinary ring; no change to v2 rows or count.
+	if (n)
+	{
+		int oldest = pring[seat][(pring_head[seat] - n + PRING_MAX) % PRING_MAX].seq;
+		for (k = 0; k < PRED_DETAIL_MAX; k++)
+		{
+			const pred_detail_t *d = &pred_detail[seat][(pred_detail_head[seat] + k) % PRED_DETAIL_MAX];
+			if (d->ack && d->ack >= oldest)
+				VFS_PRINTF(f, "# 1 %i %i %i %i %i %.6f %.3f\n", d->ack, d->snapshot, d->mask,
+					d->oldseed, d->to, d->frac, d->distance);
+		}
 	}
 	VFS_CLOSE(f);
 	FS_FlushFSHashWritten(path);	//as COM_WriteFile: else QC's fopen cannot see the new file (P1195 arm 1)

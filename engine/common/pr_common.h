@@ -274,6 +274,7 @@ void QCBUILTIN PF_getsurfacepoint(pubprogfuncs_t *prinst, struct globalvars_s *p
 void QCBUILTIN PF_getsurfacenormal(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_getsurfacetexture(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_getsurfacenearpoint(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_getsurfacecontact(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_getsurfaceclippedpoint(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_getsurfacenumtriangles(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_getsurfacetriangle(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
@@ -977,6 +978,7 @@ typedef enum
 //#define CSQCRFDP_DYNAMICMODELLIGHT	8192 // origin-dependent model light
 #define CSQCRF_FPFADE					16384 //nettest: first-person body — dither the model away above a height band so the owner's own head can't clip the camera. Maps to internal RF_FPFADE, drives e_fpfade in defaultskin.glsl. (4096/8192 deliberately skipped: they are DP-compat slots.)
 #define CSQCRF_SWAPCOLORS				32768 // exchange a player colormap's two ramps without changing userinfo
+#define CSQCRF_PVSBOX				65536 // mins/maxs enclose shader-deformed geometry, world axes relative to origin
 
 /*only read+append+write are standard frik_file*/
 #define FRIK_FILE_READ		0 /*read-only*/

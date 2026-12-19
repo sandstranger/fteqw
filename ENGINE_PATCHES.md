@@ -1,5 +1,340 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2466 — Portal sharing that just works, level crossings and no seam (server engine, server and client QC)
+
+**Problem.** Lex, 19 Dec: sharing portals was refused a lot or stopped working. An offer needed both portals placed first; a recipient holding either gun was refused, and so was anyone already using another pair; a guest's access ended on any death, respawn, hold or save load. Another player's gun could show twice, the robot's own prop plus a built-in stand-in moving at the 15 Hz pose. Walking halfway through a low wall portal to a high one stepped down, and walking back could kick you out. A body split by a gun portal showed a seam.
+- Measured on noneuclidean (dedicated loopback): a wall shot aimed below walk height landed at floor + 56.4, not + 64. PG_WalkAlign ran before PG_Shift, and the shift stopped as soon as the aperture fitted. The throat floor (PM_ContactBoxHeight, centre - PG_HH - 8) was then 7.6 under the room floor. A crossing arrived 7.66 above the exit ledge and dropped onto it. A reverse crossing's exact landing overlapped the room floor, so the mover fell back to PG_MoveTransform's 18-unit exit (y -494 instead of -511.625): the kick.
+- PG_DrawHeld passed the edict number to Body_Find, which takes the 0-based slot, so it found no body (or the next player's) and floated the stand-in at the network pose.
+- The seam: the near half shows only in front of the drawn oval (0.0625 out) and the portal view clips 0.25 off the exit wall, so about 0.31 units of the body were never drawn.
+
+**Change.** Engine: SV_ContactMoverOwners gives the mover and the portal cameras a player's own gun gates and its share owner's, never a chain of shares. A guest without a gun gets the same physents in the same order as before. SV_ContactShareSet admits a sharer who is itself a guest. New server extension FTESURF_PORTAL_SHARE_OWN. Game: an offer needs only an equipped gun (either) and a recipient who is playing and not in TAS; a newer share replaces an older one. With the extension a recipient's own gun keeps working beside the shared pair; without it the gun is put away and equipping one leaves the share. Access ends only for lasting reasons (TAS, leaving), not on death, respawn, holds or save loads (PG_Drop drops only the own pair; PG_Leave on disconnect). An unanswered offer cools for 15 s, a declined one 60. Any wall shot below walk height rises to walk height, including after the nearest-fit search. PG_DrawHeld finds the right body, and without one uses the engine's interpolated player. A split body is drawn 0.28 off each wall and the gun portal camera moves out by twice that, blending back to the exact view over the last 16 units before the opening.
+
+**Verified.** Linux client and server, three VMs without warnings, qcframes, no new engine warnings. Dedicated loopback in a private network namespace, software GL, noneuclidean:
+- Placement: shots at 20 and 28 degrees down now sit at -447.97 (were -455.76 and -455.62, one also shifted 11 sideways); eye-level, high and floor shots unchanged.
+- Crossing: low to high lands on the ledge at sill + 0.009 with no drop; the reverse lands at -511.625, not -494. No prediction corrections at 0, 30 or 60 ms lag.
+- Two clients, lobby profile: an offer before any portal, accepted by a player holding the other gun. The guest crossed the sharer's pair and then its own, with no corrections; after the guest was killed and respawned the share remained and still carried them.
+- Old server engine with this QC: the guest's gun is put away and the shared pair works. This engine with the old QC: unchanged behaviour (offers still need both portals, the share ends on death).
+- Screenshots: the floating stand-in gun is gone beside a robot holding a retail gun; the seam line across the robot's head and gun at the portal plane is gone.
+- Not tested: hardware GPU, Vulkan, Windows, live lobbies.
+
+## Patch 2462 — Teleport gates as each player's command saw them, CS16 native parts in prediction, report classes and counters (client engine, server and client QC, tools)
+
+**Problem.** What P2455 left open:
+- Teleports one command early: 12 reports in the 18 Dec corpus, 8 from surf_industries plus surf_lodypreview and surf_prime_time_r3vamp.
+  - The client re-predicts the command a snapshot acknowledges using that snapshot's gate states (`TG_IOEff`).
+  - A lobby runs a packet's commands as it arrives and answers after the next physics frame.
+  - So a gate could reach the player in the reply to a command that had not seen it. That happens when a delayed output switches it in that physics frame (lodypreview *5, prime_time *129). It also happens when a zero-delay Enable lands later in the same touch pass than the gate's own touch (industries *18, then logic_case, then *19 or *20).
+  - The client teleported one command early and snapped back: 15188 u on lodypreview, as in the report.
+- On a cs16 lobby a Source map runs each command in 10 ms native parts. Each part gets a per-axis velocity check and its own touches (P2257, `SV_RunCmdPart`). The client predicted the command as one move, so a booster touched in the first part was clamped differently. Release clients send one tick per command there (`Net_MatchTicrate`, published `maxfps 1000`), so this only applies to multi-tick commands, for example under a packet ceiling.
+- `TF_Find` ran a linear strcmp and strcasecmp pass over up to 128 filter rows for every filtered slot on every predicted command.
+- Reports had no measure of what the player saw, no automatic class, and no counts of what the pipeline caught, sent and stored. P2455's local origin refresh was proven only on a fixture.
+- `tools/test_sourcepractice_ground.py --ag-isolation` stopped compiling when `FTE_TLS` moved into pmove.h, and stopped linking at P2241 (`PM_NoclipStep`). The standalone `tools/test_pm_ag_world.c` has the same link gap.
+
+**Change.**
+- **Gates as each player's command saw them (sv_entities.qc, sv_player.qc):**
+  - One clock stamps command parts, touches by the running command, and gate switches. Each gate keeps its last three switches.
+  - `SV_TrigStateSend` sends each player the gate as of their latest command part.
+  - The gate is marked for a re-send of the current state, which reaches them after their next commands. PostThink flags it for replies in frames without a tick, and StartFrame repeats the flag for clients the send loop had passed.
+  - A player with no command part for 0.25 s, such as during a TAS pause, gets the current state.
+  - A switch inside a player's own command counts as seen by that command, unless its touch pass already reached the gate or ran without it.
+  - A player behind a switch that the three-switch history had to drop gets the current state, as before.
+  - Per-player booster pads keep their own state, which on lobbies covers every push and setspeed pad. The clock restarts past 1e9.
+  - Server QC only: no client, wire or engine change.
+- **CS16 parts (cl_pred.c):** under the server's conditions (AG physics, 0.01 tick, game speed 1, not a spectator, `*lobby_cs16_source`, `fs_tickparts`), `CL_PredictUsercmd` splits the command with the server's own `PMAg_CS16CommandParts`. It predicts each part with the P2455 entry check, carry and impulse on the first part, and post-move hook offsets as the server runs them.
+- **Trigger filters (cl_triggers.qc):** `TF_Resolve` caches each slot's filter row and each multi-filter's sub-rows once, after the map's trigger walk. The table is never written after that, and every reload re-runs the walk.
+- **Report counters (cl_prederr.qc):** the context gains `counters session S over skipped marks dumps local valid invalid stored failed cancelled`. S is random per map, so readers never merge two players who used the same lobby slot. The reporter tag is P2462.
+- **Readers:** `prederr_report.py` gains the measures (visible correction from the `# 1` lines, commands and milliseconds to agreement, repeated snaps) and classes, in precedence order: velocity-clamp, stale-snapshot, teleport-early, teleport-late, filter-capacity, server-only-warp, frame-stall, unknown. `prederr_triage.py --health DIR` prints only aggregates: the funnel stored, ring, validated, paired by HTTP and replay-qualified, with reason codes, an ALERT for complete reports without a ring, classes by map, and counter totals per map session.
+- **Fixtures:** `test_sourcepractice_ground.py` compiles its AG isolation with `-DMULTITHREAD` and copies `PM_NoclipStep`. `test_ag_predict_velocity.py` runs `test_pm_ag_world.c`'s own suite in its build.
+
+**Verified.** Linux.
+- **Teleports:**
+  - Setup: an owned dedicated server and a rendered client on loopback with the P2455 binaries. The arms differ only in qwprogs.
+  - surf_lodypreview (stand in *5 and press *4; the map enables *5 five seconds later):
+    - Control: 10 of 21 measured cycles early, each off by 15188.24 u (field report 15188.30).
+    - Fix: 0 of 21 with the subagent's first version and 0 of 10 with its second.
+  - surf_industries, with print-only tracing:
+    - Control: 5 of 26 early. These were exactly the openings where the reply carrying "on" acknowledged the switching command.
+    - Second version: 0 of 12. That condition came up twice.
+  - An ordinary teleport (*10) was never early in 6 cycles on either build.
+  - Reviews:
+    - The subagent's own reviewer ran two rounds. Round 1's five findings are fixed; round 2 was clean.
+    - Two independent reviews followed (timing logic, consequences). They found nothing blocking. Their findings are fixed:
+      - A re-send set inside the send loop could be lost.
+      - A fourth switch could hand a lagging player a state nobody saw.
+      - A command part with no PostThink left the running player set.
+    - A second round found that re-sends from StartFrame alone missed replies in frames without a tick, and that a TAS pause kept re-sending. Both are fixed.
+    - A third round was clean.
+  - Final build on the new main base, arms differing only in qwprogs:
+    - lodypreview: control 7 of 20 early, fix 0 of 20.
+    - Ordinary teleport: 6 of 6 exact.
+  - The intermediate build had one late cycle in 18 ordinary teleports. It was a cycle 0 whose predicted fall after the rig's setpos ran behind the server's; the control shows the same post-setpos drift (24.84 u).
+- **Upload end to end (`tools/test_prederr_upload.py`, new client and final progs):** the lobby file has 441 of 441 ring rows, `reporter P2462` and the counters line, and `--health` reads them.
+- **Lossy socket (`tools/test_origin_loss.py`, new):**
+  - Setup: an owned dedicated server and a rendered llvmpipe client in a private network namespace. netem drops 25% and delays 100 ms on server-to-client packets only. 40 warps from rest to rest.
+  - The server's qwprogs gets one rig-only print of the command sequence each setpos ran after, because setpos rides the reliable channel and can land a packet or two after the command the client marked.
+  - Server without P2455's refresh: 68 stale rows over 13 warps, up to 15 rows (about 225 ms).
+  - P2455 server: 0 stale rows in 40 warps, 15 of which lost the first snapshot after the warp.
+  - Traffic: 83.2 bytes per server packet before, 96.1 after.
+- **CS16 on a real server:**
+  - Setup: surf_kitsune (VBSP) on an owned dedicated server with `cs16:surf_kitsune`. `serverinfo maxfps 50` makes the client send 20 ms commands.
+  - New client: 43 of 43 moving commands predicted in native parts.
+  - P2455 client: 44 of 44 predicted whole.
+  - Both showed 0.000 u error on flat ground.
+  - At the published `maxfps 1000` every command was one 10 ms tick on both clients, and neither split.
+- **CS16 fixture:** `tools/test_ag_predict_velocity.py` passes. With the pre-change `cl_pred.c` it fails on the first-part booster (`lobby parts x 0.000 vx 2000.000 vs predicted x -40.000 vx 5000.000`). Scope controls stay whole: no key, no tick parts, game speed 2, spectator, 250 Hz.
+- **Trigger filters:** the qcvm filter fixture passes at 108 and 129 filters. The new multi-filter check compares every cached index with `TF_Find`. A build with `TF_Resolve` emptied fails it.
+- **Readers:**
+  - Report tests 24/24 and triage tests 24/24. 12 deliberate reader mutants are each caught. A triage mutant that ignores the session number merges 5 sessions into 3 and fails.
+  - Corpus check, aggregates only, private: 555 lobby files. Stored 555, with a ring 449, validated 445, paired 301, replay-qualified 16. 77 complete automated reports from 13-18 Dec had no ring (the P2455 bug).
+  - Classes: stale-snapshot 221, server-only-warp 59, frame-stall 40, teleport-early 12, teleport-late 6, velocity-clamp 3, unknown 214. Median time to agreement 20 ms.
+- **Builds and reviews:**
+  - 0 QC warnings, qcframes and qcprec clean. `cl_pred.c` builds without warnings, and the server warning count matches the base tree (51).
+  - Two independent reviews (engine parts, QC cache and counters) found nothing blocking. Their low findings, counters on revoke and session grouping, are fixed.
+- **Not tested:** Windows; a live lobby; HTTP upload; teleports with two or more clients, real latency or loss; prime_time live; surf_lt_unicorn chains at runtime.
+
+## Patch 2463 — Vulkan sun shadows from you, other players and animated props (client engine)
+
+**Problem.** OpenGL's sun casts every model (gl_alias.c's depth-only batches), your own body included: in live play the game adds the player rig each frame for its shadow only (`RF_EXTERNALMODEL`, `r_shadow_playershadows 1`). Vulkan's sun pass took its prop casters from the main view's draw lists, and only static Source props drawn with `vmt/vertexlit`. So on Vulkan nothing else cast a sun shadow: not your body, other players, hats and other non-Source models, nor any Source model with skin weights. That covers doors, fences, window bars, winches, radios, physics props, corpses and ragdolls (bhop_canals has all of these). In live play on Canals in the sun, OpenGL drew the player's shadow and Vulkan drew none.
+
+**Change.** Once a frame, Vulkan's sun pass now lists those models from the visible entities (`VKBE_SourceSunMovers`):
+- your own body while `r_shadow_playershadows` is on;
+- every other non-Source model;
+- the skinned surfaces of Source models (their static surfaces still come from the draw lists).
+Only opaque, depth-writing materials qualify (no alpha test or blend), within four times `r_shadows_cascade_dist`. With `r_shadows_casters 1`, only players cast, as on OpenGL.
+
+Each sun cascade draws the listed models whose bounding sphere overlaps its footprint; the sun direction is depth and never culls. Their faces are flipped, as for OpenGL's fake-sun casters; unflipped, a standing body stored its soles and left a speckled contact shadow under the feet. Vulkan has no GPU skinning (no Vulkan program has `SKELETAL`), so a skinned model is posed on the CPU, and the streaming draw re-sent every vertex attribute: 16 + 21 us a draw, up to 2.4 ms a frame on a Canals replay. Each listed surface is now posed once a frame. Its positions (blended if two frames mix), texture coordinates and indices are uploaded once, and every cascade draws that buffer; a still frame reuses its resident buffer. `R_GAlias_SurfaceShader` (gl_alias.c) gives a surface's drawn shader. `vk_source_sun_animated 0` turns the new casters off.
+
+**Verified.** Linux, RTX 2080 SUPER, 1080p 4x MSAA, full effects, out of season. OpenGL is unchanged: the new gl_alias.c helper is used only by Vulkan.
+- Live play on bhop_canals, standing in the sun at the route's 43.3 s spot, five view angles. Pixels more than 24 levels from OpenGL: before 21.3 / 2.9 / 7.9 / 16.6 / 7.5%, after 11.2 / 1.3 / 0.4 / 7.0 / 6.5%. The body, legs and feet shadows match OpenGL's.
+- Paused stills of the Canals replay at six poses are identical to the unpatched build's (0.00%).
+- Cost, from CPU timers in a diagnostic build over the first 51 s of the Canals replay. At its busiest second, 20 listed surfaces made 67 draws a frame and took 0.28 ms a frame (2.47 ms before posing once a frame). The average over the 51 s was 0.057 ms a frame. Interleaved whole-frame runs with the switch on and off cannot resolve that: four of the eight had 28-118 frames over 16 ms from outside load. The four steady runs averaged 390 and 382 FPS on, 379 and 419 off.
+- Vulkan sync validation in live play (shots, a mid-map `vid_restart`, both switches toggled, `kill`, disconnect, restart): no errors.
+- The committed tree, rebuilt clean: 88 warnings, the same set as main. Its live stills, validation run and unit tests repeat the results above.
+- Unit tests: all 13 Vulkan scripts and the Box3D test pass. The new `tools/test_vk_sun_animated_casters.py` compiles the real listing and drawing code and covers which models are listed, each cell's footprint, the face flip and its restore, one pose and upload a frame reused by every cell, frame blends, resident frames, and refusal of GPU bones and failed builds. Eleven source mutations were all caught.
+- Skinning these casters on the GPU instead drew them in bind pose: Vulkan has no GPU skinning (`SKELETAL` is commented out in its programs). Every skeletal model on Vulkan is posed on the CPU in every pass, the main view included; that is a separate, larger follow-up.
+No Windows build or lobby test.
+
+## Patch 2465 — Reset graphics settings to their defaults (game only)
+
+**Problem.** A player tuned the Graphics panel for surf_aether's reflections, set things back by hand and was left at 330-350 FPS, unable to tell whether every setting was back at its default. Neither the panel (hud_gfx / gfx_menu) nor Settings > Graphics could reset, show a default or list what had changed.
+
+**Change.** sh_gfx.qc gains Gfx_DefaultValue and Gfx_ResetAll over the 50-row table both pages share. A row's default is cvar_defstring: cvar_lockdefaults turns default.cfg's `set` into the default, and an engine or plugin registration keeps its own default under an earlier saved value (Cvar_Register). The CSQC vbsp_* switches use their registered 1, because registercvar leaves a cvar that a saved `seta` already created alone, default string included. Collision rows 19/20 (the server's), missing, read-only and stand-in cvars are skipped, and LateWarp rows need latewarp_option. The panel's footer gets Reset all, applied on the second press within 3 s in Gfx_Input, where LateWarp's builtin acts. It also adds a dot on each row off its default, a Default line in each tooltip, `gfx_menu reset` and `gfx_menu defaults`. Settings > Graphics has the same Reset all at the top. Values are set with `seta`, as the rows already are; * rows still need Reload map, and the result line counts them.
+
+**Verified.** Linux, three VMs without warnings, frame check, release patch-notes parser. A headless copy of the practice runtime (P2444 client and plugin) was used for all of the following.
+- **Fresh install:** 49 of 50 rows sit at their detected defaults. The 50th, r_bloom, is set to 0 by that practice's own boot.cfg.
+- **Saved config:** with 43 settings changed (game switches, plugin and engine cvars, LateWarp), `gfx_menu defaults` listed all 43 with the fresh values as defaults, including default.cfg's 4x MSAA, 2x reflection AA and hl2_animated 1. `gfx_menu reset` set all 43, 17 needing Reload map, and afterwards every row equalled the fresh install except that boot.cfg bloom.
+- **Clicks:** through Gfx_Input, a first press only arms, a press after 3.5 s re-arms, and a quick second press resets (43 -> 0). Through the menu's ui_click, the first click arms and the second resets (43 -> 0).
+- **Screenshots:** markers before and gone after; Confirm reset and the result line; the menu's CHANGED / CLICK AGAIN pills.
+- **Not tested:** Windows, Vulkan, the newest engine.
+
+## Patch 2464 — Bat clear of the helmet, kick by reach, carried weight, loose sticks and a one-handed ramp hold (game only)
+
+**Problem.** Lex (19 Dec, on P2457): the resting bat poked into Ragdoll Man's head; the farther out a hit lands the harder it should kick, so longer sticks kick more; bats, sticks and lances sat still in the hands while walking; a held stick vanished when its holder was ragdolled; on a ramp he wanted one hand on the stick and the other bracing, swinging one-handed. Measured on the P2457 keys with a new helmet check in tools/stick_curve.py (grip = hand key + 21 at standing height, a 6.9 helmet 38.6 up leaning with the swing's load, Stick_Draw radii): the bat rested 2.0 units inside the helmet, the reset behind the head went 3.8 in and right click's shoulder switch 4.5.
+
+**Change.**
+- **Keys (sh_defs.qc, STICK_KEYS 11):** the rest points the barrel out over the right shoulder (yaw 200, was 162 across the back of the head) with the hands 3 units further out; the follow-through ends back-left over the left shoulder; the reset stands the bat up at the left shoulder and carries it upright across in front of the face. Right click has its own lift and carry (0.05/0.10 s) and settles straight onto the right shoulder. The keys around the window are unchanged, so the server window and its STICK_RATE bound are too (1103 deg/s measured). Helmet gap ≥ 2.4 everywhere; the tool now asserts > 1.5.
+- **Kick (sv_stick.qc):** launch speed 58·√(contact distance + 14) instead of a constant per weapon (bat 415, stick 340, lance 485): the faster-moving point further out hits harder. The client's cap on a batted launch goes 600 → 900 so a lance tip (~850 with loft) still beats a long stick's.
+- **Carried weight:** third person (cl_stride.qc, cl_carry.qc RM_SwingLag) moves the grip with the step (twice the hip's dip, its sway, the landing) and puts a 3 Hz damped spring on a point 30 up the shaft. It runs in the body's translating frame and is kicked by changes in the body's smoothed speed, at most 14 degrees off. First person (cl_weapon.qc WP_StickMotion) does the same in the view's frame, 4 Hz and 10 degrees, scaled by cl_viewweapon_bob and _sway (1x at their 0.2 default). Both fade out of the swing itself, so contact keeps the shared pose.
+- **Loose sticks (cl_carry.qc RM_LooseThrow / RM_LooseFrame):** a crash doll or remote crash scene from a player holding a stick gets a Box3D capsule: scripts/ragman_{bat,stick,lance}.doll, one body on the robot rig's Hand_R with bone X along the shaft, the whole orientation in the bone so mesh pitch never enters. It starts at the last drawn grip (or the rest key), clear of the doll and walls, thrown with the launch (or QP_Drop's wall bounce) end over end. It is drawn with Stick_Draw, freed when its body goes (wasfreed) and frozen with a solid pile body. Pool of 4; cl_ragdoll_gear 0 hides it. release.ps1 ships the three dolls.
+- **Ramp (cl_ride.qc, cl_carry.qc):** rm_hold follows the ramp side and brace. The ramp-side glove braces through RM_Skim while the other keeps the stick, and the bracing arm's reach limit eases off. With the right glove on the ramp the stick rests mirrored on the left shoulder outside the swing; the contact window keeps the shared keys, so the server sweep is unchanged.
+
+**Verified.** Linux, three VMs without warnings, frame check; ragman, payload and rig tests; stick_curve.py; the release patch-notes parser. On an isolated practice server: the contact fixture passes. The bat tip hits at 442, and hits from 40 back miss. The long stick hits at 469 at 51 units and 546 at 75, and misses from 60 back. The lance hits at 460 at 49 units and 669 at 119. Left and right launch in opposite directions. Test-only hooks (stills freeze, a bat for the dummy, a self-hit, a ramp finder) never shipped. Frozen-age stills from front, side, back and first person for both buttons show the bat beside the helmet at rest and through both transfers. Walking moved the first-person tape 22 px across and 21 up and down at 960x540, and a jump 18. Sparky's crash and a self-hit each threw a loose bat that tumbled and settled flat on the floor (r_showragdoll capsule on the shaft). On surf_beginner (a test-only finder drops the player on a ramp at sv_gravity 160) the right glove braced on the ramp face with scrape sparks, and the bat went to the left hand and left shoulder (hold -1). A swing began one-handed with the right arm still on the ramp before he slid off. Riding the other way showed the right-hand hold only briefly. No Windows, lobby or human feel test (lextest.md). shipguard needs a seeded release tree and was not run.
+
+## Patch 2461 — On the TAS board the faster of a lobby TAS run and an uploaded one holds the slot (tasindex only)
+
+**Problem.** Lex (19 Dec, P2459's open question): "the fastest one should win". tasindex (P1806) filed a tasupd upload only into an empty slot: any lobby row or unrejected lobby recording of the player kept it off, and a better upload that could not be filed took the standing one down and refilled the lobby run. Since P2459 every lobby TAS finish has a recording, so the TAS board could show a player's slower lobby time over their faster upload (BACKLOG's falsifier: upload 9000 standing, lobby 9750, upload 7500 → 9750).
+
+**Change.** WOS `surfd/tasindex.py` only (no surfd, game or engine change; a proto user unit, no generation).
+- **The rule.** The fastest of the player's shown uploads that may stand is filed: one that beats their best unrejected lobby recording on the course (a tie keeps the time standing, as submit_run and restand rule). It takes a lobby row's place (`displaced`, then `added`) only when that row's replay is the player's unrejected recording of the course, no slower than the row, so the P1806 refill (now with the replay's marks, on the board the removed row was on: a ban's or boardarchive's parked board too) brings exactly that time back when the upload comes off or on `--withdraw`. A lobby recording that beats a standing upload takes the slot back. Rep-0 lobby rows and rows surfd set aside keep the slot.
+- **What may stand over a lobby run.** Only an upload tasplaus passed (verdict PASS, records P1716 publishes with a note included) or its owner approved; never after a review reject of any TAS recording of the player's on the course's live board (an edited copy of a rejected run is a new upload to tasupd: uploads there fill only an empty slot); and only with a copy the game plays as tasupd checked it (`plays_as_checked`): the game finds `begin` in the copy /api/replay serves (recpublic; every header line up to it ≤ 4091 bytes since recpublic's longest rewrite adds 4), the game's sample lines (first byte `-` or a digit) are exactly tasplaus.read's (≥ 14 columns, the first 7 plain numbers), no quote, `//`, `{}()[]':,;\`, control byte or odd break outside the name lines (`owner`, `signed`, `takeover`, `propmiss`), `tickrate`/`movetickrate` plain numbers and `end`/`leg`/`startseg`/`track` 1-18 digits (QC's stof stops at `_`, tasplaus.hdr_int reads 18 digits), at most 400,000 lines.
+- **Copies.** Checked once, before writing, then trusted by sha256; a refusal leaves an empty mark (TASUP_DIR/.refused-p2461/<sha256>) that outranks a copy in place, costs no read and stays while any 'tasup' replays row names that sha. A reviewed copy whose row comes off is kept while tasupd shows the upload (a refile keeps its id and approve). `--recheck` (once, at the upgrade) reads every named copy, marks the refused, plans as if no copy were in place but those it read as their row's sha256, sweeps the rest, and exits 1 (`unchecked=N`) for a copy it could not read or mark.
+- **Cost.** A pass's first plan reads at most two uploads a course; it starts no full check after its first 60 s (a course past that is planned without its unread uploads, so removals still happen); the courses it reaches first rotate every 5 minutes; one pass at a time (a lock in TASUP_DIR; a busy hand run exits 75).
+
+**Verified.** Linux (python 3.14 here, the Pi's python3.11 for the dry runs).
+- test_tasindex.py: 100 pass. main's tasindex and each review round's previous commit fail the new cases. Source mutations: the harness measured nothing from round 4 to 11 (it copied surfd/ and tools/ only, so the real-recording test failed in every mutant); fixed with an identity copy that must pass, every one of 109 mutations but 5 equivalent ones fails a test (3 real gaps it had hidden got tests).
+- Real recordings: the repo's 10 fixtures, the 3 live upload copies and 300 recent lobby runs all pass `plays_as_checked` (a first cut's 1024-byte header cap would have dropped the live sandtrap2 bonus 4 replay: a 1063-byte pmpin line).
+- Thirteen review rounds, each with two or three of a predicate, a data/evidence, an abuse and an operator lens, never the author's reasoning; fuzzers of up to 9,800 sequences over every writer (ban, archive, restand, restage, backfill, upgrade, rollback). Findings are fixed here or listed in WOS BACKLOG.md "P2461".
+- Dry runs on the Pi against a reduced copy of the live surfd.db (TAS rows, replays, reviews, accounts), also with `--recheck` and with the four lobby TAS rows linked as P2459's backfill will: no change. LIVE 19 Dec 11:20:19Z: release dir 82fb2c1d, `--recheck` dry and real changed nothing (`unchecked=0`).
+
+## Patch 2460 — Vulkan refraction uses the scene's own resolve instead of copying it (client engine)
+
+**Problem.** On Vulkan, each Refract draw on the main view's MSAA scene (glass, ice, waterfalls, through `$currentrender`) ended the render pass, whose resolve wrote the whole single-sample scene image, and then copied that image into the `$currentrender` texture: a second full-screen read and write per draw. surf_boreas' refracting ice props and icicles (`$refractamount 1`, so not even OpenGL's P2198 copy rectangle applies) made 15 such copies a frame on its slowest stretch. GPU timestamps put the transparent pass at 2.4 ms there: about 0.057 ms per resolve, 0.075 ms per copy and 0.03 ms per draw. OpenGL took 1.9 ms for the same pass, and Vulkan's 1% and 0.1% lows on Boreas were 17-23% below OpenGL's.
+
+**Change.** For the main player view's MSAA scene target, `T_Gen_CurrentRender` no longer copies. The image the ended pass just resolved into becomes the `$currentrender` image, and the resumed pass resolves into the previous copy image instead, through a second framebuffer made around it (`VKBE_SwapCurrentRender`). The render pass already orders both hazards: its resolve attachment starts UNDEFINED after earlier shader reads and ends SHADER_READ_ONLY before later ones. The two images trade their image, memory, view and usage; each keeps its own sampler. The `$currentrender` image is created as a resolve attachment, scene images can also receive a copy, and a generation number remakes the second framebuffer when the copy image is remade. Every other target, non-MSAA scenes, reflections, portals and OpenGL still copy as before. `vk_refract_swap 0` turns it off.
+
+**Verified.** Linux, RTX 2080 SUPER, 1080p 4x MSAA, full effects, out of season, warm pipeline caches. Vulkan before/after, A B B A, average / 1% / 0.1% FPS. Boreas 39 s: 622-632 / 223 / 167-169 -> 746-751 / 298-304 / 233-244. Pantheon 71 s: 674-679 / 222-227 / 144-146 -> 806-818 / 330-337 / 197-217; both builds keep one 35-37 ms frame. Tensor2 34 s: 844-867 / 354-373 / 150-204 -> 886-900 / 460-483 / 352-356. Canals first 51 s: 415-448 / 176-178 / 139-145 -> 456-460 / 182 / 136-139. Boreas, OpenGL and Vulkan interleaved: OpenGL 597-598 / 289-297 / 200-251, Vulkan 737-751 / 287 / 203-207. Paused stills against the unpatched build: Boreas 0.01-0.09% of pixels over 24 levels and Canals 0.00%, the same as two unpatched runs. Pantheon differs only on its animated waterfall and water, by as much as two patched runs differ from each other. Vulkan sync validation through Boreas' refraction stretch, a mid-map `vid_restart`, toggling the switch and a final restart: no errors, 0 missed batches. Unit tests: all 12 Vulkan scripts and the Box3D test pass, including the new `tools/test_vk_refract_swap.py`. It compiles the real swap and checks the refusals, framebuffer pairing, round trip, single owner and regeneration, including a reused view handle; four source mutations are all caught. No Windows build or lobby test.
+
+## Patch 2459 — Lobby slow-practice finishes keep their replay on the TAS board (surfd only)
+
+**Problem.** A lobby `host_timescale` finish posts with TF_TAS and surfd files it on the community/tas board, but surfd's leaf grammar (`_LEAF_OK`) never learned the `tas` tag that e26b5768 (15 Nov) archived. Every such post logged "rejecting malformed rec leaf" and stood with rep 0: Lex's surf_monolith bonus 4 23.985 (18 Dec 16:52:04Z) and three older rows (medley bonus 4, anubis stages 2 and 3), all with their `_tas.rec` still in the run tree. test_replays.py's grammar pin had been failing on exactly this since then.
+
+**Change.** `_LEAF_OK` accepts `tas`, and submit_run drops a `tas` leaf on any board but TAS (a header without `flags` binds no board). The admin's default review queue leaves out TAS replays, like its other lists; `hold` still lists them. `surfd/p2459_tasleaves.py` links rows filed before the fix. A lobby community/tas row with rep 0, posted before `--before`, gets the one `tas` leaf in its leg directory that passes all of these: stamp and `end` equal its ticks; the digest is one of its account's installs (a guid row: its guid); `_rec_disagrees` accepts the header (these posts send no runid); mtime within 120 s of the post. It writes the replays row submit_run would have (less the post's `inev`) and raises the row's plat/pad/oldgame from the file the same way. It reads only without `--apply`. `--apply` refuses unless `--live-surfd`'s last `_LEAF_OK` (parsed, never run) accepts `tas`: an older generation cannot serve the leaf, and its sweep would REFUSE it for good. surfd's own checks are imported under a throwaway SURFD_HOME. No game, lobby or schema change. Behaviour now live through existing code: the sweep verifies each lobby TAS finish, and tasindex's lobby-replay rule keeps an upload off the slot (BACKLOG).
+
+**Verified.** Linux.
+- test_replays.py: all pass. Against main's surfd.py, the new section fails the way live does (rep 0, route 404). Without the board guard, a clean post files a `tas` leaf.
+- The backfill's replays and board rows equal a fixed submit_run's. Nine refusals hold, including another player's file and a stamp for another tick. Another player's file beside the row's own does not block it.
+- A capitalised map folder links. A row re-posted, or a leaf filed, between plan and lock skips only its row. `--before` and the live guard hold.
+- Twenty-one mutations fail a check: digest (dropped, no-digest leaves accepted, the SteamID allowed with or without installs), installs dropped or misspelt, recheck, already-filed, exact case, stamp, guard (dropped, failing open, digest-less probe, no re.compile check, eval, no assignment), mtime, marks, --before, URI quoting, and the admin queue fix (dropped, or keyed on tier).
+- test_board, tas, tasindex, segs, helped, oldgame, pad, plat, evidence, admin, web, surfd, sweep and recpublic pass. test_ranked's one failure (ban routes) is also on main.
+- Read-only dry run on the Pi against live surfd.db: would link 4, skipped 0. Every file's digest is one of the account's installs.
+- Three review rounds; their findings are fixed here or recorded in BACKLOG.
+- Not deployed: needs the next surfd generation, then `--apply`.
+
+## Patch 2458 — Vulkan sun shadows from leafy, off-camera and high props (client engine and hl2 plugin)
+
+**Problem.** Vulkan's sun shadow pass reuses the camera's draw lists. Alpha-tested props sorted as opaque (tree branches, brambles, cattails, the Canals power tower) failed both its solid and its masked caster tests, so they cast nothing. Props outside the camera's view never cast. Prop casters were also clipped at each cascade's near plane, so a tree further up-sun than `r_shadows_distance` dropped out of the map. OpenGL clamps depth for every caster in an orthographic sun map and walks casters from the light. On the Canals route at 43.3 s, Vulkan drew no tree shadows on the floor or wall, and 12.9% of pixels differed from OpenGL by more than 24 levels.
+
+**Change.** Vulkan's prop sun casters use the depth-clamped pipeline when the device supports it, as world casters already did. Opaque-sorted props with an authored depth mask cast through that mask with the existing depth-only program, never as a solid quad; vertex-lit programs qualify. In the main view only, the VBSP plugin now lists off-camera props in shadow reach on Vulkan as shadow-only, if the model has a masked material (trees, bushes), without solving their lighting. Vulkan draws their surfaces into each cascade: masked ones through their mask, solid ones such as trunks as ordinary casters. Masked and off-camera props are skipped in a cascade they cannot touch once that cell already has a draw. Reflections, portals, captures and OpenGL are unchanged.
+
+**Verified.** Linux, RTX 2080 SUPER, 1080p 4x MSAA, full effects, out of season. Paused Canals stills, Vulkan vs OpenGL, pixels over 24 levels: 43.3 s 12.92% -> 6.29% (MAE 8.53 -> 4.85). The other five poses were unchanged (0.00-0.25%). OpenGL stills with the patch matched the unpatched OpenGL build (0.00%). A probe build showed the branch masks drawn into the atlas and the canal floor and wall using the sun receivers in live mode at every pose. Vulkan sync validation through a restart: no errors, 0 missed batches. Unit tests: all 11 Vulkan scripts and the Box3D test pass, including the updated masked-world test with an off-camera solid case. Cost, interleaved runs with warm pipeline caches. Canals first 51 s: Vulkan before 477-490 average, 1% 178-198, 0.1% 133-165. After: 449-453 average, 1% 170-175, 0.1% 119-141. OpenGL on the same segment: 379-385, 156-164, 102-128. Boreas: neutral (629-637 vs 633-639 average, lows mixed). The cache-seeded runs met one new 6.9 ms first-use compile (masked depth with clamp); the pipeline cache keeps it after that. No Windows build or lobby test.
+## Patch 2457 — Shouldered bat and a baseball swing with follow-through (game only)
+
+**Problem.** Lex (18 Dec): the bat was held pointing forward, worst in first person; the swing was a flat 124-degree yaw sweep with a short cock either side; the bat (72) and long stick (112) were too long. The first-person view drew the shaft from an ad hoc screen-space mix, not the pose the hand used.
+
+**Change.** One shared key-framed swing (sh_defs.qc Stick_Key/Stick_Frame, cubic Hermite, rest keys flat) for the bat and long stick: rest on the right shoulder with the barrel up and back, coil, launch with the barrel lagging, a level contact arc from yaw -75 to +75 that follows the view pitch only inside the window, follow-through over the left shoulder and a reset behind the head. Right click mirrors the stroke keys only, so both strokes start and end on the right shoulder. The server samples the same frame (grip height included); its step bound reads STICK_RATE 1600 deg/s against 1103 measured by tools/stick_curve.py. Window 0.18-0.32 s (was 0.13-0.37), swing 0.72 s (was 0.65). First person carries the same pose into the view, keeps the barrel off the lens and lifts the hands out of view while the raised bat crosses the face. Bat 58, long stick 96; the admin lance keeps its braced pose on the new clock.
+
+**Verified.** Linux, three VMs without warnings, frame check, ragman/payload/rig tests. Frozen-age stills (test-only hook) of all phases from front, side, back and first person for both buttons, long stick and lance. On an isolated practice server: left and right swings hit the dummy with opposite launches, the long stick hits, swings from 40 and 60 units back miss; the contact fixture (now also checking the new frames) passes. No Windows, lobby or human feel test yet (lextest.md).
+
+## Patch 2456 — Prepare large prop collision at map load (client engine)
+
+**Problem.** The client builds a Box3D collision mesh for a solid Source prop when the server first sends it. P2446's map-start warm-up only covered models that appear at least twice and have 8,192 or more triangles, four at most. About 137 s into the Canals main route, two one-off props arrive together (5,640 and 11,657 triangles). Building them took 10.3 ms and 19.9 ms in one frame, a repeatable 36 ms hitch in both renderers. Rendering that frame took 3.6 ms.
+
+**Change.** Warm repeated solids first, then one-offs, down to 4,096 triangles. Cap the work at eight models and 65,536 triangles at map start. The client mesh cache rises from 8 MiB to 16 MiB, so the map-start meshes stay when later props miss. The cache still shares a mesh only on an exact vertex and index match. The server, other worlds and collision results are unchanged.
+
+**Verified.** Linux, RTX 2080 SUPER, 1080p 4x MSAA, full effects, out of season, warmed caches. Same replay, Canals 132-145 s. Vulkan before: worst frames 35.84 ms and 35.83 ms, 0.1% lows 73 and 83 FPS, averages 527 and 464. After: worst frames 8.52 ms and 7.81 ms, 0.1% lows 143 and 134 FPS, averages 484 and 479. OpenGL before/after: worst frame 34.79/9.77 ms, 0.1% low 71/149 FPS, average 341/388. With debug output on, props 145, 147 and 148 were reused at the turn instead of being built. One Boreas Vulkan pair averaged 631 before and 611 after, with 0.1% lows of 152 and 162. The runs were not interleaved, so treat that as noise, not a loss. Landed source, same session: Vulkan averaged 492 FPS with a 124 FPS 0.1% low and 12.84 ms worst frame, against the unchanged build's 485, 50 and 56.74 ms; OpenGL averaged 395 with a 142 FPS 0.1% low and 7.79 ms worst frame. A debug run prepared five props at map start (4,132 to 12,720 triangles) and reused props 145, 147 and 148 at the turn. Native warnings matched the base build (94). All three QC VMs built with zero warnings. All 11 Vulkan test scripts and the Box3D client mesh test passed. No Windows build or lobby test.
+
+## Patch 2455 — Complete prediction reports, local origin refresh and fuller teleport filters (client/server engine, client QC, tools)
+
+**Problem.** Since P2295 every automatic prediction report reached the lobby without its native history. CSQC packed the upload in the same frame it asked the console for `prederr_dump`, so the ring file did not exist yet. All 74 completed uploads from 13-18 Dec had context and acknowledgements but no ring. Replacement deltas resend only changed origin fields until a loss is acknowledged. One lost snapshot after a warp to rest can therefore leave the client's base position stale: a model of that reproduced eight reports' wrong positions to 0.01 u, but it has not been reproduced on a lossy socket. surf_lt_unicorn's 108 trigger filters overflowed the 64-row table, which demoted every filtered teleport to server-only (15 reports). In GoldSrc mode, prediction started from the raw acknowledged velocity, while the lobby clamps each axis to sv_maxvelocity before PreThink (bkz_goldbhop_gs: 135 u at 4 ms ping).
+
+**Change.**
+- **Capture (cl_prederr.qc):** CSQC writes the context and requests the dump under a fresh per-capture name. On later frames it checks and chunks both files, 48 lines a frame: v2 header, identity line, declared row count, numeric columns, and the peak row matching the meter line. A capture that fails is kept locally.
+- **Consent:** only seat 0 with online consent and `cl_prederr_ask` sends. Turning either off cancels the job. A cancel with an ack outstanding blocks further uploads until the next map. The lobby wire grammar is unchanged.
+- **Server (sv_ents.c):** each present local seat's entity always carries both origin groups. That is 12 bytes per packet with float coordinates at rest and nothing extra while moving (P1238 already sends the entity every packet).
+- **AG prediction (cl_pred.c):** clamp the local PM_NORMAL working velocity per axis to the advertised sv_maxvelocity at command entry. This is prediction only. A CS16 lobby's per-part check is not mirrored.
+- **Trigger filters:** TF_MAX 64 → 128. Sampled teleport decisions go into the report notes.
+- **Diagnostics (client engine):** up to 96 `# 1 ack snapshot mask oldseed to fraction distance` comment lines after the v2 rows. Ordinary rows and their count are unchanged.
+- **Readers:** they share `tools/prederr_report.py`. Replay reads HTTP-paired halves and refuses incomplete reports.
+
+**Verified.** Linux, `tools/test_prederr_upload.py` (WOS): an owned dedicated server plus a rendered client on llvmpipe in a private headless sway. A `setpos` 300 u up gave a 298.91 u error.
+- Released 0.2.0 client with old CSQC: the lobby file had context but no ring (triage: missing-ring).
+- Released client with P2455 CSQC: 450/450 rows.
+- P2455 client: 457/457 rows plus one `# 1` line (mask 7, 298.88 u).
+- Native fixtures:
+  - Replacement origin: baseline 0/3 variants, candidate 3/3.
+  - AG command entry: baseline fails on position, candidate passes its controls.
+  - Diagnostics fixture: passes with 512 rows plus a 96-line tail.
+- Filter fixture (qcvm): at 108 filters, 64 stored before and 108 after; at 129, all filtered slots are still demoted.
+- 21 triage and 10 reader tests pass. 0 QC warnings; qcframes is clean.
+- Two read-only reviews (client QC, engine) found nothing blocking.
+- Not tested: real packet loss against the origin refresh, a live lobby, HTTP upload, Windows. The fixtures `tools/test_ag_predict_velocity.py` and `tools/test_pm_ag_world.c` need `-DMULTITHREAD` since `FTE_TLS` moved into pmove.h.
+
+## Patch 2454 — Match Monolith bonus 4's grounded launch to KSF (server QC only)
+
+**Problem.** The port still left the start pad at 1662 horizontal, but the newer slope rules projected the first walk and grounded the next one. Six KSF replays rose about 140 units from first contact; the port rose only 125.
+
+**Change.** In the existing Monolith profile only, invert the 6:23 ramp projection on the first walk and the friction versus half-gravity difference on the second. Limit this to the matching ramp, movement settings and pending velocity. Leave Z to the mover. Do not give the extra speed to jump input or bank it across an empty movement tick. Keep the pad's exit, other approaches and the original CSS script unchanged.
+
+**Verified.** Linux, isolated listen server, 15 ms samples. From the same contact, before/after rise 125.13/140.05 units, energy at +105 ms 1851.80/1866.71, horizontal speed 1662 in both. KSF median rise 140.06. Both starts clean; CSS control still 1638. Three VMs, frame checks, 85 fixture checks and three packet cases passed. A separate cheats-enabled low-frame-rate run matched the trajectory but was practice and did not establish packet batching. No Windows, ranked submission or live lobby test.
+
+## Patch 2453 — Pace slow practice by completed ticks and keep lobby replays (client engine and QC)
+
+**Problem.** At half speed two 30-unit moves arriving 40 and 20 ms apart drew at 750 and 1500 units/s instead of 1000, and one pose 25 ms late held, then sprinted at up to 6000. A save-lock's parked body left the slow camera entirely. Owner history skipped TAS recordings even though slowed lobby finishes use that class, so a slowed run looked lost while it sat on the server.
+
+**Change.** Timestamp consecutive moving poses on the scaled Source tick grid. Count coalesced ticks from bounded, tagged command durations and phase differences when possible; otherwise infer spacing, never missing positions. Correct drift gradually, clamp to the last known pose during stalls and limit catch-up to 1.05x. A confirmed save-lock pins the acknowledged endpoint. Start its first known segment without another packet of delay; untagged, that segment counts one or two ticks from its horizontal distance at the sent speed. Real warps still cut. No unsent input, physics, save format, network, or normal-speed prediction changes. `cl_source_practice_lerp 0` restores the classic camera. Paired CSQC maps lobby TAS owner copies to watch-only `_lta.rec` for automatic and manual acquisition, never a local TAS upload offer or clean best. The finish's camera view stays `_tas.view`; TAS replays use mover angles (P1559) and don't read it.
+
+**Verified.** Linux. `tools/test_sourcepractice.py` 20/20 on the native helpers, 10 and 15 ms ticks, scales .1 to .95: the alternating-arrival case fails on the previous code (750/1500) and holds 1000; a pose 25 ms late holds at most 14 ms, then catches up at 1.05x. Three release cases (two untagged coalesced ticks, an air unduck, a wall clip) fail on earlier drafts and pass. `tools/test_history_tas.py` 3/3. Isolated loopback lobby, dedicated server and rendered client, at `host_timescale 0.5`: a save-lock hold stayed on the saved spot and released forward, and the finished run sealed as TAS. It downloaded automatically as a byte-identical `_lta.rec` with no `_tas.rec`, listed under Local TAS with no best, and replayed. Three independent reviews; the last two findings are fixed. Not run: Windows, a real network, a live lobby; ramp feel is in lextest.md.
+
+## Patch 2452 — Bound the surface search for footsteps (client engine and QC)
+
+**Problem.** A jump, landing or step on a new polygon could search every triangle in the world for a material. On a detailed ramp that cost about 10 ms on the main thread, even when snow would replace the sound.
+
+**Change.** Build a box per Source render face after mesh generation, including displaced vertices. Store boxes with the model's memory, outside the plugin ABI. The CSQC contact query checks these boxes before clipping triangles, preserving model-local order and tie breaks. The caller still verifies the clipped point within two units. Keep the general nearest-surface query unchanged for older clients and other uses. Choose snow from the traced floor normal first; only look up a material if no snow sample applies.
+
+**Verified.** Linux client, server, plugins and three VMs. `tools/test_surface_contact.py` compares seam, tie, displacement, distance, inline-model and unindexed cases with the full search. An offline comparison on a 32,164-face world matched 57/57 accepted results, including seven ramp contacts that each visited 2-7 triangles instead of 765,492. About 754 KiB of bounds for that world. Isolated software GL play selected the ramp material, switched to snow without new surface or material reads, and switched back. This tests sound selection, not mixer output, Windows or end-to-end FPS.
+
+## Patch 2451 — Follow the victim of a stick hit (game only)
+
+**Problem.** A hit made a temporary spectator copy even for the player it struck. Their camera stayed live, their standing body returned before the wreck was gone, and there was no visual marker at the point of contact.
+
+**Change.** Route the local victim to the existing crash camera, pose and key handling. Use the server's swing impulse without wall recoil. Nearby clients keep the launch while the victim watches, subject to normal scene limits. Acknowledge only a recent hit and clear on dismissal, view exit or lost renewal. Do not let a second swing restart the view. Send no player movement or damage. The confirmed contact cue draws a short star and sparks independently of sound. Keep timed runners out and respect crash preferences.
+
+**Verified.** Linux, three VMs without warnings, frame and rig checks. Three clients on an isolated dedicated server saw the same launch vector. Only the victim cut to the body. A second swing during the hold missed, and dismissal after the old timeout restored the live player on peers. Checked both bat directions, long stick, range misses, visible contact sparks and a return hit in offline practice. No live lobby or Windows test.
+
+## Patch 2450 — First-boot Steam code entry and retry (client QC, menu and web)
+
+**Problem.** The standalone sign-in page told players to type a long code into any Link Steam box. The automatic offer and browser wait left those keys to the game. Choosing sign-in after Not now also joined without rearming the offer.
+
+**Change.** F5 opens the twelve input cells from either screen. The browser wait has a mouse button too. Switching stops the wait; submitting a complete code and confirming the named account remain separate key presses. Re-arm the prompt on an explicit Steam join only. Explain both routes in the game and browser, including Player > Link Steam for older clients.
+
+**Verified.** Linux, three VMs without warnings. Reproduced both failures in isolated lobbies. A fresh client linked through the prompt, the wait (keyboard and mouse), and the four-digit flow after Not now. A wrong number linked nothing; a new attempt succeeded. Verified Player and console recovery on 0.2.0. Real client, dedicated server and local service with a simulated Steam reply, not a live Steam login. Windows not run.
+
+## Patch 2449 — Two-handed swings and lance grip (game only)
+
+**Problem.** One wrist steered the shaft while the other arm hung free. The stance and torso barely changed.
+
+**Change.** Ragdoll Man plants a wider stance and turns the belt and shoulders through the hit. Solve both arms to one handle, wind the bat and long stick up over the shoulder, and tuck the lance low behind its guard. Both views use the same stroke clock. Server and third-person grip use the same drive path before arm reach constraints. Keep the existing reach, contact interval and cosmetic launch rules.
+
+**Verified.** Linux, three VMs without warnings, frame check, rig and payload tests. Captured both directions and the lance from multiple angles on a local practice map. Three clients on an isolated dedicated server confirmed opposite launches, range misses, drop cancellation and the admin gate. Moving and crouched grips and live lobby latency still need hands-on review.
+
+## Patch 2448 — Budget optional start snow and submit fewer flakes (client and QC)
+
+**Problem.** Deep snow traced 16,384 cells on each of up to twelve starts regardless of the camera, then finished a tile in several unbounded passes. Density hid flakes without reducing submitted triangles. Colin Blaster still added bespoke cover, mist and weather overrides.
+
+**Change.** Keep the normal material pass. CSQC builds nearby tiles first, with a 0.2 ms work target and count caps for tracing and wall filling. Queue IQMs before binding. Deep snow defaults off for new profiles; enable before map load to allow shader warm-up. Existing archived choices survive. A cheaper distant grid keeps every perimeter vertex. Maintain only touched pressure cells, skip unchanged bytes and postpone distant uploads. The renderer can use the displaced bounds for PVS (CSQCRF_PVSBOX). `FTESURF_SNOW_TILES` provides a bounded 16-slot process cache for the two static grids, keyed by loaded BSP, CSQC, position, shape and lighting settings. No VM pointers, pressure or image handles persist. Do not cache traced dynamic brushes. `FTESURF_SNOW_LIGHTMAP` exposes the installed Source hook; getlight(p,3,scale) scales actual lightmap hits only.
+
+With matching programs and IQMs `FTESURF_SNOW_TIERS` lets each layer submit 16k, 32k, 48k or 64k triangles on GL and Vulkan; zero density/opacity skips the field and mask. The fractional offset still seeds each field. One visibility budget covers both freshly traced and stale columns, and vertical travel restarts roof sampling. Older packages fall back to the original mesh. Remove the special Colin cover and use the standard Christmas path even with stale manifests.
+
+**Verified.** Linux client, plugin and three game programs; synthetic cache, measured mesh topology, visibility ring, footprint reset/settling, shader warm-up and seasonal controls. On RTX 2080 SUPER, Kitsune, 1080p EGL GL and nested Wayland Vulkan, the start built four of twelve tiles, re-enabled from cache with no floor traces and accepted walking stamps. Typical sampled setup frames were 1.3–1.8 ms rather than the old 4+ ms GL result. One GL opening window reached 10.13 ms. The old 200+ ms on-demand hitch was not seen during setup with the new load path. Renderer counters confirmed the four geometry tiers; a coloured-pixel on/off check caught and verified a fix for missing Vulkan uniforms on the new mesh. GL on Colin loaded no custom props or mist with an old manifest present. Not a guarantee on other hardware or during a race; no Windows visual test. Ship the client engine, CSQC, menu and matching shaders/models together. No protocol, physics or recording change.
+
+## Patch 2447 — Baseball bat, long stick and jousting lance (game and audio)
+
+**Problem.** The long props hit along the crosshair before the swing, pushed the same way with either button and had no shared swing or hit sound.
+
+**Change.** The bat shares the wooden stick unlock. The server samples the moving shaft against player hulls and body capsules during the drive only. Launch the cosmetic ragdoll along the swing without affecting health, movement or timed runs. Send spatial cues separately from crash visibility. Ship two original sounds. No native change.
+
+**Verified.** Three VMs with no warnings, frame, rig, audio and payload checks. Linux local practice and an isolated three-client server: both directions, off-centre hits, misses, dropping mid-swing, access checks, and matching launches. With synthetic account state in a test lobby all three mixers played both sounds and the observer could opt out of sound and crashes independently. Headphone balance and public-lobby feel await playtesting.
+
+## Patch 2446 — Reduce frame spikes on busy Source maps (client and QC)
+
+**Problem.** Prop fades could compile mid-run. Nested views and shadow passes revisited unnecessary geometry, translucent tree cards lost their shadows, and repeated uploads and collision mesh builds cost frame time.
+
+**Change.** Prepare more pipelines within the existing loading budget. Keep nested views separate, walk live opaque batches in order and cull shadow work conservatively. Cast eligible visible prop masks. Reuse completed upload resources and identical static client collision meshes. Skip redundant snow visibility scans without changing mask output.
+
+**Verified.** Linux client, HL2 plugin and three VMs; Vulkan, Box3D and winter tests. Wayland replay on GL and Vulkan. Vulkan synchronization validation through restart and replay: no reported hazards or missing batches. Late frame spikes and some off-camera shadows remain. No Windows runtime test.
+
+## Patch 2445 — Earn or give the wooden stick (game and service)
+
+**Problem.** Everyone could draw the regular stick in a lobby. It had no inventory entry or way to give one to another player.
+
+**Change.** Give the wooden stick for the first Story medal, including existing progress. Support gifts and persistent revocation in Accounts. Draw from the in-game card, inventory or console. Require current ownership to select and keep it in a lobby. Retain local practice and separate admin-stick access. Older game clients keep their existing inventory format.
+
+**Verified.** All three VMs built without warnings. Inventory, Story, social and account tests passed, including the admin routes and older readers. Checked first-person and robot grips, both swings and drop on a Linux practice map. A separate synthetic account fixture exercised the Draw stick button, denial, revocation, stale updates, restore and expiry. No live account or deployment.
+
+## Patch 2444 — Milestone fireworks and light seasonal snow (menu and site)
+
+**Problem.** Home and the download page gave no sign of a milestone or the winter season.
+
+**Change.** A pair of rockets celebrates each hundredth patch and fresh minor or major releases. Composite snow from 1 December to 7 January UTC behind Home without touching the Milk feedback texture, inputs or map weather. Home celebrations has its own switch. The download page respects reduced motion. These dates do not change item eligibility.
+
+**Verified.** Three-VM build, site and navigation tests, both release labels, adjacent releases, UTC date edges, reduced motion and download links.
+
+## Patch 2443 — Orbit the runner while filming in third person (QC only)
+
+**Problem.** Normal chase turns the player when the camera turns. An absent spectator plate could also leave an uninitialised width in the HUD.
+
+**Change.** The local freecam command switches the live third-person mouse between steering and an independent orbit. The view uses the chase sweep and points back at the moving body, including when the arm crosses an upright portal. Reset the orbit on leaving play. Initialise the missing plate width to zero.
+
+**Verified.** Linux synthetic mouse test: first-person refusal, front view, movement without steering, restored shoulder offset and normal steering. Portal framing needs hands-on footage.
+
+## Patch 2442 — Round flakes by default (client and menu)
+
+**Problem.** Snow stretched into streaks by default. Vulkan ignored the streak and capture switches.
+
+**Change.** Use the same default in the renderer, both GL shader declarations and the menu. Vulkan honours the play and recording switches without overwriting the saved streak duration.
+
+**Verified.** Linux OpenGL and Vulkan: new profile defaults to off, opt-in takes effect, reset returns to off with the duration preserved. Recording output not requalified here.
+
 ## Patch 2441 — Replay cameras and turn estimates, ladder tabs and stick swings (QC only)
 
 **Problem.** Space paused instead of changing demo perspective, playback controls crowded long titles and the replay did not show turn speeds. The ladder count used a fixed offset. Players wanted harmless melee ragdolls and a longer admin stick.

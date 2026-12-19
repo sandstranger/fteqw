@@ -1274,6 +1274,52 @@ void QCBUILTIN PF_getsurfacenearpoint(pubprogfuncs_t *prinst, struct globalvars_
 	}
 }
 
+#ifndef SERVERONLY
+// P2452: GM_TraceTexture accepts only a clipped point within two units.
+// Unlike #438 this need not find a distant nearest face on a miss. Keep the
+// same model-local order, strict tie break and triangle clip for candidates.
+static int Mod_SurfaceContact(model_t *model, pvec3_t point)
+{
+	const contactbounds_t *bounds = Mod_ContactBounds(model);
+	msurface_t *surf;
+	pvec3_t clipped;
+	float best = FLT_MAX;
+	int i, hit = -1;
+
+	if (!bounds)
+	{
+		surf = Mod_GetSurfaceNearPoint(model, point);
+		return surf ? surf - model->surfaces - model->firstmodelsurface : -1;
+	}
+	for (i = 0; i < model->nummodelsurfaces; i++, bounds++)
+	{
+		float dist;
+		// Pad by an extra unit for float noise at seams. QC still tests
+		// the actual clipped point, including on the unindexed fallback.
+		if (point[0] < bounds->mins[0]-3 || point[0] > bounds->maxs[0]+3 ||
+			point[1] < bounds->mins[1]-3 || point[1] > bounds->maxs[1]+3 ||
+			point[2] < bounds->mins[2]-3 || point[2] > bounds->maxs[2]+3)
+			continue;
+		surf = model->surfaces + model->firstmodelsurface + i;
+		dist = getsurface_clippointtri(model, surf, point, clipped, best);
+		if (dist < best)
+		{
+			best = dist;
+			hit = i;
+		}
+	}
+	return hit;
+}
+
+void QCBUILTIN PF_getsurfacecontact(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	world_t *w = prinst->parms->user;
+	wedict_t *ent = G_WEDICT(prinst, OFS_PARM0);
+	model_t *model = w->Get_CModel(w, ent->v->modelindex);
+	G_FLOAT(OFS_RETURN) = model && model->type == mod_brush ? Mod_SurfaceContact(model, G_VECTOR(OFS_PARM1)) : -1;
+}
+#endif
+
 // #439 vector(entity e, float s, vector p) getsurfaceclippedpoint (DP_QC_GETSURFACE)
 void QCBUILTIN PF_getsurfaceclippedpoint(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
@@ -9068,6 +9114,10 @@ static qboolean check_source_floor_snow(extcheck_t *extcheck)
 	return (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN) && m && m->loadstate == MLS_LOADED &&
 		(m->engineflags & MDLF_SOURCEBSP);
 }
+static qboolean check_source_floor_lightmap(extcheck_t *extcheck)
+{
+	return check_source_floor_snow(extcheck) && extcheck->world->worldmodel->LightPointLightmap != NULL;
+}
 static qboolean check_hl2_waterbudget(extcheck_t *extcheck)
 {
 	(void)extcheck;
@@ -9254,6 +9304,9 @@ qc_extension_t QSG_Extensions[] = {
 	{"FTESURF_RENDERTARGETS_2D", check_rendertargets_2d, 0,{NULL}, "setproperty(VF_RT_DESTCOLOUR, ...) works for 2D drawing on the active renderer (OpenGL, and Vulkan since FTESurf's Vulkan render targets). 3D views into a target: FTESURF_RENDERTARGETS_3D."},
 	{"FTESURF_RENDERTARGETS_3D", check_rendertargets_3d, 0,{NULL}, "renderscene() after setproperty(VF_RT_DESTCOLOUR, ...) draws its 3D view into that RGBA8/RGBA16F target, with a same-size setproperty(VF_RT_DEPTH, ...) texture as its depth, and r_scenedepth 1 keeps the screen view's depth as rt/$lastgameviewdepth (r_scenedepth_drawn 1 when this frame's view wrote it). OpenGL, and Vulkan without MSAA. Vulkan compiles no inline glslprogram: it embeds the inventory aura's as programs ftesurf_aura_mask (#DEPTH: drops what rt/$lastgameviewdepth, mapped in pass 0, hides) and ftesurf_aura_comp. Vulkan's targets keep the view's top row first, so its programs read the scene's depth unflipped."},
 	{"FTESURF_2D_COVERAGE", check_2d_coverage, 0,{NULL}, "setproperty(VF_RT_COVERAGE (226), 1) while a 2D render target is bound: a blend over the target adds to its alpha and an additive one leaves it, and drawsetcliparea is not mirrored there, so the target composites exactly with blendfunc gl_one gl_one_minus_src_alpha (FTESurf Patch 871)."},
+	{"FTESURF_SNOW_TIERS", check_source_floor_snow, 0,{NULL}, "Supports quarter-sized snow fields, with density intervals in glowmod.x."},
+	{"FTESURF_SNOW_LIGHTMAP", check_source_floor_lightmap, 0,{"getlight"}, "The active Source map has a floor lightmap reader. getlight(org, 3, scale) scales only lightmap hits. Unlit points fall back to ordinary getlight."},
+	{"FTESURF_SNOW_TILES", check_source_floor_snow, 0,{"snowtilecache"}, "Bounded session cache for unmarked Source floor tiles, plus CSQCRF_PVSBOX."},
 	{"FTESURF_VK_SNOW2", check_vk_snow, 0,{NULL}, "Vulkan supports the two-texel rolling roof mask in ftesurf_snow and the pressure/light grids of ftesurf_snowpatch2."},
 	{"FTESURF_VK_GAMEFX", check_vk_snow, 0,{NULL}, "Vulkan has programs for the csprogs' inline OpenGL ones: ftesurf_motes#GAIN= (func_dustmotes), ftesurf_flame (env_fire's sheet), ftesurf_smoke#FOUT=..#VISTA= (its smoke), ftesurf_psnow (func_precipitation snow) and ftesurf_raceghost#ALPHA=#NEAR=[#BLEND=1] (the race ghost)."},
 	{"FTESURF_SOURCE_FLOOR_SNOW", check_source_floor_snow, 0,{NULL}, "r_snowcover affects Source lightmapped and transition floors in the current world. Does not imply support for deformable snow patches."},
@@ -9267,6 +9320,7 @@ qc_extension_t QSG_Extensions[] = {
 #endif
 #ifdef HAVE_SERVER
 	{"FTESURF_PORTAL_PRACTICE2", NULL, 0,{NULL}, "Owner-scoped practice gates use a hull-contact aperture in player movement only (FTESurf P1929)."},
+	{"FTESURF_PORTAL_SHARE_OWN", NULL, 0,{NULL}, "A portal share guest keeps its own practice gun gates beside the shared pair, and a sharer may itself be a guest (FTESurf P2466)."},
 #endif
 	{"FTESURF_SV_GRAVITY_PERCMD", NULL, 0,{NULL}, "FTESurf Patch 1211: a player's .gravity reaches the mover on the next command, not the next network send, and svc_entgravity rides every frame. SSQC publishes it so CSQC predicts gravity only against a server that does this."},
 	{"FTE_CSQC_WINDOWCAPTION",			NULL,	1,{"setwindowcaption"}, "Provides csqc with the ability to change the window caption as displayed when running windowed or in the task bar when switched out."},

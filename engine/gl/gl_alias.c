@@ -2781,7 +2781,7 @@ void R_GAlias_DrawBatch(batch_t *batch)
 /*FTESurf Patch 1810: Source's LOD metric for a model at view depth z: 100 / the pixel width of a unit-diameter sphere
   (studio.h LODMetric, ComputePixelWidthOfSphere(origin, 0.5)), from the camera's fov and the view's own pixel width --
   which a shadow pass keeps (it swaps only pxrect and the projection). 0 (level 0) nearer than the camera.*/
-static float R_SourceLODMetric(float z)
+float R_SourceLODMetric(float z)
 {
 	float t = (r_refdef.fov_x > 0 && r_refdef.fov_x < 179) ? tan(r_refdef.fov_x * (M_PI / 360)) : 1;
 	float w = (vid.width > 0) ? r_refdef.vrect.width * (float)vid.pixelwidth / vid.width : vid.pixelwidth;
@@ -2809,6 +2809,17 @@ void R_GAlias_EntityShaders(entity_t *e, void (*cb)(void *ctx, shader_t *s, texn
 		if (s && !(s->flags & SHADER_NODRAW))
 			cb(ctx, s, skin);
 	}
+}
+
+//FTESurf Patch 2463: one surface's drawn shader (forcedshader wins) and skin, for a pass that builds its own batches
+shader_t *R_GAlias_SurfaceShader(entity_t *e, galiasinfo_t *inf, int surfnum, texnums_t **skin)
+{
+	shader_t *s;
+	*skin = NULL;
+	s = GL_ChooseSkin(inf, e->model, surfnum, e, skin);
+	if (s && e->forcedshader)
+		s = e->forcedshader;
+	return (s && !(s->flags & SHADER_NODRAW)) ? s : NULL;
 }
 
 void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
