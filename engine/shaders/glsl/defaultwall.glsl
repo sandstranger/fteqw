@@ -52,7 +52,7 @@
 	#endif
 	uniform mat4 l_cubeworld;
 	flat varying int inst_id;
-	flat varying vec4 inst_colourident;
+	flat varying mediump vec4 inst_colourident;
 	#ifdef VERTEX_SHADER
 		#define INST_ID gl_InstanceID
 	#else
@@ -69,8 +69,10 @@
 	#define m_model mat4(vec4(instfetch(4).xyz,0.0), vec4(instfetch(5).xyz,0.0), vec4(instfetch(6).xyz,0.0), vec4(instfetch(4).w,instfetch(5).w,instfetch(6).w,1.0))
 #endif
 
-#ifndef EIGHTBIT
-	#define SNOWCOVER	//FTESurf Patch 2287: floor snow, r_snowcover
+//FTESurf Patch 2287: floor snow, r_snowcover. SNOWCOVER_ON (gl_shader.c) only while it is above 0: with no snow no vertex
+//writes its varying and no pixel tests for it (tile gpus write and read back every varying of every vertex)
+#if !defined(EIGHTBIT) && defined(SNOWCOVER_ON)
+	#define SNOWCOVER
 #endif
 
 //this is what normally draws all of your walls, even with rtlights disabled
@@ -84,7 +86,7 @@
 	#endif
 
 	#if defined(REFLECTCUBEMASK) || defined(BUMPMODELSPACE)
-		varying mat3 invsurface;
+		varying mediump mat3 invsurface;
 	#endif
 
 	varying vec2 tc;
@@ -435,16 +437,17 @@ void main ()
 
 
 //Read the base texture (with EIGHTBIT only alpha is needed)
-	vec4 col = texture2D(s_diffuse, tc);
+//tile gpus: colours, normals and light in mediump (half the registers, twice the rate), coordinates as they were
+	mediump vec4 col = texture2D(s_diffuse, tc);
 #ifdef DETAIL
-	vec3 detail = texture2D(s_upper, tc * vec2(DETAIL)).rgb;	//FTESurf Patch 2231: a GoldSrc detail texture
+	mediump vec3 detail = texture2D(s_upper, tc * vec2(DETAIL)).rgb;	//FTESurf Patch 2231: a GoldSrc detail texture
 	if (detail.r + detail.g + detail.b > 0.0)	//black = not loaded (r_nulltex): leave the wall as it was
 		col.rgb *= detail * 2.0;
 #endif
 
-	float snowk = 0.0;
+	mediump float snowk = 0.0;
 #ifdef SNOWCOVER
-	vec3 snowc = vec3(0.0);
+	mediump vec3 snowc = vec3(0.0);
 	if (cvar_r_snowcover > 0.0 && e_colourident.a >= 1.0)	//a see-through brush entity keeps its look
 	{
 		vec4 snow = snow_cover(snoww.xyz, snoww.w);
@@ -454,25 +457,33 @@ void main ()
 #endif
 
 #if defined(BUMP) && (defined(DELUXE) || defined(SPECULAR) || defined(REFLECTCUBEMASK))
-	vec3 norm = normalize(texture2D(s_normalmap, tc).rgb - 0.5);
+	mediump vec3 norm = normalize(texture2D(s_normalmap, tc).rgb - 0.5);
+	#ifdef SNOWCOVER
 	if (snowk > 0.0)
 		norm = normalize(mix(norm, vec3(0.0, 0.0, 1.0), snowk));	//snow hides the bumps
+	#endif
 #elif defined(PBR) || defined(SPECULAR) || defined(DELUXE) || defined(REFLECTCUBEMASK)
-	vec3 norm = vec3(0, 0, 1);	//specular lighting expects this to exist.
+	mediump vec3 norm = vec3(0, 0, 1);	//specular lighting expects this to exist.
 #endif
 
 //modulate that by the lightmap(s) including deluxemap(s)
+//(with EIGHTBIT the light picks one of the colormap's 64 rows: at full precision, so it falls in the row it always did)
+#ifdef EIGHTBIT
+	#define LMP
+#else
+	#define LMP mediump
+#endif
 #ifdef VERTEXLIT
 	#ifdef LIGHTSTYLED
-	vec3 lightmaps = vc.rgb;
+	LMP vec3 lightmaps = vc.rgb;
 	#else
-	vec3 lightmaps = vc.rgb;
+	LMP vec3 lightmaps = vc.rgb;
 	#endif
 	#define deluxe vec3(0.0,0.0,1.0)
 #else
 	#ifdef LIGHTSTYLED
 		#define deluxe vec3(0.0,0.0,1.0)
-		vec3 lightmaps;
+		LMP vec3 lightmaps;
 		#ifdef DELUXE
 			lightmaps  = texture2D(s_lightmap0, lm0).rgb * e_lmscale[0].rgb * dot(norm, 2.0*texture2D(s_deluxemap0, lm0).rgb-0.5);
 			lightmaps += texture2D(s_lightmap1, lm1).rgb * e_lmscale[1].rgb * dot(norm, 2.0*texture2D(s_deluxemap1, lm1).rgb-0.5);
@@ -485,10 +496,10 @@ void main ()
 			lightmaps += texture2D(s_lightmap3, lm3).rgb * e_lmscale[3].rgb;
 		#endif
 	#else
-		vec3 lightmaps = (texture2D(s_lightmap, lm0) * e_lmscale).rgb;
+		LMP vec3 lightmaps = (texture2D(s_lightmap, lm0) * e_lmscale).rgb;
 		//modulate by the  bumpmap dot light
 		#ifdef DELUXE
-			vec3 deluxe = (texture2D(s_deluxemap, lm0).rgb-0.5);
+			mediump vec3 deluxe = (texture2D(s_deluxemap, lm0).rgb-0.5);
 			#ifdef BUMPMODELSPACE
 				deluxe = normalize(deluxe*invsurface);
 			#else
@@ -513,15 +524,15 @@ void main ()
 	#endif
 	#define dielectricSpecular pow(((IOR - 1.0)/(IOR + 1.0)),2.0)
 	#ifdef SPECULAR
-		vec4 specs = texture2D(s_specular, tc);//*factor_spec;
+		mediump vec4 specs = texture2D(s_specular, tc);//*factor_spec;
 		#ifdef ORM
 			#define occlusion specs.r
 			#define roughness specs.g
 			#define metalness specs.b
 			#define gloss (1.0-roughness)
 			#define ambientrgb (specrgb+col.rgb)
-			vec3 specrgb = mix(vec3(dielectricSpecular), col.rgb, metalness);
-			vec3 albedorgb = col.rgb * (1.0 - dielectricSpecular) * (1.0-metalness);
+			mediump vec3 specrgb = mix(vec3(dielectricSpecular), col.rgb, metalness);
+			mediump vec3 albedorgb = col.rgb * (1.0 - dielectricSpecular) * (1.0-metalness);
 		#elif defined(SG) //pbr-style specular+glossiness
 			//occlusion needs to be baked in. :(
 			#define roughness (1.0-specs.a)
@@ -535,7 +546,7 @@ void main ()
 			//metalness not relevant
 
 			//our pbr stuff doesn't much like our inputs.
-			vec3 specrgb, albedorgb;
+			mediump vec3 specrgb, albedorgb;
 			//if (1==0)
 			//{	//metal
 			//	specrgb = col.rgb;//+specs.rgb;
@@ -563,8 +574,12 @@ void main ()
 	#ifdef PBR
 		col.rgb = DoPBR(norm, normalize(eyevector), deluxe, roughness, albedorgb, specrgb, vec3(0.0,1.0,1.0));//*e_light_mul + e_light_ambient*.25*ambientrgb;
 	#elif defined(gloss)
-		vec3 halfdir = normalize(normalize(eyevector) + deluxe);	//this norm should be the deluxemap info instead
-		float spec = pow(max(dot(halfdir, norm), 0.0), FTE_SPECULAR_EXPONENT * gloss);
+		//the eye vector is the eye's offset from the point, interpolated: highp (an offset of thousands of units, a few
+		//units away from the eye); its direction and everything after it in mediump, the power's argument back in highp
+		mediump vec3 eyedir = normalize(eyevector);
+		mediump vec3 halfdir = normalize(eyedir + deluxe);	//this norm should be the deluxemap info instead
+		float specdot = max(dot(halfdir, norm), 0.0);
+		mediump float spec = pow(specdot, FTE_SPECULAR_EXPONENT * gloss);
 		spec *= FTE_SPECULAR_MULTIPLIER * (1.0 - snowk);	//snow is matte
 	//NOTE: rtlights tend to have a *4 scaler here to over-emphasise the effect because it looks cool.
 	//As not all maps will have deluxemapping, and the double-cos from the light util makes everything far too dark anyway,
@@ -574,7 +589,7 @@ void main ()
 	#endif
 
 #ifdef REFLECTCUBEMASK
-	vec3 rtc = reflect(normalize(-eyevector), norm);
+	mediump vec3 rtc = reflect(normalize(-eyevector), norm);
 	//todo: parallax correction: https://seblagarde.wordpress.com/2012/09/29/image-based-lighting-approaches-and-parallax-corrected-cubemap/
 	//norm (and also eyevector) are in tangentspace but our cubemap wants worldspace, so convert.
 	rtc = rtc.x*invsurface[0] + rtc.y*invsurface[1] + rtc.z*invsurface[2];
@@ -584,7 +599,7 @@ void main ()
 
 #ifdef EIGHTBIT //FIXME: with this extra flag, half the permutations are redundant.
 	lightmaps *= 0.5;	//counter the fact that the colourmap contains overbright values and logically ranges from 0 to 2 intead of to 1.
-	float pal = texture2D(s_paletted, tc).r;	//the palette index. hopefully not interpolated.
+	mediump float pal = texture2D(s_paletted, tc).r;	//the palette index. hopefully not interpolated.
 	lightmaps -= 1.0 / 128.0;	//software rendering appears to round down, so make sure we favour the lower values instead of rounding to the nearest
 	col.r = texture2D(s_colourmap, vec2(pal, 1.0-lightmaps.r)).r;	//do 3 lookups. this is to cope with lit files, would be a waste to not support those.
 	col.g = texture2D(s_colourmap, vec2(pal, 1.0-lightmaps.g)).g;	//its not very softwarey, but re-palettizing is ugly.
@@ -592,7 +607,7 @@ void main ()
 #else
 	//now we have our diffuse+specular terms, modulate by lightmap values.
 	#if defined(FULLBRIGHT)
-		vec4 fb = texture2D(s_fullbright, tc);
+		mediump vec4 fb = texture2D(s_fullbright, tc);
 		fb.a *= 1.0 - snowk;	//snow covers the lumas
 		#if r_glsl_emissive==0	//q2e-like mask that gets darker when lights get overbright.
 			col.rgb *= mix(lightmaps.rgb, vec3(1.0), fb.rgb*fb.a);

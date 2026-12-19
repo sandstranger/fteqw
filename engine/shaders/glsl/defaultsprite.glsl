@@ -16,10 +16,10 @@ void main ()
 }
 #endif
 #ifdef FRAGMENT_SHADER
-uniform vec4 e_vlscale;
+uniform mediump vec4 e_vlscale;
 void main ()
 {
-	vec4 col = texture2D(s_t0, tc);
+	mediump vec4 col = texture2D(s_t0, tc);
 #ifdef MASK
 	if (col.a < float(MASK))
 		discard;

@@ -452,7 +452,7 @@ cvar_t r_lightmap_bicubic				= CVARFCD ("r_lightmap_bicubic", "1", CVAR_ARCHIVE,
 cvar_t r_lightmap_bicubic_world			= CVARFD ("r_lightmap_bicubic_world", "0", CVAR_NOSAVE|CVAR_NOSET|CVAR_SHADERSYSTEM, "Set by the game; leave it alone. Remembers whether the current map's lighting suits smooth filtering.");
 static cvar_t r_snow_streaks			= CVARFD ("r_snow_streaks", "1", CVAR_ARCHIVE,
 	"OpenGL: stretch falling snow into motion streaks. 0 draws round flakes, 1 uses r_snow_streak seconds. See capture_snow_streaks for video.");
-cvar_t r_snowcover						= CVARFD ("r_snowcover", "0", CVAR_NOSAVE, "Snow on floors. From 0 (none) to 1 (every floor). Ramps and walls stay clear. OpenGL and Vulkan Source world materials.");
+cvar_t r_snowcover						= CVARFD ("r_snowcover", "0", CVAR_NOSAVE|CVAR_SHADERSYSTEM, "Snow on floors. From 0 (none) to 1 (every floor). Ramps and walls stay clear. OpenGL and Vulkan Source world materials.");
 cvar_t r_snowcover_slope				= CVARFD ("r_snowcover_slope", "0.73 0.78", CVAR_NOSAVE, "Two numbers setting how flat a surface must be to get snow: none below the first, full from the second.");
 cvar_t r_lightstylesmooth					= CVARF	("r_lightstylesmooth", "0", CVAR_ARCHIVE);
 cvar_t r_lightstylesmooth_limit				= CVAR	("r_lightstylesmooth_limit", "2");

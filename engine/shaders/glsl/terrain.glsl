@@ -96,8 +96,9 @@ uniform vec4 e_lmscale;
 
 void main (void)
 {
-	vec4 r;
-	vec4 m = texture2D(s_mix, lm);
+	//tile gpus: colours in mediump, the light's offset and reach as they were
+	mediump vec4 r;
+	mediump vec4 m = texture2D(s_mix, lm);
 
 	r  = texture2D(s_tr, tc)*m.r;
 	r += texture2D(s_tg, tc)*m.g;
@@ -110,7 +111,7 @@ void main (void)
 	r *= vc;
 
 #ifdef RTLIGHT
-	vec3 nl = normalize(lightvector);
+	mediump vec3 nl = normalize(lightvector);
 	float colorscale = max(1.0 - (dot(lightvector, lightvector)/(l_lightradius*l_lightradius)), 0.0);
 	vec3 diff;
 //	#ifdef BUMP

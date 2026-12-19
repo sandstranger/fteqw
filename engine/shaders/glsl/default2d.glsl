@@ -22,7 +22,7 @@ void main ()
 #ifdef FRAGMENT_SHADER
 void main ()
 {
-	vec4 f = vc;
+	mediump vec4 f = vc;
 #ifdef PREMUL
 	f.rgb *= f.a;
 #endif

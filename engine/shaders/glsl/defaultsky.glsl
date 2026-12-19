@@ -29,15 +29,15 @@ void main ()
 	tccoord.x = atan(dir.y,-dir.x) / (PI*2.0);
 	tccoord.y = acos(dir.z) / PI;
 	
-	vec3 sky = vec3(texture2D(s_base, tccoord));
+	mediump vec3 sky = vec3(texture2D(s_base, tccoord));
 #else
 
 	dir.z *= 3.0;
 	dir.xy /= 0.5*length(dir);
 	tccoord = (dir.xy + e_time*0.03125);
-	vec3 sky = vec3(texture2D(s_base, tccoord));
+	mediump vec3 sky = vec3(texture2D(s_base, tccoord));
 	tccoord = (dir.xy + e_time*0.0625);
-	vec4 clouds = texture2D(s_cloud, tccoord);
+	mediump vec4 clouds = texture2D(s_cloud, tccoord);
 	sky = (sky.rgb*(1.0-clouds.a)) + (clouds.a*clouds.rgb);
 #endif
 

@@ -68,8 +68,8 @@
 		}
 	#endif
 	#if defined(UPPER) || defined(LOWER)
-		flat varying vec3 inst_uppercolour;
-		flat varying vec3 inst_lowercolour;
+		flat varying mediump vec3 inst_uppercolour;
+		flat varying mediump vec3 inst_lowercolour;
 		#ifdef FRAGMENT_SHADER
 			#define e_uppercolour inst_uppercolour
 			#define e_lowercolour inst_lowercolour
@@ -105,7 +105,7 @@
 		varying vec3 eyevector;
 	#endif
 	#ifdef REFLECTCUBEMASK
-		varying mat3 invsurface;
+		varying mediump mat3 invsurface;
 	#endif
 	#if defined(PCF) || defined(CUBE) || defined(SPOT) || defined(ORTHO)
 		varying vec4 vtexprojcoord;
@@ -413,33 +413,35 @@ void main ()
 #endif
 
 //read raw texture samples (offsetmapping munges the tex coords first)
+//tile gpus: colours, normals and directions in mediump (half the registers, twice the rate); the light's offset, its reach
+//and the coordinates as they were
 #ifdef OFFSETMAPPING
 	vec2 tcoffsetmap = offsetmap(s_normalmap, tcbase, eyevector);
 #define tcbase tcoffsetmap
 #endif
 #if defined(FLAT)
-	vec4 bases = vec4(FLAT, FLAT, FLAT, 1.0);
+	mediump vec4 bases = vec4(FLAT, FLAT, FLAT, 1.0);
 #else
-	vec4 bases = texture2D(s_diffuse, tcbase);
+	mediump vec4 bases = texture2D(s_diffuse, tcbase);
 	#ifdef VERTEXCOLOURS
 		bases.rgb *= bases.a;
 	#endif
 #endif
 #ifdef UPPER
-	vec4 uc = texture2D(s_upper, tcbase);
+	mediump vec4 uc = texture2D(s_upper, tcbase);
 	bases.rgb += uc.rgb*e_uppercolour*uc.a;
 #endif
 #ifdef LOWER
-	vec4 lc = texture2D(s_lower, tcbase);
+	mediump vec4 lc = texture2D(s_lower, tcbase);
 	bases.rgb += lc.rgb*e_lowercolour*lc.a;
 #endif
 #if defined(BUMP) || defined(SPECULAR) || defined(REFLECTCUBEMASK) || defined(PBR)
-	vec3 bumps = normalize(vec3(texture2D(s_normalmap, tcbase)) - 0.5);
+	mediump vec3 bumps = normalize(vec3(texture2D(s_normalmap, tcbase)) - 0.5);
 #elif defined(REFLECTCUBEMASK)
-	vec3 bumps = vec3(0.0,0.0,1.0);
+	mediump vec3 bumps = vec3(0.0,0.0,1.0);
 #endif
 #ifdef SPECULAR
-	vec4 specs = texture2D(s_specular, tcbase);
+	mediump vec4 specs = texture2D(s_specular, tcbase);
 #endif
 
 	#define dielectricSpecular 0.04
@@ -450,7 +452,7 @@ void main ()
 			#define metalness specs.b
 			#define gloss 1.0 //sqrt(1.0-roughness)
 			#define ambientrgb (specrgb+col.rgb)
-			vec3 specrgb = mix(vec3(dielectricSpecular), bases.rgb, metalness);
+			mediump vec3 specrgb = mix(vec3(dielectricSpecular), bases.rgb, metalness);
 			bases.rgb = bases.rgb * (1.0 - dielectricSpecular) * (1.0-metalness);
 		#elif defined(SG) //pbr-style specular+glossiness
 			//occlusion needs to be baked in. :(
@@ -521,12 +523,12 @@ void main ()
 #elif defined(PBR)
 	vec3 diff = DoPBR(bumps, normalize(eyevector), normalize(lightvector), roughness, bases.rgb, specrgb, l_lightcolourscale);
 #else
-	vec3 diff;
+	mediump vec3 diff;
 	#ifdef NOBUMP
 		//surface can only support ambient lighting, even for lights that try to avoid it.
 		diff = bases.rgb * (l_lightcolourscale.x+l_lightcolourscale.y);
 	#else
-		vec3 nl = normalize(lightvector);
+		mediump vec3 nl = normalize(lightvector);
 		#ifdef BUMP
 			diff = bases.rgb * (l_lightcolourscale.x + l_lightcolourscale.y * max(dot(bumps, nl), 0.0));
 		#else
@@ -545,15 +547,17 @@ void main ()
 	#endif
 	{
 	#ifdef SPECULAR
-		vec3 halfdir = normalize(normalize(eyevector) + nl);
-		float spec = pow(max(dot(halfdir, bumps), 0.0), FTE_SPECULAR_EXPONENT * gloss)*float(SPECMUL);
+		mediump vec3 eyedir = normalize(eyevector);
+		mediump vec3 halfdir = normalize(eyedir + nl);
+		float specdot = max(dot(halfdir, bumps), 0.0);	//(the power's argument in highp)
+		mediump float spec = pow(specdot, FTE_SPECULAR_EXPONENT * gloss)*float(SPECMUL);
 		diff += l_lightcolourscale.z * spec * specrgb;
 	#endif
 	}
 #endif
 
 #ifdef REFLECTCUBEMASK
-	vec3 rtc = reflect(-eyevector, bumps);
+	mediump vec3 rtc = reflect(normalize(-eyevector), bumps);	//(a direction: normalised first, a huge map's offset may not fit mediump)
 	rtc = rtc.x*invsurface[0] + rtc.y*invsurface[1] + rtc.z*invsurface[2];
 	rtc = (m_model * vec4(rtc.xyz,0.0)).xyz;
 	diff += texture2D(s_reflectmask, tcbase).rgb * textureCube(s_reflectcube, rtc).rgb;
@@ -576,7 +580,8 @@ void main ()
 #endif
 
 #ifndef SOURCEGROUP
-	diff *= colorscale*l_lightcolour;
+	mediump float lightfrac = colorscale;	//(its reach worked out in highp: the offset squared exceeds mediump)
+	diff *= lightfrac*l_lightcolour;
 #endif
 #if defined(SPOT)
 	gl_FragColor = vec4(fog3additive(diff), spotfront);	//behind the light: adds nothing, as the discard did

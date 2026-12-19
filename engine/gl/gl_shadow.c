@@ -54,6 +54,9 @@ extern qboolean r_pushdepth;
 texid_t crepuscular_texture_id;
 fbostate_t crepuscular_fbo;
 shader_t *crepuscular_shader;
+//FTESurf: tile gpus: the rays worked out at the mask's size (Sh_DrawCrepuscularLight)
+static fbostate_t crepuscular_rays_fbo;
+static shader_t *crepuscular_rays_shader, *crepuscular_add_shader;
 
 cvar_t r_shadow_shadowmapping_nearclip = CVAR("r_shadow_shadowmapping_nearclip", "1");
 cvar_t r_shadow_shadowmapping_bias = CVAR("r_shadow_shadowmapping_bias", "0.03");
@@ -300,6 +303,7 @@ void Sh_Reset(void)
 		crepuscular_texture_id = r_nulltex;
 	}
 	GLBE_FBO_Destroy(&crepuscular_fbo);
+	GLBE_FBO_Destroy(&crepuscular_rays_fbo);
 #endif
 }
 static void Sh_FlushMapLights(void);
@@ -7850,6 +7854,8 @@ void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
 	vrect_t crep_orect;
 	pxrect_t crep_oprect;
 	static int crep_w = 0, crep_h = 0;
+	texid_t raystex = r_nulltex;
+	uploadfmt_t raysfmt;
 	static mesh_t mesh;
 	image_t *oldsrccol;
 	static vecV_t xyz[4] =
@@ -7919,6 +7925,27 @@ void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
 			"}\n"
 			);
 
+		//FTESurf: tile gpus: the rays into a target of the mask's size (no blend: every pixel is written), that target added
+		//onto the scene (one tap a pixel, the same depth test)
+		crepuscular_rays_shader = R_RegisterShader("crepuscular_rays_pass", SUF_NONE,
+			"{\n"
+				"program crepuscular_rays\n"
+				"{\n"
+					"map $sourcecolour\n"
+					"nodepthtest\n"
+				"}\n"
+			"}\n"
+			);
+		crepuscular_add_shader = R_RegisterShader("crepuscular_rays_add", SUF_NONE,
+			"{\n"
+				"program crepuscular_rays#COMPOSITE\n"
+				"{\n"
+					"map $sourcecolour\n"
+					"blend add\n"
+				"}\n"
+			"}\n"
+			);
+
 		crepuscular_texture_id = Image_CreateTexture("***crepusculartexture***", NULL, IF_LINEAR|IF_NOMIPMAP|IF_CLAMP|IF_NOGAMMA);
 		crep_w = crep_h = 0;	//force the (re)upload below
 	}
@@ -7953,17 +7980,40 @@ void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
 	BE_SelectDLight(dl, colours, dl->axis, LSHADER_STANDARD);
 	GLBE_SubmitMeshes(cl.worldmodel->batches, SHADER_SORT_PORTAL, SHADER_SORT_BLEND);
 
+	oldsrccol = NULL;//shaderstate.tex_sourcecol;
+	BE_SelectMode(BEM_STANDARD);
+
+	//FTESurf: tile gpus: the rays are the mask smeared over a hundred taps towards the sun, as smooth as the mask: worked
+	//out at the mask's size (a sixteenth of the pixels at r_sun_crepuscular_scale 0.25) in a target of their own, while the
+	//mask's pass is still the one bound (no pass of the scene in between), and that target is added onto the scene with
+	//one tap a pixel. Half floats where the gpu draws into them, so nothing above 1 is cut whatever the scene holds; else
+	//10 or 8 bits, where the scene has no more than that to add the rays to (the sum is cut at 1 there anyway).
+	if (sh_config.texfmt[PTI_RGBA16F] && (!gl_config.gles || gl_config.ext_color_buffer_half_float))
+		raysfmt = PTI_RGBA16F;
+	else if (sh_config.texfmt[PTI_A2BGR10] && (!gl_config.gles || gl_config.glversion >= 3))
+		raysfmt = PTI_A2BGR10;
+	else
+		raysfmt = PTI_RGBA8;
+	GLBE_InvalidateAttachments(BEPASS_DEPTH|BEPASS_STENCIL);	//the mask's depth is done with: not stored
+	if (cscale < 1 && crepuscular_rays_shader && crepuscular_add_shader)	//(at full size a pass of its own would only add one)
+		raystex = R2D_RT_Configure("rt/$crepuscularrays", cwidth, cheight, raysfmt, RT_IMAGEFLAGS);
+	if (TEXVALID(raystex))
+	{
+		GLBE_FBO_Update(&crepuscular_rays_fbo, 0, &raystex, 1, r_nulltex, cwidth, cheight, 0);
+		GLBE_InvalidateAttachments(BEPASS_COLOUR);	//every pixel is written: nothing to load
+		GLBE_FBO_Sources(crepuscular_texture_id, NULL);
+		xyz[0][2] = xyz[1][2] = xyz[2][2] = xyz[3][2] = 0;
+		BE_DrawMesh_Single(crepuscular_rays_shader, &mesh, NULL, 0);
+	}
+
 	GLBE_FBO_Pop(oldfbo);
 	r_refdef.vrect = crep_orect;
 	r_refdef.pxrect = crep_oprect;
 	GL_ViewportUpdate();
 
-	oldsrccol = NULL;//shaderstate.tex_sourcecol;
-	GLBE_FBO_Sources(crepuscular_texture_id, NULL);
+	GLBE_FBO_Sources(TEXVALID(raystex) ? raystex : crepuscular_texture_id, NULL);
 //	crepuscular_shader->defaulttextures.base = crepuscular_texture_id;
 	//shaderstate.tex_sourcecol = oldsrccol;
-
-	BE_SelectMode(BEM_STANDARD);
 
 	//nettest: depth-occlude the additive rays against the scene depth so NEAR geometry (the
 	//first-person viewmodel) blocks them (otherwise the additive composite glows over the
@@ -7976,7 +8026,7 @@ void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
 		float zt = r_sun_occludedepth.value * 2.0 - 1.0;
 		xyz[0][2] = xyz[1][2] = xyz[2][2] = xyz[3][2] = zt;
 	}
-	BE_DrawMesh_Single(crepuscular_shader, &mesh, NULL, BEF_FORCEDEPTHTEST);
+	BE_DrawMesh_Single(TEXVALID(raystex) ? crepuscular_add_shader : crepuscular_shader, &mesh, NULL, BEF_FORCEDEPTHTEST);
 
 	GLBE_FBO_Sources(oldsrccol, NULL);
 	}

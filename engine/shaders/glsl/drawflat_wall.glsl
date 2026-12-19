@@ -6,7 +6,7 @@
 //this is for the '286' preset walls, and just draws lightmaps coloured based upon surface normals.
 
 #include "sys/fog.h"
-varying vec4 col;
+varying mediump vec4 col;
 #ifdef VERTEX_SHADER
 attribute vec3 v_normal;
 attribute vec2 v_lmcoord;

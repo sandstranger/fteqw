@@ -2282,6 +2282,12 @@ struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
 		if (r_dither.ival && qrenderer == QR_OPENGL && GLBE_TileRenderer())
 			Q_strlcatfz(defines, &offset, sizeof(defines), (vid.flags & VID_SRGBAWARE)?"#define SCENEDITHER 2\n":"#define SCENEDITHER 1\n");
 	}
+	{	//FTESurf Patch 2287's floor snow (defaultwall.glsl) only while r_snowcover is above 0 (CVAR_SHADERSYSTEM): without
+		//it no wall's vertex writes the snow's varying (a tile gpu writes and reads back every one) nor tests for it a pixel
+		extern cvar_t r_snowcover;
+		if (r_snowcover.value > 0 && qrenderer == QR_OPENGL)
+			Q_strlcatfz(defines, &offset, sizeof(defines), "#define SNOWCOVER_ON\n");
+	}
 #endif
 #ifdef RTLIGHTS
 	if (p & PERMUTATION_FAKESHADOWS)

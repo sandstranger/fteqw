@@ -26,7 +26,7 @@ void main ()
     ivec3 sz = textureSize(s_anim, 0);
     float layer = mod(e_time*10.0, float(sz.z-1));
 
-	vec4 f = vc;
+	mediump vec4 f = vc;
 #ifdef PREMUL
 	f.rgb *= f.a;
 #endif

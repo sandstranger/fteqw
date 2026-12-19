@@ -33,7 +33,7 @@ void main ()
 void main ()
 {
 	vec2 ntc = tc + sin(tc.ts+e_time)*0.125;
-	vec3 ts = vec3(texture2D(s_diffuse, ntc));
+	mediump vec3 ts = vec3(texture2D(s_diffuse, ntc));	//(the warp's coordinates stay highp: the time grows)
 
 #ifdef LIT
 	ts *= (texture2D(s_lightmap, lm0) * e_lmscale).rgb;

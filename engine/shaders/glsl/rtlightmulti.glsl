@@ -15,7 +15,7 @@
 
 varying vec2 tcbase;
 varying vec3 wpos;
-varying vec3 wn, ws, wt;
+varying mediump vec3 wn, ws, wt;	//unit vectors: mediump, half their varying memory on a tile gpu
 #if defined(SPECULAR)
 varying vec3 eyevector;
 #endif
@@ -28,12 +28,15 @@ void main ()
 	gl_Position = skeletaltransform_wnst(w,n,s,t);
 	tcbase = v_texcoord;
 	wpos = w;
-	wn = normalize(n);
-	ws = normalize(s);
-	wt = normalize(t);
+	n = normalize(n);
+	s = normalize(s);
+	t = normalize(t);
+	wn = n;
+	ws = s;
+	wt = t;
 #if defined(SPECULAR)
 	vec3 eyeminusvertex = e_eyepos - w.xyz;
-	eyevector = vec3(dot(eyeminusvertex, ws), dot(eyeminusvertex, wt), dot(eyeminusvertex, wn));
+	eyevector = vec3(dot(eyeminusvertex, s), dot(eyeminusvertex, t), dot(eyeminusvertex, n));	//(the highp vectors)
 #endif
 }
 #endif
@@ -106,6 +109,15 @@ float mlshadow(int i, vec4 cubeproj, bool spot)
 	s += mlsamp(0.0, 1.0);
 	s += mlsamp(1.0, 0.0);
 	s/=5.0;
+#elif defined(USE_ARB_SHADOW)
+	//sys/pcf.h's ShadowPCF9: the nine bilinear compares' sum from four (tile gpus)
+	vec2 p = sc.xy / l_shadowmapscale.xy - vec2(0.5);
+	vec2 fl = floor(p), f = p - fl;
+	vec2 wa = vec2(2.0) - f, wb = vec2(1.0) + f;
+	vec2 a = (fl - vec2(0.5) + vec2(1.0) / wa) * l_shadowmapscale.xy;
+	vec2 b = (fl + vec2(1.5) + f / wb) * l_shadowmapscale.xy;
+	s = ((float(shadow2D(s_shadowmap, vec3(a.x, a.y, sc.z))) * wa.x + float(shadow2D(s_shadowmap, vec3(b.x, a.y, sc.z))) * wb.x) * wa.y
+		+ (float(shadow2D(s_shadowmap, vec3(a.x, b.y, sc.z))) * wa.x + float(shadow2D(s_shadowmap, vec3(b.x, b.y, sc.z))) * wb.x) * wb.y) / 9.0;
 #else
 	s += mlsamp(-1.0, -1.0);
 	s += mlsamp(-1.0, 0.0);
@@ -123,14 +135,16 @@ float mlshadow(int i, vec4 cubeproj, bool spot)
 
 void main ()
 {
-	vec4 bases = texture2D(s_diffuse, tcbase);
+	//tile gpus: colours, normals and directions in mediump; the lights' offsets, reaches and the coordinates as they were
+	mediump vec4 bases = texture2D(s_diffuse, tcbase);
 #if defined(BUMP) || defined(SPECULAR)
-	vec3 bumps = normalize(vec3(texture2D(s_normalmap, tcbase)) - 0.5);
+	mediump vec3 bumps = normalize(vec3(texture2D(s_normalmap, tcbase)) - 0.5);
 #endif
 #ifdef SPECULAR
-	vec4 specs = texture2D(s_specular, tcbase);
+	mediump vec4 specs = texture2D(s_specular, tcbase);
+	mediump vec3 eyedir = normalize(eyevector);	//once, not a light
 #endif
-	vec3 total = vec3(0.0);
+	mediump vec3 total = vec3(0.0);
 	for (int i = 0; i < ML_MAX; i++)
 	{
 		if (i >= l_ml_count)
@@ -160,18 +174,22 @@ void main ()
 				continue;
 		}
 		vec3 lightvector = vec3(dot(lm, ws), dot(lm, wt), dot(lm, wn));
-		vec3 nl = normalize(lightvector);
+		mediump vec3 nl = normalize(lightvector);
+		mediump vec4 sc = l_ml_scale[i];
 #ifdef BUMP
-		vec3 diff = bases.rgb * (l_ml_scale[i].x + l_ml_scale[i].y * max(dot(bumps, nl), 0.0));
+		mediump vec3 diff = bases.rgb * (sc.x + sc.y * max(dot(bumps, nl), 0.0));
 #else
-		vec3 diff = bases.rgb * (l_ml_scale[i].x + l_ml_scale[i].y * max(nl.z, 0.0));
+		mediump vec3 diff = bases.rgb * (sc.x + sc.y * max(nl.z, 0.0));
 #endif
 #ifdef SPECULAR
-		vec3 halfdir = normalize(normalize(eyevector) + nl);
-		float spec = pow(max(dot(halfdir, bumps), 0.0), FTE_SPECULAR_EXPONENT * specs.a)*float(SPECMUL);
-		diff += l_ml_scale[i].z * spec * specs.rgb;
+		mediump vec3 halfdir = normalize(eyedir + nl);
+		float specdot = max(dot(halfdir, bumps), 0.0);	//(the power's argument in highp)
+		mediump float spec = pow(specdot, FTE_SPECULAR_EXPONENT * specs.a)*float(SPECMUL);
+		diff += sc.z * spec * specs.rgb;
 #endif
-		total += diff * colorscale * l_ml_col[i].rgb;
+		mediump float lightfrac = colorscale;
+		mediump vec3 lightcol = l_ml_col[i].rgb;
+		total += diff * lightfrac * lightcol;
 	}
 	gl_FragColor = vec4(fog3additive(total), 1.0);
 }

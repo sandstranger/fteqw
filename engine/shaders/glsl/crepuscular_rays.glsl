@@ -26,6 +26,10 @@ uniform vec3 l_lightscreen;
 const int NUM_SAMPLES = 100;
 void main()
 {
+#ifdef COMPOSITE
+	//FTESurf: the rays worked out at the mask's size (gl_shadow.c Sh_DrawCrepuscularLight), added onto the scene: one tap
+	gl_FragColor = texture2D(s_t0, tc);
+#else
 	vec2 deltaTextCoord = vec2(tc.st - l_lightscreen.xy);
 	vec2 textCoo = tc.st;
 	deltaTextCoord *= 1.0 / float(NUM_SAMPLES) * crep_density;
@@ -34,11 +38,12 @@ void main()
 	for(int i=0; i < NUM_SAMPLES ; i++)
 	{
 		textCoo -= deltaTextCoord;
-		vec4 raysample = texture2D(s_t0, textCoo);
+		mediump vec4 raysample = texture2D(s_t0, textCoo);	//(the sum of the hundred stays highp)
 		raysample *= illuminationDecay * crep_weight;
 		gl_FragColor += raysample;
 		illuminationDecay *= crep_decay;
 	}
 	gl_FragColor *= vec4(l_lightcolour, 1.0);
+#endif
 }
 #endif

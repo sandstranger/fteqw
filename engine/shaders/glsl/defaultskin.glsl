@@ -50,7 +50,7 @@
 		#define instfetch_raw(i) texelFetch(s_instdata, e_instbase + (i))
 	#endif
 	flat varying int inst_id;
-	flat varying vec4 inst_colourident;
+	flat varying mediump vec4 inst_colourident;
 	#ifdef VERTEX_SHADER
 		#define INST_ID gl_InstanceID
 	#else
@@ -99,6 +99,14 @@
 	#define PBR
 #endif
 
+//the vertex light is a colour: mediump, half the varying memory a tile gpu writes and reads back. Not with EIGHTBIT: there it
+//picks one of the colormap's 64 rows, at full precision so it falls in the row it always did
+#ifdef EIGHTBIT
+	#define LIGHTP
+#else
+	#define LIGHTP mediump
+#endif
+
 #ifdef NONORMALS	//lots of things need normals to work properly. make sure nothing breaks simply because they added an extra texture.
 	#undef BUMP
 	#undef SPECULAR
@@ -117,12 +125,12 @@ varying vec3 tcw;
 #else
 affine varying vec2 tc;
 #endif
-varying vec4 light;
+varying LIGHTP vec4 light;
 #if defined(SPECULAR) || defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR)
 varying vec3 eyevector;
 #endif
 #if defined(PBR)||defined(REFLECTCUBEMASK)
-	varying mat3 invsurface;
+	varying mediump mat3 invsurface;
 #endif
 #ifdef TESS
 varying vec3 vertex;
@@ -347,12 +355,12 @@ varying vec3 tcw;
 #else
 affine varying vec2 tc;
 #endif
-varying vec4 light;
+varying LIGHTP vec4 light;
 #if defined(SPECULAR) || defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR)
 varying vec3 eyevector;
 #endif
 #if defined(PBR) || defined(REFLECTCUBEMASK)
-	varying mat3 invsurface;
+	varying mediump mat3 invsurface;
 #endif
 
 #ifdef PBR
@@ -387,7 +395,8 @@ vec3 getIBLContribution(PBRInfo pbrInputs, vec3 n, vec3 reflection)
 
 void main ()
 {
-	vec4 col, sp;
+	//tile gpus: colours, normals and light in mediump (half the registers, twice the rate), coordinates as they were
+	mediump vec4 col;
 
 #ifdef OFFSETMAPPING
 	vec2 tcoffsetmap = offsetmap(s_normalmap, tc, eyevector);
@@ -398,7 +407,7 @@ void main ()
 	vec3 lightlev = light.rgb;
 	//FIXME: with this extra flag, half the permutations are redundant.
 	lightlev *= 0.5;	//counter the fact that the colourmap contains overbright values and logically ranges from 0 to 2 intead of to 1.
-	float pal = texture2D(s_paletted, tc).r;	//the palette index. hopefully not interpolated.
+	mediump float pal = texture2D(s_paletted, tc).r;	//the palette index. hopefully not interpolated.
 //	lightlev -= 1.0 / 128.0;	//software rendering appears to round down, so make sure we favour the lower values instead of rounding to the nearest
 	col.r = texture2D(s_colourmap, vec2(pal, 1.0-lightlev.r)).r;	//do 3 lookups. this is to cope with lit files, would be a waste to not support those.
 	col.g = texture2D(s_colourmap, vec2(pal, 1.0-lightlev.g)).g;	//its not very softwarey, but re-palettizing is ugly.
@@ -407,11 +416,11 @@ void main ()
 #else
 	col = texture2D(s_diffuse, tc);
 	#ifdef UPPER
-		vec4 uc = texture2D(s_upper, tc);
+		mediump vec4 uc = texture2D(s_upper, tc);
 		col.rgb += uc.rgb*e_uppercolour*uc.a;
 	#endif
 	#ifdef LOWER
-		vec4 lc = texture2D(s_lower, tc);
+		mediump vec4 lc = texture2D(s_lower, tc);
 		col.rgb += lc.rgb*e_lowercolour*lc.a;
 	#endif
 
@@ -422,14 +431,14 @@ void main ()
     #endif
     #define dielectricSpecular pow(((IOR - 1.0)/(IOR + 1.0)),2.0)
 	#ifdef SPECULAR
-		vec4 specs = texture2D(s_specular, tc)*factor_spec;
+		mediump vec4 specs = texture2D(s_specular, tc)*factor_spec;
 		#ifdef ORM
 			#define occlusion specs.r
 			#define roughness clamp(specs.g, 0.04, 1.0)
 			#define metalness specs.b
 			#define gloss 1.0 //sqrt(1.0-roughness)
 			#define ambientrgb (specrgb+col.rgb)
-			vec3 specrgb = mix(vec3(dielectricSpecular), col.rgb, metalness);
+			mediump vec3 specrgb = mix(vec3(dielectricSpecular), col.rgb, metalness);
 			col.rgb = col.rgb * (1.0 - dielectricSpecular) * (1.0-metalness);
 		#elif defined(SG) //pbr-style specular+glossiness, without occlusion
 			//occlusion needs to be baked in. :(
@@ -451,9 +460,9 @@ void main ()
 
 	#ifdef BUMP
 		#ifdef PBR	//to modelspace
-			vec3 bumps = normalize(invsurface * (texture2D(s_normalmap, tc).rgb*2.0 - 1.0));
+			mediump vec3 bumps = normalize(invsurface * (texture2D(s_normalmap, tc).rgb*2.0 - 1.0));
 		#else	//stay in tangentspace
-			vec3 bumps = normalize(vec3(texture2D(s_normalmap, tc)) - 0.5);
+			mediump vec3 bumps = normalize(vec3(texture2D(s_normalmap, tc)) - 0.5);
 		#endif
 	#else
 		#ifdef PBR	//to modelspace
@@ -467,13 +476,17 @@ void main ()
 		//move everything to model space
 		col.rgb = DoPBR(bumps, normalize(eyevector), -e_light_dir, roughness, col.rgb, specrgb, vec3(0.0,1.0,1.0))*e_light_mul + e_light_ambient*.25*ambientrgb;
 	#elif defined(gloss)
-		vec3 halfdir = normalize(normalize(eyevector) - e_light_dir);
-		float specmag = pow(max(dot(halfdir, bumps), 0.0), FTE_SPECULAR_EXPONENT * gloss);
+		//the eye's offset interpolated in highp (thousands of units, a few from the eye), its direction on in mediump,
+		//the power's argument in highp
+		mediump vec3 eyedir = normalize(eyevector);
+		mediump vec3 halfdir = normalize(eyedir - e_light_dir);
+		float specdot = max(dot(halfdir, bumps), 0.0);
+		mediump float specmag = pow(specdot, FTE_SPECULAR_EXPONENT * gloss);
 		col.rgb += FTE_SPECULAR_MULTIPLIER * specmag * specrgb;
 	#endif
 
 	#ifdef REFLECTCUBEMASK
-		vec3 rtc = reflect(-eyevector, bumps);
+		mediump vec3 rtc = reflect(normalize(-eyevector), bumps);	//(a direction: normalised first, a huge map's offset may not fit mediump)
 		#ifndef PBR
 			rtc = rtc.x*invsurface[0] + rtc.y*invsurface[1] + rtc.z*invsurface[2];
 		#endif
@@ -489,7 +502,7 @@ void main ()
 	col *= light * e_colourident;
 
 	#ifdef FULLBRIGHT
-		vec4 fb = texture2D(s_fullbright, tc);
+		mediump vec4 fb = texture2D(s_fullbright, tc);
 //		col.rgb = mix(col.rgb, fb.rgb, fb.a);
 		col.rgb += fb.rgb * fb.a * e_glowmod.rgb * factor_emit.rgb;
 	#elif defined(PBR)

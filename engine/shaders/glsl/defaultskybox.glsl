@@ -36,10 +36,10 @@ void main ()
 }
 #endif
 #ifdef FRAGMENT_SHADER
-uniform float cvar_r_autoexposure_sky;
+uniform mediump float cvar_r_autoexposure_sky;
 void main ()
 {
-	vec4 skybox = textureCube(s_reflectcube, pos);
+	mediump vec4 skybox = textureCube(s_reflectcube, pos);
 
 	//Fun question: should sky be fogged as if infinite, or as if an actual surface?
 #ifdef FOG

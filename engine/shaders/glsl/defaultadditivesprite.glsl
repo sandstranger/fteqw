@@ -21,8 +21,8 @@ void main ()
 #ifdef FRAGMENT_SHADER
 varying vec2 tc;
 varying mediump vec4 vc;
-uniform vec4 e_colourident;
-uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1784: the auto-exposure (1 when off)
+uniform mediump vec4 e_colourident;
+uniform mediump float cvar_r_autoexposure_sky;	//FTESurf Patch 1784: the auto-exposure (1 when off)
 void main ()
 {
 	gl_FragColor = fog4additive(texture2D(s_t0, tc) * vc * e_colourident * vec4(vec3(cvar_r_autoexposure_sky), 1.0));

@@ -95,8 +95,9 @@ void main (void)
 {
 	vec2 stc;	//screen tex coords
 	vec2 ntc;	//normalmap/diffuse tex coords
-	vec3 n, refr, refl;
-	float fres;
+	//tile gpus: the normal and the colours in mediump (the normal only nudges coordinates by a tenth), coordinates highp
+	mediump vec3 n, refr, refl;
+	mediump float fres;
 	float depth;
 	stc = (1.0 + (tf.xy / tf.w)) * 0.5;
 	//hack the texture coords slightly so that there are less obvious gaps
@@ -124,8 +125,9 @@ void main (void)
 	fres = pow(1.0-abs(dot(n, normalize(eye))), float(FRESNEL_EXP)) * float(FRESNEL_RANGE) + float(FRESNEL_MIN);
 
 #ifdef DEPTH
-	float far = #include "cvar/gl_maxdist";
-	float near = #include "cvar/gl_mindist";
+	//(float(): a cvar's whole number is an int to glsl es, which converts nothing by itself)
+	float far = float(#include "cvar/gl_maxdist");
+	float near = float(#include "cvar/gl_mindist");
 	//get depth value at the surface
 	float sdepth = gl_FragCoord.z;
 	sdepth = (2.0*near) / (far + near - sdepth * (far - near));
@@ -173,8 +175,8 @@ void main (void)
 
 
 #ifdef ALPHA
-	vec4 ts = texture2D(s_diffuse, ntc);
-	vec4 surf = fog4blend(vec4(ts.rgb, float(ALPHA)*ts.a));
+	mediump vec4 ts = texture2D(s_diffuse, ntc);
+	mediump vec4 surf = fog4blend(vec4(ts.rgb, float(ALPHA)*ts.a));
 	refr = mix(refr, surf.rgb, surf.a);
 #else
 	refr = fog3(refr);	

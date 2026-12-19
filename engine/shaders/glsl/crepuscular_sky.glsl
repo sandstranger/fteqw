@@ -22,9 +22,9 @@ void main ()
 	dir.z *= 3.0;
 	dir.xy /= 0.5*length(dir);
 	tccoord = (dir.xy + e_time*0.03125);
-	vec3 solid = vec3(texture2D(s_t0, tccoord));
+	mediump vec3 solid = vec3(texture2D(s_t0, tccoord));
 	tccoord = (dir.xy + e_time*0.0625);
-	vec4 clouds = texture2D(s_t1, tccoord);
+	mediump vec4 clouds = texture2D(s_t1, tccoord);
 	gl_FragColor.rgb = (solid.rgb*(1.0-clouds.a)) + (clouds.a*clouds.rgb);
 }
 #endif

@@ -12,7 +12,7 @@ void main()
 {
 	vec2 fc;
 	fc = tf.xy / tf.w;
-	vec3 raw = texture2D(s_t0, (1.0 + fc) / 2.0).rgb;
+	mediump vec3 raw = texture2D(s_t0, (1.0 + fc) / 2.0).rgb;
 #define LUTSIZE 16.0
 	vec3 scale = vec3((LUTSIZE-1.0)/LUTSIZE);
 	vec3 bias = vec3(1.0/(2.0*LUTSIZE));

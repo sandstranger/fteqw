@@ -22,11 +22,11 @@
 		void main(void)
 		{
 #ifdef FBFETCH
-			vec3 texcolor = fte_lastfragment.rgb;
+			mediump vec3 texcolor = fte_lastfragment.rgb;
 #else
-			vec3 texcolor = texture2D(s_t0, texcoord).rgb;
+			mediump vec3 texcolor = texture2D(s_t0, texcoord).rgb;
 #endif
-			float luminance = dot(lumfactors, texcolor);
+			mediump float luminance = dot(lumfactors, texcolor);
 			texcolor = vec3(luminance, luminance, luminance);
 			texcolor *= r_menutint;
 			texcolor = (cvar_r_menutint_inverse > 0) ? (invertvec - texcolor) : texcolor;
