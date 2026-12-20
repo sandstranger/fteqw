@@ -909,7 +909,8 @@ mfog_t *Mod_FogForOrigin(model_t *wmodel, vec3_t org);
 #define BEF_DECALDEPTH			(1u<<13) //FTESurf Patch 1218: a map's static decal: two depth steps when its shader has no polygonoffset
 #define BEF_DISPLACEMENT		(1u<<14) //FTESurf Patch 2303: a world batch of displacement surfaces (SURF_DISPLACEMENT); a tag, no render state
 #define BEF_PARTICLE			(1u<<15) //FTESurf Patch 2325: a particle batch (p_script.c's scene tris), for r_wireframe_particles; a tag, no render state
-#define BEF_MERGEDRAW			(1u<<16) //FTESurf: a short list of scattered faces (a realtime light's seen faces): their indexes merged into one draw, never a multi draw
+#define BEF_VIEWMODEL			(1u<<16) //FTESurf Patch 2471: a first-person scene poly (DRAWFLAG_VIEWMODEL); BE_GenPolyBatches draws it last, as a viewmodel
+#define BEF_MERGEDRAW			(1u<<17) //FTESurf: a short list of scattered faces (a realtime light's seen faces): their indexes merged into one draw, never a multi draw
 //#define	BEFF_POLYHASNORMALS		(1u<<31) //false flag - for cl_scenetries and not actually used by the backend.
 
 typedef struct
@@ -1263,6 +1264,8 @@ void Sh_NestedViewDone(void);	//FTESurf Patch 2145: the main view's sun cascades
 int Sh_FakeShadowFilter(int visedictindex);	//nettest P110: 1 = this visedict casts into the atlas cell currently being rendered. Always 1 outside the fake-shadow pass.
 void Sh_CheckSettings(void);
 qboolean Sh_CanFakeShadows(void);
+void Sh_SunThrowDirection(vec3_t out);	//FTESurf Patch 2470: the sun cascades' throw (GL and Vulkan)
+float Sh_SunCascadeOuter(void);	//FTESurf Patch 2470: their reach (the outermost cascade's radius)
 void Sh_ShadowModeChanged(cvar_t *var);
 qboolean Sh_SunMapFitted(void);	//tile gpus: r_shadows 2 is one map fitted to its casters
 qboolean Sh_SunMapLive(void);	//and whether the current view has any

@@ -71,11 +71,19 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_dualqueue,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_gpu_profile, VKRENDEREROPTIONS);
 	{
-		extern cvar_t vk_source_world_warm, vk_source_world_warm_threads, vk_opaquelist, vk_refract_swap;
+		extern cvar_t vk_source_world_warm, vk_source_world_warm_threads, vk_source_world_warm_late, vk_opaquelist, vk_refract_swap;
 		Cvar_Register(&vk_opaquelist, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_refract_swap, VKRENDEREROPTIONS);	//FTESurf Patch 2460
 		Cvar_Register(&vk_source_world_warm, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_world_warm_threads, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_source_world_warm_late, VKRENDEREROPTIONS);	//FTESurf Patch 2479
+		{
+			extern cvar_t vk_gpu_skinning, vk_source_sun_kept;
+			Cvar_Register(&vk_source_sun_kept, VKRENDEREROPTIONS);	//FTESurf Patch 2502
+			extern void VKBE_SkinStats_f(void);
+			Cvar_Register(&vk_gpu_skinning, VKRENDEREROPTIONS);	//FTESurf Patch 2487
+			Cmd_AddCommandD("vk_skinstats", VKBE_SkinStats_f, "Vulkan skeletal draws posed on the GPU and on the CPU since the last call.");
+		}
 	}
 	Cvar_Register (&vk_draw_census, VKRENDEREROPTIONS);
 #ifdef RTLIGHTS
@@ -1113,14 +1121,19 @@ static qboolean VK_CreateSwapChain(void)
 
 	oldms = vk.multisamplebits;
 
-	vk.multisamplebits = VK_SAMPLE_COUNT_1_BIT;
-	if (vid_multisample.ival>1)
-	{
-		VkSampleCountFlags fl = vk.limits.framebufferColorSampleCounts & vk.limits.framebufferDepthSampleCounts;
-//		Con_Printf("Warning: vulkan multisample does not work with rtlights or render targets etc etc\n");
-		for (i = 1; i < 30; i++)
-			if ((fl & (1<<i)) && (1<<i) <= vid_multisample.ival)
-				vk.multisamplebits = (1<<i);
+	{	//FTESurf Patch 2479: the world warm-up's helpers read the sample count; assign it once, and stop them first if it changes
+		VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+		if (vid_multisample.ival>1)
+		{
+			VkSampleCountFlags fl = vk.limits.framebufferColorSampleCounts & vk.limits.framebufferDepthSampleCounts;
+//			Con_Printf("Warning: vulkan multisample does not work with rtlights or render targets etc etc\n");
+			for (i = 1; i < 30; i++)
+				if ((fl & (1<<i)) && (1<<i) <= vid_multisample.ival)
+					samples = (1<<i);
+		}
+		if (samples != vk.multisamplebits)
+			VKBE_WarmFinish(false);
+		vk.multisamplebits = samples;
 	}
 
 	{
@@ -2280,12 +2293,20 @@ static qboolean VK_TextureStage(struct texturestage *s, const VkBufferCreateInfo
 	return true;
 }
 
-//FTESURF_RENDERTARGETS_3D (pr_bgcmd.c): r_scenedepth's copy needs single-sampled scene depth
+//FTESURF_RENDERTARGETS_3D (pr_bgcmd.c): r_scenedepth's copy needs shader-readable scene depth; under vid_multisample
+//(P2489) also a float target to draw its sample 0 into (VK_SceneDepthResolve)
 qboolean VK_RenderTargets3DSupported(void)
 {
+	const VkFormatFeatureFlags resolve = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
 	VkFormatProperties props;
-	if (!vk.device || vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT)
+	if (!vk.device)
 		return false;
+	if (vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT)
+	{
+		vkGetPhysicalDeviceFormatProperties(vk.gpu, VK_FORMAT_R32_SFLOAT, &props);
+		if ((props.optimalTilingFeatures & resolve) != resolve)
+			return false;
+	}
 	vkGetPhysicalDeviceFormatProperties(vk.gpu, vk.depthformat, &props);
 	return !!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
 }
@@ -2468,9 +2489,10 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	// Buffer offsets must align both to a texel block and to four bytes.
 	copyalign = (VkDeviceSize)blockbytes * 4;
 
-	// CSQC render targets (R2D_RT_Configure) can be drawn into in the formats VK_GetRenderPass has passes for.
+	// CSQC render targets (R2D_RT_Configure) can be drawn into in the formats VK_GetRenderPass has passes for
+	// (R32F: P2489's RP_R32F, VK_SceneDepthResolve).
 	if ((tex->flags & IF_RENDERTARGET) && mips->type == PTI_2D && layers == 1 && mipcount == 1 &&
-		(encoding == PTI_RGBA8 || encoding == PTI_RGBA16F))
+		(encoding == PTI_RGBA8 || encoding == PTI_RGBA16F || encoding == PTI_R32F))
 		rtusage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	if (rtusage && !mips->mip[0].data && tex->vkimage &&
 		tex->vkimage->width == mips->mip[0].width && tex->vkimage->height == mips->mip[0].height &&
@@ -3981,16 +4003,80 @@ static struct vk_rendertarg *VK_FSR_Pass(struct vk_rendertarg *source, struct vk
 }
 
 extern cvar_t r_scenedepth, r_scenedepth_drawn;	//FTESurf Patch 1230
+extern cvar_t r_hdr_framebuffer;	//FTESurf Patch 2491
 static void VK_SceneDepthDrawn(int v)
 {	//only on change: this runs every screen view
 	if (r_scenedepth_drawn.ival != v)
 		Cvar_ForceSetValue(&r_scenedepth_drawn, v);
 }
 
+/*FTESurf Patch 2489: under vid_multisample, sample 0 of the scene's depth (GL's depth blit keeps it) drawn into
+  rt/$lastgameviewdepth as one 32-bit float channel, by ftesurf_depthms over a full-target quad, as VK_TAA_Pass reads it.
+  A pass that texelFetches the scene depth reads the same window depth as from the single-sampled depth copy.*/
+static qboolean VK_SceneDepthResolveFails(int why)
+{	//developer: each reason once (r_scenedepth_drawn stays 0 and the game's pass fails closed)
+	static unsigned int said;
+	static const char *const reason[] = {"no shader-readable multisampled depth", "no R32F render target support",
+		"rt/$lastgameviewdepth was not created", "ftesurf_depthms is missing", "the float target could not be bound"};
+	if (!(said & (1u<<why)))
+	{
+		said |= 1u<<why;
+		Con_DPrintf(CON_WARNING "r_scenedepth under vid_multisample: %s\n", reason[why]);
+	}
+	return false;
+}
+static qboolean VK_SceneDepthResolve(struct vk_rendertarg *rt)
+{
+	VkFormatProperties props;
+	shader_t *sh;
+	texid_t tex, olddepth;
+	vkGetPhysicalDeviceFormatProperties(vk.gpu, VK_FORMAT_R32_SFLOAT, &props);
+	//a multisampled target's depth is left by its render pass as an attachment, untracked (VKBE_RT_Begin tracks only
+	//single-sampled sampled targets; UNDEFINED here): VK_TAA_DepthLayout takes it from there, as for r_taa
+	if (!rt->depth.image || !rt->depth.view || rt->depth.layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+		return VK_SceneDepthResolveFails(0);
+	if ((props.optimalTilingFeatures & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) !=
+			(VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+		return VK_SceneDepthResolveFails(1);
+	tex = R2D_RT_Configure("rt/$lastgameviewdepth", rt->width, rt->height, PTI_R32F, IF_NOMIPMAP|IF_CLAMP|IF_RENDERTARGET|IF_NOSRGB|IF_NEAREST);
+	sh = R_RegisterShader("fte_scenedepthms", SUF_NONE,
+		"{\n"
+			"program ftesurf_depthms\n"
+			"affine\n"
+			"{\n"
+				"map $sourcedepth\n"
+				"nodepthtest\n"
+			"}\n"
+		"}\n");
+	if (!TEXVALID(tex) || !tex->vkimage || tex->vkimage->width != rt->width || tex->vkimage->height != rt->height)
+		return VK_SceneDepthResolveFails(2);
+	if (!sh || !sh->prog)
+		return VK_SceneDepthResolveFails(3);
+	if (!VKBE_RT2D_BindTexture(tex))
+		return VK_SceneDepthResolveFails(4);
+	VK_TAA_DepthLayout(rt, true);
+	olddepth = vk.sourcedepth;
+	vk.sourcedepth = &rt->q_depth;
+	R2D_ImageColours(1, 1, 1, 1);
+	R2D_ScalePic(0, 0, vid.fbvwidth, vid.fbvheight, sh);
+	if (R2D_Flush)
+		R2D_Flush();
+	VKBE_RT2D_Release();
+	vk.sourcedepth = olddepth;
+	VK_TAA_DepthLayout(rt, false);
+	{
+		static qboolean said;
+		if (!said)
+			Con_DPrintf("r_scenedepth under vid_multisample: sample 0 kept (%ux%u)\n", rt->width, rt->height);
+		said = true;
+	}
+	return true;
+}
+
 /*FTESurf Patch 1230 (gl_rmain.c): rt/$lastgameviewdepth for CSQC passes after this view (cl_inventory.qc's aura).
   GL renders the scene into it; here the scene target's own depth is copied into it, by a command buffer submitted
   right after the scene's and so ahead of any CSQC target that samples it. False: nothing copied.*/
-static qboolean VK_SceneDepthKeep(const struct vk_rendertarg *rt)
+static qboolean VK_SceneDepthKeep(struct vk_rendertarg *rt)
 {
 	const VkPipelineStageFlags depthstages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 	const VkPipelineStageFlags shaders = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
@@ -4002,6 +4088,9 @@ static qboolean VK_SceneDepthKeep(const struct vk_rendertarg *rt)
 	texid_t tex;
 	vk_image_t *dst;
 
+	//multisampled depth cannot be copied into a single-sampled texture: draw its sample 0 instead (P2489)
+	if (rt->rpassflags & RP_MULTISAMPLE)
+		return VK_SceneDepthResolve(rt);
 	switch (vk.depthformat)
 	{
 	case VK_FORMAT_D16_UNORM:			fmt = PTI_DEPTH16;		break;
@@ -4010,8 +4099,7 @@ static qboolean VK_SceneDepthKeep(const struct vk_rendertarg *rt)
 	case VK_FORMAT_D32_SFLOAT:			fmt = PTI_DEPTH32;		break;
 	default:							return false;
 	}
-	//multisampled depth cannot be copied into a single-sampled texture
-	if ((rt->rpassflags & RP_MULTISAMPLE) || !rt->depth.image || rt->depth.layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+	if (!rt->depth.image || rt->depth.layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
 		return false;
 	tex = R2D_RT_Configure("rt/$lastgameviewdepth", rt->width, rt->height, fmt, IF_NOMIPMAP|IF_CLAMP|IF_RENDERTARGET|IF_NOSRGB|IF_LINEAR);
 	dst = tex ? tex->vkimage : NULL;
@@ -4059,10 +4147,11 @@ void	VK_R_RenderView				(void)
 	//GLR_RenderView's dofbo, a 3D view into a CSQC target; screenshot_mega's "megascreeny" is never one here
 	const char *dest = r_refdef.rt_destcolour[0].texname;
 	const qboolean rtview = *dest ? strcmp(dest, "megascreeny") != 0 : *r_refdef.rt_depth.texname != 0;
-	qboolean scenedepth, forcedtarget;
+	qboolean scenedepth, forcedtarget, hdrview;
 	qboolean taaview = false;	//FTESurf Patch 2203: r_taa jitters and blends this view
 	qboolean fsrview;	//FTESurf Patch 2371: r_upscale's FSR upscales this view
 
+	VKBE_ScreenWaterNewView();	//FTESurf Patch 2490: screen water copies once per view
 	if (!rtview)
 		VK_SceneDepthDrawn(0);	//FTESurf Patch 1230: every screen view starts as "depth not written"
 	if (r_norefresh.value || !vid.fbpwidth || !vid.fbpheight)
@@ -4305,9 +4394,13 @@ void	VK_R_RenderView				(void)
 	//FIXME: if we're meant to be using msaa, render the scene to an msaa target and then resolve.
 
 	//FTESurf Patch 1230 (gl_rmain.c's fbdepth): r_scenedepth keeps this view's depth, so it goes through a target
-	//even when nothing else needs one. Not with MSAA: VK_SceneDepthKeep cannot copy multisampled depth.
-	scenedepth = !rtview && r_scenedepth.ival && !(r_refdef.flags & RDF_NOWORLDMODEL) && vk.multisamplebits == VK_SAMPLE_COUNT_1_BIT;
-	forcedtarget = (scenedepth || taaview) && !(r_refdef.flags & RDF_RENDERSCALE);
+	//even when nothing else needs one. With MSAA too since P2489 (VK_SceneDepthResolve draws its sample 0).
+	scenedepth = !rtview && r_scenedepth.ival && !(r_refdef.flags & RDF_NOWORLDMODEL);
+	//FTESurf Patch 2491: GL's r_hdr_framebuffer (gl_rmain.c forcedfb): the view goes through a float target, so passes
+	//that add past 1 (overbright lightmaps, additive glows) do not clip until the end. Vulkan's float scene format is
+	//RGBA16F alone: any nonzero value (a named format included) means it. Not into a CSQC target (its own format).
+	hdrview = !rtview && r_hdr_framebuffer.ival != 0;
+	forcedtarget = (scenedepth || taaview || hdrview) && !(r_refdef.flags & RDF_RENDERSCALE);
 	if (forcedtarget)
 		r_refdef.flags |= RDF_RENDERSCALE;
 
@@ -4320,7 +4413,7 @@ void	VK_R_RenderView				(void)
 		rt->rpassflags = 0;
 		if (vk.multisamplebits!=VK_SAMPLE_COUNT_1_BIT)
 			rt->rpassflags |= RP_MULTISAMPLE;
-		if (VK_SourceSceneFloat(!!(r_refdef.flags & RDF_SCENEGAMMA)))
+		if (VK_SourceSceneFloat(!!(r_refdef.flags & RDF_SCENEGAMMA) || hdrview))
 			rt->rpassflags |= RP_FP16;
 		VKBE_RT_Gen(rt, NULL, r_refdef.pxrect.width, r_refdef.pxrect.height, false, (r_renderscale.value < 0)?RT_IMAGEFLAGS-IF_LINEAR+IF_NEAREST:RT_IMAGEFLAGS);
 	}
@@ -5105,6 +5198,8 @@ qboolean VK_SCR_GrabBackBuffer(void)
 	if (vk.frame)	//erk, we already have one...
 		return true;
 
+	VKBE_WarmPoll();	//FTESurf Patch 2479: link pipelines the world warm-up's helpers built since the last frame
+
 	vkph.waitstart = Sys_DoubleTime();	//FTESurf Patch 2204: this frame's wait for an image, for r_pipelinehud
 	RSpeedRemark();
 
@@ -5642,6 +5737,7 @@ qboolean	VK_SCR_UpdateScreen			(void)
 static void VK_DestroyRenderPasses(void)
 {
 	int i;
+	VKBE_WarmFinish(true);	//FTESurf Patch 2479: helpers compile against these passes; merge before vulkan.pcache is written
 	for (i = 0; i < countof(vk.renderpass); i++)
 	{
 		if (vk.renderpass[i] != VK_NULL_HANDLE)
@@ -5727,6 +5823,8 @@ VkResult VK_TryGetRenderPass(int pass, VkRenderPass *handle)
 			attachments[color_reference.attachment].format = VK_FORMAT_R16G16B16A16_SFLOAT;
 		else if (pass&RP_RGBA8)
 			attachments[color_reference.attachment].format = VK_FORMAT_R8G8B8A8_UNORM;
+		else if (pass&RP_R32F)
+			attachments[color_reference.attachment].format = VK_FORMAT_R32_SFLOAT;
 		else if (pass&RP_VR)
 			attachments[color_reference.attachment].format = vk.backbufformat;	//FIXME
 		else
@@ -5823,7 +5921,7 @@ VkResult VK_TryGetRenderPass(int pass, VkRenderPass *handle)
 		attachments[depth_reference.attachment].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 		break;
 	case RP_DEPTHONLY:
-		attachments[depth_reference.attachment].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		attachments[depth_reference.attachment].loadOp = (pass & RP_LOADDEPTH) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
 		// Keep the pass compatible with the stock depth pipeline. The Source
 		// diagnostic takes explicit ownership of both layout transitions.
 		if (!(pass & RP_ATTACHMENTS_READY))
@@ -7223,6 +7321,8 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 
 	sh_config.progs_supported = true;
 	sh_config.progs_required = true;
+	//FTESurf Patch 2487: makevulkanblob's MAX_GPU_BONES (a 12 KiB bone block); GL on desktop drivers reaches MAX_BONES too.
+	sh_config.max_gpu_bones = min(MAX_BONES, 256);
 	sh_config.minver = -1;
 	sh_config.maxver = -1;
 

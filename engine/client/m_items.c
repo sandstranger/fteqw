@@ -1844,6 +1844,27 @@ changed:
 
 static qboolean menu_mousedown;
 extern emenu_t *menu_script;
+//whether M_Draw tints the screen behind the menu
+static qboolean M_TintsScreen(emenu_t *m)
+{
+	if (vrui.enabled || !(!menu_script || scr_con_current))
+		return false;
+	if (m->nobacktint || (m->selecteditem && m->selecteditem->common.type == mt_slider && (m->selecteditem->slider.var == &v_gamma || m->selecteditem->slider.var == &v_contrast)))
+		return false;	/*no menu tint if we're trying to adjust gamma*/
+	return true;
+}
+static void M_Draw (menu_t *menu);
+/*FTESurf: TBDR: will the menu on top tint the screen this frame (R2D_FadeScreen)? gl_rmain.c's screen layer stands in for
+  the window only in a frame that reads it: a menu without the tint would cost a layer and a draw of it into the window
+  for nothing. A menu of another kind (Quake II's, a game's): maybe.*/
+qboolean M_WillTintScreen(void)
+{
+	if (!topmenu || !Key_Dest_Has(kdm_menu))
+		return false;
+	if (topmenu->drawmenu != M_Draw)
+		return true;
+	return M_TintsScreen((emenu_t*)topmenu);
+}
 static void M_Draw (menu_t *menu)
 {
 	emenu_t *m = (emenu_t*)menu;
@@ -1855,13 +1876,8 @@ static void M_Draw (menu_t *menu)
 		menu_mousedown = false;
 		return;
 	}
-	if (!vrui.enabled && (!menu_script || scr_con_current))
-	{
-		if (m->nobacktint || (m->selecteditem && m->selecteditem->common.type == mt_slider && (m->selecteditem->slider.var == &v_gamma || m->selecteditem->slider.var == &v_contrast)))
-			/*no menu tint if we're trying to adjust gamma*/;
-		else
-			R2D_FadeScreen ();
-	}
+	if (M_TintsScreen(m))
+		R2D_FadeScreen ();
 
 	R2D_ImageColours(1, 1, 1, 1);
 

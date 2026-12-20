@@ -1834,6 +1834,7 @@ static qboolean GLR_PortalPlane(batch_t *batch, plane_t *out, mesh_t **outmesh)
 	return true;
 }
 qboolean r_capturemergevis;	//FTESurf Patch 879: GLR_DrawPortal's batch is a shared capture's (many meshes, maybe heights)
+qboolean r_capturenoclip;	//FTESurf Patch 2505: this refraction serves water on several planes: no cut at its own (gl_backend.c)
 qboolean GLR_BatchPlane(batch_t *batch, plane_t *out)	//FTESurf Patch 879: the plane a capture of this batch uses
 {
 	return GLR_PortalPlane(batch, out, NULL);
@@ -2410,6 +2411,8 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 	pvsbuffer_t newvis;
 	float ivmat[16], trmat[16];
 	qboolean seamless = false;	//FTESurf Patch 2151: a door's far view, seen only through the door
+	qboolean noclip = r_capturenoclip && (portaltype == 2 || portaltype == 3);	//FTESurf Patch 2505: read once, so a view
+	r_capturenoclip = false;	//nested in this one keeps its own cut
 
 	if (!GLR_PortalPlane(batch, &plane, &mesh))
 		return false;
@@ -2751,7 +2754,7 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 	R_SetFrustum (r_refdef.m_projection_std, vmat);
 	if (seamless)
 		R_PortalApertureFrustum(batch, &oldrefdef, vmat);	//FTESurf Patch 2151
-	if (r_refdef.frustum_numplanes < MAXFRUSTUMPLANES)
+	if (r_refdef.frustum_numplanes < MAXFRUSTUMPLANES && !noclip)
 	{
 		extern int SignbitsForPlane (mplane_t *out);
 		mplane_t fp;
@@ -4014,6 +4017,9 @@ static int screenlayer = -1;		//the layer standing in for the window, -1 none
 static qboolean screenlayer_gamma;	//the gamma pass reads it at the end of the frame
 qboolean R2D_BrightenReadsScreen(void);
 qboolean R2D_FadeReadsScreen(void);
+#ifndef NOBUILTINMENUS
+qboolean M_WillTintScreen(void);	//client/m_items.c
+#endif
 static void GL_ScreenLayer_Bind(int layer)
 {
 	unsigned int stencil = Sh_StencilShadowsActive();
@@ -4050,7 +4056,11 @@ void GL_ScreenLayer_FrameBegin(void)
 		!sh_config.texture_non_power_of_two_pic || LateWarp_Capturing())
 		return;
 	screenlayer_gamma = R2D_BrightenReadsScreen();
+#ifndef NOBUILTINMENUS
+	menu = M_WillTintScreen() && R2D_FadeReadsScreen();
+#else
 	menu = Key_Dest_Has(kdm_menu) && R2D_FadeReadsScreen();
+#endif
 	if (!screenlayer_gamma && !menu)
 		return;
 	GL_ScreenLayer_Bind(0);

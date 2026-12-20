@@ -47,7 +47,11 @@ def main():
     for name in ('vmt/lightmapped', 'vmt/transition'):
         programs[f'{name}_propsun'] = programs[name].replace('!!samps ', '!!samps 1 ', 1).replace(
             '#include "sys/defs.h"', '#define SOURCE_PROP_SUN\n#define SOURCE_SUN_DEBUG\n#include "sys/defs.h"\n#include "sys/source_propsun.h"', 1)
-    programs['vmt/vertexlit_inst'] = programs['vmt/vertexlit'].replace(
+    # P2487: the rigid variant draws unposed props only, and its bake buffer takes the binding the bone block would.
+    vertexlit = programs['vmt/vertexlit']
+    if vertexlit.count('!!permu SKELETAL\n') != 1:
+        raise ValueError('Expected one SKELETAL permutation in vmt/vertexlit')
+    programs['vmt/vertexlit_inst'] = vertexlit.replace('!!permu SKELETAL\n', '', 1).replace(
         '#include "sys/defs.h"', '#define SOURCE_RIGID_INSTANCING\n#include "sys/defs.h"', 1)
     # A specialization constant alone doesn't remove the shadow sampler's
     # static use. The unshadowed pipeline has no depth-comparison binding.
@@ -72,6 +76,9 @@ def main():
         bump = 'bumpanim:2DArray=3' if animate else 'normalmap'
         programs[f'vmt/{name}'] = (f'!!samps refr=0 refl=1 depth=2 {bump} reflectcube\n' +
                                  template.replace('/* WATER_VARIANT */', '#define WATER_ANIM' if animate else ''))
+        # P2490: hl2_water 5 (#SCREEN) under vid_multisample reads the view's multisampled depth copy (sample 0).
+        programs[f'vmt/{name}_ms'] = (f'!!samps refr=0 refl=1 depth:2DMS=2 {bump} reflectcube\n' +
+                                    template.replace('/* WATER_VARIANT */', ('#define WATER_ANIM\n' if animate else '') + '#define WATER_DEPTHMS'))
     # Match the number of actual 3D LUTs. An inactive sampler cannot take
     # the usual 2D fallback; do not declare descriptors for absent LUT passes.
     ccorrect = (sources / 'vmt' / 'ccorrect.template').read_text()
@@ -84,13 +91,15 @@ def main():
     # milk_* read VF_USERDATA (w_user), which Vulkan does not supply yet: see sys/milk_common.h.
     # ftesurf_aura_* stand in for cl_inventory.qc's inline glslprogram blocks, which only OpenGL compiles.
     # ftesurf_motes/flame/smoke/psnow: cl_emit.qc's inline blocks; ftesurf_raceghost: cl_raceghost.qc's (FTESURF_VK_GAMEFX).
+    # ftesurf_depthms: r_scenedepth's copy under vid_multisample (P2489).
     for name in ('ftesurf_snow', 'ftesurf_snowpatch2', 'sourcealphadepth', 'ftesurf_paint', 'ftesurf_rampwear_v2', 'ftesurf_scenegamma', 'source_sun_debug',
                  'ftesurf_portal', 'ftesurf_portalgun', 'ftesurf_pg_particle', 'ftesurf_ditherfill', 'ftesurf_ice_v1',
                  'ftesurf_weather_sky_v3', 'ftesurf_mist', 'ftesurf_snowcover_v3', 'ftesurf_lgcache', 'knife_finish', 'knife_glove',
                  'milk_blur', 'milk_bright', 'milk_comp', 'milk_dot', 'milk_fractal', 'milk_fsr', 'milk_monolith',
                  'milk_present', 'milk_resolve', 'milk_scene', 'milk_shafts', 'milk_sky', 'milk_skygen', 'milk_specview',
-                 'milk_vessel', 'milk_warp', 'milk_wave', 'ftesurf_aura_mask', 'ftesurf_aura_comp', 'ftesurf_taa',
-                 'ftesurf_fsr', 'ftesurf_xmasgrade', 'ftesurf_motes', 'ftesurf_flame', 'ftesurf_smoke', 'ftesurf_psnow', 'ftesurf_raceghost'):
+                 'milk_vessel', 'milk_warp', 'milk_wave', 'ftesurf_aura_mask', 'ftesurf_aura_comp', 'ftesurf_aura_shell', 'ftesurf_taa',
+                 'ftesurf_fsr', 'ftesurf_xmasgrade', 'ftesurf_motes', 'ftesurf_flame', 'ftesurf_smoke', 'ftesurf_psnow', 'ftesurf_raceghost',
+                 'ftesurf_depthms'):
         programs[name] = (sources / f'{name}.glsl').read_text()
     # r_taa (P2203) under vid_multisample: the same program reading the multisampled scene depth's sample 0.
     taa = programs['ftesurf_taa']
