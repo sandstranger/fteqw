@@ -10,6 +10,9 @@ void DumpGLState(void);
 
 #include "glquake.h"
 #include "shader.h"
+#if ANDROID
+#include "AngleShaderCache.h"	//angle_msrtss_native: ANGLE's render-to-texture on the driver's Vulkan extension
+#endif
 #include "com_mesh.h"	//FTESurf: galiasinfo_t, for the pose textures of instanced shadow casters (GLBE_InstancePoseTex)
 
 // Match the scalar lighting cull, without changes in FP contraction or NaN handling.
@@ -3548,11 +3551,20 @@ draw. Every capture, screen copy (refraction, water) and post-process pass break
 several full-screen copies a frame (UZDoom's MSAA crawled that way on a Snapdragon 8 Elite through ANGLE while
 the native driver was fine). Multisample renderbuffers resolved by a blit and then invalidated (MSAA_End) are
 what ANGLE turns into a render pass resolve attachment with no store of the samples: auto takes those there.
-r_msaa_backend rtt still forces ANGLE's render-to-texture (a driver with the Vulkan extension).
+Where ANGLE runs it on the driver's VK_EXT_multisampled_render_to_single_sampled (angle_msrtss_native: Mali's
+newer drivers, the only way ANGLE offers it on ARM; Adreno, where AndroidGraphicsLayer forces it) the samples
+stay in tile memory like on a native driver, a resumed pass reloads the single-sampled texture: render-to-texture
+there. r_msaa_backend rtt still forces it everywhere, blit the renderbuffers.
 */
 static qboolean MSAA_AngleAvoidsRTT(void)
 {
-	return gl_config.angle && gl_config.es3_maxsamples > 1 && Q_strcasecmp(r_msaa_backend.string, "rtt");
+	if (!gl_config.angle || gl_config.es3_maxsamples <= 1 || !Q_strcasecmp(r_msaa_backend.string, "rtt"))
+		return false;
+#if ANDROID
+	if (angle_msrtss_native())
+		return false;
+#endif
+	return true;
 }
 //which backend this context could use at all (no target knowledge); 0 when none
 static int MSAA_Possible(bemsaa_t *t, int *maxsamples)
