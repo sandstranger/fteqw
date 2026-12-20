@@ -27,6 +27,11 @@ shader_t *shader_contrastup;
 shader_t *shader_contrastdown;
 shader_t *shader_brightness;
 shader_t *shader_gammacb;
+#ifdef GLQUAKE
+qboolean GL_ScreenLayer_Read(qboolean final);	//FTESurf: TBDR: gl_rmain.c
+void GL_ScreenLayer_ReadDone(void);
+#endif
+qboolean R2D_FadeReadsScreen(void);
 shader_t *shader_polyblend;
 shader_t *shader_menutint;
 
@@ -1680,9 +1685,16 @@ void R2D_BrightenScreen (void)
 	TRACE(("R2D_BrightenScreen: brightening\n"));
 	if ((v_gamma.value != 1 || v_contrast.value > 3 || v_contrastboost.value != 1) && shader_gammacb->prog)
 	{
+#ifdef GLQUAKE
+		qboolean layer = qrenderer == QR_OPENGL && GL_ScreenLayer_Read(true);	//FTESurf: TBDR: the frame's layer, not a copy
+#endif
 		//this should really be done properly, with render-to-texture
 		R2D_ImageColours (v_gammainverted.ival?v_gamma.value:(1/v_gamma.value), v_contrast.value, v_brightness.value, v_contrastboost.value);
 		R2D_Image(0, 0, vid.width, vid.height, 0, 0, 1, 1, shader_gammacb);
+#ifdef GLQUAKE
+		if (layer)
+			GL_ScreenLayer_ReadDone();
+#endif
 	}
 	else
 	{
@@ -1726,9 +1738,32 @@ void R2D_BrightenScreen (void)
 //for menus
 void R2D_FadeScreen (void)
 {
+#ifdef GLQUAKE
+	qboolean layer = qrenderer == QR_OPENGL && R2D_FadeReadsScreen() && GL_ScreenLayer_Read(false);	//FTESurf: TBDR
+#endif
 	R2D_ScalePic(0, 0, vid.width, vid.height, shader_menutint);
+#ifdef GLQUAKE
+	if (layer)
+		GL_ScreenLayer_ReadDone();
+#endif
 
 	Sbar_Changed();
+}
+/*FTESurf: TBDR: whether these will read the screen ($currentrender: without framebuffer fetch) - gl_rmain.c's screen layer
+  stands in for the window in a frame that will*/
+qboolean R2D_FadeReadsScreen(void)
+{
+	return shader_menutint && shader_menutint->numpasses && shader_menutint->passes[0].texgen == T_GEN_CURRENTRENDER;
+}
+qboolean R2D_BrightenReadsScreen(void)
+{	//R2D_BrightenScreen's choices
+	if (fabs(v_contrast.value - 1.0) < 0.05 && fabs(v_contrastboost.value - 1.0) < 0.05 && fabs(v_brightness.value - 0) < 0.05 && fabs(v_gamma.value - 1) < 0.05)
+		return false;
+	if (r2d_canhwgamma || V_UseSceneGamma())
+		return false;
+	if (!(v_gamma.value != 1 || v_contrast.value > 3 || v_contrastboost.value != 1) || !shader_gammacb || !shader_gammacb->prog)
+		return false;
+	return shader_gammacb->numpasses && shader_gammacb->passes[0].texgen == T_GEN_CURRENTRENDER;
 }
 
 qboolean R2D_DrawLevelshot(void)

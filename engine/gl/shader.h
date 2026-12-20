@@ -1078,6 +1078,7 @@ void GLBE_RenderStencilVolumes(unsigned int numverts, vecV_t *verts, unsigned in
 void GLBE_SetupForShadowMap(dlight_t *dl, int texwidth, int texheight, float shadowscale);
 //FTESurf: TBDR: the shadow maps made before the view's colour pass (gl_shadow.c Sh_PrepareShadowMaps)
 qboolean GLBE_PremadeShadowMapsWanted(void);
+int GLBE_ShadowAtlasWidth(void);	//FTESurf: TBDR: this level's premade atlas's width, 0 none
 void GLBE_ShadowPoolBegin(void);
 void GLBE_ShadowPoolEnd(void);
 int GLBE_BeginShadowAtlas(int w, int h, uploadfmt_t encoding, size_t budget, int *restorefbo);
@@ -1248,6 +1249,7 @@ void Sh_PreGenerateLights(void);
 //Draws lights, called from the backend
 void Sh_DrawLights(qbyte *vis);
 void Sh_PrepareShadowMaps(qbyte *vis);	//FTESurf: TBDR
+void Sh_PrepareCrepuscular(void);	//FTESurf: TBDR: the view's sun rays before its colour pass
 typedef struct
 {	//FTESurf: a light's shadow mesh in the backend's multi draw indirect pool (gl_backend.c GLBE_ShadowWorldQueue)
 	int epoch;	//0, or the pool's epoch when it went in (0 again when the mesh changes)

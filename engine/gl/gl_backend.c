@@ -186,7 +186,7 @@ int r_cubelight_used;
 int r_cubelight_gated;
 
 #ifdef GLQUAKE
-static texid_t shadowmap[4+4+2];	//FTESurf Patch 1880: [3] = the 3D sky room's sun cascades, kept between frames; Patch 1885: [4..7] = each cascade's kept world depth; Patch 2145: [8] a portal's view's cascades, [9] its sky room's, kept
+static texid_t shadowmap[4+4+2+1];	//FTESurf Patch 1880: [3] = the 3D sky room's sun cascades, kept between frames; Patch 1885: [4..7] = each cascade's kept world depth; Patch 2145: [8] a portal's view's cascades, [9] its sky room's, kept; [10] the 3D sky room's fitted sun map (gl_shadow.c SH_SKYSUNATLAS)
 static int shadow_fbo_id;
 static int shadow_fbo_depth_num;
 #endif
@@ -1733,7 +1733,11 @@ static void GL_DeSelectProgram(void)
 }
 
 
-static texid_t be_smatlastex;	//FTESurf: the shadow atlas (GLBE_BeginShadowAtlas)
+//FTESurf: the shadow atlas (GLBE_BeginShadowAtlas), one a view nesting level: a reflection, refraction or portal view
+//captured while the main view's round is open makes its own lights' maps in its own atlas before its own colour pass
+#define BE_SMLEVEL bound(0, r_refdef.recurse, R_MAX_RECURSE-1)
+static texid_t be_smatlastex_l[R_MAX_RECURSE];
+#define be_smatlastex be_smatlastex_l[BE_SMLEVEL]
 /*FTESurf: MULTI DRAW INDIRECT for the shadow atlas (GLES 3.1+ with GL_EXT_multi_draw_indirect, GL_EXT_base_instance and
 GL_EXT_clip_cull_distance, where GLBE_TestMultiDrawIndirect found them drawing right at start-up). Each premade map's world
 faces - the light's cached shadow mesh, once a face the light draws - were a draw each: its viewport, its matrix, its buffers.
@@ -2629,18 +2633,24 @@ half as tall again as needed (a new one replaces it at once: the views' maps cha
 budget the caller gives. A round is open from GLBE_ShadowPoolBegin, in the top-level view before its colour pass, to
 GLBE_ShadowPoolEnd after its lights.*/
 #define BE_SMATLAS_MAX 1024
-static qboolean be_smpoolopen, be_smatlasmade;
+static qboolean be_smpoolopen_l[R_MAX_RECURSE], be_smatlasmade_l[R_MAX_RECURSE];
 static struct
 {
 	const dlight_t *dl;
 	int txsize;
 	vec4_t rect;		//GL bottom-origin UV
-} be_smatlaslights[BE_SMATLAS_MAX];
-static int be_smatlascount;
-//the top-level view, on GLES (where a render pass break costs a store and a load of the whole view)
+} be_smatlaslights_l[R_MAX_RECURSE][BE_SMATLAS_MAX];
+static int be_smatlascount_l[R_MAX_RECURSE];
+#define be_smpoolopen be_smpoolopen_l[BE_SMLEVEL]
+#define be_smatlasmade be_smatlasmade_l[BE_SMLEVEL]
+#define be_smatlaslights be_smatlaslights_l[BE_SMLEVEL]
+#define be_smatlascount be_smatlascount_l[BE_SMLEVEL]
+//every view on GLES (where a render pass break costs a store and a load of the whole view): the main one, and the views
+//captured for it (water, portals): theirs were made light by light in the middle of their own pass, and the first of
+//them ended the main view's round, so the main view's lights made theirs again in the middle of its pass
 qboolean GLBE_PremadeShadowMapsWanted(void)
 {
-	return gl_config.gles && gl_config.ext_framebuffer_objects && !r_refdef.recurse && !r_secondaryview;
+	return gl_config.gles && gl_config.ext_framebuffer_objects && !r_secondaryview && r_refdef.recurse < R_MAX_RECURSE;
 }
 void GLBE_ShadowPoolBegin(void)
 {
@@ -2676,13 +2686,22 @@ int GLBE_BeginShadowAtlas(int w, int h, uploadfmt_t encoding, size_t budget, int
 	be_smatlascount = 0;
 	return th;
 }
-//r_shadow_shadowmapping_premade 0, or the context going: the atlas goes
+//this level's atlas's width (0: none yet): Sh_PrepareShadowMaps keeps a widened one wide
+int GLBE_ShadowAtlasWidth(void)
+{
+	return TEXVALID(be_smatlastex) ? be_smatlastex->width : 0;
+}
+//r_shadow_shadowmapping_premade 0, or the context going: the atlases go
 void GLBE_ShadowAtlasFree(void)
 {
-	if (be_smatlastex)
-		Image_DestroyTexture(be_smatlastex);
-	be_smatlastex = NULL;
-	be_smatlasmade = false;
+	int l;
+	for (l = 0; l < R_MAX_RECURSE; l++)
+	{
+		if (be_smatlastex_l[l])
+			Image_DestroyTexture(be_smatlastex_l[l]);
+		be_smatlastex_l[l] = NULL;
+		be_smatlasmade_l[l] = false;
+	}
 }
 //a light's faces into the bound atlas: the state GLBE_BeginShadowMap gives each map, without leaving the render pass
 void GLBE_ShadowAtlasLight(void)
@@ -3308,6 +3327,25 @@ void GLBE_InstallTileHooks(void)
 	}
 	be_tilehooks = true;
 #endif
+}
+//the entry points GLBE_InstallTileHooks wrapped back to what it found (r_passtrace puts its own under them, then they
+//go back on top: a deferred clear the first draw issues is then seen before that draw). True: they were installed.
+qboolean GLBE_RemoveTileHooks(void)
+{
+	qboolean had = be_tilehooks;
+#ifndef GL_STATIC
+	if (qglDrawElements == BE_Hook_DrawElements)	qglDrawElements = be_real_DrawElements;
+	if (qglDrawArrays == BE_Hook_DrawArrays)	qglDrawArrays = be_real_DrawArrays;
+	if (qglDrawElementsInstanced == BE_Hook_DrawElementsInstanced)	qglDrawElementsInstanced = be_real_DrawElementsInstanced;
+	if (qglMultiDrawElements == BE_Hook_MultiDrawElements)	qglMultiDrawElements = be_real_MultiDrawElements;
+	if (qglCopyTexImage2D == BE_Hook_CopyTexImage2D)	qglCopyTexImage2D = be_real_CopyTexImage2D;
+	if (qglCopyTexSubImage2D == BE_Hook_CopyTexSubImage2D)	qglCopyTexSubImage2D = be_real_CopyTexSubImage2D;
+	if (qglReadPixels == BE_Hook_ReadPixels)	qglReadPixels = be_real_ReadPixels;
+	if (qglClear == BE_Hook_Clear)	qglClear = be_real_Clear;
+	if (qglBlitFramebufferEXT == BE_Hook_BlitFramebuffer)	qglBlitFramebufferEXT = be_real_BlitFramebuffer;
+	be_tilehooks = false;
+#endif
+	return had;
 }
 
 void GLBE_PassStats_FrameEnd(void)
@@ -4042,6 +4080,13 @@ static qboolean GLBE_PaneCopyRect(int vwidth, int vheight, int *rx, int *ry, int
 	return true;
 }
 
+/*FTESurf: TBDR: a 2D pass that reads the screen, the screen being a layer of its own this frame (gl_rmain.c
+GL_ScreenLayer_Read): $currentrender is that layer, no copy of the window*/
+static texid_t be_screenread;
+void GLBE_ScreenReadFrom(texid_t tex)
+{
+	be_screenread = tex;
+}
 static void T_Gen_CurrentRender(int tmu, qboolean pane)
 {
 	int vwidth, vheight;
@@ -4050,6 +4095,11 @@ static void T_Gen_CurrentRender(int tmu, qboolean pane)
 	GLenum fmt;
 	qboolean msread;
 	int rx, ry, rw, rh;	//FTESurf Patch 2198
+	if (TEXVALID(be_screenread))
+	{
+		GL_MTBind(tmu, GL_TEXTURE_2D, be_screenread);
+		return;
+	}
 	//FTESurf Patch 866: bind the last copy rather than leave the unit holding whatever it had.
 	if (r_refdef.recurse)
 	{
@@ -11304,14 +11354,16 @@ static qboolean GLBE_GenerateBatchTextures(batch_t *batch, shader_t *bs)
 				shaderstate.tex_reflection[r_refdef.recurse]->width, shaderstate.tex_reflection[r_refdef.recurse]->height, GLBE_ReflectMSAA_Samples());
 		GL_ViewportUpdate();
 		GL_ForceDepthWritable();
-		qglClearColor(0, 0, 0, 1);
-		qglClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		//FTESurf: TBDR: at its first draw (GLBE_DeferFullClear): the view's own shadow atlas comes first (Sh_PrepareShadowMaps,
+		//in its GLBE_DrawWorld), and a clear issued now was a render pass of its own, stored and loaded back after the atlas
+		GLBE_DeferFullClear(BEPASS_COLOUR|BEPASS_DEPTH, 0, 0, 0, 1);
 		GLBE_CaptureLog(batch, cs, "reflect", cb);
 		BE_StampCapture(BE_CAPREFL);
 		be_watercapture++;
 		r_capturenoents = cs->reflectnoents && !r_waterforcereflectentities.ival;	//Patch 868
 		r_capturemergevis = cb != batch;
 		GLR_DrawPortal(cb, cl.worldmodel->batches, NULL, 1);
+		GLBE_FlushPendingClear();	//nothing drawn (a refused capture): it is still cleared
 		memcpy(reflproj, r_portalproj, sizeof(reflproj));
 		r_capturemergevis = false;
 		r_capturenoents = 0;
@@ -11354,8 +11406,7 @@ static qboolean GLBE_GenerateBatchTextures(batch_t *batch, shader_t *bs)
 			GL_ViewportUpdate();
 
 			GL_ForceDepthWritable();
-			qglClearColor(0, 0, 0, 1);
-			qglClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			GLBE_DeferFullClear(BEPASS_COLOUR|BEPASS_DEPTH, 0, 0, 0, 1);	//FTESurf: TBDR: at its first draw, after the view's shadow atlas
 			if (bs->flags&SHADER_HASPORTAL)
 			{
 				//FTESurf Patch 1719 review: a door renders into this level's refraction target (and maybe its depth);
@@ -11429,6 +11480,7 @@ static qboolean GLBE_GenerateBatchTextures(batch_t *batch, shader_t *bs)
 				GLR_DrawPortal(cb, cl.worldmodel->batches, NULL, ((cf & SHADER_HASREFRACTDEPTH)?3:2));	//fixme
 				be_watercapture--;
 			}
+			GLBE_FlushPendingClear();	//nothing drawn (a refused capture): it is still cleared
 			if (refractfbo == &shaderstate.fbo_refract[r_refdef.recurse][1])
 				GLBE_InvalidateAttachments(BEPASS_DEPTH|BEPASS_STENCIL);	//renderbuffer depth: nobody reads it, no store
 			GLBE_FBO_Pop(oldfbo);
@@ -11486,14 +11538,14 @@ static qboolean GLBE_GenerateBatchTextures(batch_t *batch, shader_t *bs)
 		r_refdef.pxrect.maxheight = shaderstate.fbo_ripple[r_refdef.recurse].rb_size[1];
 		GL_ViewportUpdate();
 
-		qglClearColor(0, 0, 0, 1);
-		qglClear(GL_COLOR_BUFFER_BIT);
+		GLBE_DeferFullClear(BEPASS_COLOUR, 0, 0, 0, 1);	//FTESurf: TBDR: at its first draw (nothing between them now, but alike)
 
 //		r_refdef.waterheight = DotProduct(batch->mesh[0]->xyz_array[0], batch->mesh[0]->normals_array[0]);
 
 		r_refdef.recurse+=1; //paranoid, should stop potential infinite loops
 		GLBE_SubmitMeshes(cl.worldmodel->batches, SHADER_SORT_RIPPLE, SHADER_SORT_RIPPLE);
 		r_refdef.recurse-=1;
+		GLBE_FlushPendingClear();	//nothing drawn: it is still cleared
 		GLBE_FBO_Pop(oldfbo);
 
 		r_refdef.vrect = orect;
@@ -17408,6 +17460,41 @@ static void GLBE_WaterViewsPrecapture(void)
 	GLBE_GenerateBatchTextures(b, b->shader);	//the batches after it find it done ("shared")
 	GLBE_SelectEntity(&r_worldentity);
 }
+#ifdef RTLIGHTS
+/*FTESurf: TBDR: what a view draws off its target before its colour pass: the realtime lights' shadow maps (Sh_DrawLights
+then draws each light from its own map without leaving the view's render pass), the sun rays' mask and rays (light-free,
+as the maps), and the fake shadows' sun, last: its generator leaves its sun selected for the colour pass*/
+static void GLBE_ViewPrepasses(int midflush)
+{
+	int budgetprev;
+	RSpeedLocals();
+	if (!(r_refdef.flags & RDF_WORLDONLY))
+	{
+		budgetprev = GLBudget_Push(GPUB_SHADOWS);
+		Sh_PrepareShadowMaps(r_refdef.scenevis);
+		Sh_PrepareCrepuscular();
+		GLBudget_Pop(budgetprev);
+	}
+	if (r_fakeshadows)
+	{
+		//nettest: Sh_GenerateFakeShadows used to sit OUTSIDE every RSPEED_ bucket -- the
+		//nearest RSpeedRemark() is the one below, AFTER it.  Its cost (the sun cascades, the
+		//per-prop lamp cells and their paired world cells, plus all the per-caster
+		//classification and lamp scoring) was therefore counted in Total refresh and CSQC
+		//Drawing but attributed to NOTHING.  The sub-buckets simply did not sum to the
+		//total, and on a prop-dense map the missing slice was the LARGEST single line in
+		//the frame -- bigger than Opaque Batches -- which made r_speeds actively
+		//misleading about where the time went.  Read it as "Shadow generation".
+		RSpeedRemark();
+		budgetprev = GLBudget_Push(GPUB_SHADOWS);
+		Sh_GenerateFakeShadows();
+		GLBudget_Pop(budgetprev);
+		RSpeedEnd(RSPEED_FAKESHADOWS);
+		if (midflush & 1)
+			qglFlush();	//FTESurf Patch 2147: the GPU starts on the shadow passes
+	}
+}
+#endif
 void GLBE_DrawWorld (batch_t **worldbatches)
 {
 	int midflush = r_refdef.recurse ? 0 : BE_MidFrameFlushMask();	//FTESurf Patch 2147: the main view only
@@ -17424,6 +17511,7 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 	batch_t **ob = shaderstate.mbatches;
 	qboolean ownedwas;	//FTESurf Patch 780: polymodeowned across a pass
 	int budgetprev;	//FTESurf Patch 782
+	qboolean prepassed = false;	//FTESurf: TBDR: GLBE_ViewPrepasses done before the 3D sky
 	RSpeedLocals();
 	shaderstate.mbatches = batches;
 
@@ -17476,6 +17564,19 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 
 	GLBE_UpdateLightmaps();
 	GLBE_WaterViewsBegin(worldbatches);	//FTESurf Patch 879
+#ifdef RTLIGHTS
+	//FTESurf: TBDR: before the 3D sky as well, which draws into this view's target (its own are made inside it, in targets
+	//of its level, and its fake shadows' sun in a map of its own: gl_shadow.c sh_sunmaps)
+	if (worldbatches && !r_lightprepass && GLBE_TileRenderer())
+	{
+		GLBE_ViewPrepasses(midflush);
+		prepassed = true;
+		//and the water's views (GLBE_WaterViewsPrecapture), which come before the view's colour pass too
+		GLBE_SelectEntity(&r_worldentity);
+		BE_SelectMode(BEM_STANDARD);	//(GLBE_GenerateBatchTextures captures in these modes only)
+		GLBE_WaterViewsPrecapture();
+	}
+#endif
 	if (worldbatches)
 	{
 		//FTESurf Patch 868: a water capture shows the 2D skybox, not the 3D sky (r_waterskyroom), as
@@ -17509,6 +17610,10 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 					qglClear(GL_DEPTH_BUFFER_BIT);
 					r_refdef.flags |= RDF_SKIPSKY;
 					r_vs_skydrawn++;
+#ifdef RTLIGHTS
+					if (prepassed && r_fakeshadows)
+						Sh_NestedViewDone();	//FTESurf: TBDR: this view's sun selected again (the sky room's lights took its place)
+#endif
 					break;
 				}
 			}
@@ -17550,33 +17655,8 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 #endif
 		{
 #ifdef RTLIGHTS
-			//FTESurf: TBDR: the realtime lights' shadow maps, before anything is drawn into the view (Sh_DrawLights then draws
-			//each light from its own map without leaving the view's render pass); before the fake shadows' generator, which
-			//leaves its sun selected for the colour pass
-			if (worldbatches && !(r_refdef.flags & RDF_WORLDONLY))
-			{
-				budgetprev = GLBudget_Push(GPUB_SHADOWS);
-				Sh_PrepareShadowMaps(r_refdef.scenevis);
-				GLBudget_Pop(budgetprev);
-			}
-			if (r_fakeshadows)
-			{
-				//nettest: Sh_GenerateFakeShadows used to sit OUTSIDE every RSPEED_ bucket -- the
-				//nearest RSpeedRemark() is the one below, AFTER it.  Its cost (the sun cascades, the
-				//per-prop lamp cells and their paired world cells, plus all the per-caster
-				//classification and lamp scoring) was therefore counted in Total refresh and CSQC
-				//Drawing but attributed to NOTHING.  The sub-buckets simply did not sum to the
-				//total, and on a prop-dense map the missing slice was the LARGEST single line in
-				//the frame -- bigger than Opaque Batches -- which made r_speeds actively
-				//misleading about where the time went.  Read it as "Shadow generation".
-				RSpeedRemark();
-				budgetprev = GLBudget_Push(GPUB_SHADOWS);
-				Sh_GenerateFakeShadows();
-				GLBudget_Pop(budgetprev);
-				RSpeedEnd(RSPEED_FAKESHADOWS);
-				if (midflush & 1)
-					qglFlush();	//FTESurf Patch 2147: the GPU starts on the shadow passes
-			}
+			if (!prepassed)
+				GLBE_ViewPrepasses(midflush);
 #endif
 			GLBE_SelectEntity(&r_worldentity);
 
@@ -17584,7 +17664,7 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 				BE_SelectMode(BEM_DEPTHDARK);
 			else
 				BE_SelectMode(BEM_STANDARD);
-			if (worldbatches)
+			if (worldbatches && !prepassed)
 				GLBE_WaterViewsPrecapture();
 
 			RSpeedRemark();

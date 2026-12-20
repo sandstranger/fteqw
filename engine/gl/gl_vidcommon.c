@@ -2585,11 +2585,14 @@ static const char *glsl_hdrs[] =
 							"s/=9.0;\n"
 						"#endif\n"
 						"#if defined(FAKESHADOWS)||defined(ORTHO)\n"	//no cascaded shadow maps, so just fade shadows to 1 near the various edges of the shadow maps
-							"float d = shadowcoord.z;\n"
-							"d = max(d, shadowcoord.x);\n"
-							"d = max(d, 1.0-shadowcoord.x);\n"
-							"d = max(d, shadowcoord.y);\n"
-							"d = max(d, 1.0-shadowcoord.y);\n"
+							//FTESurf: TBDR: the map's own coordinates, not its place in the shadow atlas (there they were all near an edge:
+							//an ortho light's shadows faded out everywhere once its map was premade)
+							"vec3 edgecoord = ShadowmapCoordLocal(cubeproj);\n"
+							"float d = edgecoord.z;\n"
+							"d = max(d, edgecoord.x);\n"
+							"d = max(d, 1.0-edgecoord.x);\n"
+							"d = max(d, edgecoord.y);\n"
+							"d = max(d, 1.0-edgecoord.y);\n"
 							"if (d > 0.7)\n"
 								"s = mix(s, 1.0, min(1.0,10.0*(d-0.7)));\n"
 						"#endif\n"
@@ -4276,9 +4279,13 @@ void GL_ForgetPointers(void)
 }
 
 //the vid routines have initialised a window, and now they are giving us a reference to some of of GetProcAddress to get pointers to the funcs.
+//r_passtrace: the render passes a tile based GPU runs for a frame, counted on the phone (the qgl pointers above)
+#include "gl_passtrace.inc"
+
 qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name))
 {
 #ifndef GL_STATIC
+	PT_ContextReset(getglfunction);	//(the pointers below are loaded anew: r_passtrace hooks them again at the next swap)
 	qglBindTexture		= (void *)getglcore("glBindTexture");	//for compleateness. core in 1.1. needed by fte.
 	qglBlendFunc		= (void *)getglcore("glBlendFunc");
 	qglClear			= (void *)getglcore("glClear");

@@ -941,6 +941,7 @@ void GLVID_SwapBuffers (void)
 	{
 #ifdef OPENGL_SDL
 	case QR_OPENGL:
+		GL_PassTrace_EndFrame();	//r_passtrace (gl_passtrace.inc): the frame's render passes
 #if SDL_VERSION_ATLEAST(2,0,0)
 		if (vid_vsync.modified)
 		{

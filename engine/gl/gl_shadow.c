@@ -51,12 +51,32 @@ static void SHM_Shutdown(void);
 extern qboolean r_pushdepth;
 #endif
 
-texid_t crepuscular_texture_id;
-fbostate_t crepuscular_fbo;
 shader_t *crepuscular_shader;
 //FTESurf: tile gpus: the rays worked out at the mask's size (Sh_DrawCrepuscularLight)
-static fbostate_t crepuscular_rays_fbo;
 static shader_t *crepuscular_rays_shader, *crepuscular_add_shader;
+#ifdef GLQUAKE
+/*FTESurf: TBDR: a view's sun rays (the r_sun_colour sun, the LFLAG_CREPUSCULAR lights) were made in the middle of its
+colour pass: the sky mask and the rays at the mask's size each a pass of their own, and the view's target loaded back
+after them. The mask holds no light (sky or black), so it and each light's rays are made before the view's colour pass
+(Sh_PrepareCrepuscular, from GLBE_DrawWorld with the premade shadow maps), in targets of the view's nesting level (a
+water view's are made in the middle of its outer view's making); the light pass only adds them onto the view.*/
+#define CREP_LIGHTS 4
+typedef struct
+{
+	texid_t mask;
+	fbostate_t maskfbo;
+	int w, h;				//the mask texture's size
+	qboolean made;			//this view's mask and its lights' rays are made (Sh_PrepareCrepuscular)
+	int nlights;
+	struct
+	{
+		const dlight_t *key;	//NULL: the r_sun_colour sun
+		texid_t rays;			//r_nulltex: the add works them out from the mask (r_sun_crepuscular_scale 1)
+		fbostate_t fbo;
+	} light[CREP_LIGHTS];
+} crepview_t;
+static crepview_t crep_views[R_MAX_RECURSE];
+#endif
 
 cvar_t r_shadow_shadowmapping_nearclip = CVAR("r_shadow_shadowmapping_nearclip", "1");
 cvar_t r_shadow_shadowmapping_bias = CVAR("r_shadow_shadowmapping_bias", "0.03");
@@ -102,7 +122,7 @@ cvar_t r_shadow_shadowmapping_precision		= CVARD ("r_shadow_shadowmapping_precis
 static cvar_t r_shadow_shadowmapping_depthbits		= CVARD ("r_shadow_shadowmapping_depthbits", "16", "Shadowmap depth bits. 16, 24, or 32.");
 static cvar_t r_shadow_culling					= CVARD ("r_shadow_culling", "1", "Realtime lights draw only the world faces the view draws, skip the models whose shadow cannot show in the view and the lights nothing seen receives (out of the view, hidden by the world, or lighting nothing drawn).");
 static cvar_t r_shadow_multilight				= CVARD ("r_shadow_multilight", "1", "OpenGL ES 3: the world faces several realtime lights reach are drawn once for up to 8 of them (point and spot lights with shadow maps made before the view, or no shadows), not once a light. 0: a draw a light.");
-static cvar_t r_shadow_shadowmapping_premade		= CVARD ("r_shadow_shadowmapping_premade", "64", "OpenGL ES: make the realtime lights' shadow maps before drawing the view, in up to this many MB of depth textures of their own, so a tile based GPU draws the view in one go (0: each light makes its map just before its own pass, which on such a GPU stores the whole view and loads it back every light).");
+static cvar_t r_shadow_shadowmapping_premade		= CVARD ("r_shadow_shadowmapping_premade", "128", "OpenGL ES: make the realtime lights' shadow maps before drawing the view, in up to this many MB of depth textures of their own (taken as the lights need it: 4096 wide, 8192 when that is not enough), so a tile based GPU draws the view in one go (0: each light makes its map just before its own pass, which on such a GPU stores the whole view and loads it back every light).");
 //nettest: default is the ericw-tools LIGHT default sun (worldspawn "_sun_mangle" "230 -65 0"
 //-> toward-sun), so the r_shadows 2 fake shadows fall the same way as the baked lightmap on
 //maps without an env_sun (env_sun stuffs this per map when present).
@@ -297,13 +317,20 @@ flushes textures so they can be regenerated at the real size
 void Sh_Reset(void)
 {
 #ifdef GLQUAKE
-	if (crepuscular_texture_id)
+	int lev, i;
+	for (lev = 0; lev < R_MAX_RECURSE; lev++)
 	{
-		Image_DestroyTexture(crepuscular_texture_id);
-		crepuscular_texture_id = r_nulltex;
+		crepview_t *cv = &crep_views[lev];
+		if (TEXVALID(cv->mask))
+			Image_DestroyTexture(cv->mask);
+		cv->mask = r_nulltex;
+		cv->w = cv->h = 0;
+		cv->made = false;
+		GLBE_FBO_Destroy(&cv->maskfbo);
+		for (i = 0; i < CREP_LIGHTS; i++)
+			GLBE_FBO_Destroy(&cv->light[i].fbo);
 	}
-	GLBE_FBO_Destroy(&crepuscular_fbo);
-	GLBE_FBO_Destroy(&crepuscular_rays_fbo);
+	crepuscular_shader = NULL;	//registered again with the mask (Sh_CrepShaders)
 #endif
 }
 static void Sh_FlushMapLights(void);
@@ -2860,6 +2887,8 @@ qboolean Sh_GenShadowMap (dlight_t *l, int lighttype, vec3_t axis[3], qbyte *lvi
 	int f,lf;
 	float oprojs[16], oprojv[16], oview[16];
 	pxrect_t oprect;
+	mplane_t ofrustum[countof(r_refdef.frustum)];
+	int ofrustumplanes;
 	shadowmesh_t *smesh;
 	int sidevisible;
 	int oldflip = r_refdef.flipcull;
@@ -2949,6 +2978,11 @@ qboolean Sh_GenShadowMap (dlight_t *l, int lighttype, vec3_t axis[3], qbyte *lvi
 	memcpy(oprojv, r_refdef.m_projection_view, sizeof(oprojv));
 	memcpy(oview, r_refdef.m_view, sizeof(oview));
 	oprect = r_refdef.pxrect;
+	//FTESurf: the view's culling planes as they are, a reflection's or a portal's clip plane too (R_SetFrustum below makes
+	//the camera's alone: the lights after the first map of a water view were culled without it, and its premade round,
+	//before any map, with it - a light it left out made its map in the middle of the view's pass)
+	memcpy(ofrustum, r_refdef.frustum, sizeof(ofrustum));
+	ofrustumplanes = r_refdef.frustum_numplanes;
 	if (lighttype & LSHADER_FAKESHADOWS)
 		smesh = NULL;
 	else
@@ -3025,6 +3059,8 @@ qboolean Sh_GenShadowMap (dlight_t *l, int lighttype, vec3_t axis[3], qbyte *lvi
 	r_refdef.colourmask = oldcolourmask;
 	r_refdef.externalview = oldexternalview;
 	R_SetFrustum(r_refdef.m_projection_std, r_refdef.m_view);
+	memcpy(r_refdef.frustum, ofrustum, sizeof(ofrustum));
+	r_refdef.frustum_numplanes = ofrustumplanes;
 
 	switch(qrenderer)
 	{
@@ -6021,14 +6057,25 @@ void Sh_DrawFakeShadowAtlasOverlay(void)
   shadows look and hold still the same, in the smallest of 256, 512, .. r_shadows_res that holds them. With none in view
   there is no pass and the surfaces draw without the shadow permutation. The views inside this one (reflections,
   refractions, portals) use the same map.*/
-static struct
+static struct sunmap_s
 {
 	qboolean live;		//the current view has shadows
 	int frame;			//host_framecount the map was drawn
 	int size, want;		//its side in texels, and what the casters have asked for since it was last too small
 	int oversized;		//frames it has been larger than needed
 	vec3_t centre;		//what the plain map would have been centred on: the shadows fade with the distance from here
-} sh_sunmap;
+} sh_sunmaps[2];
+/*FTESurf: TBDR: two of them: [0] the main view's, [1] the 3D sky room's (its views and theirs, from r_skyroomlevel on),
+  in a light and an atlas of its own (SH_SKYSUNATLAS). The sky room draws into the view's target, so the view's map is made
+  before it (GLBE_DrawWorld): a sky room that made its own into the view's atlas and light would leave the view shading
+  from the sky room's casters, and it cannot share the view's (fitted to other casters, a world away).*/
+static dlight_t r_fakelight_sky;
+#define SH_SKYSUNATLAS 10
+static int Sh_SunTree(void)
+{
+	extern int r_skyroomlevel;
+	return (r_skyroomlevel >= 0 && r_refdef.recurse >= r_skyroomlevel) ? 1 : 0;
+}
 
 qboolean Sh_SunMapFitted(void)
 {
@@ -6037,20 +6084,23 @@ qboolean Sh_SunMapFitted(void)
 //does a surface drawn now need to look for the sun's shadows at all?
 qboolean Sh_SunMapLive(void)
 {
-	return sh_sunmap.live || !Sh_SunMapFitted();
+	return !Sh_SunMapFitted() || sh_sunmaps[Sh_SunTree()].live;
 }
-static void Sh_SunMapSelect(dlight_t *l)
+static void Sh_SunMapSelect(int tree)
 {
-	GLBE_UseShadowAtlas(2);
+	dlight_t *l = tree ? &r_fakelight_sky : &r_fakelight;
+	GLBE_UseShadowAtlas(tree ? SH_SKYSUNATLAS : 2);
 	GLBE_SetFakeShadowCount(1);
-	GLBE_SetupForShadowMap(l, sh_sunmap.size, sh_sunmap.size, 1);
+	GLBE_SetupForShadowMap(l, sh_sunmaps[tree].size, sh_sunmaps[tree].size, 1);
 	r_shadow_orthodepth = max(16, r_shadows_distance.value);	//the plain map's depth range: bias and throwfade are fractions of it
 	BE_SelectDLight(l, vec3_origin, l->axis, LSHADER_SMAP|LSHADER_ORTHO);
 	r_shadow_orthodepth = 0;
-	GLBE_SetSunMapFade(sh_sunmap.centre, l->radius / max(16, r_shadows_distance.value));
+	GLBE_SetSunMapFade(sh_sunmaps[tree].centre, l->radius / max(16, r_shadows_distance.value));
 }
-static void Sh_GenerateSunMap(dlight_t *l)
+static void Sh_GenerateSunMap(int tree)
 {
+	dlight_t *l = tree ? &r_fakelight_sky : &r_fakelight;
+	struct sunmap_s *sm = &sh_sunmaps[tree];
 	float range = max(16, r_shadows_distance.value);
 	int res = bound(256, r_shadows_res.ival, 8192);
 	float texel, reach, thrown, lo[3], hi[3], oprojs[16], oprojv[16], oview[16];
@@ -6068,13 +6118,13 @@ static void Sh_GenerateSunMap(dlight_t *l)
 	thrown = (r_shadows_throwfade.value > 0) ? r_shadows_throwfade.value*2*range : 2*range;	//and this far behind the caster
 	fs_slotcount = 1;
 	fs_curslot = -1;
-	sh_sunmap.live = false;
+	sm->live = false;
 
 	l->radius = range;
 	l->flags = LFLAG_SHADOWMAP|LFLAG_ORTHO;
 	l->rebuildcache = true;
 	Sh_OrthoAlignToFrustum(l, res);
-	VectorCopy(l->origin, sh_sunmap.centre);
+	VectorCopy(l->origin, sm->centre);
 
 	if (sh_maxsuncasters < cl_maxvisedicts)
 	{
@@ -6103,7 +6153,7 @@ static void Sh_GenerateSunMap(dlight_t *l)
 		if ((ent->model->engineflags & MDLF_FLAME) || !Sh_FakeShadowFilter(i))
 			continue;
 		r = RadiusFromBounds(ent->model->mins, ent->model->maxs) * ((ent->scale > 0) ? ent->scale : 1);
-		VectorSubtract(ent->origin, sh_sunmap.centre, org);
+		VectorSubtract(ent->origin, sm->centre, org);
 		for (j = 0; j < 3; j++)
 			d[j] = DotProduct(org, l->axis[j]);
 		if (fabs(d[1]) - r > reach || fabs(d[2]) - r > reach)
@@ -6155,13 +6205,13 @@ static void Sh_GenerateSunMap(dlight_t *l)
 	for (size = 256; size < need && size < res; size *= 2)
 		;
 	size = min(size, res);
-	if (size >= sh_sunmap.size || sh_sunmap.size > res)
-		sh_sunmap.oversized = 0;
-	else if (++sh_sunmap.oversized < 120)
-		size = sh_sunmap.size;	//a new texture is not free either: smaller only once it has been enough for a while
+	if (size >= sm->size || sm->size > res)
+		sm->oversized = 0;
+	else if (++sm->oversized < 120)
+		size = sm->size;	//a new texture is not free either: smaller only once it has been enough for a while
 	else
-		sh_sunmap.oversized = 0;
-	sh_sunmap.size = size;
+		sm->oversized = 0;
+	sm->size = size;
 
 	if (need > size)
 		VectorClear(at);		//they reach further than the whole map: the plain map then
@@ -6174,7 +6224,7 @@ static void Sh_GenerateSunMap(dlight_t *l)
 			at[0] = 0;
 	}
 	l->radius = 0.5f*size*texel;
-	VectorCopy(sh_sunmap.centre, l->origin);
+	VectorCopy(sm->centre, l->origin);
 	for (j = 0; j < 3; j++)
 		VectorMA(l->origin, at[j], l->axis[j], l->origin);
 	VectorCopy(l->origin, at);
@@ -6183,8 +6233,9 @@ static void Sh_GenerateSunMap(dlight_t *l)
 	if (r_shadow_shadowmapping_depthbits.ival >= 32 && sh_config.texfmt[PTI_DEPTH32])		fmt = PTI_DEPTH32;
 	else if (r_shadow_shadowmapping_depthbits.ival >= 24 && sh_config.texfmt[PTI_DEPTH24])	fmt = PTI_DEPTH24;
 	else																					fmt = PTI_DEPTH16;
-	Sh_FakeAtlasSpoiled();
-	if (!GLBE_BeginShadowMap(2, size, size, fmt, &restorefbo))
+	if (!tree)
+		Sh_FakeAtlasSpoiled();	//(the sky room's is an atlas of its own)
+	if (!GLBE_BeginShadowMap(tree ? SH_SKYSUNATLAS : 2, size, size, fmt, &restorefbo))
 	{
 		fs_sunpass = false;
 		return;
@@ -6195,7 +6246,7 @@ static void Sh_GenerateSunMap(dlight_t *l)
 	oprect = r_refdef.pxrect;
 	r_refdef.externalview = true;	//never any viewmodels
 
-	Sh_SunMapSelect(l);
+	Sh_SunMapSelect(tree);
 	Matrix4x4_CM_Orthographic(r_refdef.m_projection_std, -l->radius, l->radius, l->radius, -l->radius, -range, range);
 	memcpy(r_refdef.m_projection_view, r_refdef.m_projection_std, sizeof(r_refdef.m_projection_view));
 	RQuantAdd(RQUANT_SHADOWSIDES, 1);
@@ -6218,8 +6269,8 @@ static void Sh_GenerateSunMap(dlight_t *l)
 	GLBE_EndShadowMap(restorefbo);
 	GL_ViewportUpdate();
 
-	sh_sunmap.live = true;
-	sh_sunmap.frame = host_framecount;
+	sm->live = true;
+	sm->frame = host_framecount;
 }
 #endif
 
@@ -6234,10 +6285,13 @@ void Sh_GenerateFakeShadows(void)	//generates shadowmaps and selects the dlight,
 	qboolean srccascades = false;	//FTESurf Patch 1762
 
 #ifdef GLQUAKE
-	if (Sh_SunMapFitted() && r_refdef.recurse && sh_sunmap.frame == host_framecount)
-	{	//inside the main view: its shadows
-		if (sh_sunmap.live)
-			Sh_SunMapSelect(l);
+	int tree = Sh_SunMapFitted() ? Sh_SunTree() : 0;
+	if (tree)
+		l = &r_fakelight_sky;	//FTESurf: TBDR: the 3D sky room's own (sh_sunmaps)
+	if (Sh_SunMapFitted() && r_refdef.recurse && sh_sunmaps[tree].frame == host_framecount)
+	{	//inside the view that made its map this frame (the main view, the sky room): its shadows
+		if (sh_sunmaps[tree].live)
+			Sh_SunMapSelect(tree);
 		return;
 	}
 #endif
@@ -6257,7 +6311,7 @@ void Sh_GenerateFakeShadows(void)	//generates shadowmaps and selects the dlight,
 #ifdef GLQUAKE
 	if (Sh_SunMapFitted())
 	{
-		Sh_GenerateSunMap(l);
+		Sh_GenerateSunMap(tree);
 		return;
 	}
 #endif
@@ -6401,9 +6455,10 @@ void Sh_NestedViewDone(void)
 	int cx, cy, csize, txsize = sh_viewcascades.txsize;
 	vec3_t sundir;
 	if (Sh_SunMapFitted())
-	{
-		if (!r_refdef.recurse && sh_sunmap.live)
-			Sh_SunMapSelect(&r_fakelight);	//the nested view's own lights may have taken its place
+	{	//FTESurf: the map of the view's tree (sh_sunmaps), the 3D sky room's views too, as every view of it shades from it
+		int tree = Sh_SunTree();
+		if (sh_sunmaps[tree].live && sh_sunmaps[tree].frame == host_framecount)
+			Sh_SunMapSelect(tree);	//the nested view's own lights may have taken its place
 		return;
 	}
 	if (r_refdef.recurse || !r_shadows_portalatlas.ival || !sh_viewcascades.valid ||
@@ -6577,7 +6632,7 @@ static void Sh_DrawShadowMapLight(dlight_t *l, vec3_t colour, vec3_t axis[3], qb
 		//a light with no cache of its own (a dynamic one) left its lit faces in the shared temporary mesh, which the next
 		//premade light's made again: its own again, as Sh_GenShadowMap would have just made them
 		if (l->rebuildcache)
-			SHM_BuildShadowMesh(l, lvis, SMT_SHADOWMAP);
+			SHM_BuildShadowMesh(l, lvis, (lighttype & LSHADER_ORTHO)?SMT_ORTHO:SMT_SHADOWMAP);	//(as Sh_GenShadowMap made it)
 	}
 	else
 #endif
@@ -7837,68 +7892,99 @@ static void Sh_DrawShadowlessLight(dlight_t *dl, vec3_t colour, vec3_t axis[3], 
 	Sh_DrawEntLighting(dl, colour, vvis, lshaderflags == LSHADER_STANDARD);
 }
 
-void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
-{
-#ifdef VKQUAKE
-	if (qrenderer == QR_VULKAN)
-	{
-		VKBE_DrawCrepuscularLight(dl, colours);
-		return;
-	}
-#endif
 #ifdef GLQUAKE
-	{
-	int oldfbo;
-	int cwidth, cheight;
+static mesh_t crep_mesh;
+static vecV_t crep_xyz[4] =
+{	//nettest: clip-space fullscreen quad.  The z is OVERWRITTEN each call (Sh_CrepAdd) from
+	//r_sun_occludedepth so the composite's forced depth test occludes the rays on near
+	//geometry (the first-person viewmodel).  See ENGINE_PATCHES Patch 76.
+	{-1,-1,-1},
+	{-1,1,-1},
+	{1,1,-1},
+	{1,-1,-1}
+};
+static vec2_t crep_tc[4] =
+{
+	{0,0},
+	{0,1},
+	{1,1},
+	{1,0}
+};
+static index_t crep_idx[6] =
+{
+	0,1,2,
+	0,2,3
+};
+static crepview_t *Sh_CrepView(void)
+{
+	return &crep_views[bound(0, r_refdef.recurse, R_MAX_RECURSE-1)];
+}
+static void Sh_CrepShaders(void)
+{
+	if (crepuscular_shader)
+		return;
+	/*FIXME: requires npot*/
+	crepuscular_shader = R_RegisterShader("crepuscular_screen", SUF_NONE,
+		"{\n"
+			"program crepuscular_rays\n"
+			"{\n"
+				"map $sourcecolour\n"
+				"blend add\n"
+			"}\n"
+		"}\n"
+		);
+
+	//FTESurf: tile gpus: the rays into a target of the mask's size (no blend: every pixel is written), that target added
+	//onto the scene (one tap a pixel, the same depth test)
+	crepuscular_rays_shader = R_RegisterShader("crepuscular_rays_pass", SUF_NONE,
+		"{\n"
+			"program crepuscular_rays\n"
+			"{\n"
+				"map $sourcecolour\n"
+				"nodepthtest\n"
+			"}\n"
+		"}\n"
+		);
+	crepuscular_add_shader = R_RegisterShader("crepuscular_rays_add", SUF_NONE,
+		"{\n"
+			"program crepuscular_rays#COMPOSITE\n"
+			"{\n"
+				"map $sourcecolour\n"
+				"blend add\n"
+			"}\n"
+		"}\n"
+		);
+	crep_mesh.numindexes = 6;
+	crep_mesh.numvertexes = 4;
+	crep_mesh.xyz_array = crep_xyz;
+	crep_mesh.st_array = crep_tc;
+	crep_mesh.indexes = crep_idx;
+}
+
+/*
+a crepuscular light (seriously, that's the correct spelling) is one that gives 'god rays', rather than regular light.
+our implementation doesn't cast shadows. this allows it to actually be outside the map, and to shine through cloud layers in the sky.
+we could cast shadows if the light was actually inside, I suppose.
+Anyway, its done using an FBO, where everything but the sky is black (stuff that occludes the sky is black too).
+which is then blitted onto the screen in 2d-space.
+FTESurf: the view's mask, and the rays of the lights given (their colours) at the mask's size, into the targets of the
+view's level (cv)
+*/
+static qboolean Sh_CrepMake(crepview_t *cv, dlight_t **dls, vec3_t *colours, int n)
+{
+	int oldfbo, cwidth, cheight, i;
 	float cscale;
 	vrect_t crep_orect;
 	pxrect_t crep_oprect;
-	static int crep_w = 0, crep_h = 0;
-	texid_t raystex = r_nulltex;
 	uploadfmt_t raysfmt;
-	static mesh_t mesh;
-	image_t *oldsrccol;
-	static vecV_t xyz[4] =
-	{	//nettest: clip-space fullscreen quad.  The z is OVERWRITTEN each call (below) from
-		//r_sun_occludedepth so the composite's forced depth test occludes the rays on near
-		//geometry (the first-person viewmodel).  See ENGINE_PATCHES Patch 76.
-		{-1,-1,-1},
-		{-1,1,-1},
-		{1,1,-1},
-		{1,-1,-1}
-	};
-	static vec2_t tc[4] =
-	{
-		{0,0},
-		{0,1},
-		{1,1},
-		{1,0}
-	};
-	static index_t idx[6] =
-	{
-		0,1,2,
-		0,2,3
-	};
-	if (qrenderer != QR_OPENGL)
-		return;
+	char name[64];
+	int lev = cv - crep_views;
 
-	mesh.numindexes = 6;
-	mesh.numvertexes = 4;
-	mesh.xyz_array = xyz;
-	mesh.st_array = tc;
-	mesh.indexes = idx;
-
-	/*
-	a crepuscular light (seriously, that's the correct spelling) is one that gives 'god rays', rather than regular light.
-	our implementation doesn't cast shadows. this allows it to actually be outside the map, and to shine through cloud layers in the sky.
-	we could cast shadows if the light was actually inside, I suppose.
-	Anyway, its done using an FBO, where everything but the sky is black (stuff that occludes the sky is black too).
-	which is then blitted onto the screen in 2d-space.
-	*/
-
-	/*requires an FBO, as stated above*/
-	if (!gl_config.ext_framebuffer_objects)
-		return;
+	cv->made = false;
+	cv->nlights = 0;
+	if (!gl_config.ext_framebuffer_objects || n < 1 || !cl.worldmodel)
+		return false;
+	n = min(n, CREP_LIGHTS);
 
 	//fixme: we should add an extra few pixels each side to the fbo, to avoid too much weirdness at screen edges.
 
@@ -7912,54 +7998,25 @@ void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
 	if (cwidth  < 1) cwidth  = 1;
 	if (cheight < 1) cheight = 1;
 
-	if (!crepuscular_texture_id)
+	Sh_CrepShaders();
+	if (!TEXVALID(cv->mask))
 	{
-		/*FIXME: requires npot*/
-		crepuscular_shader = R_RegisterShader("crepuscular_screen", SUF_NONE,
-			"{\n"
-				"program crepuscular_rays\n"
-				"{\n"
-					"map $sourcecolour\n"
-					"blend add\n"
-				"}\n"
-			"}\n"
-			);
-
-		//FTESurf: tile gpus: the rays into a target of the mask's size (no blend: every pixel is written), that target added
-		//onto the scene (one tap a pixel, the same depth test)
-		crepuscular_rays_shader = R_RegisterShader("crepuscular_rays_pass", SUF_NONE,
-			"{\n"
-				"program crepuscular_rays\n"
-				"{\n"
-					"map $sourcecolour\n"
-					"nodepthtest\n"
-				"}\n"
-			"}\n"
-			);
-		crepuscular_add_shader = R_RegisterShader("crepuscular_rays_add", SUF_NONE,
-			"{\n"
-				"program crepuscular_rays#COMPOSITE\n"
-				"{\n"
-					"map $sourcecolour\n"
-					"blend add\n"
-				"}\n"
-			"}\n"
-			);
-
-		crepuscular_texture_id = Image_CreateTexture("***crepusculartexture***", NULL, IF_LINEAR|IF_NOMIPMAP|IF_CLAMP|IF_NOGAMMA);
-		crep_w = crep_h = 0;	//force the (re)upload below
+		if (lev)
+			Q_snprintfz(name, sizeof(name), "***crepusculartexture%i***", lev);
+		cv->mask = Image_CreateTexture(lev?name:"***crepusculartexture***", NULL, IF_LINEAR|IF_NOMIPMAP|IF_CLAMP|IF_NOGAMMA);
+		cv->w = cv->h = 0;	//force the (re)upload below
 	}
 	//(re)size the mask texture to match the scene render target whenever it changes.
-	if (crep_w != cwidth || crep_h != cheight)
+	if (cv->w != cwidth || cv->h != cheight)
 	{
-		Image_Upload(crepuscular_texture_id, TF_RGBA32, NULL, NULL, cwidth, cheight, 1, IF_LINEAR|IF_NOMIPMAP|IF_CLAMP|IF_NOGAMMA);
-		crep_w = cwidth;
-		crep_h = cheight;
+		Image_Upload(cv->mask, TF_RGBA32, NULL, NULL, cwidth, cheight, 1, IF_LINEAR|IF_NOMIPMAP|IF_CLAMP|IF_NOGAMMA);
+		cv->w = cwidth;
+		cv->h = cheight;
 	}
 
 	BE_Scissor(NULL);
 
-	oldfbo = GLBE_FBO_Update(&crepuscular_fbo, FBO_RB_DEPTH, &crepuscular_texture_id, 1, r_nulltex, cwidth, cheight, 0);
+	oldfbo = GLBE_FBO_Update(&cv->maskfbo, FBO_RB_DEPTH, &cv->mask, 1, r_nulltex, cwidth, cheight, 0);
 	//the view drawn at the mask's size (as the ripple map does it): the same projection, a smaller viewport
 	crep_orect = r_refdef.vrect;
 	crep_oprect = r_refdef.pxrect;
@@ -7969,18 +8026,22 @@ void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
 	r_refdef.pxrect.x = r_refdef.pxrect.y = 0;
 	r_refdef.pxrect.width = cwidth;
 	r_refdef.pxrect.height = cheight;
-	r_refdef.pxrect.maxheight = crepuscular_fbo.rb_size[1];
+	r_refdef.pxrect.maxheight = cv->maskfbo.rb_size[1];
 	GL_ViewportUpdate();
 
 	GL_ForceDepthWritable();
-//	qglClearColor(0, 0, 0, 1);
-	qglClear(GL_DEPTH_BUFFER_BIT);
+	//FTESurf: TBDR: the colour too (was the depth alone): where nothing is drawn is no sky, no rays; and nothing to load
+	GLBE_DeferFullClear(BEPASS_COLOUR|BEPASS_DEPTH, 0, 0, 0, 1);
 
 	BE_SelectMode(BEM_CREPUSCULAR);
-	BE_SelectDLight(dl, colours, dl->axis, LSHADER_STANDARD);
+	BE_SelectDLight(dls[0], colours[0], dls[0]->axis, LSHADER_STANDARD);
+	//FTESurf: the view's matrices: made before the view's colour pass, the backend may still hold the last 2D drawing's
+	//(GLBE_DrawWorld sets the world entity without selecting it, so the world's batches would keep them)
+	GLBE_FlushProjection();
+	BE_SelectEntity(&r_worldentity);
 	GLBE_SubmitMeshes(cl.worldmodel->batches, SHADER_SORT_PORTAL, SHADER_SORT_BLEND);
+	GLBE_FlushPendingClear();	//nothing drawn: still black
 
-	oldsrccol = NULL;//shaderstate.tex_sourcecol;
 	BE_SelectMode(BEM_STANDARD);
 
 	//FTESurf: tile gpus: the rays are the mask smeared over a hundred taps towards the sun, as smooth as the mask: worked
@@ -7995,26 +8056,44 @@ void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
 	else
 		raysfmt = PTI_RGBA8;
 	GLBE_InvalidateAttachments(BEPASS_DEPTH|BEPASS_STENCIL);	//the mask's depth is done with: not stored
-	if (cscale < 1 && crepuscular_rays_shader && crepuscular_add_shader)	//(at full size a pass of its own would only add one)
-		raystex = R2D_RT_Configure("rt/$crepuscularrays", cwidth, cheight, raysfmt, RT_IMAGEFLAGS);
-	if (TEXVALID(raystex))
+	for (i = 0; i < n; i++)
 	{
-		GLBE_FBO_Update(&crepuscular_rays_fbo, 0, &raystex, 1, r_nulltex, cwidth, cheight, 0);
-		GLBE_InvalidateAttachments(BEPASS_COLOUR);	//every pixel is written: nothing to load
-		GLBE_FBO_Sources(crepuscular_texture_id, NULL);
-		xyz[0][2] = xyz[1][2] = xyz[2][2] = xyz[3][2] = 0;
-		BE_DrawMesh_Single(crepuscular_rays_shader, &mesh, NULL, 0);
+		texid_t raystex = r_nulltex;
+		cv->light[i].key = (dls[i]->flags & LFLAG_CREPUSCULAR) ? dls[i] : NULL;
+		if (cscale < 1 && crepuscular_rays_shader && crepuscular_add_shader)	//(at full size a pass of its own would only add one)
+		{
+			if (lev || i)
+				Q_snprintfz(name, sizeof(name), "rt/$crepuscularrays%i_%i", lev, i);
+			raystex = R2D_RT_Configure((lev || i)?name:"rt/$crepuscularrays", cwidth, cheight, raysfmt, RT_IMAGEFLAGS);
+		}
+		cv->light[i].rays = raystex;
+		if (TEXVALID(raystex))
+		{
+			GLBE_FBO_Update(&cv->light[i].fbo, 0, &raystex, 1, r_nulltex, cwidth, cheight, 0);
+			GLBE_InvalidateAttachments(BEPASS_COLOUR);	//every pixel is written: nothing to load
+			GLBE_FBO_Sources(cv->mask, NULL);
+			BE_SelectEntity(&r_worldentity);	//l_lightscreen: the light's world origin through the view's matrices, not the last entity's
+			BE_SelectDLight(dls[i], colours[i], dls[i]->axis, LSHADER_STANDARD);
+			crep_xyz[0][2] = crep_xyz[1][2] = crep_xyz[2][2] = crep_xyz[3][2] = 0;
+			BE_DrawMesh_Single(crepuscular_rays_shader, &crep_mesh, NULL, 0);
+		}
 	}
+	cv->nlights = n;
 
 	GLBE_FBO_Pop(oldfbo);
 	r_refdef.vrect = crep_orect;
 	r_refdef.pxrect = crep_oprect;
 	GL_ViewportUpdate();
-
-	GLBE_FBO_Sources(TEXVALID(raystex) ? raystex : crepuscular_texture_id, NULL);
-//	crepuscular_shader->defaulttextures.base = crepuscular_texture_id;
-	//shaderstate.tex_sourcecol = oldsrccol;
-
+	GLBE_FBO_Sources(NULL, NULL);
+	return true;
+}
+//the rays (or the mask, to work them out from) added onto the view
+static void Sh_CrepAdd(texid_t src, shader_t *shader, dlight_t *dl, float *colours)
+{
+	GLBE_FlushProjection();
+	BE_SelectEntity(&r_worldentity);	//(the full rays work out l_lightscreen here: the view's matrices, not the last light's entity's)
+	BE_SelectDLight(dl, colours, dl->axis, LSHADER_STANDARD);
+	GLBE_FBO_Sources(src, NULL);
 	//nettest: depth-occlude the additive rays against the scene depth so NEAR geometry (the
 	//first-person viewmodel) blocks them (otherwise the additive composite glows over the
 	//already-drawn gun).  Set the quad's clip-z from r_sun_occludedepth (window depth 0..1 ->
@@ -8024,11 +8103,138 @@ void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
 	//farther scene (glow preserved).  Depth-WRITE stays off (blend-add), so the buffer is untouched.
 	{
 		float zt = r_sun_occludedepth.value * 2.0 - 1.0;
-		xyz[0][2] = xyz[1][2] = xyz[2][2] = xyz[3][2] = zt;
+		crep_xyz[0][2] = crep_xyz[1][2] = crep_xyz[2][2] = crep_xyz[3][2] = zt;
 	}
-	BE_DrawMesh_Single(TEXVALID(raystex) ? crepuscular_add_shader : crepuscular_shader, &mesh, NULL, BEF_FORCEDEPTHTEST);
+	BE_DrawMesh_Single(shader, &crep_mesh, NULL, BEF_FORCEDEPTHTEST);
+	GLBE_FBO_Sources(NULL, NULL);
+}
 
-	GLBE_FBO_Sources(oldsrccol, NULL);
+unsigned int Sh_LightIgnoreFlags(void);
+qboolean Sh_LightFrameColour(dlight_t *dl, int i, vec3_t colour);
+void Com_ParseVector(char *str, vec3_t out);
+//FTESurf: the r_sun_colour sun of this view (false: none to draw)
+static qboolean Sh_SunRays(dlight_t *sun, vec3_t colour)
+{
+	vec3_t sundir;
+	float dot;
+	batch_t *b;
+	if (!(gl_config.arb_shader_objects || qrenderer == QR_VULKAN))	//Vulkan: VKBE_DrawCrepuscularLight
+		return false;
+	memset(sun, 0, sizeof(*sun));
+	Com_ParseVector(r_sun_dir.string, sundir);
+	Com_ParseVector(r_sun_colour.string, colour);
+
+	//fade it out if we're looking at an angle parallel to it (to avoid nasty visible graduations or backwards rays!)
+	dot = DotProduct(vpn, sundir);
+	dot = 1-dot;
+	dot *= dot;
+	dot = 1-dot;
+	VectorScale(colour, dot, colour);
+
+	if (!(colour[0] > 0.001 || colour[1] > 0.001 || colour[2] > 0.001))
+		return false;
+	//only do this if we can see some sky surfaces. pointless otherwise
+	for (b = cl.worldmodel->batches[SHADER_SORT_SKY]; b; b = b->next)
+	{
+		if (b->meshes)
+			break;
+	}
+	if (!b)
+		return false;
+	VectorNormalize(sundir);
+	VectorMA(r_origin, 1000, sundir, sun->origin);
+	return true;
+}
+
+//FTESurf: TBDR: this view's mask and its lights' rays, before its colour pass (crepview_t)
+void Sh_PrepareCrepuscular(void)
+{
+	static dlight_t sun;
+	dlight_t *dls[CREP_LIGHTS], *dl;
+	vec3_t colours[CREP_LIGHTS];
+	unsigned int ignoreflags;
+	int i, n = 0;
+	crepview_t *cv;
+
+	if (qrenderer != QR_OPENGL || r_refdef.recurse >= R_MAX_RECURSE)
+		return;
+	cv = Sh_CrepView();
+	cv->made = false;
+	if (!gl_config.ext_framebuffer_objects || !GLBE_PremadeShadowMapsWanted() || !cl.worldmodel)
+		return;
+	//settings changing: Sh_DrawLights takes them in first (as Sh_PrepareShadowMaps)
+	if (r_shadow_realtime_world.modified || r_shadow_realtime_world_shadows.modified ||
+		r_shadow_realtime_world_importlightentitiesfrommap.modified || r_source_rtlights.modified ||
+		r_shadow_realtime_dlight.modified || r_shadow_realtime_dlight_shadows.modified ||
+		r_shadow_shadowmapping.modified || r_shadow_raytrace.modified)
+		return;
+	ignoreflags = Sh_LightIgnoreFlags();
+	if (!ignoreflags)
+		return;	//(Sh_DrawLights draws no light, and no sun)
+	if (Sh_SunRays(&sun, colours[n]))
+		dls[n++] = &sun;
+	//the lights Sh_DrawLights hands to Sh_DrawCrepuscularLight, tested alike
+	for (dl = cl_dlights+rtlights_first, i=rtlights_first; i<rtlights_max && n < CREP_LIGHTS; i++, dl++)
+	{
+		if (!dl->radius || !(dl->flags & ignoreflags))
+			continue;
+		if (!(dl->flags & LFLAG_CREPUSCULAR) || (dl->flags & LFLAG_ORTHO))
+			continue;
+		if (GLBE_FillLightSkip(dl))
+			continue;
+		if (!Sh_LightFrameColour(dl, i, colours[n]))
+			continue;
+		if (Sh_LightUnseen(dl))
+			continue;
+		dls[n++] = dl;
+	}
+	if (n && Sh_CrepMake(cv, dls, colours, n))
+		cv->made = true;
+}
+//this view's light pass is done with them
+static void Sh_CrepViewDone(void)
+{
+	if (qrenderer == QR_OPENGL && r_refdef.recurse < R_MAX_RECURSE)
+		Sh_CrepView()->made = false;
+}
+#endif
+
+void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
+{
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+	{
+		VKBE_DrawCrepuscularLight(dl, colours);
+		return;
+	}
+#endif
+#ifdef GLQUAKE
+	if (qrenderer != QR_OPENGL)
+		return;
+	/*requires an FBO, as stated below*/
+	if (!gl_config.ext_framebuffer_objects)
+		return;
+	{
+		crepview_t *cv = Sh_CrepView();
+		const dlight_t *key = (dl->flags & LFLAG_CREPUSCULAR) ? dl : NULL;
+		int i;
+		if (!cv->made)
+		{	//no premade ones for this view (not a tile renderer, a secondary view): made here, in the middle of its pass
+			if (!Sh_CrepMake(cv, &dl, (vec3_t*)colours, 1))
+				return;
+			i = 0;
+		}
+		else
+		{
+			for (i = 0; i < cv->nlights && cv->light[i].key != key; i++)
+				;
+		}
+		BE_Scissor(NULL);
+		BE_SelectMode(BEM_STANDARD);
+		if (i < cv->nlights && TEXVALID(cv->light[i].rays))
+			Sh_CrepAdd(cv->light[i].rays, crepuscular_add_shader, dl, colours);
+		else	//at full size the add works them out from the mask; a light past CREP_LIGHTS alike (the same view's mask)
+			Sh_CrepAdd(cv->mask, crepuscular_shader, dl, colours);
 	}
 #endif
 }
@@ -8587,38 +8793,12 @@ void Sh_DrawLights(qbyte *vis)
 		Sh_MultiLightFlush();	//FTESurf: the world faces of the lights that wait to share draws
 		GLBE_FlushSourceLights(vis);
 	}
-	if (gl_config.arb_shader_objects || qrenderer == QR_VULKAN)	//Vulkan: VKBE_DrawCrepuscularLight
 	{
-		dlight_t sun = {0};
-		vec3_t sundir;
-		float dot;
-		Com_ParseVector(r_sun_dir.string, sundir);
-		Com_ParseVector(r_sun_colour.string, colour);
-
-		//fade it out if we're looking at an angle parallel to it (to avoid nasty visible graduations or backwards rays!)
-		dot = DotProduct(vpn, sundir);
-		dot = 1-dot;
-		dot *= dot;
-		dot = 1-dot;
-		VectorScale(colour, dot, colour);
-
-		if (colour[0] > 0.001 || colour[1] > 0.001 || colour[2] > 0.001)
-		{
-			//only do this if we can see some sky surfaces. pointless otherwise
-			batch_t *b;
-			for (b = cl.worldmodel->batches[SHADER_SORT_SKY]; b; b = b->next)
-			{
-				if (b->meshes)
-					break;
-			}
-			if (b)
-			{
-				VectorNormalize(sundir);
-				VectorMA(r_origin, 1000, sundir, sun.origin);
-				Sh_DrawCrepuscularLight(&sun, colour);
-			}
-		}
+		dlight_t sun;
+		if (Sh_SunRays(&sun, colour))
+			Sh_DrawCrepuscularLight(&sun, colour);
 	}
+	Sh_CrepViewDone();	//FTESurf: TBDR
 #endif
 
 	BE_Scissor(NULL);
@@ -8634,14 +8814,17 @@ void Sh_DrawLights(qbyte *vis)
 fake shadows' generator) as a region of one depth texture, in one render pass (GLBE_BeginShadowAtlas), so Sh_DrawLights then
 draws each light without leaving the view's render pass. The same lights and the same decisions as Sh_DrawLights and
 Sh_DrawShadowMapLight; a light's region is its own map - three by two cells of its faces' size rounded up (Sh_PremadeCell), a
-spot light's one cell - packed bottom-left on a skyline, tallest first, 4096 wide. The atlas is as tall as they need (within
-r_shadow_shadowmapping_premade's budget; start with the map's lights: 69 maps, 19 Mpx); ortho lights (they move with the view)
-and those past the budget make their maps as before.*/
+spot light's one cell - packed bottom-left on a skyline, tallest first, 4096 wide (8192 when that is not enough). The atlas is as tall as they need (within
+r_shadow_shadowmapping_premade's budget; start with the map's lights: 69 maps, 19 Mpx); those past the budget make their maps
+as before. An ortho light (it moves with the view) is aligned to the view here as Sh_DrawLights aligns it, its map made from
+there; Sh_DrawLights aligns it the same (the same view) and finds it.*/
 typedef struct
 {
 	dlight_t *dl;
 	vec3_t colour;
 	vec3_t axis[3];
+	qboolean ortho;	//dl's origin and axis are org and axis while its map is made (Sh_OrthoAlignToFrustum)
+	vec3_t org;
 	int lighttype, smsize, texwidth, texheight, txsize;
 	int w, h, x, y;
 	qbyte *lvis;	//a copy (Sh_ShadowMapLightSetup's points at buffers the next light's fills), or NULL
@@ -8672,6 +8855,9 @@ void Sh_PrepareShadowMaps(qbyte *vis)
 	qbyte *lvis;
 	uploadfmt_t fmt;
 	sh_premade_t *p;
+	int widest, noroom;
+	qboolean ortho, setup;
+	vec3_t saveorg, saveaxis[3], orthoorg = {0,0,0};
 
 	if (qrenderer != QR_OPENGL)
 		return;
@@ -8708,12 +8894,16 @@ void Sh_PrepareShadowMaps(qbyte *vis)
 			continue;
 		if (Sh_LightUnseen(dl))
 			continue;	//FTESurf: as Sh_DrawLights
-		if (dl->flags & (LFLAG_ORTHO|LFLAG_CREPUSCULAR|LFLAG_NOSHADOWS))
-			continue;
-		if ((i >= RTL_FIRST)?!r_shadow_realtime_world_shadows.ival:!r_shadow_realtime_dlight_shadows.ival)
-			continue;	//shadowless
-		if (!((dl->flags & LFLAG_SHADOWMAP) || r_shadow_shadowmapping.ival))
-			continue;	//stencil shadows
+		ortho = (dl->flags & LFLAG_ORTHO) != 0;	//as Sh_DrawLights: a shadow map whatever its other flags and the shadow settings
+		if (!ortho)
+		{
+			if (dl->flags & (LFLAG_CREPUSCULAR|LFLAG_NOSHADOWS))
+				continue;
+			if ((i >= RTL_FIRST)?!r_shadow_realtime_world_shadows.ival:!r_shadow_realtime_dlight_shadows.ival)
+				continue;	//shadowless
+			if (!((dl->flags & LFLAG_SHADOWMAP) || r_shadow_shadowmapping.ival))
+				continue;	//stencil shadows
+		}
 		if (dl->rotation[0] || dl->rotation[1] || dl->rotation[2])
 		{	//as Sh_DrawLights
 			vec3_t rot;
@@ -8725,7 +8915,22 @@ void Sh_PrepareShadowMaps(qbyte *vis)
 		}
 		else
 			axis = dl->axis;
-		if (!Sh_ShadowMapLightSetup(dl, vis, &lighttype, &rect, &lvis, &smsize, &texwidth, &texheight))
+		if (ortho)
+		{	//as Sh_DrawLights: aligned to the view for now
+			VectorCopy(dl->origin, saveorg);
+			memcpy(saveaxis, dl->axis, sizeof(saveaxis));
+			if (axis != dl->axis)
+				memcpy(dl->axis, axis, sizeof(saveaxis));
+			Sh_OrthoAlignToFrustum(dl, SHADOWMAP_SIZE);
+			dl->rebuildcache = true;
+			VectorCopy(dl->origin, orthoorg);
+			setup = Sh_ShadowMapLightSetup(dl, NULL, &lighttype, &rect, &lvis, &smsize, &texwidth, &texheight);
+			VectorCopy(saveorg, dl->origin);
+			memcpy(dl->axis, saveaxis, sizeof(saveaxis));
+		}
+		else
+			setup = Sh_ShadowMapLightSetup(dl, vis, &lighttype, &rect, &lvis, &smsize, &texwidth, &texheight);
+		if (!setup)
 			continue;
 
 		if (count == listmax)
@@ -8742,6 +8947,8 @@ void Sh_PrepareShadowMaps(qbyte *vis)
 		p->dl = dl;
 		VectorCopy(colour, p->colour);
 		memcpy(p->axis, axis, sizeof(p->axis));
+		p->ortho = ortho;
+		VectorCopy(orthoorg, p->org);
 		p->lighttype = lighttype;
 		p->smsize = smsize;
 		p->texwidth = texwidth;
@@ -8774,8 +8981,6 @@ void Sh_PrepareShadowMaps(qbyte *vis)
 	else
 		fmt = PTI_DEPTH16;
 	budget = (size_t)(r_shadow_shadowmapping_premade.value*1024*1024);
-	aw = min(4096, sh_config.texture2d_maxsize);
-	maxh = min(sh_config.texture2d_maxsize, (int)min((size_t)0x7fffffff, budget / ((size_t)aw*((fmt == PTI_DEPTH16) ? 2 : 4))));
 	qsort(list, count, sizeof(*list), Sh_PremadeCmp);
 	//bottom-left on a skyline (y grows down here, as pxrect's): each region where its top is highest, then leftmost
 	if (skymax < count*2+2)
@@ -8783,66 +8988,80 @@ void Sh_PrepareShadowMaps(qbyte *vis)
 		skymax = count*2+2;
 		sky = BZ_Realloc(sky, sizeof(*sky)*skymax);
 	}
-	nsky = 1;
-	sky[0].x = sky[0].y = 0;
-	sky[0].w = aw;
-	for (used = 0, n = 0; n < count; n++)
+	//4096 wide; 8192 when the lights do not all fit in that (as tall as the gpu's textures go, the budget allows): the area
+	//twice or four times that, where a light left out would have stored the view and loaded it back. Wide stays wide (the
+	//level's atlas as it is), so a view about the limit does not make a new texture every frame.
+	widest = min(8192, (int)sh_config.texture2d_maxsize);
+	aw = min(widest, max(4096, GLBE_ShadowAtlasWidth()));
+	for (;;)
 	{
-		p = &list[n];
-		p->x = -1;	//no room: it makes its own map later
-		if (p->w > aw)
-			continue;
-		for (best = -1, besty = 0, i = 0; i < nsky; i++)
+		maxh = min(sh_config.texture2d_maxsize, (int)min((size_t)0x7fffffff, budget / ((size_t)aw*((fmt == PTI_DEPTH16) ? 2 : 4))));
+		nsky = 1;
+		sky[0].x = sky[0].y = 0;
+		sky[0].w = aw;
+		for (noroom = 0, used = 0, n = 0; n < count; n++)
 		{
-			if (sky[i].x + p->w > aw)
-				break;
-			for (y = sky[i].y, left = p->w, j = i; left > 0; j++)
+			p = &list[n];
+			p->x = -1;	//no room: it makes its own map later
+			noroom++;	//(until it is placed)
+			if (p->w > aw)
+				continue;
+			for (best = -1, besty = 0, i = 0; i < nsky; i++)
 			{
-				y = max(y, sky[j].y);
-				left -= sky[j].w;
+				if (sky[i].x + p->w > aw)
+					break;
+				for (y = sky[i].y, left = p->w, j = i; left > 0; j++)
+				{
+					y = max(y, sky[j].y);
+					left -= sky[j].w;
+				}
+				if (y + p->h <= maxh && (best < 0 || y < besty))
+				{
+					best = i;
+					besty = y;
+				}
 			}
-			if (y + p->h <= maxh && (best < 0 || y < besty))
+			if (best < 0 || nsky+2 > skymax)
+				continue;
+			noroom--;
+			p->x = sky[best].x;
+			p->y = besty;
+			used = max(used, besty + p->h);
+			//the new segment over [x, x+w), what it covers cut away
+			for (left = p->x + p->w, j = best; j < nsky && sky[j].x < left; )
 			{
-				best = i;
-				besty = y;
+				if (sky[j].x + sky[j].w <= left)
+				{	//covered whole
+					memmove(&sky[j], &sky[j+1], sizeof(*sky)*(nsky-j-1));
+					nsky--;
+				}
+				else
+				{	//its right part stays
+					sky[j].w -= left - sky[j].x;
+					sky[j].x = left;
+					break;
+				}
+			}
+			memmove(&sky[best+1], &sky[best], sizeof(*sky)*(nsky-best));
+			nsky++;
+			sky[best].x = p->x;
+			sky[best].y = besty + p->h;
+			sky[best].w = p->w;
+			for (k = 0; k+1 < nsky; )
+			{	//neighbours at one height are one segment
+				if (sky[k].y == sky[k+1].y)
+				{
+					sky[k].w += sky[k+1].w;
+					memmove(&sky[k+1], &sky[k+2], sizeof(*sky)*(nsky-k-2));
+					nsky--;
+				}
+				else
+					k++;
 			}
 		}
-		if (best < 0 || nsky+2 > skymax)
-			continue;
-		p->x = sky[best].x;
-		p->y = besty;
-		used = max(used, besty + p->h);
-		//the new segment over [x, x+w), what it covers cut away
-		for (left = p->x + p->w, j = best; j < nsky && sky[j].x < left; )
-		{
-			if (sky[j].x + sky[j].w <= left)
-			{	//covered whole
-				memmove(&sky[j], &sky[j+1], sizeof(*sky)*(nsky-j-1));
-				nsky--;
-			}
-			else
-			{	//its right part stays
-				sky[j].w -= left - sky[j].x;
-				sky[j].x = left;
-				break;
-			}
-		}
-		memmove(&sky[best+1], &sky[best], sizeof(*sky)*(nsky-best));
-		nsky++;
-		sky[best].x = p->x;
-		sky[best].y = besty + p->h;
-		sky[best].w = p->w;
-		for (k = 0; k+1 < nsky; )
-		{	//neighbours at one height are one segment
-			if (sky[k].y == sky[k+1].y)
-			{
-				sky[k].w += sky[k+1].w;
-				memmove(&sky[k+1], &sky[k+2], sizeof(*sky)*(nsky-k-2));
-				nsky--;
-			}
-			else
-				k++;
-		}
+		if (!noroom || aw >= widest)
+			break;
+		aw = widest;
 	}
 	if (!used)
 		return;
@@ -8858,13 +9077,26 @@ void Sh_PrepareShadowMaps(qbyte *vis)
 		p = &list[n];
 		if (p->x < 0)
 			continue;
+		if (p->ortho)
+		{	//from where Sh_DrawLights will have it
+			VectorCopy(p->dl->origin, saveorg);
+			memcpy(saveaxis, p->dl->axis, sizeof(saveaxis));
+			VectorCopy(p->org, p->dl->origin);
+			memcpy(p->dl->axis, p->axis, sizeof(saveaxis));
+		}
 		GLBE_SetupForShadowMap(p->dl, p->texwidth, p->texheight, (p->smsize-4) / (float)p->txsize);
-		if (!BE_SelectDLight(p->dl, p->colour, p->axis, p->lighttype))
-			continue;
-		sh_atlasx = p->x;
-		sh_atlasy = p->y;
-		if (Sh_GenShadowMap(p->dl, p->lighttype, p->axis, p->lvis, p->smsize, p->txsize))
-			GLBE_ShadowAtlasAdd(p->dl, p->txsize, p->x, p->y, p->w, p->h);
+		if (BE_SelectDLight(p->dl, p->colour, p->axis, p->lighttype))
+		{
+			sh_atlasx = p->x;
+			sh_atlasy = p->y;
+			if (Sh_GenShadowMap(p->dl, p->lighttype, p->axis, p->lvis, p->smsize, p->txsize))
+				GLBE_ShadowAtlasAdd(p->dl, p->txsize, p->x, p->y, p->w, p->h);
+		}
+		if (p->ortho)
+		{
+			VectorCopy(saveorg, p->dl->origin);
+			memcpy(p->dl->axis, saveaxis, sizeof(saveaxis));
+		}
 	}
 	GLBE_ShadowWorldFlush();	//FTESurf: the queued world faces of every light, still in the atlas's render pass
 	sh_premaking = false;

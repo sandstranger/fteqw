@@ -34,6 +34,9 @@ qboolean GLSCR_UpdateScreen (void);
 void GL_LateWarp_FrameBegin(void);	//FTESurf Patch 1914: gl_rmain.c
 void GL_LateWarp_FrameReset(void);
 void GL_LateWarp_Composite(void);
+void GL_ScreenLayer_FrameReset(void);	//FTESurf: TBDR: gl_rmain.c
+void GL_ScreenLayer_FrameBegin(void);
+void GL_ScreenLayer_FrameEnd(void);
 
 
 extern qboolean	scr_drawdialog;
@@ -189,6 +192,7 @@ qboolean GLSCR_UpdateScreen (void)
 	if (!scr_loadingpumping)	//FTESurf Patch 1244: a pump runs mid-load; r_2d.c's font reload wants a frame boundary
 	{
 		GL_LateWarp_FrameReset();	//FTESurf Patch 1914 review: nor an error out of a capturing frame the window redirected
+		GL_ScreenLayer_FrameReset();
 		scr_loadingdraw = false;	//a host_abort out of the loading branch must not leave pumps off
 		R2D_Font_Changed();
 	}
@@ -309,6 +313,7 @@ qboolean GLSCR_UpdateScreen (void)
 
 		RSpeedEnd(RSPEED_SCR_SETUP);
 		GL_LateWarp_FrameBegin();	//FTESurf Patch 1914: r_latewarp redirects "the window" to its HUD layer from here
+		GL_ScreenLayer_FrameBegin();	//FTESurf: TBDR: or a layer of its own, for the 2D passes that read the screen
 
 		if (topmenu && topmenu->isopaque)
 			nohud = true;
@@ -477,6 +482,7 @@ qboolean GLSCR_UpdateScreen (void)
 		RSpeedEnd(RSPEED_SCR_PACING);
 		start = lead ? Sys_DoubleTime() : 0;
 #endif
+		GL_ScreenLayer_FrameEnd();	//FTESurf: TBDR: a layer nothing read, into the window
 		GL_LateWarp_Composite();
 		//tile gpus: the window's depth/stencil are never read after the frame, so they need not be stored.
 		//After the late warp composite: that is the frame's last drawing into the window.

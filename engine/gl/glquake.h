@@ -1267,6 +1267,8 @@ void GL_DepthClamp(qboolean on);								//where the driver has it
 qboolean GLBE_TileRenderer(void);							//gles: optimise for tile memory (clears/invalidates are free, loads/stores are not)
 void GLBE_PassStats_FrameEnd(void);							//rolls the per-frame render-pass counters
 void GLBE_InstallTileHooks(void);							//gl_vidcommon.c: wraps the draw entry points for the deferred clear
+qboolean GLBE_RemoveTileHooks(void);
+void GLBE_ScreenReadFrom(texid_t tex);						//FTESurf: TBDR: $currentrender is this texture (r_nulltex: a copy again)						//r_passtrace (gl_passtrace.inc): its hooks go under them
 
 //render target pool (gl_rtpool.c): every transient full-screen target goes through here so passes whose
 //lifetimes do not overlap share storage, and storage is only ever allocated on first real use.
@@ -1329,6 +1331,7 @@ void GL_LowMemory(void);
 
 qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name));
 void GL_ForgetPointers(void);
+void GL_PassTrace_EndFrame(void);	//r_passtrace (gl_passtrace.inc): before each swap
 
 #endif
 

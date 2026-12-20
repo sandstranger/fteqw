@@ -680,6 +680,7 @@ static void GL_InitSceneProcessingShaders_WaterWarp (void)
 		scenepp_waterwarp_fxaa->defaulttextures->loweroverlay = scenepp_texture_edge;
 	}
 }
+static void GL_ScreenLayer_Shutdown(void);
 
 static void GLR_AutoExposureShutdown(void);
 void GL_ShutdownPostProcessing(void)
@@ -697,6 +698,7 @@ void GL_ShutdownPostProcessing(void)
 	GL_LateWarp2_Shutdown();	//FTESurf Patch 1928: the presenter stops and hands the window back first
 	GLBE_FBO_Destroy(&fbo_lwhud);	//FTESurf Patch 1914 (Destroy hands the window back first)
 	GLBE_FBO_Destroy(&fbo_lwscene);
+	GL_ScreenLayer_Shutdown();	//FTESurf: TBDR (a stale fbo name would be another target's in the next context)
 	R_BloomShutdown();
 }
 
@@ -3524,7 +3526,14 @@ qboolean R_RenderScene_Cubemap(void)
 	}
 
 	if (usefbo)
+	{
 		GLBE_FBO_Pop(oldfbo);
+		//FTESurf: TBDR: the view's own target (a multisampled or a scaled scene: not the window, where other views may be
+		//drawn already) holds nothing of this frame yet, the faces went elsewhere: cleared at the projection's first draw,
+		//not loaded
+		if (oldfbo > 0)
+			GLBE_DeferFullClear(BEPASS_ALL, 0, 0, 0, 1);
+	}
 
 	//FTESurf Patch 1470: RDF_FISHEYE is in RDF_ALLPOSTPROC but no R_RenderPostProcess pass clears it, so left set it
 	//reads as a pass still to come to every pass after it.
@@ -3991,6 +4000,109 @@ void GL_LateWarp_Composite(void)
 	}
 	hud = R2D_RT_GetTexture("rt/$latewarphud", &w, &h);
 	LateWarp_DrawComposite(scene, lw_scenedepth, hud, true);
+}
+
+/*FTESurf: TBDR: the screen layer. Without framebuffer fetch (OpenGL ES 2.0 on most drivers, every ANGLE) the 2D passes that
+read the screen - the gamma pass (R2D_BrightenScreen), the menu tint (R2D_FadeScreen) - copied the window into a texture
+($currentrender): on a tile based gpu the window was stored for it and loaded back for the rest of the frame. In a frame that
+will read it, "the window" is a texture of its own from the start (GLBE_FBO_SetWindow, as r_latewarp's HUD layer); a read
+draws from it into the real window, or, with the gamma pass still to come, into the other layer: no copy, no load. A frame
+that read nothing after all (a menu without the tint) hands the layer to the window at its end.*/
+static fbostate_t fbo_screenlayer[2];
+static texid_t screenlayer_tex[2];
+static int screenlayer = -1;		//the layer standing in for the window, -1 none
+static qboolean screenlayer_gamma;	//the gamma pass reads it at the end of the frame
+qboolean R2D_BrightenReadsScreen(void);
+qboolean R2D_FadeReadsScreen(void);
+static void GL_ScreenLayer_Bind(int layer)
+{
+	unsigned int stencil = Sh_StencilShadowsActive();
+	extern cvar_t r_clear, r_clearcolour;
+	screenlayer_tex[layer] = R2D_RT_Configure(layer ? "rt/$screenlayer1" : "rt/$screenlayer0", vid.pixelwidth, vid.pixelheight, GL_LateWarp_Format(), RT_IMAGEFLAGS);
+	GLBE_FBO_Update(&fbo_screenlayer[layer], FBO_RB_DEPTH|(stencil?FBO_RB_STENCIL:0), &screenlayer_tex[layer], 1, r_nulltex, vid.pixelwidth, vid.pixelheight, 0);
+	GLBE_FBO_SetWindow(&fbo_screenlayer[layer], false);
+	GLBE_FBO_Push(NULL);
+	//cleared at its first draw, as the window is (r_clear's colour, if it clears)
+	if (r_clear.ival)
+		GLBE_DeferFullClear(BEPASS_ALL, r_clearcolour.vec4[0], r_clearcolour.vec4[1], r_clearcolour.vec4[2], 1);
+	else
+		GLBE_DeferFullClear(BEPASS_ALL, 0, 0, 0, 1);
+	screenlayer = layer;
+}
+static void GL_ScreenLayer_Shutdown(void)
+{
+	GLBE_FBO_Destroy(&fbo_screenlayer[0]);	//(Destroy hands the window back first)
+	GLBE_FBO_Destroy(&fbo_screenlayer[1]);
+	screenlayer_tex[0] = screenlayer_tex[1] = r_nulltex;
+	screenlayer = -1;
+	GLBE_ScreenReadFrom(r_nulltex);
+}
+void GL_ScreenLayer_FrameReset(void)
+{
+	screenlayer = -1;
+	GLBE_ScreenReadFrom(r_nulltex);
+}
+void GL_ScreenLayer_FrameBegin(void)
+{
+	qboolean menu;
+	screenlayer = -1;
+	if (!GLBE_TileRenderer() || gl_config.fbfetch || !gl_config.ext_framebuffer_objects || !gl_config.arb_shader_objects ||
+		!sh_config.texture_non_power_of_two_pic || LateWarp_Capturing())
+		return;
+	screenlayer_gamma = R2D_BrightenReadsScreen();
+	menu = Key_Dest_Has(kdm_menu) && R2D_FadeReadsScreen();
+	if (!screenlayer_gamma && !menu)
+		return;
+	GL_ScreenLayer_Bind(0);
+}
+//before a 2D draw that reads the whole screen and writes all of it: false, the layer is not in use (it copies the window)
+qboolean GL_ScreenLayer_Read(qboolean final)
+{
+	int from = screenlayer;
+	if (from < 0)
+		return false;
+	if (R2D_Flush)
+		R2D_Flush();
+	GLBE_FBO_Push(&fbo_screenlayer[from]);
+	GLBE_FlushPendingClear();	//nothing drawn into it: cleared before it is read
+	GLBE_InvalidateAttachments(BEPASS_DEPTH|BEPASS_STENCIL);	//not read past here: not stored
+	if (final || !screenlayer_gamma)
+	{
+		GLBE_FBO_SetWindow(NULL, false);
+		GLBE_FBO_Push(NULL);
+		GLBE_DeferFullClear(BEPASS_ALL, 0, 0, 0, 1);	//the read covers it all: cleared, not loaded
+		screenlayer = -1;
+	}
+	else
+		GL_ScreenLayer_Bind(from ^ 1);
+	GLBE_ScreenReadFrom(screenlayer_tex[from]);
+	return true;
+}
+void GL_ScreenLayer_ReadDone(void)
+{
+	if (R2D_Flush)
+		R2D_Flush();
+	GLBE_ScreenReadFrom(r_nulltex);
+}
+//the end of the frame: a layer nothing read is drawn into the window as it is
+void GL_ScreenLayer_FrameEnd(void)
+{
+	shader_t *s;
+	if (screenlayer < 0)
+		return;
+	s = R_RegisterShader("screenlayer_present", SUF_NONE,
+			"{\n"
+				"program default2d\n"
+				"{\n"
+					"map $currentrender\n"
+					"nodepthtest\n"
+				"}\n"
+			"}\n");
+	if (!GL_ScreenLayer_Read(true))
+		return;
+	R2D_ImageColours(1, 1, 1, 1);
+	R2D_Image(0, 0, vid.width, vid.height, 0, 1, 1, 0, s);	//(a render target: t from the bottom, as the late warp's)
+	GL_ScreenLayer_ReadDone();
 }
 
 // P2403: feed exposure the unbloomed image whether the composite is the last
