@@ -3026,7 +3026,7 @@ The draw/copy/read/blit entry points are wrapped on GLES (GLBE_InstallTileHooks)
 always issued before anything can touch the target, whichever code path draws first.
 ======================================================================================================*/
 static cvar_t gl_tilerenderer = CVARD("gl_tilerenderer", "-1", "Optimise render passes for tile-based gpus: defer clears to the first draw and invalidate attachments that are not needed after their pass. -1: on for OpenGL ES.");
-static cvar_t r_msaa_backend = CVARD("r_msaa_backend", "auto", "How vid_multisample is done on OpenGL ES: auto (render-to-texture with on-chip resolve where available, else multisample renderbuffers with an explicit resolve; on ANGLE the renderbuffers, its render-to-texture being emulated on Vulkan), rtt, blit, off.");
+static cvar_t r_msaa_backend = CVARD("r_msaa_backend", "auto", "How vid_multisample is done on OpenGL ES: auto (render-to-texture with on-chip resolve where available, else multisample renderbuffers with an explicit resolve; on ANGLE render-to-texture where it runs on the driver's Vulkan extension, else the renderbuffers, its emulation unresolving every resumed pass), rtt, blit, off.");
 static cvar_t gl_workaround_mali3809560 = CVARD("gl_workaround_mali3809560", "-1", "Arm erratum 3809560 (OpenGL ES surface reads missing their dependency on earlier MSAA writes, Mali drivers r44p0-r45p0): use an explicit resolve instead of implicitly resolved render-to-texture MSAA. -1 auto (affected driver versions), 0 off, 1 always.");
 
 static struct
