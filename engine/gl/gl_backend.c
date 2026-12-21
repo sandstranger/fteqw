@@ -3779,6 +3779,86 @@ static int MSAA_ChooseBackend(bemsaa_t *t, int *samples, int depnum, int w, int 
 }
 
 //called with the single-sample target bound (col and depth attached); binds the multisampled one in its place
+//The tile sample count each texture was last drawn with through multisampled render-to-texture, by GL name (0: drawn
+//without it since). Under ANGLE (VK_EXT_multisampled_render_to_single_sampled, Adreno 830) a texture drawn with one
+//count and attached with another drew garbage over the whole scene after an MSAA change (DoomBFA a05ac1cc, PREY
+//7e6e2a4a6): such a texture becomes a new GL object, the same size and format, before the attach. A texture not in
+//the table counts as drawn without tile samples (a stale entry for a recycled name costs one needless renewal).
+typedef struct
+{
+	GLuint num;
+	int samples;
+} msaatiletex_t;
+static msaatiletex_t msaa_tiletex[16];
+static unsigned int msaa_tiletexnext;
+static msaatiletex_t *MSAA_TileTexture(GLuint num)
+{
+	size_t i;
+	for (i = 0; i < countof(msaa_tiletex); i++)
+		if (num && msaa_tiletex[i].num == num)
+			return &msaa_tiletex[i];
+	return NULL;
+}
+static void MSAA_SetTileSamples(GLuint num, int samples)
+{
+	msaatiletex_t *e;
+	if (!num)
+		return;
+	e = MSAA_TileTexture(num);
+	if (!e)
+		e = &msaa_tiletex[msaa_tiletexnext++ % countof(msaa_tiletex)];
+	e->num = num;
+	e->samples = samples;
+}
+//drawn single-sampled from now on (MSAA off or refused): only for a texture the table holds
+static void MSAA_NoteSingleSampled(GLuint num)
+{
+	msaatiletex_t *e = MSAA_TileTexture(num);
+	if (e)
+		e->samples = 0;
+}
+//a new GL object for a render target of the scene (rt/, made by Image_Upload) or the main view's reflection capture
+//(BE_CaptureTexture's), the same size, format and sampling; attachment is where the single-sample frame buffer bound
+//here (fbo_gameview's or the capture's, as GLBE_FBO_Update left it) holds it. False for any other texture.
+static qboolean MSAA_RenewTexture(texid_t tex, GLenum attachment)
+{
+	GLuint old = tex->num;
+	msaatiletex_t *e;
+	if (tex->status == TEX_LOADED)
+	{	//Image_Upload made it: unloaded, it is made again from nothing (a new name)
+		uploadfmt_t fmt = tex->format;
+		int w = tex->width, h = tex->height, d = tex->depth;
+		Image_UnloadTexture(tex);
+		Image_Upload(tex, fmt, NULL, NULL, w, h, d, tex->flags);
+	}
+	else if (tex == shaderstate.tex_reflection[0] || tex == shaderstate.tex_reflectiondepth[0])
+	{	//BE_CaptureTexture's, specified the way it does it
+		qboolean isdepth = (tex == shaderstate.tex_reflectiondepth[0]);
+		GLint filter = isdepth ? GL_NEAREST : GL_LINEAR;
+		GL_DestroyTexture(tex);
+		qglGenTextures(1, &tex->num);
+		GL_MTBind(0, GL_TEXTURE_2D, tex);
+		if (isdepth)
+			GLBE_TexImageDepth(tex->width, tex->height);
+		else
+			tex->format = GLBE_TexImageRenderTarget(tex->width, tex->height, tex->format == PTI_RGBA16F, tex->format == PTI_RGBA8_SRGB);
+		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	}
+	else
+		return false;
+	if (!tex->num || tex->num == old)
+		return false;
+	e = MSAA_TileTexture(old);
+	if (e)
+		e->num = 0;
+	//deleting it took it off the bound frame buffer: the new one goes in its place
+	if (shaderstate.fbo_current)
+		qglFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, attachment, GL_TEXTURE_2D, tex->num, 0);
+	return true;
+}
 static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth, int key, int w, int h, qboolean grow)
 {
 	int depnum = TEXVALID(depth) ? depth->num : 0;
@@ -3791,6 +3871,9 @@ static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth,
 	{
 		if (t->fbo)
 			MSAA_Free(t);	//off or refused: give the storage back
+		if (TEXVALID(col))
+			MSAA_NoteSingleSampled(col->num);
+		MSAA_NoteSingleSampled(depnum);
 		return false;
 	}
 	if (t->holdblit)
@@ -3802,6 +3885,8 @@ static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth,
 		MSAA_Report(t, 1000, why?why:"no multisample path on this device");
 		if (t->fbo)
 			MSAA_Free(t);
+		MSAA_NoteSingleSampled(col->num);
+		MSAA_NoteSingleSampled(depnum);
 		return false;
 	}
 	stencil = Sh_StencilShadowsActive();
@@ -3814,6 +3899,8 @@ static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth,
 			MSAA_Report(t, 1000, "the scene's colour or depth format has no multisample support on this device");
 			if (t->fbo)
 				MSAA_Free(t);
+			MSAA_NoteSingleSampled(col->num);
+			MSAA_NoteSingleSampled(depnum);
 			return false;
 		}
 		samples = s;
@@ -3831,6 +3918,15 @@ static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth,
 			//no depth texture: GLBE_FBO_Update's depth renderbuffer
 			GLint dfmt = depnum ? GLBE_TexInternalFormat(depth) : GLBE_DepthRenderbufferFormat(stencil);
 			GLenum db = GL_COLOR_ATTACHMENT0_EXT, status;
+			if (backend == MSAAB_RTT)
+			{	//never attached with a tile sample count other than the one it was drawn with (see msaa_tiletex)
+				msaatiletex_t *e = MSAA_TileTexture(col->num);
+				if ((!e || e->samples != samples) && MSAA_RenewTexture(col, GL_COLOR_ATTACHMENT0_EXT))
+					Con_DPrintf("%s: a new texture for %ix MSAA on the tile (it was drawn with %ix)\n", MSAA_WHAT(t), samples, e ? e->samples : 0);
+				e = MSAA_TileTexture(depnum);
+				if (depnum && (!e || e->samples != samples) && MSAA_RenewTexture(depth, GL_DEPTH_ATTACHMENT_EXT))
+					depnum = depth->num;
+			}
 			MSAA_Free(t);
 			while (qglGetError())
 				;
@@ -3880,6 +3976,11 @@ static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth,
 			t->key = key;
 			t->colnum = col->num;
 			t->depnum = depnum;
+			if (backend == MSAAB_RTT)
+			{
+				MSAA_SetTileSamples(col->num, samples);
+				MSAA_SetTileSamples(depnum, samples);
+			}
 			t->checked = 0;
 			t->backend = backend;
 			t->stencil = stencil;
