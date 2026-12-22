@@ -18373,42 +18373,28 @@ void GLBE_VBO_Begin(vbobctx_t *ctx, size_t maxsize)
 	ctx->maxsize = maxsize;
 	ctx->pos = 0;
 	ctx->fallback = NULL;
-	if (qglBufferStorage)
-	{
-		ctx->vboid[0] = ctx->vboid[1] = 0;
+	ctx->vboid[0] = ctx->vboid[1] = 0;
+	//FTESurf: the arrays are put together in memory and given to GL in one go at the end, with or without immutable
+	//storage: a model's first use (Quake 2: a weapon's first shot on a map loads its models) took one
+	//glBufferSubData an array, 221-265 in one frame on the phone
+	if (qglBufferStorage || qglBufferDataARB)
 		qglGenBuffersARB(2, ctx->vboid);
-		ctx->fallback = BZ_Malloc(maxsize);
-	}
-	else if (qglBufferDataARB)
-	{
-		ctx->vboid[0] = ctx->vboid[1] = 0;
-		qglGenBuffersARB(2, ctx->vboid);
-		GL_SelectVBO(ctx->vboid[0]);
-		//WARNING: in emscripten/webgl, we should probably not pass null.
-		qglBufferDataARB(GL_ARRAY_BUFFER_ARB, ctx->maxsize, NULL, GL_STATIC_DRAW_ARB);
-	}
-	else
-		ctx->fallback = BZ_Malloc(maxsize);
+	ctx->fallback = BZ_Malloc(maxsize);
 }
 void GLBE_VBO_Data(vbobctx_t *ctx, void *data, size_t size, vboarray_t *varray)
 {
-	if (qglBufferStorage)
+	if (ctx->pos + size > ctx->maxsize)
+		Sys_Error("BE_VBO_Data: too much data given\n");
+	memcpy((char*)ctx->fallback + ctx->pos, data, size);
+	if (ctx->vboid[0])
 	{
-		memcpy((char*)ctx->fallback + ctx->pos, data, size);
 		varray->gl.vbo = ctx->vboid[0];
 		varray->gl.addr = (void*)ctx->pos;
-	}
-	else if (ctx->fallback)
-	{
-		memcpy((char*)ctx->fallback + ctx->pos, data, size);
-		varray->gl.vbo = 0;
-		varray->gl.addr = (char*)ctx->fallback + ctx->pos;
 	}
 	else
 	{
-		qglBufferSubDataARB(GL_ARRAY_BUFFER_ARB, ctx->pos, size, data);
-		varray->gl.vbo = ctx->vboid[0];
-		varray->gl.addr = (void*)ctx->pos;
+		varray->gl.vbo = 0;
+		varray->gl.addr = (char*)ctx->fallback + ctx->pos;
 	}
 	ctx->pos += size;
 }
@@ -18417,30 +18403,29 @@ void GLBE_VBO_Finish(vbobctx_t *ctx, void *edata, size_t esize, vboarray_t *earr
 {
 	if (ctx->pos > ctx->maxsize)
 		Sys_Error("BE_VBO_Finish: too much data given\n");
-	if (qglBufferStorage)
+	if (ctx->vboid[0])
 	{
 		GL_SelectVBO(ctx->vboid[0]);
-		qglBufferStorage(GL_ARRAY_BUFFER_ARB, ctx->pos, ctx->fallback, 0);
+		if (qglBufferStorage)
+			qglBufferStorage(GL_ARRAY_BUFFER_ARB, ctx->pos, ctx->fallback, 0);
+		else
+			qglBufferDataARB(GL_ARRAY_BUFFER_ARB, ctx->pos, ctx->fallback, GL_STATIC_DRAW_ARB);
 		BZ_Free(ctx->fallback);
 		ctx->fallback = NULL;
 		GL_SelectEBO(ctx->vboid[1]);
-		qglBufferStorage(GL_ELEMENT_ARRAY_BUFFER_ARB, esize, edata, 0);
+		if (qglBufferStorage)
+			qglBufferStorage(GL_ELEMENT_ARRAY_BUFFER_ARB, esize, edata, 0);
+		else
+			qglBufferDataARB(GL_ELEMENT_ARRAY_BUFFER_ARB, esize, edata, GL_STATIC_DRAW_ARB);
 		earray->gl.vbo = ctx->vboid[1];
 		earray->gl.addr = NULL;
 	}
-	else if (ctx->fallback)
+	else
 	{
 		void *d = BZ_Malloc(esize);
 		memcpy(d, edata, esize);
 		earray->gl.vbo = 0;
 		earray->gl.addr = d;
-	}
-	else
-	{
-		GL_SelectEBO(ctx->vboid[1]);
-		qglBufferDataARB(GL_ELEMENT_ARRAY_BUFFER_ARB, esize, edata, GL_STATIC_DRAW_ARB);
-		earray->gl.vbo = ctx->vboid[1];
-		earray->gl.addr = NULL;
 	}
 }
 void GLBE_VBO_Destroy(vboarray_t *vearray, void *vbomem)
