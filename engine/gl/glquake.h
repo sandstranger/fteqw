@@ -1286,6 +1286,7 @@ texid_t GLRT_AcquireTexture(enum rtpool_purpose_e purpose, const char *name, int
 void GLRT_ReleaseTexture(texid_t tex);
 GLuint GLRT_AcquireRenderbuffer(enum rtpool_purpose_e purpose, GLenum internalformat, int width, int height, int samples, int msrtt);
 void GLRT_ReleaseRenderbuffer(GLuint rb);
+int GLRT_RenderbufferSamplesInMemory(GLuint rb);	//r_passtrace: samples kept in memory, 0 not the pool's
 void GLRT_TrackAllocation(enum rtpool_purpose_e purpose, size_t bytes, int delta);	//storage owned elsewhere, counted in the stats/budget
 size_t GLRT_FormatBytes(GLenum internalformat);
 void GLRT_FrameEnd(void);

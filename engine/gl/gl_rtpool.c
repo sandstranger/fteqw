@@ -330,6 +330,18 @@ GLuint GLRT_AcquireRenderbuffer(enum rtpool_purpose_e purpose, GLenum internalfo
 	return e->rb;
 }
 
+//r_passtrace: the samples a pool renderbuffer keeps in memory (a load or store moves them all): its samples when
+//they are real multisample storage, 1 when single-sampled or multisampled render-to-texture (the samples only on the
+//tile), 0 when the pool did not make it (nothing else makes multisample renderbuffers)
+int GLRT_RenderbufferSamplesInMemory(GLuint rb)
+{
+	rtentry_t *e;
+	for (e = rtp.entries; e; e = e->next)
+		if (e->kind == RTE_RENDERBUFFER && e->rb == rb)
+			return (e->samples && !e->msrtt) ? e->samples : 1;
+	return 0;
+}
+
 void GLRT_ReleaseRenderbuffer(GLuint rb)
 {
 	rtentry_t *e;
