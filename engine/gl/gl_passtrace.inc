@@ -40,6 +40,15 @@ them back (GL_PassTrace_EndFrame, from GLVID_SwapBuffers).
 
 #if defined(GLQUAKE) && !defined(GL_STATIC)
 
+#if defined(__unix__) || defined(__ANDROID__) || defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#define PT_HAVE_DLADDR	//the upload sites' modules and offsets
+#if defined(__GLIBC__) && !defined(__USE_GNU)
+typedef struct {const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr;} Dl_info;	//(glibc: _GNU_SOURCE only)
+extern int dladdr(const void *addr, Dl_info *info);
+#endif
+#endif
+
 static cvar_t r_passtrace = CVARD("r_passtrace", "0", "Every N frames a report in the console: the render passes a tile based GPU runs for a frame, what each loads and stores (the attachments' own bytes a pixel), the MB copied, the uploads a frame (buffer data, sub data, maps, unmaps, texture images, with their MB), counted from the GL calls, any driver; under ANGLE also ANGLE's own counters of the frame. 0 off.");
 static cvar_t r_passtrace_angle = CVARD("r_passtrace_angle", "0", "With r_passtrace under ANGLE: its counters read around every traced GL call, the listing of every report says where ANGLE began its render passes and loaded attachments (slow).");
 static cvar_t r_anglecounters = CVARD("r_anglecounters", "0", "Every N frames (ANGLE): all of ANGLE's counters (GL_AMD_performance_monitor: render passes, attachment loads, stores, clears, resolves and unresolves, ghosted buffers, descriptor writes...), their mean a frame over the N frames and their value now. 0 off.");
@@ -389,13 +398,45 @@ static double PT_UploadMB(GLenum format, GLenum type, GLsizei w, GLsizei h, GLsi
 	return (double)w * h * (d > 0 ? d : 1) * size / 1e6;
 }
 
-static void PT_Upload(int kind, double mb)
+/*where the uploads come from: the engine's call site of each hooked function (the hook's return address), its module and
+offset (dladdr) in the report, for llvm-symbolizer against the unstripped library of the build*/
+#define PT_MAXSITES 128
+static struct
 {
+	int		kind;
+	void	*site;
+	int		calls;
+	double	mb;
+} pt_sites[PT_MAXSITES];
+static int pt_numsites;
+static void PT_UploadAt(int kind, double mb, void *site)
+{
+	int i;
 	if (!PT_Ours())
 		return;
 	pt_frameuploads[kind]++;
 	pt_frameuploadmb[kind] += mb;
+	for (i = 0; i < pt_numsites; i++)
+		if (pt_sites[i].site == site && pt_sites[i].kind == kind)
+			break;
+	if (i == pt_numsites)
+	{
+		if (pt_numsites == PT_MAXSITES)
+			return;
+		pt_numsites++;
+		pt_sites[i].kind = kind;
+		pt_sites[i].site = site;
+		pt_sites[i].calls = 0;
+		pt_sites[i].mb = 0;
+	}
+	pt_sites[i].calls++;
+	pt_sites[i].mb += mb;
 }
+#if defined(__GNUC__) || defined(__clang__)
+#define PT_Upload(kind, mb) PT_UploadAt(kind, mb, __builtin_return_address(0))	//(in a hook: the engine's call)
+#else
+#define PT_Upload(kind, mb) PT_UploadAt(kind, mb, NULL)
+#endif
 
 static void PT_EndPass(const char *why)
 {
@@ -1412,6 +1453,41 @@ static void PT_Report(void)
 	if (first)
 		Q_strncatz(line, " none", sizeof(line));
 	Con_Printf("%s\n", line);
+	if (pt_numsites)
+	{	//the busiest call sites, most calls first
+		int i, j, shown;
+		Q_strncpyz(line, "Upload sites (calls, MB a frame; module+offset):", sizeof(line));
+		for (shown = 0; shown < 10 && shown < pt_numsites; shown++)
+		{
+			const char *mod = "?";
+			unsigned long ofs = (unsigned long)(quintptr_t)pt_sites[shown].site;
+			for (j = shown, i = shown+1; i < pt_numsites; i++)
+				if (pt_sites[i].calls > pt_sites[j].calls)
+					j = i;
+			if (j != shown)
+			{
+				int k = pt_sites[shown].kind, c = pt_sites[shown].calls;
+				void *st = pt_sites[shown].site;
+				double m = pt_sites[shown].mb;
+				pt_sites[shown] = pt_sites[j];
+				pt_sites[j].kind = k, pt_sites[j].site = st, pt_sites[j].calls = c, pt_sites[j].mb = m;
+			}
+#ifdef PT_HAVE_DLADDR
+			{
+				Dl_info info;
+				if (pt_sites[shown].site && dladdr(pt_sites[shown].site, &info) && info.dli_fname)
+				{
+					mod = strrchr(info.dli_fname, '/') ? strrchr(info.dli_fname, '/')+1 : info.dli_fname;
+					ofs = (unsigned long)((qbyte*)pt_sites[shown].site - (qbyte*)info.dli_fbase);
+				}
+			}
+#endif
+			Q_strncatz(line, va("%s %s %s+0x%lx %.1f %.3f", shown ? "," : "", pt_uploadname[pt_sites[shown].kind], mod, ofs,
+				(double)pt_sites[shown].calls / pt_win.frames, pt_sites[shown].mb / pt_win.frames), sizeof(line));
+		}
+		Con_Printf("%s\n", line);
+	}
+	pt_numsites = 0;
 	if (pt_win.maxloads > 0)
 		PT_PrintLines("the passes of the frame with the most LOADs:", &pt_win.worsttext);
 	else if (pt_win.maxpasses != pt_win.minpasses && !pt_anglecalls)
@@ -1432,6 +1508,7 @@ static void PT_Begin(void)
 	pt_scissoron = false;
 	pt_depthmask = pt_colormask = true;
 	PT_ResetWindow();
+	pt_numsites = 0;
 	pt_lastreportedpasses = -1;
 	PT_InitAngle();
 	pt_anglecalls = pt_angleon && r_passtrace_angle.ival;
