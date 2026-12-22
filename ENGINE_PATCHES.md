@@ -1,5 +1,811 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2629 — Story chapter 1 shows the stick and bat it grants (menu QC only)
+
+**Problem.** Lex, 22 Dec: "give the spraycans based on story completion, everyone has them all I think?" They already are: surfd inventory.py STORY grants chapter N's can when chapter N opens (chapters 2-9: Green .. Rainbow, Beta House at 8), and the live database (read-only, 22 Dec 18:3x UTC) shows 10 of 45 accounts with any can besides the free Red and 3 with all 11. What was wrong is the Story screen: Sty_Reward drew CAN_RED + chapter, so chapter 1 advertised the Red can everyone holds, while it grants the wooden stick and bat on the first medal (P2485).
+
+**Change.** m_story.qc Sty_Reward returns BASEBALL_BAT for story chapter 1 (icon, "Stick and bat on first medal"); m_story_editor.qc labels it "First Story medal, with the wooden stick". No backend change.
+
+**Verified.** fteqcc 0 warnings. The ladder needs the live directory, so the row was not drawn by a rig: lextest.md P2629.
+
+## Patch 2628 — Profile records: Main + bonuses by default, stages behind a switch (client/menu QC, surfd)
+
+**Problem.** Lex, 22 Dec: "looking at a profile, filter just main and bonues completes as an option, most people don't want to see so many stages, just the important ones." The records list shows every ranked row; stage boards outnumber main and bonus rows.
+
+**Change.** cl_profile.qc (csprogs and menu.dat): a "Main + bonuses / With stages" switch above the list; archived ui_profile_stages (0 default = main + bonuses; registered with the literal 32, the menu has no CVAR_ARCHIVE). Profile_RowsArg adds `legs=main`; ParseMore accepts a page whose `rows_legs` echo matches or is absent. Without the echo (surfd before this generation) Profile_Rows stops at the first leg > 0 row and caps the total there: surfd sorts main, bonuses, stages (_row_group) and the other filters keep that order. A cvar changed in the other VM or the console asks again. surfd.py /api/board?player=: `legs=main` keeps leg 0 rows, other values 400, echo `rows_legs`; pending for the next generation (tools/backend-pending.md).
+
+**Verified.** surfd test_profile_filters.py class Legs (3 tests; the same file against origin/main's surfd: 2 failures, 1 error); whole file 12 OK. Linux 0.2.5 client against a seeded local surfd (3 maps x main, bonus, 4 stages; cfg/test/p2628profile.cfg): subject 6 rows, then 18 with stages; subject vs origin/main's surfd 6 then 18 (client cut); control client 18. Screenshot shows the switch and the 6 main/bonus rows.
+
+## Patch 2627 — A red top-left line when the weapon or body you take out has no model (client QC only)
+
+**Problem.** Lex, 22 Dec: "warn people when they don't have a weapon/player model that they try to spawn in the top left in red, like the asset missing thing on tab." A knife or gun whose game was missing drew nothing and a chosen Quake body without Quake fell back to Ragdoll Man, each with only a console line; P2282's reason showed only with TAB held.
+
+**Change.** cl_assetnote.qc AN_SpawnDraw (from the HUD's second layer in cl_main.qc): a change of the weapon you hold (knife, USP, Scout, Glock; your own stats, cl_viewweapon on) or of the body key (cl_ragdoll_player, qp_checked, Beta House) schedules AN_SpawnCheck 1.5 s later. It reruns AN_Knife/AN_Gun/AN_Body for that item alone, rechecks each second while a mount is still AN_PENDING (6 tries), adds Quake-chosen-but-Ragdoll-Man (qp_checked 1 with qp_ragman), and draws one red line top left for 8 s, e.g. "Your USP needs Counter-Strike: Source, which is not installed". Same text at most once a minute; hidden under TAB's own list; hud_assets 0 turns it off. Forces TAB's list to refresh (an_next) since it shares AN_*'s arrays.
+
+**Verified.** Linux 0.2.5 client without Steam, cl_ragdoll_player 1, cfg/test/p2627missing.cfg, fteqcc 0 warnings: the Quake body, USP and knife lines printed, and the screenshot shows the USP line top left in red. Control build: none. Not seen with a game installed but failing to mount (AN_UNLOADED) or a CS:GO Legacy row.
+
+## Patch 2626 — Battle/Bomb Surf HUD: kill feed with weapon icons, killcam without its caption, a battle HUD profile, the bomb's bar/arrow/edge fade, head pictures (game only)
+
+**Problem.** Lex, 23 Dec (local): the knockout text should be top left, list the weapon like Counter-Strike with a mark for a dizzy victim or a flaming ball, and be a touch smaller; the killcam's top black bar and caption should go (more picture, the bottom bar kept, the feed line highlighted); Battle Surf should have its own HUD profile with only map info and the crosshair, remembering what players turn on there; Bomb Surf's centre text should be a bar closing in from both sides with a small Google-font distance; the direction arrow nearer the centre and bigger when close (Redotix99); a proper edge fade instead of the red lines; head avatars higher (touching, worse at a distance) and gone on ragdolls.
+
+**Change.** sv_battle.qc Battle_Knock sends `btl_kohow | dz` as BTL_EV_KO's third byte (was 0): BTL_KO_BAT/STICK/LANCE from Battle_StickHit's weapon, BTL_KO_HAZARD from Battle_Hurt, BTL_KO_BOMB (+BTL_KO_FIRE for a super bomb) from Bomb_Boom; BTL_KO_DIZZY when the victim was dizzy, +BTL_KO_FIRE when that dizzy came from a parried ball (`btl_dzfire`). cl_battle.qc Battle_Feed: top left at 11.5 px (was 13, top right), names in team colours around 2D polygon icons (Battle_FeedIcon: bat, stick, lance, bomb, skull) and a star/flame; the final knockout's line stays lit while the inset runs, and the feed now draws over the inset. Battle_Inset 0.64 of its width tall (was 9/16) with its bottom where it was; the caption bar and both texts are gone (gold frame, a 0.35 strip). Battle_HudProfile: on a btl_on change, 19 toggles (timer, splits, segments, strafe, trainer, boarding x2, speed, banner, run graph, comparison, input display, players, keys, debug, spectators, key hints, net, results) are saved to hud_surf_* / hud_btl_* and the other set applied (battle defaults 0; map info and chat untouched); archived hud_profile says which set they hold. cl_bomb.qc: the incoming card is two bars closing from the sides (k = 1 - distance/1500) with the distance in ui_font_mono, Bomb_EdgeFade (four gradient quads, 0.14 screen height deep); Bomb_Marker's ellipse 0.2 x 0.17 screen height (was 0.44 x 0.42 of the screen), size x0.8-2 by distance (2000 to 0); `bomb_test_incoming` draws the card for tests. cl_playerlabels.qc: the picture 0.6 of its size + 0.4 of the text above the projected head point, and none while that player has a crash scene or is knocked out in Battle/Bomb Surf.
+
+**Verified.** 0.2.5 Linux release client + fteqw-sv64, greatriver, sv_battle 1 and 2, fteqcc 0 warnings, qcframes ok. Two knockouts (a bat; a ball-dizzied bot then a bat) drew top left with the bat icon, the second with the star and lit as final beside the captionless inset; a serve that ran out drew the bomb icon without an attacker. hud_profile read "battle" with hud_speed 0. bomb_test_incoming 900/250: short and nearly meeting bars, the number, the edge fade. Not seen: the arrow on a live bomb, the head pictures, the profile swap back to surf.
+
+## Patch 2625 — Drag the F3 report window by its title bar (client QC only)
+
+**Problem.** Lex, 22 Dec: "f3 window is not moveable, this UI menu isn't movable." Report_Draw always centred the panel (868x540 at 720p).
+
+**Change.** cl_report.qc: mouse-1 on the title bar (left of Discard draft) drags the panel, kept on screen; the corner is saved as a screen fraction in archived hud_report_x/y (-1 centred). `report resetpos` centres it; harness `report pos` and local-only `report inject abs|down|up` (CL_InputEvent). The sending-status panel stays centred.
+
+**Verified.** Linux 0.2.5 client, 1276x691 window, cfg/test/p2625report.cfg, fteqcc 0 warnings: title drag 204 75 -> 54 151 (y clamped to 691 - 540), a body drag left it, close/reopen kept it, resetpos returned 204 75; screenshot shows the moved panel.
+
+## Patch 2624 — Battle Surf: bigger baseballs, a glow and long trail, reverb hit sounds (game + 6 wavs)
+
+**Problem.** Lex, 23 Dec (local): baseballs 20% bigger, the hitbox that knocks a player 50% bigger than that ("it's fine it's generous"), a more visible trail (longer, sooner, at lower speed), a subtle white glow; reverb on ball and player hits so they sound bigger. Before: ball box 3 (drawn 3.12); a flight knocked a body within the shaft-reach w-0 branch (1.65; 2.2 after P2621); the trail began at 500 u/s at 0.35 alpha and 0.05 s long.
+
+**Change.** sh_defs.qc BTL_BALL_R 3.6 (MINS/MAXS), BTL_BALL_DRAW 3.74, BTL_BALL_HITR 5.6 = Stick_Reach(0, ...), so Battle_BallBody's Stick_BodyHit/Stick_Body pieces grow by it. Every ball box (setsize, flight and placement traces, client prediction, hitboxes) uses them; BTL_BAT_R/BTL_BAT_R_CL 12 to 14. Battle_DrawBall 1.44x with a Bomb_Glow disc (r x 2.6, 0.2 white); resting balls' model scale 1.2 and a fainter glow within 800 units only (95 on greatriver). Battle_DrawTrail: alpha (speed - 200) / 500 up to 0.6, 0.09 s of flight up to 160 units, the ball's width. tools/battle_reverb.py: <hit>_big.wav for crack_bat/wood/stick, homerun, impact2, ball_fire (one-pole low band +0.25, 28 ms pre-delay, four early taps, six damped combs (0.86) into four allpasses, wet 0.2, tanh soft limit). cl_weapon.qc Stick_HitSound plays the _big file when the install has it (searched and precached in Stick_SoundInit), else the dry hit plus echoes at 75/160/270 ms (0.32/0.2/0.11); used for bat-on-body, ball dizzy, bat-on-ball and fire. release.ps1 ships the six files. Also P2622's ask: Stick_SoundEvent drops a runner's cues only when the runner is neither the swinger nor the one hit.
+
+**Verified.** 0.2.5 Linux release client + fteqw-sv64, greatriver, sv_battle 1, fteqcc 0 warnings, qcframes ok. Screenshots: a whacked ball's long trail in flight, the held ball larger. RMS (crack_bat dry/big): 0-0.1 s 0.329/0.320, 0.3-0.6 s 0.081/0.145, 0.8-1.4 s -/0.024; impact2 0.377/0.384 then 0.109 and 0.009. Not heard (rigs run -nosound); the knock radius not measured in play.
+
+## Patch 2623 — The map list keeps its scroll after a download or catalogue refresh (menu QC only)
+
+**Problem.** A player: "a qol of life update could maybe be to make the map scroll bar position stay the same once a map finishes downloading". ui_maplist_changed reloads and refilters, and ui_refilter always scrolls to the top; a finished download, the map-media, GoldSrc and directory refreshes all call it. Only a GoldSrc package restored the scroll.
+
+**Change.** m_main.qc ui_maplist_changed keeps ms_scroll across the reload (the scroll view clamps it at draw), cancelling a held course-table row first as P1740's refilter does; Dl_Tick's two GoldSrc-only restores go. Harness handle `ui_maplist scroll [y]`.
+
+**Verified.** Linux 0.2.5 client, 2356 rows from the shipped catalogue, cfg/test/p2623scroll.cfg, fteqcc 0 warnings: subject 2000 before and after `ui_goldsrc need 0` (which calls ui_maplist_changed); control (origin/main + the handle only) 2000 then 0. A real download was not driven.
+
+## Patch 2622 — Swing during a timed run; only a run that counts is protected from hits (server and client QC)
+
+**Problem.** Lex, 22 Dec: "when you start a run YOU can't swing the bat? Can you allow people to swing when they start a run, just don't allow people to swing at people in the middle of a run, if they are in practice mode tho, it's ok to allow them to be hit." Stick_Playing refused every swing at TS_RUNNING (P2441) and WP_SwingInputFrame stopped predicting there; the same predicate kept practice runs from being hit.
+
+**Change.** sh_defs.qc FS_RunProtected(state, flags): running and FS_RunClass not RC_PRACTICE/RC_CHEAT (clean, segment, TAS, unknown count). sv_stick.qc Stick_Ready (the old test without the run clause) gates SV_StickFrame and Stick_Advance; Stick_Playing = Stick_Ready && !FS_RunProtected gates targets (Stick_Nearby, unchanged), the hit camera and the target history. Stick_Cue/Stick_WallCue send to the swinger in its own run and skip only other protected viewers; Pose_SendCrash skips stick scenes only for them. cl_weapon.qc predicts swings in a run. A swing does not change its swinger's velocity, so a clean run's movement and evidence are unaffected.
+
+**Follow-up.** P2621's Stick_TouchThing (breakables outside Battle, greatriver buttons) returns first for a protected swinger, so a clean run breaks and presses nothing by swinging (WOS fd9f923a).
+
+**Verified.** Linux 0.2.5 client, listen server, surf_666, cfg/test/p2622batrun.cfg, fteqcc 0 warnings, qcframes ok, +attack held while walking out of the start. Subject: predicted swing at 17.925 echoed by the server (seq 40) between "Player starts" and the teleport re-arm. Control (P2620 tree): no swing in that window; the next one after the re-arm. The target rules (clean runner not hit, practice runner hit) were not driven; lextest.md P2622. The client's Stick_SoundEvent still drops stick cues on a running client (BattleSurf session's region; asked to accept its own).
+
+## Patch 2621 — Battle/Bomb Surf bat swings: crosshair arc, each thing once, thicker shaft, ragdolls, lap, miss gate (game only)
+
+**Problem.** Lex, 23 Dec (local): swings are hard to aim at buttons and targets; a button beside the world BSP seemed to be "eaten"; can a swing skip past a target, and is the hitbox display accurate ("a line and a circle")? People want to bat ragdolls on the floor; dizzy, the bat stays at the shoulder; Bomb Surf's miss bar should really stop the swing. Measured: the contact keys swept the shaft 12 units under the eye (grip at the chest + hand z -3, barrel 2-9 degrees up), and the first-person bat ran along the screen's bottom. Stick_WorldTouch ended a swing's touches at its first contact (the world included), and with nobody near the world was sampled every 12 units of tip travel, then not at all after a touch. The hitbox view drew one line per server frame (~22 degrees apart) though the server samples every 3 units between frames.
+
+**Change.** sh_defs.qc contact keys 4-6: hands z +1/+2/+1 and barrel pitch -14/-11/-14 (the shaft crosses the eye line ~50 units out; tools/stick_curve.py: fastest turn 1075 deg/s, helmet gap unchanged 2.4). WP_Stick lifts the first-person grip 6 units and in 3 through the contact window (cl_stick_testage holds a pose for tests). Stick_WorldTouch: the world cues once a swing; any other entity once (stick_t1..4); and the map's buttons/breakables (listed once, Stick_NearThings keeps those near the swinger each step) whose box grown by the shaft's reach + 2 meets the shaft up to where its trace stopped (Stick_SegBox) are touched once each (Stick_TouchThing: P2599 presses, P2549 damage). Nobody near: a sample every 4 units, up to 48 a step. Stick_Reach (shared): bat 2.2 at the hands to 4.8 on the barrel (was 1.65-3.38), lance 4.4-2.2, stick 2.2; cl_hitbox.qc draws that thickness and fills between a swing's consecutive frames. QP_BatRagdolls (cl_quakepile.qc): a shaft within reach of a crash scene's or kept body's hip/chest/head (QP_Tag) sets that doll body's velocity (impulsebody) to the swing's launch, once a swing; from your predicted swing (WP_SwingWorldFrame) and from others' drawn swings in their contact window (RM_ShowProp); not frozen bodies or one the swing itself knocked out. RM_SwingPose blends to a lap pose with btl_sit, and the stride's sit branch now calls it (it returned before); your own body reads held (MOVETYPE_NONE) as grounded for the sit; WP_Stick lowers the first-person bat across the bottom while dizzy. SV_StickFrame refuses a swing before bomb_cool (moved to sv_battledefs.qc); WP_SwingInputFrame refuses one before bomb_cooluntil, which now ends a ping early so a press lines up with the server's end.
+
+**Verified.** 0.2.5 Linux release client + fteqw-sv64, greatriver, sv_battle 1, fteqcc 0 warnings, qcframes ok, rebased on P2620/P2622. `battle gotomodel *26 34` and `*7`: each swing logged `touched func_button` once plus the vent-duct prop it sits in and the world once; 49 buttons/breakables listed. First-person screenshots at ages 0.18/0.25/0.32: the bat crosses the middle of the screen, at the crosshair at 0.25. Held dizzy: the first-person bat lies across the bottom of the screen. A swing that knocked a bot out logged a ragdoll hit on its own fresh body (now excluded). Not seen in a client: the third-person lap pose, batting an older ragdoll, the Bomb Surf miss gate, the hitbox fan.
+
+## Patch 2620 — Chat commands without a prefix; bat, stick, lance and gun chat words (server and client QC)
+
+**Problem.** Lex, 22 Dec: chat commands should work without `!`, `.` or `/`: "just 'r' or 'b 4' works", and `bat`, `stick`, `lance` should equip those items and `gun` open the weapon workshop.
+
+**Change.** sh_chatcmd.qc ChatCmd_Bare: a whole line that is exactly a command form gets the `!` before ChatCmd_Normalize's other rules: m/s/b/r with no tail or a digits tail (`b4` too), the empty-tail ChatCmd_ServerWord words (trick and battle words only where those modes run), one-word tails for nominate/spec/time, setstart set/clear/status, `trick off`, `tricks N`/`route N`, and empty-tail bat/stick/lance/gun. Anything longer stays chat ("r u ok"). Server, prediction (WarpOp_Chat) and the global-room check all read the normaliser, so a bare line warps, is predicted and stays in its lobby like the `!` form. sv_player.qc normalises before Trick_Chat (it read raw text, so `/tricks` or `.tricks` missed it), and answers `!bat/!stick/!lance/!gun` with a stuffcmd so a 0.2.5 client gets the words from the lobby. cl_chat.qc Chat_Console takes a bare line as typed; cl_weaponui.qc adds console `gun` (toggle the workshop).
+
+**Verified.** Linux 0.2.5 client, listen server on surf_666, cfg/test/p2620chat.cfg, fteqcc 0 warnings, qcframes ok. Subject: `r` start, `b 3`/`b3`/split `cmd say b 3` bonus 3, `s 2` stage 2, `rtv` vote reply, `cmd say gun` workshop open 1, `bat` and `stick` selected, `/r` restart; "r u ok" and "hello" said. Control (origin/main before the patch, same cfg): every bare line said as chat, `/r` restarted. The chatbox's own Enter path (Chat_Console) was not driven; a `say` bind reaches the lobby fallback.
+
+## Patch 2619 — Battle/Bomb Surf: second jail door, no swing on respawn, empty-lobby reset, round ragdolls, no sky decals (game only)
+
+**Problem.** Lex, 23 Dec (local): greatriver's second jail door (`Jailt\xFCr2`, `*8`, button `*7`) makes the cell too hard to leave; a player reported "my baseball bat swings every time i respawn"; a spectator camera change swung the bat or played the knife/gun draw; an emptied battle lobby kept its old score; ragdolls stayed across rounds; blood/oil decals landed on the skybox.
+
+**Change.** sv_entities.qc SV_BattleDropDoor also removes `*8` (same map/class/`Jailt` checks, P2593). cl_weapon.qc WP_Stick adopts the event serial when the weapon changes (the watched player's swings set it while you spectate), and WP_Frame shows a gun or knife idle, not drawn, for 1 s after a viewmodel serial change (`wp_quietat`). Battle_Arm sets `btl_armup`: no swing (tosses unchanged) until both buttons come up (SV_StickFrame); WP_SwingInputFrame keeps the same gate, taking out, watching, the freeze and a non-stick weapon as unarmed because the stats can be the watched player's. sv_battle.qc Battle_EmptyFrame (lobbies): 5 s with no player resets rounds and wins and goes to warm-up; 60 s later a lobby that was played, or has had its map up 2 hours, does `changelevel` to its own map once. cl_battle.qc clears ragdolls, the pile, their decals and the crash camera (QP_ClearAftermath) at each round's freeze. cl_decals.qc Decal_TraceSky (Q3 sky flag, a `sky...` or `toolsskybox` surface name, CONTENT_SKY either side of the hit) gates QP_Blood, explosion scorches and CF_Contact.
+
+**Verified.** 0.2.5 Linux release client + fteqw-sv64 on surf_greatriver_xtreme_v4, sv_battle 1, fteqcc 0 warnings, qcframes ok. Server log: both `*8 Jailt|r2` and `*139 Jailt|r1 removed`. Two clients after a round each left: `empty -- the score 1 : 1 after 2 rounds starts over`, then 60 s later `reloading surf_greatriver_xtreme_v4` and a fresh spawn. Knocked out holding +attack through the respawn: the client predicted 6 swings the server refused before the client gate (none confirmed), 0 after it; a fresh click swung and was confirmed (`view swing seq 8 echo 1`). A first-person spectator saw each of the watched player's 7 swings. The respawn swing did not reproduce from spectating alone (subject and control both 0); the held button is the path fixed. Knife idle on a camera change, round ragdoll clearing and sky decals not seen in a client.
+
+## Patch 2618 — Trick Surf: brush-shaped zones, the route through walls on the start, start spots, Tab overview, 100 Hz (server/client/menu QC + cfg/maps)
+
+**Problem (Lex, 22 Dec).** (1) The trick menu's names were a non-native size: the map card's practice line was sui_text 14 px, not on the UI ladder (8/12/16/...); the browser's close chips passed an unsnapped size to Gfx_Chip. (2) Zones were big squares: the HUD sent each trigger's absmin/absmax and cl_trickguide drew a box; 361 of Christmas Jungle's pack triggers have slanted faces (ramps, beams; NW_Black_Ramp_2 is a curved bowl). (3) The maps ran surf's 66.7 Hz. (4) Every Trick_Tell was PRINT_CHAT: help on join, each step's "Next:", the pick details, results. (5) !startpos/startmark want a race zone, so on a trick map !r always used Trick_Place's automatic spot, and a save-lock load, setpos or noclip on the start failed the attempt ("Attempt interrupted", btl_warps). (6) Boards, lines and progress were keyed by the lobby port, and the directory puts a map on any idle lobby: live, only p27520 (lobby 2) had records (#6505 two players, the warm-up one), #10 none. TAB showed the empty race board. (7) Nothing showed where the route went from the start.
+
+**Change.** Client: TrickGuide_Geo reads an inline model's faces once (getsurfacenumpoints/point/normal on a probe entity set to `*N`), keeps edges whose two faces differ by more than ~20 degrees (splits and a curve's facets dropped), and draws entry faces rim-to-centre and the edges as before; one R_BeginPolygon per material run. Every trigger has a VBSP origin, so faces are model-local: the shape is placed by the server's centre (goal, preview, hit) or, for the route, by `wos_trroute <id> <i> <n> <model> <centre>` sent once per newly picked route (Trick_SendRoute). On the start (TR_WAIT, done <= 1) the start, then every later step, draws with a nodepthtest shader plus DRAWFLAG_NODEPTHTEST, breathing 0.7 rad apart in route order, numbered. wos_trhud gains the goal and preview model numbers (25 args; 23 still parsed). cfg/maps/map_surf_trick_*.cfg: pm_ticrate/sv_mintic/sv_maxtic 0.01, cl_netfps 100 (Net_MatchTicrate matches remote clients). Trick_Tell is a HUD note (`wos_trnote`, a strip under the panel) plus a console copy; step and pick lines are console only (Trick_Log). Start marks: 8 per slot (gate, id, origin, view), set by !startpos/!startmark/!setstart, the startmark/mom_start_mark_set commands (caught in Trick_Request) or a save made on the start brush (SV_SaveLocCreate -> Trick_SaveMark); Trick_Place prefers the route's own mark, then one on the same start brush aimed at its next step. Before the launch a warp, hold, ghost, noclip or death re-arms (Trick_Rearm clears the contact history) instead of failing. Trick_Room: "lobby" for every lobby on the host, else p<port>; a lobby path with no file reads the first older p<port> copy in place (this port, then 27510..27620) for stats, lines and boards, and existence for the save comes from the path itself, not the loaded value. `*trk` (route, cleared, steps, phase, routes finished, title) per player; `cmd trtab` answers wos_trsum (tier totals and yours), wos_trfeed (the lobby's last 8 finishes, PB/#1), wos_trcur, wos_trtop/wos_trtopn (three fastest, your place) and the step names once; cl_tricktab.qc draws it in Scores_Draw's place (Battle_Board's pattern) with Choose/Retry/Random/start spot/Stop. +stagewheel opens the browser on trick maps and the key strip says Tricks; the browser gains Random and UK_Scale's small size; menu card line 12 px.
+
+**Verified.** Release fteqcc (git-9654-patch-2557-48) rebuilt 63da1e76 to live 0.2.5 qw da9f6d30/cs bedd2a1e but the compile-date byte; subject 0 warnings x3, qcframes clean. Owned rig with the 0.2.5 Linux client, server and hl2 plugin, port 28618: "adds 4 cvars from cfg/maps/map_surf_trick_compact_b04.cfg", "Momentum movement: 100 Hz tick", client pm_ticrate 0.01 / cl_netfps 100. Compact #14039: !startpos 41 u off the automatic spot, retry lands 0.0 u from it with its yaw; clear returns to the automatic spot (0.0); an sl_save on the start sets the spot (retry 0.0 u). Control (63da1e76 progs) prints "Attempt interrupted." on an sl_load on the start and the ride after it finishes nothing; subject re-enters "1/3" and the ride finishes in 3.770 s at 100 Hz. A lobby_enable 1 server read the p28618 board (5 rows) into the lobby room (6 after a finish) and left the p27620 copy byte-identical. GL in a headless sway: the curved Black Ramp 2 drawn through the snow from #11843's start (control: nothing), TAB with players/route/tiers/top/feed, browser, idle card; ui_bootcheck's Trick Surf cards at 14 px (control, resampled) vs 12 px. Not verified: a verified-account stats fallback (needs surfd), Vulkan, Windows, the feel of 100 Hz on boosters.
+
+## Patch 2617 — Wait for the menu to refresh the map browser (menu QC only)
+
+**Problem.** The menu polled the directory every minute during play. A new list could trigger a full browser rebuild from the HTTP completion callback, even after the menu closed. The engine runs the callback on its command timer, so the hitch showed up under input, not networking or Vulkan.
+
+**Change.** Keep catalogue deadlines ticking. During connected play with the menu hidden, defer directory, map media and GoldSrc requests, processing of bounded replies, validation slices and queued map-size checks. Resume on opening the menu or disconnecting. Keep forced join checks, downloads and zones independent. Write validated directory rows with `buf_writefile`. No engine, server or client QC changes.
+
+**Verified.** Linux, same client and server QC, delayed loopback list of 2,193 rows delivered after menu close. Worst frame in the targeted 2.9 s window: Vulkan 243.17 to 6.16 ms; OpenGL 224.49 to 26.20 ms (remaining spike 25.45 ms graphics). The work moved: reopening still took 239/256 ms. Selected map and cache bytes matched. The next poll due at 60 s waited for reopen. Native multi-frame test covered timeout, late and rejected replies, dependency fetch and pause/resume. All three programs compiled without warnings. Not an FPS claim or a physical-display test.
+
+## Patch 2616 — Shared replay controls and Trick Surf HUD (client QC only)
+
+**Problem.** Trick Surf had a separate strip at the bottom with no speed slider or clickable timeline. Its next target was lost among the other readouts and even a single record took up a six-row board.
+
+**Change.** Draw both replay viewers with one bar. Share the camera and close buttons, elapsed and total time, timeline, playback speed and held strafe navigation. Keep the two clocks, camera modes and recording formats separate. Trick playback shows the current step and holds at the finish for review or restart. Highlight the next gate, separate the personal best from the selected line and fit lobby standings to the page. No server or engine change.
+
+**Verified.** Linux server, client and menu compiled without warnings. Compared Compact before and after in OpenGL. With a 3.585 s recording, synthetic input through the client chain selected Watch #1, changed camera while paused, sought to 1.7925 s, set 2.5x and reset to 1x, scrubbed, restarted and released the cursor. Ordinary demo navigation passed 44 probes, 69 events and 38 negative controls. Physical controls and readability at the player's settings remain human checks.
+
+## Patch 2615 — Demo controls and cheaper route markers (client QC only)
+
+**Problem.** Space changed cameras instead of pausing. The demo player searched thousands of samples for every visible marker even though all shared one publication time.
+
+**Change.** Space, a Jump bind or Enter toggles playback. Move the camera selector to the old play button and show paused state separately. Share a cached shape between the two slider grips. Use the first sample's age for a single published batch, keeping individual event times and the live trail path. No new engine or recording format.
+
+**Verified.** Linux client, server and menu compiled without warnings. Isolated listen-server navigation: 44 probes, 69 input events and three real UI hit tests; unchanged build failed Space. 38 grader controls passed. Matched 18,171 mark alpha evaluations against the previous lookup with seeks, reopen and reveal on/off. Two replay intervals twice each on a fixed Vulkan build: combined route and player drawing cost fell 11–12% per view. Not a whole-game FPS claim. No physical-device or live-lobby test.
+
+## Patch 2614 — Save-lock bursts and rewind history across loads (client and server QC)
+
+**Problem.** The fourth fast step from mid-list could run past the acknowledged preview window. The command still moved the server but the local body waited for its reply. Repeats waited a round trip even for known destinations. A new recorder on a cold load could leave the client browsing a visible prefix the server could no longer cut.
+
+**Change.** Six additional optional rows carry poses and clocks tied to the exact cursor, out to six saves either way. Let held repeats pipeline up to four known steps, retaining refusal, charge and unknown-row guards. Both movement hooks look up the carried command by full sequence instead of scanning 64 slots per piece, with a fallback for an old alias. Keep the authoritative reset when a trigger might change the leg or start. Bind the cold cutoff to the load event, not a later save. Earlier visible rows use existing sampled practice saves and resumes, never a client-supplied time. Keep native rewind on retained history, TAS and running ESC. No native binaries or new save format.
+
+**Checks.** `tools/test_savelock_burst.py` runs 1,001 dedicated VM checks. With 15 distinct rows on surf_dune, six next then six previous taps spaced 50 ms apart under load, the unpatched 508 ms run corrected three times each way by 45 units. The 510 and 809 ms patched runs carried all twelve steps and both releases without a position correction in those bursts. Teleport to held load and reset acted at 510 ms. A cold 510 ms control showed the 0.36 s point but refused it. At 809 ms, S saved that point with its 260 u/s sampled velocity; the later save and head resume kept their time. This is not a guarantee under arbitrary loss or outside the engine's command history. See P2614 in AGENT_NOTES.md and lextest.md.
+
+## Patch 2613 — Prepare OpenGL shaders together and shorten map sign-on (client engine)
+
+**Problem.** The driver already caches shader code and the game remembers which variants to request. On a cache miss, though, the client waited for each link before submitting the next one. Also the QW server sends the next batch of map state in response to a client packet, while the client used a legacy 80 ms keepalive even on a fast connection.
+
+**Change.** When ARB_parallel_shader_compile is available, ask for up to eight compiler threads and submit up to eight links before checking them. The hint and the batch were both needed on the test driver. Only publish validated programs with their uniforms set. Drain at phase boundaries, before a progress redraw and on a duplicate material request. Deadlines stop new submissions; outstanding links still finish. Keep first-frame prop preparation and ordinary draws synchronous. No new disk format or change to the warm lists. `gl_ext_GL_ARB_parallel_shader_compile 0` before renderer startup selects the serial path.
+
+Once the world is loaded on an FTE Source-physics QW server, allow up to 50 Hz during sign-on, subject to the usual rate caps. `cl_fastsignon 0` restores the old cadence. No change to downloads, active command pacing, protocol or server code.
+
+**Checked.** Linux RTX 2080 SUPER, dedicated server on a local socket, 1280x720, 100 fps cap. Single comparisons, no network latency simulation. Canals server spawn took about 2.8 s separately. On the P2610 base, `scr_loadtimes` cold OpenGL client total 36.2 to 26.0 s, including shader warm list 17.3 to 10.0 s. Both prepared all 224 matched route entries, with three late compiles in the short turn after joining. From connect command to spawn callback, about 41 to 31 s: first-frame work continues past the load timer. With copies of the same primed driver cache the list took 0.78 s either way and total fell from 15.5 to 12.8 s. About 8 s remains in world loading and material/model setup, not the shader list. The client received game state in 0.84 instead of 3.33 s (20 instead of 80 ms packets), including on Vulkan, where shader preparation was unchanged. This does not guarantee a hitch-free full run or a faster server spawn. Native Linux build, Win64 client cross-build, `tools/test_signon_rate.py` and the game's `tools/test_mapreadiness.py` (59 checks).
+
+## Patch 2612 — Follow and replay the fastest Trick Surf line (client and server QC)
+
+**Problem.** An ordered pair of triggers cannot show how a surfer took a ramp. A time and finish speed cannot reconstruct that path after the fact.
+
+**Change.** Save timed movement, view angles, duck and discontinuities for each trick’s fastest new completion and the runner’s personal best. Send a selected line privately in chunks after the client has the route. The fastest recording replaces the dotted guide; a tie keeps the first line. The browser offers a racing ghost, first-person and chase playback, and lobby standings by time, speed or finishes. Each lobby, map and catalogue has its own practice data. These are not ranked race demos. No engine change.
+
+**Verified.** Linux server, client and menu QC compiled without warnings. Two clients completed a Compact trick in 3.795, 3.585 and 3.795 s. Both received the faster path; the slower repeat left it intact. Tested a tie, switching replays, repeated backup rotation and a damaged recording on the dedicated server. Checked a fresh download by a stock client, local restart with PB, ghost, paused chase and first-person views. Isolated ARM spawns loaded all three catalogues (5,435, 885 and 614 routes) and left ordinary race and battle maps out of Trick Surf. Not a playthrough of every route.
+
+## Patch 2611 — Don't restart Vulkan when the renderer took the last ready image (client)
+
+**Problem.** On threaded NVIDIA Wayland with VSync off, the submit worker can poll for another image while one is ready. If the renderer takes that image before the poll returns NOT_READY or TIMEOUT, the queue looks empty. Rebuilding the swapchain then is unnecessary: a frame still owns the image and will present it. The old acquire timer also couldn't tell a slow driver request from a slow handoff.
+
+**Change.** Count images acquired but not yet presented on the producer. On the immediate, threaded acquire-fence path, a missed poll requests recovery only if none remain. Keep out-of-date, device-loss and other error handling. Publish each slot's index and timings together; `vk_gpu_profile` reports queue, submit, present and next-image times for the same slot as the worst CPU acquire. No extra requests by default. Experimental `vk_acquire_refill 1` tries to regain lost prefetch for 16 frames after a wait of at least 0.5 ms; `2` always tries. At most one zero-timeout spare after publishing a replacement, never above the initial image allowance. `0` disables the experiment, not the fix.
+
+**Verified.** Linux native build and 20 Vulkan tests. The fake driver forces both poll results during consumption, checks genuine last-image failure, restart and error paths and 100,000 threaded publications across wrap; also passed Clang ASan/UBSan. On Canals the default completed all six thread, VSync and triple-buffer transitions with presentation feedback, one recreation each and no extra polls. MinGW client object compiled; no Windows runtime or Khronos validation layer. A Fairy waterfall trace spent 5.10 of 5.17 ms in the driver request. The optional burst improved the 0.1% tail there but not on Canals or Tensor2, so it stays off. No claim that the original rare stalls are gone.
+
+## Patch 2610 — Prepare additive emissive materials before play (Vulkan client)
+
+**Problem.** Additive faces sort after the world warm-up scan ends. The first glow in Centipedes still needed a Vulkan pipeline about 0.8 seconds into the run.
+
+**Change.** Include additive `vmt/emissive` materials in the existing bounded material pass. Use their real blend, culling, fog and target settings. No change to how the scene draws.
+
+**Verified.** Native Linux builds and all 19 Vulkan test scripts. With key logging, the unmodified client compiled key `8 400022 3020` in play (10.12 ms). The new client queued 49 jobs instead of 48, compiled that key during loading and reused it in play. No first-use compiles in either 8.5-second pass, also without key logging. Plain run worst frames 6.83 and 7.66 ms. This moves work into loading, not a claim of faster loading or higher average FPS.
+
+## Patch 2609 — Visual guidance for Trick Surf (client and server QC)
+
+**Problem.** The target diamond did not show how large the current trigger was or which way to turn before leaving it.
+
+**Change.** Send only two bounding boxes with a player's step change. Render the edges, soft faces and dashed order hint as depth-tested world geometry. The required box breathes gold over 2.6 s; the blue preview stays dim and a hit flashes green. The HUD keeps a turn cue and checks sight to numbered anchors. The dashed line isn't a recorded trajectory. The box can enclose empty space on a slope. Actual brush contacts still decide progress. `cl_trickguide` selects full (2), current only (1), or off (0), also available in the browser. No engine change.
+
+**Checked.** Rendered Fish on Christmas Jungle including the first two hits and a turn away from the target. Compact #14039 finished with the guide and showed up under mine. Checked the route guide, boxes only and off settings. These were local runs, not replay validation.
+
+## Patch 2608 — Follow a replay from above (website only)
+
+**Problem.** The ramp analogy obscured what the server compares. The timing-zone screenshot explained something players already know.
+
+**Change.** Describe input playback directly. Replace the screenshot with a plan view of the same six-second recording as the height graph. One player controls both views. No changes to engine or verification.
+
+**Verified.** In local Chromium, checked all 101 plotted positions against the public recording, played the excerpt, paused, resumed and reached 51 s. Scrubbing by pointer, keys and emulated touch moved both views. Checked 320–1440 px, missing data, disabled scripts and the previous page. Focused copy, brand, navigation and release-library checks passed. Not published live.
+
+## Patch 2607 — Ray tracing and LateWarp in Settings (menu QC only)
+
+**Problem.** The simpler Graphics page left out LateWarp. Recording with reflections, bounced light and haze took several console commands.
+
+**Change.** Two searchable rows below Reflection AA. Ray tracing offers Off, On (one bounce) and Extra (two, with grading, diffuse light and haze) for local OpenGL maps and replays. Only a click queues the fixed local preset. Check for described, protected switches: even `set` on a registered switch clears its engine-created flag. LateWarp uses the existing mode setter. No renderer, engine pin or default changes.
+
+**Verified.** Linux QC build and qcframes, zero warnings. With the P2603 OpenGL client at 1280x720 the old menu showed 14 rows and neither control. At 720p and 1080p `p2607-settings.cfg` got 16, preserved a custom strength on open and checked both modes, Extra to On, Off and confirmed Reset graphics. At 960x540 each search found one working row. The saved profile kept LateWarp 2 and no ray settings. A pre-GI client showed Needs newer engine without creating the missing cvar. No latency measurement.
+
+## Patch 2606 — How we check a run (website only)
+
+**Problem.** The page described replay checks without showing players what the server has to reproduce.
+
+**Change.** Label the two timing zones in the surf_rise screenshot. Let players scrub six seconds of the existing public surf_utopia run and compare height with horizontal speed. Keep the explanation and report link usable without the graph. No engine or verification changes.
+
+**Verified.** Local Chromium at 320–1440 px: keyboard, pointer and emulated touch. At 48 seconds the recording shows a 1,945-unit climb from 45.60 and a speed drop from 3,539 to 2,685. Checked the previous text-only page, missing recording and disabled scripts. Navigation, focused copy/brand and release-library checks passed. Unrelated homepage download and board title assertions still fail. No live publication.
+
+## Patch 2605 — Check likely blockers first for moving models (HL2 client plugin)
+
+**Problem.** On Centipedes, one view can light 29 moving models. Exact sample reuse cannot help when the points move, but many of the rays to a particular light still cross the same wall.
+
+**Change.** Use the last trace plane to suggest a box to check for this light. Test the current segment against the interior of a certified opaque brush before skipping any trace. Limit the index to 4,096 boxes, 2,048 hints and 16 candidates per lookup. No hit result is reused. No changes to collision or the shaders.
+
+**Verified.** Linux native build, 150,000 test segments with GCC and Clang ASan/UBSan. The Vulkan diagnostic matched complete lighting results and reduced Centipedes lighting CPU time 24.5% on first pass and 29.0% on repeat. Independent trace checks: 370,000 with no disagreements. The expensive frame near 6.9 s was shorter in both orders of a plugin comparison. Overall FPS varied, and the first emissive pipeline still costs about 11 ms.
+
+## Patch 2604 — Greatriver's grenade switch dispenses a baseball (server QC only)
+
+**Problem.** Lex, 22 Dec: can the grenade switch dispense a baseball? The map does have a weapon_hegrenade named weapon. The generic weapon handler turned it into a static pickup above the switch and removed it before temp1 could capture it. Pressing nadeone sent ForceSpawn to deagle1 with no member to copy.
+
+**Change.** Keep that grenade for the map's template in Battle Surf only. On each maker copy drop an unowned, harmless baseball from the chute itself. The grenade's relative offset starts a ball inside the wall. The ordinary pickup, carrying limit, switch wait and round cleanup still apply. No new protocol or client work.
+
+**Verified.** Dedicated test VM on surf_greatriver_xtreme_v4: originally 95 balls before and after a press, zero template members. Now 94 plus one per press by F, swing (bat, stick and lance hit paths) or baseball. Each dropped to the floor after 1.5 s and a bot collected it. A full inventory or stick prevented pickup. Locked and busy presses did nothing; next press at eight seconds worked (six-second wait plus two 0.8 s moves). Reset restored 94 and no dispenser pickup. Bomb Surf and ordinary surf controls stayed at zero. Not visually checked in a client.
+
+## Patch 2603 — Diffuse bounce and participating media for movie views (OpenGL client)
+
+**Problem.** P2595 reflected static geometry but did not trace diffuse colour transfer. The single closest-point fog estimate and a first integrated point-light version produced floating blobs around invisible bake lights. Map flare overlays are a separate effect.
+
+**Change.** Opt in with `r_raytrace_gi` and `r_raytrace_volume` (0..2 each, both off by default) while `r_raytrace` is on. With either enabled, reflection strength 0 permits lighting alone. `r_raytrace_samples` 4..32 (default 12) controls the cosine-weighted diffuse samples and scales integration steps. Trace a local extra bounce from the lit static world; this supplements the bake, not an unbiased path tracer. For air, sample incoming radiance from walls and sky along the view ray, attenuate with distance and trace shadows toward actual spotlights and a map sun when the engine has sun-page data. No bare point emitters in the volume. Blend spot candidates on two tetrahedral probe grids along the view; no prior-frame history. The two fields share one RGBA16F target at one third each axis with linear depth in alpha. Depth/plane-aware reconstruction keeps the receiving texture sharp. Grade once before TAA and HUD. Unsupported lighting targets fall back to the mirror pass. Normal play retains the old path.
+
+**Verified.** Linux NVIDIA OpenGL, local surf_spectra replay, 4x MSAA: previous binary vs new with both settings zero matched exact RGB at five cameras. At 28 s, strength 0.48 and grade 0.8, GI 1 alone changed 273864 pixels, volume 1 alone 480275; 4/12/32 samples, repeated camera, master off/on, 2x scale and resets acted. At 49.6 s the floating circles in the early point-light prototype are absent. Preview explicitly disabled the map's three native lightglows as well. Recorded 180 frames, 1920x1080 to 1280x720, 16 samples. Mesa exercised spot selection; an oversized capture there filled only a quarter on both the old and new binaries, not reproduced with matching window size. No sun-page visual, performance, Windows or Vulkan claim. `python tools/test_raytrace_bvh.py` and `python tools/test_raytrace_transport.py` cover the layout, BVH and bounded probe solver under ASan/UBSan, plus fragment variants when glslangValidator is installed.
+
+## Patch 2602 — Reuse exact model lighting at the same point (HL2 client plugin)
+
+**Problem.** Even when a model stands still, its approximate lighting can need another pass. This also repeated the separate exact calculation for the Source shader. On Canals, many models sampled the same points over and over.
+
+**Change.** Keep 128 exact answers per eligible map (46 KiB), not per entity. Match all coordinate bits, sun inclusion and ambient blending. Skip the table for submodels, adjustable Strata fill, suppressed lights, absent world trees and the wall comparison path. The approximate pass still runs. `hl2_lt_srcmemo` is 1 by default, 0 bypasses the table, 2 recomputes and checks.
+
+**Verified.** Linux native build. GCC and Clang ASan/UBSan each passed 12,321 cache checks. A Vulkan diagnostic alternated the order of both implementations with the lower trace cache off: 1,733 calls matched on Canals and Centipedes. Canals reused 126 of 203 samples on the opening pass and 152 of 196 on repeat. Total time in that function was 46.24 to 15.56 ms and 47.87 to 8.95 ms over those passes. No hits on Centipedes. Normal trace settings also passed on Canals, including 296 live checks. No overall FPS claim.
+
+## Patch 2601 — Less client work drawing Source ropes (client QC and engine)
+
+**Problem.** Canals has 235 static spans. Every frame the client walked the full list and built each visible quad with four vertex calls and a polygon end. Ropes_Draw was one of the three largest QC self times in 19 of 24 slow frames in a profiled replay.
+
+**Change.** On maps with more than 24 spans and a distance limit, keep a second list in draw order. Allow 513 extra units, refresh after 512 units of camera travel or any range or map change. Run the original distance, cone, PVS and detail checks on this frame's view. The optional R_RopeSpan builtin emits the same four corners per segment through the existing polygon fan and batch split. Older engines still draw in QC. Set `vbsp_ropes_native 0` to force both the full walk and scripted geometry.
+
+**Verified.** Linux, Canals at 1080p 4x. A fixed cable-heavy view with two captures per setting, including ropes off, matched within one channel level at 13,991 stable rope pixels on Vulkan and 13,774 on OpenGL. Also checked Vulkan with the builtin absent. Three interleaved four-second windows per path, Vulkan without function profiling: median client QC time 0.80 to 0.73 ms and median of window-average FPS 244 to 251. A moving replay was noisy; its worst 28.10 ms frame spent 25.29 ms waiting for an image. No general FPS or hitch claim. GCC and Clang ASan/UBSan checked geometry, colour, UVs, indices, strides, batch splits and invalid inputs. Standalone QC VM: 22,448 candidate checks, no visible span lost. All three VMs built without warnings. MinGW client object compiled; no Windows runtime test.
+
+## Patch 2600 — Trick Surf catalogues and personal practice (server and client QC)
+
+**Problem.** P2592 knew three introductory drills and Fish. There was no way to choose another route, follow a long sequence in the HUD, or see a personal finish again.
+
+**Change.** Import operator-supplied trick.surf sequences against three exact BSPs. Resolve named brushes, keep order, repeats, scoped passthrough and launch caps. No map edits or remote calls in the movement loop. The server checks the map and pack, binds actual triggers, counts fresh contacts per player, and records only unranked practice. Search and filter six rows at a time; choose, retry, follow the marker and see split progress. Store favourites, finishes, time and speed by verified lobby binding or local listen player. Missing packs retain the starter set; a wrong digest is not an empty pack. No engine, race protocol or build-number change.
+
+**Verified.** NoDeploy QC clean. The stock client downloaded the new CSQC from a dedicated server; Fish reached 2/19. On Compact forward movement finished #14039 in 3.781 s and the completed filter changed 0 to 1. A separate listen run reloaded a 3.795 s PB and two favourites on process restart. Missing and altered packs exercised separately. Isolated ARM checks bound 685/685, 750/750 and 462/462 brushes for 5,435 / 885 / 614 routes. Dune and Greatriver stayed out of the mode. One unavailable Jungle route (#6031) excluded. This checks bindings and representative routes, not human completion of all 6,934, trick.surf scoring equivalence, or a public leaderboard.
+
+## Patch 2599 — Greatriver switches in Battle and Bomb Surf (server QC only)
+
+**Problem.** Lex, 22 Dec: let F, swings and baseballs press the buttons without opening the jail doors directly or skipping the puzzle. Some switches lack Use Activates or Damage Activates. An ordinary use trace also misses grate brushes, including Bridge1. The final bridge switch locks itself, Bridge2 and Bridge3 before their top callbacks; a locked callback could leave the button going up forever.
+
+**Change.** On surf_greatriver_xtreme_v4 in either battle mode, include grates for the use trace and route swings through the same button press as F and baseballs. All 14 physical switches have OnPressed. Keep the vent prop fallback, locks and waits. Let a relocked switch finish its timer without sending OnIn. No changes to door inputs, weapon availability or P2593: the old switch still targets only the removed door.
+
+**Verified.** On the actual BSP, a dedicated-server test VM drove SV_UseFrame, Stick_WorldTouch (bat, stick and lance lengths) and Battle_BallFly in both modes. The old VM missed presses and stuck on a repeat. All switches now press when eligible. Direct hits on the remaining cell and exit did nothing; the switches opened them and their timers closed them. Out-of-order bridge hits did not unlock anything; two complete sequences toggled the bridge twice. Normal surf use and melee controls held. Injecting a hit does not grant the weapon. The original grenade maker has no weapon template member in this game, so pressing it does not give a CS:S grenade. No client test.
+
+## Patch 2598 — Find more walls blocking groups of model lights (HL2 client plugin)
+
+**Problem.** On Undergrowth, four models took 3.57 ms to light on one frame. All 648 remaining local light rays were blocked. The closest box in a direction can end short of a whole group of lights.
+
+**Change.** For one lighting sample, try another box on every eighth miss. Keep up to four extra boxes and stop searching after two unsuccessful scans. Each ray must cross the interior of a proven opaque brush itself, as in P2579. Otherwise trace normally. Also make the native plugin rebuild when the wall header changes.
+
+**Verified.** Native Linux build and lighting tests, including 150,000 segments with GCC and Clang ASan/UBSan. A Vulkan diagnostic alternated old and new solves on identical inputs with the trace cache off. Output matched byte for byte. On Undergrowth, full local visibility queries fell from 2,497 to 1,386 on each pass and total time for the 19 solves fell 32% on both. Centipedes was roughly flat. Mode 2 checked at least 340,000 skipped traces without disagreement. Both maps also ran at normal settings. A desktop game interrupted the plain control. In a further run with P2591, Canals passed but a 545 ms image acquire wait invalidated the first Undergrowth endpoint. No FPS claim.
+
+## Patch 2597 — Simpler Settings: a General section, six sections in all (menu QC only)
+
+**Problem.** Settings had ten sections (Graphics 49 rows, Christmas 34, Ragdoll four pages), so new players could not find the handful they change. Lex 22 Dec: a General tab with the common settings, one surf-sound slider, Christmas as one choice, a shorter Graphics list, and no Christmas, Menu scene, Performance, In-game sky or Ragdoll tabs.
+
+**Change.** m_settings.qc: sections General, Graphics, Audio, Controls, Key bindings, Online & privacy (numbers are rail order; MSet_Order gone). General: sensitivity, both turn speeds, Volume, Surf sounds, FPS limit, VSync, Shader warm-up, Christmas, In-game sky, Player model, Body limit (cl_ragdoll_max), Crashes (cl_ragdoll_crash). The four it shares with Controls/Audio are skipped in search, so each row is found once. Surf sounds writes sfx_ramp = 0.7 t, sfx_air = t, sfx_strafe = t (100% = the stock mix) and reads the largest of air, strafe and ramp/0.7; wind onset, sound choices and stereo keep their cvars. Christmas is Off|On|On + snow patches over r_christmas and r_xmas_snowpatch: Off writes 0; turning it on picks Auto (2) inside cl_winter.qc's season (1 Dec - 8 Jan, r_christmas_date honoured) and 1 outside it, and keeps an existing 1 or 2; Xmas_Migrate runs before the write as the old tab did. m_setgfx.qc: menu rows are two lists of Gfx_Def numbers instead of Gfx_TabRows — the main twelve (render scale, upscaler, AA, reflection AA, water, glass, shadows, prop distance, reflections, post-process, bloom, speed blur), then twenty more behind a session-only More settings toggle (shown in a search). LateWarp, prop/model lighting, Lightmap, Areaportals, Tool brushes, Animated and Grass distance are left to the in-game panel (gfx_menu, X), which is unchanged; Reset all still resets every row and now sits last. Old `ui_settings` words (christmas, scene, speed, sky, ragdoll), `hud_ragdoll` and the milk VISUALS screen open General. m_setxmas.qc removed. No csprogs, server, engine or cvar default change.
+
+**Verified.** Linux fteqcc 0 warnings on all three progs, qcframes clean. Owned headless-sway rig, software GL, WOS-Client 0.2.4 engine, menu.dat b28f55fc..., disposable offline profile, `cfg/test/p2597-settings.cfg` at 1920x1080: General draws 13 rows (824 px, no scroll), Graphics 14 then 34 with More, Audio 6, Controls 6. One Surf sounds step down gave sfx_ramp 0.665, sfx_air 0.95, sfx_strafe 0.95. With r_christmas_date 1222, On + snow patches kept r_christmas 2 and set r_xmas_snowpatch 1; Off wrote 0; On wrote 2 with patches 0; with 0315, On wrote 1. Sky 0->1, Crashes 1->0, Body limit 5->4. `ui_settings christmas` and `hud_ragdoll crashes` opened General. Control: the same cfg on the 0.2.4 menu changed none of those and printed the old sections (Graphics 49 rows, Christmas 34, Audio 12, Controls 10). The P2440 settings arm (its Christmas step now searches "xmas" on General) passes at 1920x1080 and 1280x720: J bound to +jumpduck from a search, W still bound after the gap right-click, render scale stepped 1->0.77 (720p, where that row is a stepper), an explicit Christmas Off kept while snow layers migrate 2->1, cl_maxfps untouched by caret keys. Screenshots checked by eye. Not checked: Windows, a real player's saved config, the Vulkan renderer's Graphics rows.
+
+## Patch 2596 — Smaller stage wheel (client QC only)
+
+**Problem.** The stage wheel covered too much of the map.
+
+**Change.** Scale the radius to 27% of the shorter screen dimension instead of 31%. The pointer and labels follow the ring. Mouse thresholds and the selection angles stay the same.
+
+**Verified.** In matching 1276 by 691 software GL captures the rim measured 438 pixels across before and 382 after, still centred. Checked the eight-slice and double-digit layouts. The rendered wheel test passed stage and bonus picks, Main versus Stage 1, cancellation and paging. All three QC builds had zero warnings and qcframes passed.
+
+## Patch 2595 — Material response, light and fog in movie reflections (OpenGL client)
+
+**Problem.** P2589 reflected flat triangles with a broad, uniform sheen even on rough stone. The world had baked lighting, but the rays did not see the normal map, directional response, lamp highlights or the fog on the longer reflected path.
+
+**Change.** The movie BVH keeps the Source bump, direction and envmap mask tiles. Use the normal or ssbump basis for reflection and directional lightmaps, the material's tint/mask as a polish cue and a more grazing response (strength now 0.42; the intentional mirror room still ends at 1). Prefer the lit framebuffer for depth-confirmed hits with a small depth-aware footprint, otherwise shade the first baked style. Fog the whole path with the current blended fog. Four short visibility rays add contact shading. The camera's Source lighting sample supplies up to four local lamps for occlusion-tested highlights and a single scattering estimate, not a volumetric solve. The local selection can change with the view. No new dynamic geometry or full path lighting. `r_raytrace_bump`, `r_raytrace_contact`, `r_raytrace_lamps` independently control the additions. `r_raytrace_grade` is an optional movie colour curve, default 0. No new work in the normal scene path.
+
+**Verified.** Linux NVIDIA OpenGL, 4x MSAA, local surf_spectra replay, 66068 triangles, 7084 bumped and directional faces, 6185 masked, four lights. At 3.5 s, fixed exposure, strength 0.42, the ungraded mean absolute RGB change from stock was 2.09/255 vs 10.39 for the old 0.72 preview; toggling lamps, contact and bump separately changed 131009, 9139 and 149767 RGB pixels. Off restored exact 28 s RGB. The first fog/grade test overlapped the engine's one-second fog blend; after waiting for it, clear/fog/clear, grade reset and normal/2x/normal all returned to exact RGB at 50 s. Recorded 180 frames of the movie preset at 1920x1080 down to 1280x720. `python tools/test_raytrace_bvh.py` checks the shader reader against the C layout and exercises the builder under ASan/UBSan. No Windows, Vulkan or speed claim.
+
+## Patch 2594 — Skip inactive Battle sound checks (client QC only)
+
+**Problem.** Even outside Battle, the dizzy bird sounds checked all 32 player slots each view. The compiled QC evaluated both slot queries despite the earlier mode test.
+
+**Change.** Return before scanning when the mode or sound is off and no slot needs cleanup. Track outstanding sounds through their half-second tail. During Battle, check the remaining dizzy time once per eligible slot. The audio rules and server are unchanged.
+
+**Verified.** Linux native QC builds, no warnings, same menu and server bytes. On a software GL client in normal play, the function ran 32,476 vs 161 VM statements across 23 views with no remaining knockout or dizzy lookups. A separate QC VM comparison with stubbed audio passed 50,997 checks, including 62 starts, 51 cuts, follow, prediction, expiry, mode changes and idle frames. Not an audible multiplayer or FPS test.
+
+## Patch 2593 — Greatriver's first jail door removed in Battle/Bomb Surf (game only)
+
+**Problem.** Lex, 22 Dec: on surf_greatriver_xtreme_v4 the func_door `Jailt\xFCr1` (model `*139`, origin 584 -1584 1541.55; opened by the button `*26`) should not be there in Battle Surf or Bomb Surf.
+
+**Change.** sv_entities.qc SV_BattleDropDoor, called first in SV_SpawnDoor: on that map name, a func_door with model `*139` whose targetname starts `Jailt` is removed at spawn when Battle_MapKind(mapname) is nonzero (the P2559 spawn-time check), with a `battle: ... removed (P2593)` server line. The name's `\xFC` is one Latin-1 byte in the lump, so only the ASCII prefix is compared. Its button's outputs then resolve to nothing (SV_IODeliver returns). Normal surf on the map, and the second cell's door `Jailt\xFCr2` (`*8`), are unchanged.
+
+**Verified.** Dedicated server (0.2.4 Linux release fteqw-sv64 + hl2 plugin, map sha256 2bbe2744...06db), saves of all edicts after spawn: sv_battle 0 keeps 7 func_door with `*139` at 584 -1584 1541.55 and prints nothing; sv_battle 1 and 2 print the line once and save 6 func_door, `*139` left only in the model precache table, `*8` and the button `*26` kept, no QC error. Build 0 warnings.
+
+## Patch 2592 — Trick Surf practice on three CS:S maps (server and menu QC only)
+
+**Problem.** The new Trick Surf maps have named brushes rather than race zones. World of Surf discarded unwired triggers and hid unzoned maps. Older variants do not have the same geometry.
+
+**Change.** Only the three named builds with matching server checksums and complete, active route brushes play a practice drill. Consume entries once per player command; repeated objectives require another entry. Christmas Jungle also has guided Fish practice, not a competitive timer. Default Maps has a Trick Surf filter, and lobby 10 adds those maps without losing its previous rotation. No engine or network change.
+
+**Verified.** The release dedicated Linux engine and a separate socket client played each short drill to completion from rest. Fish advanced through the booster and restarted; moving by setpos interrupted it. The menu listed only three builds with Show all off. Isolated ARM lobby spawns also passed on all three, normal surf_dune (60 zones) and Battle Surf (P2593). Full 19-step Fish playthrough and official rules parity are not established.
+
+## Patch 2591 — Keep the weapon with the camera in Vulkan TAA (client)
+
+**Problem.** Turning with temporal anti-aliasing moved the previous image of the hands and weapon with the scenery. Vulkan scales the viewmodel's clip depth before mapping it to window depth, so the weapon is above the old 1/3 cutoff. The resolve also registered a shader every frame. Even a registry hit takes another reference.
+
+**Change.** Capture the squeezed projection's depth limit with the camera, as OpenGL does. Reuse the resolve shader for each depth sampler and history target, and forget those references when the renderer frees the registry. No change to the projection, jitter, defaults or shader code.
+
+**Verified.** Linux Vulkan, turning in place with `r_taa_debug 2` at 1280x720, 4x MSAA: the weapon region had 0 stationary pixels before, 16,797 after, 16,878 on OpenGL. Hiding the weapon gave 0 on both, with motion still visible on the world. All 19 Vulkan scripts passed. `test_vk_taa_viewmodel.py` also passed with ASan/UBSan: finite and infinite far planes, both depth samplers, four registrations in 10,000 alternating requests and four fresh registrations after reset. MinGW compiled vk_init.c; no Windows runtime test.
+
+## Patch 2590 — Skip cleared frustum bits in the Source world walk (HL2 client plugin)
+
+**Problem.** Each node still scanned the full list of plane numbers whenever any plane remained. In a sample of 6,068,244 nonempty masks, 1,952,074 had only one bit set.
+
+**Change.** Both the normal and no-vis walks now visit set bits in ascending order, with a portable forward scan where trailing-zero count is unavailable. Keep the same plane tests, early rejects and child masks, including with `hl2_clipflags 0`.
+
+**Verified.** Linux native plugin. GCC and Clang ASan/UBSan each passed 4,194,304 combinations per implementation, comparing visit order, decision and child mask. A diagnostic build matched the old scan on the sampled masks above during Vulkan openings and repeats on Undergrowth, Sodacity and Canals. Alternating traversal times had small differences (median paired savings 0.2 to 2.1% by segment), not a frame-rate result. Plain plugin passed Undergrowth on retry; a 536 ms image wait invalidated the first run's endpoint. Also passed the visibility marker, cube and light wall tests.
+
+## Patch 2589 — Ray-traced reflections for replay footage (OpenGL client)
+
+**Problem.** A baked cubemap cannot follow a moving camera over a ramp. Screen-space reflections would also lose the scenery as soon as it left the picture. Blending a mirror over every surface made the walls look transparent.
+
+**Change.** On a local Source map or demo, `r_raytrace 1` traces one reflection and `2` traces up to two. Off by default, not saved or accepted from a server. Match primary hits to the resolved depth (allow for MSAA sample slope), then intersect world render triangles in a threaded BVH before TAA, motion blur and HUD. Shade from snapshots of loaded base textures, first lightmaps and static sky faces. Use an angle-dependent tinted coat on upward-facing surfaces. `r_raytrace_strength` defaults to 0.48; above 0.8 intentionally blends toward a mirror room. Static world only: no moving entities, props, particles, live glass or full material synthesis in the rays. At most 524288 triangles, 1024 tiles per atlas, 4096 traversal steps per ray; unsupported views, failed scene setup or exhausted traversals keep the original surface. Toggle off/on to rebuild a snapshot after changing materials.
+
+**Verified.** Linux NVIDIA OpenGL, surf_spectra local replay, `r_christmas 0`, 4x MSAA: 66068 triangles, 50 texture tiles, one lightmap page. At 28 s, 960x540, two bounces changed 277503 pixels from off but none in a 355x77 wall region; one vs two changed 40554. Off again gave a byte-identical PNG. Checked other angles and 2x render scale. Matched 181-frame HUD-free H.264 recordings (1920x1080 to 1280x720) show the far opening reflected in the floor with the side wall still solid. The BVH test checks bounds, skip links and triangle coverage under ASan/UBSan. No Windows, VR, remote server or performance claim.
+
+## Patch 2588 — Point to a stage or bonus (client and menu QC only)
+
+**Problem.** Picking a particular start meant knowing the map's stage and bonus numbers and typing a command. Main and Stage 1 can even share a start without arming the same run.
+
+**Change.** Hold B for a wheel built from the current zone starts. Point and release to use the existing `goto` path; scroll for more starts. Centre release, Escape, losing focus or changing maps cancels. The key strip follows the binding set in either key menu. No new assets, engine or protocol changes.
+
+**Verified.** Before: B unbound, `goto s3` worked. Linux rendered listen game: Stage 2, Bonus 1, Stage 1 and Main, then page three on an 18-stage map landed on Stage 15. Centre, Escape, paging without re-aiming and the open key panel did not warp. Native input through an isolated Wayland seat caught a first version that rejected keys set by the panel. With the fix, B held the view still, its release landed on Stage 2, free mouse turned again, and a panel rebind to J selected Bonus 1. All three QC targets built without warnings; qcframes clean.
+
+## Patch 2587 — Layered model refraction in OpenGL order (Vulkan client)
+
+**Problem.** Submitting the near model first could hide the farther glass. A marking in a later mesh on the same model was drawn before the glass, so the screen copy already included it. The glass tinted the marking as if it were behind the pane.
+
+**Change.** With `r_nearestsort 1`, order model panes by transformed bounds centre, far to near, retaining input order on ties. Hold each later transparent alias layer for its last preceding pane on that entity, then draw those layers in mesh order. Leave foreground draws last even when the only glass is a brush. As in OpenGL, water captures omit the sorted model panes and keep the layers in their regular sorts. Only schedule pointers for this view: no list rewrites, early mesh builds or changes to screen copies. `r_nearestsort 0` retains the old path.
+
+**Verified.** Linux NVIDIA, 4x MSAA. Two original model panels, one with a blue strip, in both submission orders. On the overlap the strip's blue was 14 or 76 of 255 before, 255 after and in GL. Five sampled regions matched GL within one level per channel on average in both orders. Sorting off retained the previous Vulkan pixels in the same regions, including the preexisting difference from GL on the strip. This tests the case, not a specific map's art. The pane planner test also passed under ASan and UBSan.
+
+## Patch 2586 — Pack terrain indices eight at a time (Vulkan client)
+
+**Problem.** Nonconsecutive world surfaces need their local triangle indices rebased into one stream. On Undergrowth the scalar loop was 6.36% of sampled main-thread CPU time. Six was the most common count, but most bytes came from much longer meshes.
+
+**Change.** Use a fixed six-index loop for the common small case. Add the base to eight 16-bit indices per step on SSE2, keeping the scalar remainder and portable path. Read actual indices, not inferred quad topology. No extra storage or cache changes.
+
+**Verified.** Linux native build, all 17 test_vk scripts. Shuffled lists compared byte for byte with scalar rebasing (3,136 cases each at 16 and 32 bits, also Clang ASan and UBSan). GCC -O2 isolated CPU test, synthetic mixes weighted by measured mesh counts: median ns/index 0.462 to 0.234 (Undergrowth), 0.597 to 0.417 (Canals), 1.084 to 1.032 (Sodacity). Live 1080p Vulkan Undergrowth and Sodacity openings and repeats completed. Desktop activity interrupted an earlier comparison, timings varied and a 31.55 ms opaque spike remains on Undergrowth. No overall frame-rate or low-percentile gain established.
+
+## Patch 2585 — Separate Vulkan image waits and sorted particle time (client)
+
+**Problem.** The running frame report's acquire wait includes cleanup and waiting for the submission thread, not just the Vulkan fence. Steam can cost more GPU time than all the other transparent draws, yet the scene profiler ended before sorted particles ran.
+
+**Change.** With `vk_gpu_profile N`, show the slowest completed CPU acquire in each window of N frames, split into preparation, waiting for the ring entry and waiting for its fence (including reset), with that frame's timeout count. Time the main scene's sorted render queue separately. Read the timestamp pair after submission completion, without an extra wait. No presentation, queue depth or particle changes.
+
+**Verified.** Linux NVIDIA Wayland, 1080p 4x MSAA. Six alternating 2.9 s passes at 16.9 s on surf_fairy, `vk_gpu_profile 32`: 340 window totals matched their components within rounding. A 6.046 ms acquire spent 6.039 ms in the ring; another spent 1.921 of 1.975 ms at the fence. Peak sorted queue time averaged over 32 frames was 2.342 ms with steam, 0.000 ms with emitters off as a control. All 16 Vulkan test scripts passed. These are diagnostic timings, not a speedup.
+
+## Patch 2584 — Reuse visibility marks across sky and water views (HL2 client plugin)
+
+**Problem.** The main view, 3D sky and alternating water views kept replacing each other's visibility marks even when the set of visible clusters stayed the same. On surf_undergrowth that cost about 2,765 leaf visits per frame, mostly repeats.
+
+**Change.** Use four independent generation fields in the existing node and leaf marks. Compare the actual map-owned copies of the visibility bytes, not the water view's buffer address. On wrap clear only that field across the entire tree. Area and frustum tests still run in every view. No model layout or renderer API change.
+
+**Verified.** Linux native HL2, Vulkan 1080p 4x MSAA full effects off-season. Undergrowth 0–8.5 s repeat, instrumented marker about 77 to 2 microseconds per frame and 2,765 to 54 leaf visits. Separate uninstrumented P2580 comparisons in both orders: 511 to 532 and 518 to 536 average fps on repeat, no consistent Canals or Sodacity FPS gain. The final integration on P2583 passed the same three replays; timing was noisy. A diagnostic plugin independently walked every leaf and ancestor with zero mark mismatches across 50,500 views (4,293 forced). test_vbsp_marks.py under GCC and Clang passed 816,984 node and leaf checks each, including generation wrap, fallback walk and mutable forced visibility. No full-map or Windows claim.
+
+## Patch 2583 — Keep mist visible across flat refraction (Vulkan client)
+
+**Problem.** The waterfalls on surf_fairy hid the mist at their base. Like overlapping glass panes, they wrote depth even though OpenGL draws flat screen refractions without updating the depth buffer. The next layer could fail its depth test before its colour was drawn.
+
+**Change.** Drop just the write for stock NEAREST vmt/refract and vmt/refractanim screen passes on flat world and brush geometry. Still test against the opaque scene. Leave model panes, water targets, other passes and the choice of shared or individual screen copies alone. Prepare both pipeline states for the main scene and captures: a prop can use the same material.
+
+**Verified.** Linux RTX 2080 SUPER, 1080p 4x MSAA, same 18 s replay camera on surf_fairy. Mean absolute RGB channel difference from OpenGL in the mist (x 192–863, y 864–971) fell from 65.27 to 6.72 of 255; the effects animate even when paused. A two-pane fixture matched GL in both submission orders with r_nearestsort 0 and 1, including the opaque bar in front. Warm-up queued 274 instead of 262 pipelines on Fairy after Boreas. No first-use refraction compile in either 8.5 s run from 13 s. Not a speedup claim. All 16 tools/test_vk scripts passed.
+
+## Patch 2580 — Grass materials ready before the first frame (Vulkan and HL2 client plugin)
+
+**Problem.** Grass cells were created in the first rendered view. The material predictor had already run, leaving a 12 ms compile when the first blades came into view on surf_happyhands.
+
+**Change.** When Vulkan Source effects and pipeline warm-up are on, build enabled detail cells with the other props on the main thread. Let normal alias loading resolve the actual skin. Predict the stock vmt/detail program for a loaded cell only if it belongs to the current model sequence and still uses that skin. Otherwise a later map without grass could pay to warm an old cell. The lazy path remains for disabled warm-up and purged models.
+
+**Verified.** Linux, RTX 2080 SUPER, 1080p 4x MSAA Vulkan full effects off-season, fresh caches each arm. First 8.5 s of a Happyhands replay against P2579: worst frame 13.21 to 3.73 ms, 0.1% low 255 to 345 fps. Two more keys at load; no detail compilation in the run. At 3 s both builds showed 4 drawn, 4 distant and 2 outside the PVS. With hl2_detail 0 no cells built; Undergrowth and Sodacity after Happyhands had no detail compiles and the original 449 and 667 queued keys. All 16 test_vk scripts passed including unfinished and reused detail model slots. Not a load-time or full-route claim.
+
+## Patch 2579 — Skip proven blocked model-light rays (HL2 client plugin)
+
+**Problem.** On surf_centipedes at 6.9 s, models in the 3D sky arrived together and traced hundreds of mostly blocked world lights each. The opaque CPU hitch repeated on warm caches without any pipeline creation.
+
+**Change.** Store up to 2048 large axis-aligned boxes from the light occluder tree's own opaque world brushes. Only accept six exact planes inside the world bounds. On dense light sets, after seven eligible rays, pick up to six nearby walls per sample. Reject a point or spot ray only if its own segment crosses a wall's interior with margin. Everything uncertain uses the original trace. No changes to movement, visibility, light selection, cache timing, the sun or surface emitters. hl2_lt_lightwalls 0 uses all original traces; 2 checks the shortcut against the original result. Shared by GL and Vulkan.
+
+**Verified.** Linux NVIDIA Vulkan 1080p 4× MSAA, six 5.3 s replays from 4 s (0/1/1/0/1/0). Median worst frame 23.03 to 9.83 ms, 0.1% tail mean 11.35 to 5.66 ms. Mode 2 reported no disagreement in at least 730,000 Vulkan and 170,000 GL checks. Animated sky models change even between paused controls, so not a pixel-identity claim. tools/test_vbsp_lightwalls.py checked 150,000 segments including all axes, and covers map bounds and near misses. Refreshed the model-lighting fixture for current Source state and added explicit source sample/cache assertions. Both lighting scripts and all 16 Vulkan scripts passed.
+
+## Patch 2578 — Cull linked-door views to the opening on Vulkan (client engine)
+
+**Problem.** At 150.8 s in the Canals replay the first open door view took 6.6–7.2 ms of CPU time drawing the far scene. Its target was already allocated, the skyroom took under 0.1 ms and the spike repeated on warm caches.
+
+**Change.** Vulkan now uses GL's P2151 side planes for the stock linked door. Keep the full resolution, original screen projection, exit clip and recursion settings. Exclude warped portal-gun views, custom cameras without the stock shader, remaps, deforms, second poses, skinned meshes and reduced targets. A near crossing, mismatched projection or full-screen door still gets the full walk. The existing r_portal_aperturecull 0 disables the optimization; r_portal_aperturestats reports coverage.
+
+**Verified.** Linux NVIDIA bhop_canals, 4× MSAA, portal open. At 1080p with fixed exposure, four captures at each of 150.00, 150.85, 151.50 and 152.10 s (0/8/8/0 margin) matched pixel for pixel. At 151.50 the far view used 557 draws instead of 864. At 720p, six alternating 5.3 s replays from 148 s: median CPU time per door 0.957 to 0.707 ms, median largest reported opaque CPU spike 7.44 to 3.18 ms. Local comparisons, not whole-map FPS. All 16 tools/test_vk*.py scripts passed, including clipped and retained points, shader/pose exclusions and full-view fallbacks.
+
+## Patch 2576 — Prepare dust, precipitation and additive faces before the first water view (Vulkan client)
+
+**Problem.** A 74-map opening survey found dust stalls at different exposure gains and snow appearing in two render targets. On surf_happyhands the first reflection also compiled a lightmapped additive face: the world scan ends at BLEND, before ADDITIVE. Together those cost a 54 ms frame.
+
+**Change.** Use the stock material pass to queue each registered dust and map snow program with its actual state and gain. Include additive lightmapped materials, not all opaque faces. Same queue limits and draw paths. Extra work at load: 5, 4, 1 and 4 more queued keys in the four samples below.
+
+**Verified.** Linux RTX 2080 SUPER, 1080p Vulkan 4x MSAA full effects off-season. P2575 versus this change, fresh caches per client, same four maps in order, 8.5 seconds each from replay start plus repeat, r_spikes 1. Worst first-pass frame: surf_happyhands 53.75 to 12.70 ms, surf_lt_unicorn 14.58 to 4.97, surf_whiteout 11.32 to 4.88, surf_forgotten 15.31 to 3.24. The targeted draw-time builds disappeared; Happyhands still compiled vmt/detail (11.71 ms). No sustained FPS or map loading gain claimed. All 15 test_vk scripts passed, including captured blend, winding, offset and nonmatching-family controls.
+
+## Patch 2575 — Speed blur on Vulkan (client engine)
+
+**Problem.** The Graphics speed blur switch and the camera velocity from the game reached Vulkan, but only OpenGL drew the effect.
+
+**Change.** Share the unjittered camera, speed ramp and shutter math with GL. Capture after squeezing the viewmodel depth range, before TAA jitter. Use the original scene depth (sample zero with MSAA) and the post-TAA colour, before upscaling and HUD. Keep a single-sample result at source precision so crossing the threshold does not change the FSR target format. Leave TAA history untouched. Prepare the matching pipeline at map load only when enabled. Default still off.
+
+**Verified.** Linux NVIDIA, 1280×720, bhop_canals replay at 43.3 s, 4× MSAA. Held velocity with r_speedblur_debug 3, alternating zero and 12 ms shutters: horizontal contrast on the near bank fell from 4.44 to 1.94 on P2574 GL and 4.47 to 1.94 on Vulkan. Signed changes on that crop correlated at 0.9975. Normal pause matched off. Also exercised 4× MSAA plus TAA and single-sample LDR at 75% scale with FSR. All three cases used the prepared pipeline. All 15 tools/test_vk*.py scripts passed, including speed, pause, projection, depth, job key and pass order checks. All 89 packed programs passed spirv-val. Not tested on Windows or with the Vulkan validation layer.
+
+## Patch 2574 — Prepare scrolling fades and back-facing sun masks (Vulkan client)
+
+**Problem.** Three keys were still created during the first Canals run, even with P2564: a two-layer scrolling material drawn faded, a two-sided RGB-masked depth pass and the other winding of a foliage mask.
+
+**Change.** vk_backend.c predicts up to four distinct main-target scrolling fades, the fallback depth key and up to four complementary alpha-shadow keys on a depth-clamped sun. The original shader, winding and blend semantics are unchanged. The same queue, deduplication, time and job limits apply.
+
+**Verified.** Linux NVIDIA, fresh engine and driver caches, bhop_canals same 162.18 s replay, 1280x720 4x MSAA, shadows 2, r_spikes 2. A/B on P2572: 6 first-use builds / 9.65 ms to 3 / 1.61 ms. All three targeted keys were warm hits. Queue 907 to 913, no failures. Two defaultfill keys and a small unlit effect remain. Not an overall frametime win: a separate 81.99 ms frame had a 76.65 ms acquire wait, no compiles. Rebuilt with P2573; tools/test_vk_source_world_warm.py exercises the distinct-key cap, no reflected duplication, plain depth and masked variants, including negative controls.
+
+## Patch 2573 — Prepare waterfall and fire pipelines on Vulkan (client engine)
+
+**Problem.** The stock material predictor recognized refract but not refractanim, leaving the first animated waterfall and the same material in another render target to compile on the draw thread. Fire could also show up mid-run with an unprepared flame and clear sprite pass.
+
+**Change.** Include loaded vmt/refractanim materials in the same scene and capture predictions as vmt/refract. On maps mentioning "env_fire", prepare the main-view premultiplied flame and both unfogged stock sprite keys under the existing limits. The fogged sprite path shares the same helper. No new draw path, shader variant or time budget.
+
+**Verified.** Linux RTX 2080 SUPER, 1080p 4x MSAA Vulkan full effects off-season, r_spikes 1, fresh client and driver caches per arm, same pair of 0–8.5 s replay openings against P2572. Fairy: two in-play refractanim builds (17.16 and 18.52 ms) to none; worst frame 21.73 to 7.26 ms. Pantheon, second map in both arms: flame and sprite (8.97 and 9.25 ms) to none; worst frame 11.46 to 4.99 ms. 292 to 298 and 131 to 134 queued at load, respectively. Two cheap unlit misses remain on Fairy. These are first-visit samples, not whole routes or a load-time win. Matched pipeline keys separately at r_spikes 2. All 14 test_vk scripts passed including clear/capture targets, non-fire maps, deduplication and deadline.
+
+## Patch 2572 — Two-sided scene polygons on Vulkan (client engine)
+
+**Problem.** CSQC's DRAWFLAG_TWOSIDED reached the Vulkan batch but never affected culling. A face could vanish from one side even though the same polygon appeared in GL.
+
+**Change.** vk_backend.c clears only the two cull bits at bind time when BEF_FORCETWOSIDED is set. Normal and mirrored views use the natural no-cull key before lookup. No material mutation, extra draw or change to the next ordinary face.
+
+**Verified.** Linux NVIDIA 1280x720, 4x MSAA. A local CSQC arm drew four single-winding triangles in one camera, two of each winding. Before/after Vulkan and OpenGL each showed one ordinary triangle. The forced pair went from one to both on Vulkan, matching GL's colour-mask counts (5171 and 5364 pixels). tools/test_vk_source_world_warm.py also checks winding flip, polygon offset, no-cull reuse and next-draw restoration.
+
+## Patch 2571 — Reuse reflective water captures on inline brushes (Vulkan client)
+
+**Problem.** Greatriver has brush-entity water, not world water. P2505 shared a pair of captures within a frame, but the Vulkan history key excluded every non-world owner, so even a stationary player paid for two extra views every frame. GL could keep them.
+
+**Change.** Admit only the shared Source capture's inline brush from the current world. Use the portal's transformed plane, not its local mesh coordinates. Key the model and entity number, origin, axes, scale and multi-plane refraction clipping by value, never a recycled entity slot. Keep the existing visibility, mesh membership, motion, depth, time, view, owner and consumer gates. Nonshared captures still exclude entity water. No change to resolution, quality settings or default capture rate.
+
+**Verified.** Linux NVIDIA, headless Wayland, 1920x1080 4x MSAA. On surf_greatriver_xtreme_v4 the pre-change warm control redrew both 960x540 targets on every logged frame. Same-build `r_capturerate` 0 vs 60, alternating order: on the CT overlook 372 vs 507 fps, back at spawn 553 vs 801 fps (2.7 s samples). Across four pairs the mean absolute RGB difference stayed below one level in the central 1700x700 crop with animated water. Separate movement run exercised shifted and rotated captures and returned to spawn. `tools/test_vk_water_owner.py` runs the production transform and eligibility gates. `tools/test_vk_water_history.py` rejects owner, transform and clipping changes even with identical mesh pointers. All 14 test_vk scripts passed.
+
+## Patch 2570 — Prepare the first weapon impact and muzzle flash (Vulkan client)
+
+**Problem.** Registering the art wasn't enough. Vulkan still compiled effects in the first attack frame. A draw in a single-sample offscreen view didn't exercise the main view's keys.
+
+**Change.** Add the three observed main-view keys (flash, flecks and projected cut) to the existing bounded warm queue. No draw-path change.
+
+**Verified.** Linux, RTX 2080 SUPER, Vulkan, surf_pools. With QC preparation alone r_spikes 2 still saw a 3.79 ms fixedemu and 7.76 ms default2d compile on the first knife contact and USP shot. With these keys: neither on attack, 249/249 warm jobs, cuts, bullet marks and three flashes. Equipping a weapon can still compile model materials. Not an average FPS result. Fake-driver key/dedup checks in test_vk_source_world_warm.py.
+
+## Patch 2568 — Sun shadows on opaque inline brushes (Vulkan client)
+
+**Problem.** At 43.3 s in the bhop_canals replay the branches cast onto the wall and the bank but stopped at the yellow-green surface. The tree masks were in the atlas. The surface over the bank is itself an inline brush (`func_water_analog`, opaque lightmapped material), and Vulkan swapped only world faces to the receiving program.
+
+**Change.** Select the existing lightmapped/transition `_propsun` variant for opaque inline models too, retaining the entity transform. Predict it when warming brush batches. Keep the solid prop caster walk alias-only. No shadow pass added. A blended, faded, alpha-tested or reflective/refractive surface still fails the opaque gate.
+
+**Verified.** Linux NVIDIA, Wayland 1280x720 4x, shadows 2. Matched replay, OpenGL and Vulkan: the tree shadows now cross the surface. Mean absolute RGB difference from GL in the 414x313 foreground crop fell from 13.67 to 1.58 levels out of 255. The `lightmapped_propsun#warp` key was a warm hit. All 13 test_vk scripts passed including the opaque, fade, refraction, non-inline and warm-key checks in test_vk_source_world_warm.py.
+
+## Patch 2567 — First contact and knife inspect variants (client game only)
+
+**Problem.** First contact loaded surface and sound scripts, materials and marks synchronously. Only Butterfly used multiple inspect clips; the catalog ignored sequence weights.
+
+**Change.** Prepare the contact materials, sounds and muzzle model at load. Recheck the optional CS:S audio mount during draw. Read the v49 sequence weights in the catalog generator, select among available clips, warm their events and send the choice over the existing spectator event.
+
+**Verified.** Linux Vulkan, surf_pools, installed assets and ALSA null. The first measured knife contact took 7 ms in QC before preparation, then 0.1–0.2 ms. Forced rolls exercised all three Butterfly clips, both sides of the Skeleton, Falchion and Survival thresholds, M9 and CS:S fallback. See cfg/test/p2567-strike.cfg.
+
+## Patch 2566 — Skip repeat sprite visibility rejects (client game only)
+
+**Problem.** On surf_fairy, Sprite_Draw walked 460 sprites each frame, including hundreds whose PVS tests had already failed. QuakeC also took vector lengths even with distance culling off.
+
+**Change.** Keep the complete material lists and unlink a sprite or env_lightglow from their working copy only after the existing PVS rejection. Restore on the next visibility epoch (including a changed portal eye), gate change or sprite table edit. Keep survivor order and leave the separate sky and glare sweeps alone. Guard the sprite and beam distance checks explicitly. The sprite debug PVS count includes cached exclusions even if another test would now also skip a slot.
+
+**Verified.** Linux RTX 2080 SUPER, Vulkan, 1080p 4x MSAA full effects, off-season. Same warm seed, 5–29 s into a Fairy replay, AB then BA on the 0.2.4 engine. Average client QC time fell 1.04 to 0.97 and 0.97 to 0.94 ms/frame. Average FPS 517 to 533 and 543 to 553. No frames over 16 ms; worst single frame went both ways. Not a cold-start or general FPS claim. Exact QC draw-list helper test: 46,934 checks, zero failures, including epoch renewal, gate changes and template reuse. No engine change.
+
+## Patch 2565 — Keep the launch in the final replay (client game only)
+
+**Problem.** Battle and Bomb Surf played the recorded approach and switched at impact to a live body already 1.1 seconds into its flight. The translucent round result also covered part of the inset title on short screens.
+
+**Change.** Keep recording through the launch in the existing bounded ring, with absolute skeletons for simulated bodies. Sample camera and pose at the same delayed time, following the hip across origin rebases. Keep the last pose if physics retires. Reset for the next round. Fit the title and draw its opaque panel over the result banner.
+
+**Verified.** Local Linux GL lobby, surf_greatriver_xtreme_v4, bat versus bot and Bomb Surf serve timeout. Sampled live and delayed hip positions diverged; the replay showed the launch pose at about 1.1 seconds and followed the fall. Checked 960-wide title and body screenshots. See cfg/test/p2565-final.cfg.
+
+## Patch 2564 — Vulkan prepares unbaked distance fades and linked portals (client engine)
+
+**Problem.** On a cold bhop_canals replay, foliage, tinted props and a client-drawn func_lod wall built new alpha pipelines mid-run, even though the opaque and baked-colour keys were already there. The first linked portal needed both its face and a single-sample sky depth mask. The two expensive wall keys alone took 59 and 37 ms to build; these are not GPU shading costs.
+
+**Change.** vk_backend.c: predict the clear, unbaked fade of simple vertexlit and masked unlit materials in the main and water views. Keep the pass's full-rate state, not its depth write, alpha test, cutout coverage or authored blend specialization. Prepare the loaded portal face and its depth mask. CSQC's func_lod isn't in the baseline or packet; on maps mentioning it, allow up to 32 spare queue slots for brush fades after higher-priority jobs, still subject to the shared deadline and scan cap. No draw, quality or cache lifetime changes.
+
+**Verified.** Linux NVIDIA, headless Wayland, 1280x720 4x MSAA, shadows 2, no fog, fresh engine and driver caches per arm, same 162.18 s Canals replay, r_spikes 2. Control at f9df4738a: 20 draw-time pipeline creations/202 ms; with fades: 8/22 ms; including the portal: 6/10 ms. The long wall compiles disappeared, both new runs had no frame over 33 ms. Prep 838 → 903 jobs, 4.07 → 4.13 s on the loading card, zero failed jobs or background waits. Not an average-FPS claim: frame rates varied, including a 94 ms present wait in the control. A scrolling two-texture fade and minor effects still compile. tools/test_vk_source_world_warm.py checks clear vs fog, masked unlit, unbaked vs baked and no-packet brush fades.
+
+## Patch 2543 — 64 players: measured, not landed (no change)
+
+**Finding.** Lex, 21 Dec, asked for a 64-player Battle Surf. QP_NET_SLOTS (sh_defs.qc) is one of three 32-player caps: FS_MAXPLAYERS (sv_timer.qc: the timer, TAS, prediction-error and share arrays, the trigger touch masks) and FS_SLCLIENTS (sv_saveloc.qc) crash the server at the 33rd player (SV_WarpOpRows: rec_sl_nb[33]). With all three at 64 in a test build, 63 bots on a private NanoPi server (Battle Surf, greatriver, pinned to one core): an A76 core held tick at 81-87% (12-13 ms of 15), an A55 core saturated (97%, game clock 0.90-1.14, 540 ms response). Bots have no network sends, so real players cost more. Not landed: 64 needs the evidence code's caps raised under review, the per-player server work cut, and Battle lobbies pinned to the A76 cores. Recipe: FTESurf-worktrees/lexlist-1221-cc (dbg_apply.py, the Pi's /srv/nvme/agent-work/mp-pi-1221-cc run2.sh).
+
+## Patch 2542 — Battle lobby server work: handed over (no change here)
+
+**Finding.** profile_ssqc on the same rig: the resting-ball and stick pickup loops (each ball or stick against every slot, Battle_Player first) were ~40% of a Battle server's QC; an empty 64-slot Battle server took ~1.5 ms a tick on an A76. The Battle Surf session owns sv_battle.qc and cut them (P2551: one player list a frame, box test first, resting balls tested by distance). The per-player prethink (teleport eye, portal gun, lobby flags) is next: ~23% of the profile at 31 bots.
+
+## Patch 2541 — Other players are posed less often when off screen, small or unseen (game only)
+
+**Problem.** Lex, 21 Dec (multiplayer audit for 64-player Battle Surf): every remote body ran its full pose (QC: IK, traces, skeleton builds) every frame, seen or not. With 31 riding bots on VK 1080p the engine's "entity setup" bucket (the CSQC predraws) was 1.67 ms a frame whether the bodies were in front of the camera or behind it.
+
+**Change.** cl_body.qc Body_PoseDue: a body off screen poses at 20 Hz, one under 100 px tall at 60/30/15 Hz by height, one outside the PVS at 4 Hz; at least 30 Hz within 1500 u in a live Battle round (cl_battle.qc's final-knockout recorder keeps the nearest bodies at 30); full rate through a scope (WP_ScopeView zooms after the predraws), while a shot's sound is due, and once it moved 64 u (120 unseen) since its last pose (QP_Pose reseeds past 128). Skipped frames carry the last skeleton with the origin. The view test reads VF_FOV, else VF_AFOV/fov as horizontal (VF_FOV is 0 inside predraws until the engine applies the afov), with a 1.34x and 100 u margin. `cl_ragdoll_lod` 0 restores every frame.
+
+**Verified.** greatriver, 31 bots riding with bats, VK 1080p, same run toggling the cvar: behind the camera 1.66 -> 0.75 ms a frame of entity setup; facing them at ~800-1900 u 1.5 -> 1.3 ms (the rest of a visible body's cost is its props, items and labels). A counter of the decisions showed ~85% of poses skipped facing and nearly all behind. Three review rounds.
+
+## Patch 2559-2563 — Battle Surf: deadly hurts, monitors, no forward release, jail buttons, hitting balls back (P2560 hl2 plugin; the rest game only)
+
+**Problem.** Lex, 21 Dec after 0.2.3: a lethal trigger_hurt (greatriver's AFK pit) did nothing in Battle Surf; "ropes, decals" not drawn (they were: the server census misled me; the real gap was func_monitor, whose _rt_Camera screen drew black); the pre-strafe assist released +forward on jump in Battle/Bomb Surf; share (F) could not press greatriver's jail buttons (inside vent-duct props); and he wanted thrown balls hit back (a parry catches fire, 20% faster each time) and balls hit off the ground, all smooth at ping.
+
+**Change.** P2560 (plugins/hl2/mat_vmt.c): `_rt_Camera` is exempt from the missing-image colour fallback and VMT_BaseImage returns `$rt:base` for it, so vmt/rt's s_diffuse is the camera target csprogs cl_monitor.qc renders (256x256, at most 15 Hz, nearest monitor within 1536 in the view's PVS). Game: P2559 lethal hurts knock out by Source's pulses; P2561 run_prestrafe off on battle maps; P2562 +use through a prop to a button it encloses, swings press damage buttons; P2563 swing samples hit flying balls where the swinger saw them (rewound flight segments) and resting ones, a parry x1.2 and burning, the server holding a ball that reaches a bat-holder for their ping, the client showing the hit and its flight at once.
+
+**Verified.** Linux GL rigs on greatriver: monitor screen checkerboard with monitors never on, the camera's picture with them on (engine + plugin from this commit, host build recipe); parries 4/4 shown and 4/4 confirmed at 150 ms, chain 1676 -> 2416 u/s (x1.2), ground chip shown and confirmed 8-9 units off; AFK pit knockout (500 + platform drop); jail button pressed through the duct.
+
+## Patch 2540 — Bat, stick, lance and baseball hits follow the drawn body (game only)
+
+**Problem.** Lex, 21 Dec: "the current hitboxes stay in a pretty static pose ... It would be nice if the hitboxes followed the ramp riding pose, and the leaning and swinging." Stick_BodyAt tested six upright capsules turned by yaw. Measured against the drawn Ragdoll Man (joint outside every capsule, 19k samples of bots on greatriver): riding, the braced glove 11 u out in every sample and the median worst joint 12 u; in the air both gloves ~12 u out (the arms balance 29 u wide); knees 5-7 u out in most poses.
+
+**Change.** The server builds the drawn pose from inputs it has every tick: shared/sh_hitpose.qc HP_Joints gives 13 joints in the body's frame, linear in air and ride weights (cl_stride.qc/cl_ride.qc rates, stepped in sv_stick.qc Stick_PoseStep), the brace from the ramp normal in the look frame, and the head's turn (sin/1-cos of 0.72 x pitch); a stick set and an empty-hand set; mid-swing the gloves move to Stick_Frame's grip (the ramp-side one stays braced). tools/hitpose_fit.py fits the 780-coefficient table (shared/sh_hitpose_fit.qc) to 124k recorded client poses (seven ramps nz 0.40-0.70, pitch +-85). HP_Piece makes ten capsules (head, trunk, upper and lower arms and legs; the ground stride the server cannot phase widens legs and gloves). Stick_BodyHit tests the shaft against them (Stick_Segment: closest points, Stick_Capsule's bat and lance thickness) after a wider box test (a braced glove mid-swing reaches 41.4 u from the hull axis with its radius, the stick 3.4 more). The inputs ride the lag-compensation history (stick_hp/hn/hs, interpolated over filled ticks, snapped at a warp or hold as QP_Pose resets); Stick_HistAt/Stick_HistNow fill stick_r* and Stick_BodyHit reads them (Stick_BodyAt is gone; Battle_BallBody's rewound baseball call converted). The server rides only on faces the client's probe draws (nz 0.12-0.708) and the probe now hits props. A viewer draws a remote swing from its arrival while the body is drawn cl_body_delay behind, so a target's rewound swing is taken HP_SWING_LEAD (0.05 s) further along (moving the client's swing instead put its whoosh, crack and flash out of step). Pitch is wrapped to +-180 first (VectorAngles gives 0..360). cl_hitbox.qc draws the same pieces.
+
+**Verified.** Worst joint outside the hit volume, bots on greatriver, pitch +-85 (median/p90, old -> new): riding 12/14 -> 0/1, air 12/13 -> 0/3, ground 9/12 -> 2/5; with a bat at rest 0-0 median everywhere; mid-swing 1-3. Server against client inputs through the model (4780 pairs, aligned for the ~0.05 s body delay): median 0.07 u, p90 2.5 u. NanoPi A76 with 31 battling bots: the server keeps tick at 64-68% of the core (with other work; see the multiplayer audit). Three review lenses, four rounds; qcprec clean; three VMs 0 warnings. Not measured: ducked poses (bots cannot duck; a duck scales the pose's height) and gun or knife holders (empty-hand set).
+
+## Patch 2551-2554 — Battle Surf: many players, doors on battle maps, own impact sounds, shadow colour (game only)
+
+**Problem.** Peer ea57b0's NanoPi profile of a 64-slot Battle Surf: the top bar ran off screen past ~16 a side, and the stick/ball pickup loops called Battle_Player/Battle_Alive per item per slot every frame. Lex, 21 Dec: greatriver's Topdoor2 never opened (func_door state-only off its map rules); the swinger and thrower heard their own wall impacts a round trip late; no player shadows on greatriver.
+
+**Change.** P2551: one player list a frame (Battle_Count); a resting ball skips its pickup tests until the nearest player could reach it at 4000 u/s, at most 0.25 s; the top bar's faces shrink to fit, then "+N". P2552: on Battle/Bomb Surf maps a door no rule admits moves with Source's travel (movedir, size less lip; rotating by distance) from its first Open/Close, SF_DOOR_PTOUCH opens it, a block reverses it (wait -1 keeps pushing). P2553: the client plays its own swing's wall touch (the server's shaft samples on its predicted body) and its whacked ball's bounces (on the drawn path); the server leaves the thrower out. P2554: no shadow_control = shadow colour 0.3 (cl_sun.qc); 3 x sky ambient + 0.3 had made it white on 14 of 23 installed sunlit maps.
+
+**Verified.** Linux GL rigs on greatriver: Topdoor2 opens from its pad (walk-through reached y 1620 against 1391 on the old progs), blocked closing reverses; own impact sounds all client-side at 200 ms (no server echo); shadows on vs off changed 4 pixels under the player before, 26819 after; 95 resting balls 6365 full pickup loops a second -> 190-380 distance checks, pickups confirmed; 15 a side on the top bar. WOS c91c4a21.
+
+## Patch 2557 — Embedded material filename bytes and missing includes (engine, HL2 plugin, mapdeps)
+
+**Problem.** Some BSPs and their materials refer to the original single-byte names stored in the embedded ZIP. The ZIP reader converts unflagged names from CP437 to UTF-8, so a reference with the original byte no longer matches. The dependency scanner also folded accented characters that the engine treats as distinct bytes. Separately the missing-assets file called a patch material unparseable without naming its absent include.
+
+**Change.** In unprefixed BSP archives only, add a second lookup for unflagged, non-ASCII VMT/VTF names under materials/. The regular spelling has priority in both cached and direct searches. Both names point to one archive member; no extra enumerated files. Mirror that in `tools/mapdeps.py`. Preserve a missing include's name with the parent in the bounded unparsed list, without changing HUD policy or substituting assets.
+
+**Verified.** Linux client, dedicated server and HL2 plugin built. Isolated GL map loads with external packs off: Fruits 104 to 103 missing materials, Vegetables 90 to 87. Only the four packed names (415 + 32 + 310 + 106 world faces) left the reports. Filtered image lists showed the corresponding base images loaded; not a pixel comparison. Lodypreview's counts stayed unchanged; four patch records now point to the same absent skybox VMT. Three embedded archive tests plus six existing map dependency tests passed. No Windows or release-pack test.
+
+## Patch 2556 — Second prediction report on one map (game and tools only)
+
+**Problem.** A previous capture leaves `pe_file_native` set. The next job's first poll checks an old ring deadline before opening the context. Even a complete second dump is rejected locally; the lobby never sees a request.
+
+**Change.** Start each upload in the context phase, keeping the ring timeout and validation intact. In triage distinguish a PM_NORMAL / PM_NONE boundary when the prediction, seed, consecutive acknowledgements and received position agree on it. This is not a verdict about why movement stopped or resumed. Do not suppress captures or relax replay admission.
+
+**Verified.** Linux client and dedicated server, all three QC builds at zero warnings. `test_prederr_upload.py --repeat` made two unpredicted moves 65 seconds apart. Before: two local dumps, one lobby report. After: two complete reports including 437/437 and 512/512 command rows. Inline transport tested, not a live HTTP upload. 49 report-reader and triage tests passed, including missing and contradictory evidence controls.
+
+## Patch 2555 — Lost Vulkan window at startup (client engine)
+
+**Problem.** A reported `VK_ERROR_SURFACE_LOST_KHR` at swapchain creation exited through Sys_Error if there was no previous swapchain. Simply returning false from creation tells VK_Init to retry the same dead surface as if the window were minimized.
+
+**Change.** Check the surface queries before consuming their results. Surface loss at a query or creation marks video for reinitialization: at startup fail the video mode so renderer selection can continue, during a rebuild use the existing video restart path. A zero-sized window still defers. This does not turn memory or device errors into successes.
+
+**Verified.** Linux NVIDIA, private headless Wayland compositor. A test-only compiler wrapper replaced the driver result at `vkCreateSwapchainKHR` with surface loss on every call: control exited 1 and wrote the fatal report; candidate failed both Vulkan attempts, initialized GL and ran the final console marker, exit 0 and no fatal report. Normal uninstrumented Vulkan startup also reached the marker. Not a real driver disconnect, Windows test or an in-game resize test.
+
+## Patch 2544-2550 — Battle Surf: ball lag compensation, whack timing, fall and jump checks, F as use, breakables, impact sounds (game only)
+
+**Problem.** Lex, 21 Dec, after the P2539 latency audit's leftovers: baseballs were not lag-compensated; the whack was judged on packet arrival; the fall dizzy was checked once a server frame; a dizzy body's jump was not stopped on the server. Also: the share key should be +use in Battle/Bomb Surf; bats, sticks, lances and hit balls should damage breakables (50/75/150, 25), once a swing; and surfaces should make CS:S impact sounds.
+
+**Change.** P2544: a whacked ball's targets are rewound by the thrower's view lag (Stick_ViewAge + drawing delay, `btl_blag`) through `Stick_HistAt` for the whole flight. P2545: toss and swing are stamped with their click's command tick (`Battle_CommandFrame`, per command) and the verdict uses the ticks between; the client judges by `cltime`. P2546: the fall check is per command, and a jump straight out of a hard fall without floor contact counts as the landing. P2547: a dizzy slide's jump is put back on the floor. P2548: `share` presses +use (`.button5`) in Battle/Bomb Surf. P2549: a swing's first touch of the world or a breakable (`Stick_WorldTouch`, sv_stick.qc; target-less swings now sample the world) damages breakables; a hit ball once a flight; Battle/Bomb Surf break past `lobby_mapedits`, hide and mend each round. P2550: `STICK_EV_WALL` (69) and `BTL_BALL_IMPACT` play the surface's CS:S bullet impact through `CF_Contact` (new `nomark`).
+
+**Verified.** Linux GL rigs on greatriver: two clients at 200 ms with a strafing target, compensated throws hit 297-304 ms back, uncompensated miss (2/2 each); late whacks under 30% loss, old server 1 of 5 whacked, new 2 of 2; jumps undone while sliding (~6 a dizzy, the first ~100 ms); share held use 0.1 s; a bat swing broke a glass pane with one touch, mended at the next round; glass, concrete and tile impact sounds. The per-frame fall miss and a ground-band hop could not be reproduced (by reading). WOS 56d7ee1c.
+
+## Patch 2539 — Battle Surf latency audit: the knock on the mover, no steering enforced, an early dizzy (game only)
+
+**Problem.** Lex, 21 Dec: is all the dizzy and player state client-predicted? Latency must not make the mode feel bad. A read-only audit and rigs at 150-200 ms found the worst case: a ball hit in the air held the victim and flew them in QC (`Battle_Fall`), so their view snapped back by speed x round trip (151 units at 200 ms), stepped through the flight and jumped again (68) at the hand-back to the mover after 0.6 s; observers saw the body hang (a held body adds no pose samples).
+
+**Change.** `Battle_Dizzy`: an airborne hit adds the knock to the velocity and the body stays on the mover. `Battle_MaxSpeed` (from `SV_PreThinkCommand`, after `.maxspeed`) runs a dizzy unheld body at 0.01 (0 reads as the default in `PMSrc_MaxSpeedForInputs`), so keys still sent steer nothing; jumps are not stopped. The unreliable ball event and a new `BTL_BALL_FALL` start a provisional dizzy on every client (`btl_pdz`, `BTL_DIZZY_GUESS`) until the reliable `*bdz` confirms it; the input block (`Battle_NoCtl`), seat, shake (eased in over 0.25 s) and birds (skipping ahead to end with it) follow it. `WP_SwingInputFrame` predicts no swing while dizzy, frozen or out. Your own body sits and gets its birds in third person (`QP_SelfFrame`). Left: BACKLOG.md "Battle Surf latency audit".
+
+**Verified.** Linux GL rig, 200 ms (sv_minping), a view-jump trace: the air hit now gives one correction of 17-55 units, no steps and no hand-back. +moveleft after the hit from a client without the input block: 18 units of drift with `Battle_MaxSpeed` off, none with it. Regressions at 150 ms (falls, pickups, stick). WOS 8553a935.
+
+## Patch 2538 — A stick to pick up in Battle Surf (game only)
+
+**Change.** Lex, 21 Dec: the map's AWPs are sticks to pick up (`btl_stickp`, `ENTWIRE_BTLSTICK` 21), longer than the bat (`FS_WEAPON_STICK`), in place of the bat and the balls (they drop round you, none picked up while held), dropped where a knockout, side change or leaving finds the holder; floating, bobbing and turning under a fake spotlight (additive cone, floor pool, a shadowless light); back each round. The taker's pickup is shown at once.
+
+**Verified.** Rig at 200 ms: shown, confirmed after 0.195 s, 2 balls dropped, none taken while held, a stick knockout, the dropped stick 30 over the floor (traced with the ball mask: greatriver's spawn floor is a grate a world pass misses). WOS 2aa73496.
+
+## Patch 2537 — Baseballs where the map's weapons were (game only)
+
+**Change.** `SV_OnEntityNoSpawnFunction` records each `weapon_*` (`Battle_SpotAdd`, reset in `SV_EntityReset`); each warm-up and round puts a resting ball on the floor under each (greatriver: 104 spots, 95 balls, 5 sticks), up to 3 a player (2 at the start; `BTL_BALLS_CAP` 192). Your pickups are shown at once (`Battle_PickFrame`), counted bottom left. Resting balls are a model (`models/ftesurf/baseball.iqm`, tools/baseball_model.py) added by `addentity`.
+
+**Verified.** Rig at 200 ms: a walked-into ball shown at once, confirmed after 0.216 s. A view of the rifle racks: 100 fps with the polygon balls, 157-162 with the model, 155-166 with none (llvmpipe). WOS 2aa73496.
+
+## Patch 2536 — Every dizzy landing slides, ball-hit flights too (game only)
+
+**Problem.** Lex, 21 Dec, after P2535: a player a ball knocked through the air still stopped dead where the flight landed; "make them all slide".
+
+**Change.** `Battle_Fall` (sv_battle.qc) returns the horizontal speed a held flight lands with, and `Battle_Slide` (shared with P2535's fall dizzy) hands the body to the mover with it; a flight that flew on past 0.6 s slides where it lands too. A hit while standing still sits in place (P2511). The no-steering flag is set at the hit (`btl_noctl`, `*bdz` "<end> n"), so a held flight lands with the client already sending no move; it is dropped while a flight flies on (air steering as before) and set again when that flight lands. `battle fallme`'s yaw also turns the view (for `ballme`).
+
+**Verified.** Linux GL rig over greatriver's pool (rig/d8, d9): a ball hit in the air lands and slides on at 300 u/s, 61.7 units in 0.55 to 0.58 s; with back and jump held from before the hit, 330 u/s and 68.7 units in about 0.6 s, at the same spot in 3 of 3 runs; a long flight flies on, lands and slides; a standing hit sits; P2535's fall slide unchanged (132 units). WOS 6c4d712f.
+
+## Patch 2535 — A hard landing slides before you sit dizzy (game only)
+
+**Problem.** Lex, 21 Dec: a fall dizzy (P2525) stopped the body dead where it landed; he wanted it to slide with normal ground friction.
+
+**Change.** `Battle_Frame` (sv_battle.qc): a fall dizzy holds (`Battle_Dizzy`) and at once releases the body to the mover with its horizontal speed (`btl_slide`), so the mover's own friction, steps, slopes and triggers apply; it is held seated once it moves under 5 u/s. The slide is published (`*bdz` "<end> s") and the client sends no move or jump while it reads one (cl_battle.qc `Battle_InputFrame`), so its prediction matches. Input sent before the client reads it (one round trip) still moves the body. A ball hit's flight still sits where it lands. `battle fallme <down> [forward] [x y z [yaw]]` for tests.
+
+**Verified.** Linux GL rig on surf_greatriver_xtreme_v4 (battle-1219-cc rig/d3, d6, d7): with back and jump held from 60 ms after the landing, 600 u/s slides 132 units and sits after 0.75 to 0.76 s (friction 4) in 8 of 10 runs. The other two ended at the same spot (back 7 units, 0.89 s); the traced one took the held jump and back in the slide's first frame, before the client knew (that command carried them, every later one was zero). A control without the client's block: the held back key kept the body walking until the dizzy ended, 1100 units down a ledge.
+
+## Patch 2534 — Landing in water never makes you dizzy (game only)
+
+**Problem.** Lex, 21 Dec: in CS a landing in even a foot of water takes all the fall damage, so a hard landing in water should not dizzy.
+
+**Change.** Any water level (feet in water, as CS:S `CheckFalling`'s `GetWaterLevel() > 0`) clears the fall's latched speed (`btl_airvz`). greatriver's water is `func_water_analog` (SOLID_BSP, `skin` CONTENT_WATER), which the mover's water level reads.
+
+**Verified.** Rig: falls at 1444 and 1456 u/s into greatriver's 8 to 15 unit deep water (models 31 and 85) land at water level 1 with no dizzy; the same falls with the check compiled out dizzy.
+
+## Patch 2533 — The dizzy birds tweet (game only)
+
+**Problem.** Lex, 21 Dec: a bird twerping sound for the birds circling a dizzy head, for the 3 seconds.
+
+**Change.** `ragman/dizzy_birds.wav` (3.0 s, 22 kHz, synthesized by tools/battle_sounds.py: three birds, a tweet-tweet, a dipping twerp and a trill, fading out), started by `Battle_Birds` (cl_battle.qc) on a per-slot sound entity at each new dizzy (`*bdz`): placed on the body (`Body_Find`, SOUNDFLAG_FOLLOW) for others, unplaced for your own; stopped if the dizzy ends early. Nothing plays when the file is missing (a lobby's csprogs ahead of the client). release.ps1 ships it.
+
+**Verified.** Rig dev lines: birds start on your own dizzy and on a bot's (at its head), and are cut by a knockout mid-dizzy (`battle selfko`). The rig client runs -nosound; the sound itself is for Lex's ear.
+
+## Patch 2532 — The body reaches for the ramp with a bat in hand (game only)
+
+**Problem.** Lex, 21 Dec: on surf_greatriver_xtreme_v4 (the Battle Surf map) the body mostly did not put a hand on the ramp it rode. The reach itself works there: sliding without a weapon on a 56 degree ramp it planted fully (weight 1) as the brace built, and over Tripex's surf_kvas world record replay it was planted (weight above 0.5) on 87% of riding frames. With a bat, stick or lance in hand (Battle Surf) `RM_Skim` multiplied the weight by the hands' swap (`rm_hold`), which chased `side * rm_brace` at 5 a second and so counted the brace twice: the glove took about 0.47 s to plant, longer than many Battle Surf ramp rides.
+
+**Change.** `rm_hold` moves at 12 a second, and the reach weight takes the swap's progress toward its target (`side * rm_hold / rm_brace`), not the product.
+
+**Verified.** surf_greatriver_xtreme_v4, a bat, a slide onto a 56 degree ramp in third person: the reach weight first passes 0.8 about 0.16 s after landing (0.47 s before); both reach 1. Three VMs, 0 warnings.
+
+## Patch 2531 — More detail in the Christmas floor snow (client engine)
+
+**Problem.** Lex, 21 Dec: the snow in r_christmas 1/2 looked low quality. The floor snow (`r_snowcover`, P2287) is procedural: three noise octaves of 384, 96 and 20 units and a 5-unit grain, so up close it was a flat grey-white wash.
+
+**Change.** Within a few hundred units (faded by the world units a pixel covers, so nothing shimmers): 9-unit drifts shaded by their slope along one side's light, from the noise's analytic gradient (`snow_noise_d` / `SnowNoiseD`, one set of corners), wind ripples, a 3-unit grain and slightly bluer hollows. The fine detail reads horizontal position only, since planks a unit apart in height seamed. The ripple's phase is wrapped before `sin`. In all four copies (plugins/hl2/glsl/vmt/lightmapped.glsl and transition.glsl, engine/shaders/glsl/defaultwall.glsl, engine/shaders/vulkan/sys/source_floor_snow.h); r_bishaders.h's GL defaultwall entry, mat_vmt_progs.h and the four Vulkan programs (lightmapped, transition and their _propsun variants, spliced into r_vmtvulkan.h) rebuilt. Vulkan's `SnowHash` is `precise`: NVIDIA's compiler fused it differently per call site, so a corner hashed differently in each neighbouring cell and the noise seamed along its grid (faint bands before, bright lines once the relief read slopes); OpenGL showed neither.
+
+**Verified.** surf_kvas, r_christmas 1, VK and GL at 1920x1080: the snow up close now shows drifts and grain, the far view fades into the old look, and VK and GL match with no seams. Cost with near snow filling the screen on Vulkan (RTX 2080 SUPER): 1.25 to 1.36 ms a frame (0.11 ms; three noise samples for the slope cost 0.14). tools/test_vk_*.py 13/13.
+
+## Patch 2530 — Bomb Surf's bomb glows through walls, round its shape (game only)
+
+**Problem.** Lex, 20 Dec: the bomb's 2D ring shows through walls; he wanted it like the Ice aura, round the model. The Ice aura's own pass composites one colour, tests its mask against the scene's depth (no wallhack, P1230) and skips frames without a wearer.
+
+**Change.** `Bomb_GlowPass` (cl_bomb.qc, after `Inv_GlowPass(TRUE)` in cl_main.qc): the same mask/half/blur/composite chain on its own key "b" (`Inv_GlowMats` takes a third key), the bomb's polygons drawn into an undepthed mask (`bomb_polysh`; its glows and fire left out), composited in the hunted side's ink. It replaces the on-screen ring when it draws (`hud_bomb_aura`).
+
+**Verified.** Linux GL rig (battle-1219-cc rig/a2.cfg): a blue outline round the bomb in a bot's hands; three VMs without warnings.
+
+## Patch 2529 — Team colours on the player models in Battle/Bomb Surf (game only)
+
+**Problem.** Lex, 20 Dec: players kept the colours they picked; both sides should wear red or blue.
+
+**Change.** Bodies, your own model, your doll and crash scenes take `.colormap = 1024 + row * 17` (the DP form pr_csqc.c reads past the player slots; Quake's red row 4, blue 13) through `Battle_Colormap`; `.btl_cmslot` keeps the owner for what read `.colormap` as a slot (cl_carry's `*held`, cl_stride's phases, the visor paint).
+
+**Verified.** Rig rig/u1.cfg: a green-shirted player turns blue on joining blue; bats still held.
+
+## Patch 2528 — Battle Surf and Bomb Surf lobbies play greatriver only (configs)
+
+**Change.** lobby11.cfg/lobby12.cfg rotations are `surf_greatriver_xtreme_v4` alone (Lex: "the only one that really works").
+
+## Patch 2527 — Baseballs stop on grates (game only)
+
+**Problem.** Lex, 20 Dec: the ball fell through the grate at greatriver's spawn. hl2_contents_remap loads Source grates as PLAYERCLIP|MONSTERCLIP, which a non-player trace ignores.
+
+**Change.** Ball traces use `BTL_BALLMASK` (solid, window, monster clip): the server ball's `hitcontentsmaski`, a client probe entity for the drawn flight. The monster bit leaves players' clips (surf maps' invisible walls) passable.
+
+## Patch 2526 — No body for a Battle Surf spectator; your own hitboxes in third person (game only)
+
+**Problem.** Lex: joining in third person he saw himself floating in place; `hitboxes` did not draw your own boxes in third person. A battle spectator is held where the body was, which can be a spawn above the floor (not reproduced in a rig); your own boxes read your pose-stream body, which is never drawn.
+
+**Change.** In battle `QP_SelfFrame` returns before posing your model while you are a spectator or out, and `Battle_BodyHidden` hides others' spectator bodies; `HB_Draw3D` draws yours from the predicted origin, duck and view yaw.
+
+**Verified.** Rig rig/u3.cfg: your boxes round your body in third person.
+
+## Patch 2525 — A hard landing makes you dizzy (game only)
+
+**Problem.** Lex: the fall that would kill in CS from full health should leave you dizzy.
+
+**Change.** `battle_falldizzy` (1000 u/s down: CS:S's fatal fall from 100 hp by Garry's Mod's fit of its damage, 0.2418 v - 141.75; about 625 units of drop at 800 gravity): the last airborne frame's `velocity_z` against the landing on a floor, not across a warp. Test command `battle fallme <speed>`.
+
+**Verified.** Rig rig/f1.cfg: 800 u/s nothing, 1300 u/s dizzy in place.
+
+## Patch 2524 — A bigger, brighter baseball with a trail (game only)
+
+**Change.** Baseballs drawn 1.2x and near fullbright; a faint short streak (`Battle_DrawTrail`) behind one faster than 500 u/s (Lex, 20 Dec).
+
+## Patch 2523 — Battle Surf board and HUD touch-ups (game only)
+
+**Problem.** Lex, 20 Dec: board text stretched, the board a touch too compact, the warm-up label off centre, the team picker excessive, the control hints unneeded, and ball knocks wanted on the board.
+
+**Change.** Every size is taken after the `Font_Set` it is drawn in (`Battle_Px`: `Font_Px` snaps to the current font's own sizes); bigger names, title and rows; a BALL column (`*bh`, players your balls made dizzy); the top bar measured in its own font; a compact picker; no mid-screen hints.
+
+**Verified.** 1080p rig shots (rig/u1.cfg, u3.cfg).
+
+## Patch 2522 — The Ice aura covers what a wearer holds and wears (game only)
+
+**Problem.** Lex, 21 Dec: the Ice aura should go around the entire model, including the weapon (bats) and hats. Its mask pass (`Inv_GlowPass`, P1230) re-added only the queued bodies, while held items and hats are shared entities re-set for each body (`rm_prop`, `inv_santa_ent`, `xh_wear`) or polygons (`Stick_Draw`, `Inv_CrownAt`, `Inv_DunceAt`), so by the pass they held only the last body's state, or nothing.
+
+**Change.** While a wearer's pieces are drawn (`inv_aurarec`: `Inv_Draw`'s hat, `QP_ItemsKit`'s hats, your own Santa hat in a chase view, `RM_ShowProp` for a body whose kit has the aura, decided by `Inv_AuraOn`), each shared entity is copied (`copyentity`, plus its `RF_USEAXIS` axes) and each polygon call recorded (24 of each). `Inv_GlowPieces` replays them between the pass's `clearscene` and `renderscene` with the mask (`inv_maskd`/`inv_mask`; polygons through `wp_stickshader` and `inv_polyname`). Recorded pieces are cleared after the main view's `clearscene`, so the Battle knockout inset (which draws after the pass) and the profile preview (`Inv_GlowReset`) never leak into another view. First-person viewmodels are not covered (their squeezed depth range does not match the mask's depth test).
+
+**Verified.** VK, surf_kvas, third person with `inv_kittest "1 1 3"` (aura and a crown): the held bat and the crown get the glow on the new csprogs and not on the old; knife and lance runs clean (0 QC errors). With `inv_kittest "1 1 0 1"` your own Santa hat (third person, `Xmas_AuraSelfHat`) glows too. Two review rounds (the second found your own copies culled by `RF_EXTERNALMODEL`, now stripped, and the inset leak, now cleared per view).
+
+## Patch 2521 — A 2D polygon no longer corrupts the 3D polygons queued before it (client engine)
+
+**Problem.** Lex, 21 Dec: after crashing into a wall in third person, a stretched shape joined the bat in his hand and the one on the ground. Both bats are `R_BeginPolygon` bands with the same material, so they share one batch. `CSQC_PolyFlush`'s 2D branch rewound `cl_numstrisidx` to `csqc_poly_origvert` (a vertex count) instead of `csqc_poly_origidx`, so 3D polygons queued after any 2D polygon (the Battle knockout inset, HUD lines, overlays drawn between a scene's polygons and its `renderscene`) overwrote earlier batches' indices: triangles joining vertices of two objects. Upstream FTE typo.
+
+**Change.** `cl_numstrisidx = csqc_poly_origidx`.
+
+**Verified.** Read; found independently by two reviews. Not reproduced in a rig (needs a 2D polygon between a scene's 3D polygons and its render).
+
+## Patch 2520 — The turn keys follow host_timescale (client engine)
+
+**Problem.** Lex, 21 Dec: with host_timescale 0.5 the turn bind should turn half as fast. Slow practice (STAT_FS_TIMESCALE, P954) only shortens the usercmds, so `CL_AdjustAngles` turned +left/+right at full speed in a world moving at half: 30.4 degrees in 0.5 s at both 1 and 0.5.
+
+**Change.** `CL_AdjustAngles` gets `frametime * CL_TurnTimeScale()`: the player's own STAT_FS_TIMESCALE when it is in [0.1, 1), else 1; never in a demo, as a spectator, or while a run records without TF_PRACTICE (stat 57), so a lost stat cannot slow a clean run. The 'kt' record carries the scaled frame time, so hidcheck recomputes the same turn on a key's first frame; a held key's scaled frames no longer tile and read as unmeasured, never as wrong (in_generic.c grammar and hidcheck.py header say so). A slowed attempt is already practice (SV_TASFlags). Mouse look is unchanged.
+
+**Verified.** surf_kvas local, +left for 0.5 s: 30.4 degrees at host_timescale 1, 15.2 at 0.5 (was 30.4 at both). tools/test_kturn.py 146 checks, 0 failed. Evidence review (read-only): no path to a fault, nothing for a cheater; its suggestion to record the scale in the journal is left for later.
+
+## Patch 2519 — A steadier crash camera (game only)
+
+**Problem.** Lex, 21 Dec: the ragdoll camera got stuck in close walls and flickered. `QP_DollCamera` traced its 145-unit orbit from the body's middle; against a wall the trace started in solid or stopped short, so the camera alternated every few frames between the orbit, a 0.12 s freeze and a wall-normal shot, and fed the clipped eye back into the orbit.
+
+**Change.** A spring arm: the pivot is the body when it is open, else the hip, else the nearest open point on the way to it (never the live eye: a fail doll starts after the respawn); the boom pulls in at once and eases back out over about 0.5 s; squeezed under 48 units it turns toward the most open of eight directions and keeps it; an airborne boom rises smoothly over a ramp lip; boxed in with no open side, the old wall-side shot is held for 0.5 s. Close in, the view looks along the boom.
+
+**Verified.** Built without warnings; two review rounds (the first found the fail doll's pivot taken at the respawn, now the body). A wall crash could not be staged in the rig (the spawn's clip walls stop a 450 u/s run without a crash): Lex's in-game check is pending.
+
+## Patch 2518 — A held load keeps the view still (client engine + game)
+
+**Problem.** Lex, 21 Dec: holding a save-load key, the turn bind moved the frozen screen, and r_latewarp 1/2 let the mouse move it. The lock (`SaveLoc_LockAngles`) writes the view angles, but `clearscene` draws from `simangles`, which `CL_PredictMove` had already given that frame's keyboard turn; late warp reads raw mouse counts the game eats.
+
+**Change.** Game: after the main `clearscene`, `VF_ANGLES` is pinned to the held angle (the save lock unless a load's own angle is pending, or the resume count-in); the csprogs global `input_lookheld` says a hold is on. Engine: `CSQC_LookHeld` (found by `PR_FindGlobal`, cleared at CSQC shutdown) makes `IN_LateWarp_PendingLook` and `IN_LateWarp_LookScale` stand aside, as for a TAS pause.
+
+**Verified.** surf_kvas local, `sl_save`, `+sl_hold`, then `+left`: old build 3.02% of pixels moved between the hold's first still and one with the turn held, new 0.39% (sky and HUD). Late warp needs a real mouse: read only. Nothing recorded changes (evidence review).
+
+## Patch 2517 — The knife is opt-in (game only)
+
+**Problem.** Lex, 21 Dec: don't give players the knife by default; let them turn it on. A linked account whose saved setup has the view weapon on took the knife out on every map (`WP_AccountKnifeReady`, P1495).
+
+**Change.** New archived `cl_knife_auto` (default 0); the account restore equips only with it on. The weapon workshop's Knife row gains an "Every map" chip. Equipping the knife yourself still works for that map.
+
+**Verified.** Built without warnings; Built without warnings. The account restore path needs a linked account; not run.
+
+## Patch 2516 — Vulkan screenshots no longer freeze the game (client engine)
+
+**Problem.** Lex, 21 Dec: the game froze when taking a screenshot on Vulkan. `VKVID_GetRGBInfo`, called between frames, acquired a swapchain image of its own and kept `vk.frame`; since P2109 (3 Dec) `VK_SCR_UpdateScreen` refuses to draw while `vk.frame` is held, so after the file was written no frame was ever drawn again (r_frametime counted 0 frames afterwards). The image read was also an unrendered one.
+
+**Change.** `screenshot` on Vulkan names the file at once (reserved in memory so a quick second shot takes the next number), queues a request (`VKVID_RequestScreenShot`) and draws a frame (`SCR_UpdateScreen`), as GL reads at once. `VK_SCR_UpdateScreen` copies that frame after its render pass (`VK_RecordScreenShot`: blit to 8-bit BGRA, copy to a host buffer, the backbuffer left in its layout); the copy is written when the frame's fence passes, encoded on a loader thread, or at once while `VK_DestroySwapChain` drains (a restart or quit). Unrecorded requests are reported at `VK_Shutdown`.
+
+**Verified.** VK 1920x1080: shots written and frames continue; worst frame with one shot 6.5 ms (199 ms with the encode on the main thread), three quick shots get three names. AddressSanitizer engine: screenshots across four renderer switches and a map load, one fired just before a switch (written inline while `VK_R_DeInit` drains): no error, 6 of 6 written. Two review rounds (the first moved the naming to the command and the draw into it; the second limited the inline write to a renderer that goes, not a swapchain rebuild). In a recorded run the extra frame is skipped (it would add a .view row), so the next frame is the shot. `SCR_RSShot` (server `snap`, off by default) still reads between frames.
+
+## Patch 2515 — Switching renderers no longer corrupts memory or loses game materials (client engine + game)
+
+**Problem.** Lex, 21 Dec: after `vid_restart` from Vulkan to OpenGL, assets failed to load and skyboxes or ragdoll cogs were sometimes pink and black squares; the game also crashed (crash.log 01:08:31: NVIDIA's GL driver inside `glLinkProgram`, `Shader_DoReload` from `CL_MakeActive`). Reproduced: VK to GL then a map load crashed in the GL driver's font upload and in `Cvar_ForceCheatVars`. AddressSanitizer: a heap-buffer-overflow in `Image_Upload` from `Font_UploadSmooth`. P2352's `fontplanes.smooth[]` were cleared only in `Font_Shutdown`, which has no caller, so after a restart the linear font plane was uploaded into a freed texture, writing its size and format fields into whatever was there. Separately, the restart frees every shader and image: materials the game made once by name (ragdoll cogs, wires and boards, ramp wear, surface debris, the TAS path) drew as the missing-texture checker; kept handles named other shaders (portal, portal gun rings, muzzle flash, first-person legs, player fade); the knife's skin rules named freed materials; 60 of 98 particle types (the map's emitters and particles/ftesurf_avatar.cfg) never came back; and CSQC entities kept custom-skin ids from the wiped registry.
+
+**Change.** Engine: `Font_Init` clears the linear planes; `CSQC_RendererRestarted` zeroes live CSQC entities' `skinobject`. Game, from `CSQC_RendererRestarted`: `RM_Lost`, `RM_LegsLost`, `RampWear_Register`, `Emit_Lost` (the emitter latch: `Emit_Frame` reloads the map's emitters), `CF_Lost`, `TOV_Lost`, `Portal_Lost`, `PG_Lost` (both rings by their stored colour), `WP_Lost`, `WPU_Lost`, `Body_FadeLost`, and particles/ftesurf_avatar.cfg again.
+
+**Verified.** AddressSanitizer engine, surf_kvas: VK, GL, map load, VK, GL, map load, VK, GL, VK with r_christmas 1 and screenshots: no error, where the build without the font fix stopped with the heap-buffer-overflow at the first map load on GL (and the release crashed in 2 of 2 such runs). Stills after each switch look as before it; particle types at each shutdown are 98 again (95 once on GL, whose motes define three fewer looks), where they stayed at 38. Two QC review rounds and two engine rounds. Not covered: the Santa material made at world load (`Inv_SantaLoad`) comes back with the model's default skin until the next map.
+
+## Patch 2514 — The final knockout camera replays the second before it (game only)
+
+**Change.** While a round is live the client records, 30 times a second after the main renderscene, its own and the nearest drawn bodies (6 at most; skeletons copied into objects made once, 240 of the engine's 1024 at most), their bats, the balls and the bomb; at the round's end the inset plays the last 1.1 s on stand-ins, side on to the hitter and the victim, then the knocked-out body live. Camera eased (pivot, yaw, wall distance), drawn at up to 60 Hz (Lex, 20 Dec).
+
+**Verified.** Rig rig/r1.cfg: the batter's approach with the bat, then the live doll.
+
+## Patch 2513 — A missed toss lands where it meets the world; two balls a round (game only)
+
+**Problem.** A toss nobody hit fell on through the floor (its arc is anchored to the chest) and was let go inside or under the map.
+
+**Change.** The server drops it where its path meets the world (`Battle_BallThink`), the client runs the same drop at once (`Battle_LocalTossStep`) and hands over to the server's ball led by the ping; `battle_balls 2`. Review fixes: handover gaps, the ducked chest height, local balls cleared at a round's freeze.
+
+**Verified.** Rig rig/t1.cfg: drop at 0.70 s on both sides, handover 0-15 units off at 0 and 150 ms.
+
+## Patch 2512 — Hit capsules sized to the robot, seated when dizzy (game only)
+
+**Change.** `Stick_BodyAt`'s arms, trunk and legs widened to the drawn robot, a seated set for a grounded dizzy body (`Stick_Seated`), the broad phase 8 units past the hull; cl_hitbox.qc draws the same. All melee, every mode.
+
+**Verified.** Rig shots with `hitboxes` (rig/h4.cfg): standing and seated bodies inside their capsules.
+
+## Patch 2511 — A baseball knocks you on, not back (game only)
+
+**Change.** On the ground you sit where you were hit; in the air you keep your flight plus `battle_knock` (300) along the ball, return to the mover after 0.6 s (a held body touches no trigger) and sit again where you land; no swings while dizzy (Lex's answer, 20 Dec).
+
+**Verified.** Rig rig/k2.cfg (`battle ballme`): standing 0 movement, in the air knocked 300 u/s.
+
+## Patch 2510 — The final knockout camera draws the bats, smoothed (game only)
+
+**Change.** The inset adds each body's bat, hats and dizzy birds (`RM_ShowProp`, `QP_Items`, `Battle_BodyFx`, `RM_LooseDraw`) and renders at twice its size, shrunk (CSQC render targets take no MSAA; `hud_battle_inset_aa`).
+
+## Patch 2509 — No wall-crash ragdolls in Battle/Bomb Surf (game only)
+
+**Change.** The local crash detector, the remote one and the `QP_EV_CRASH` reader skip wall crashes when `btl_on`, and `Pose_QuakeCrash` sends none; bat knockouts and the bomb blast still launch.
+
+## Patch 2508 — A Counter-Strike style Battle Surf board and top bar (game only)
+
+**Change.** The TAB board sized from the screen (it filled 1080p): red over blue, a line a player with their picture, the score between; out players dark with a skull, also in the top bar, which shows every player's picture.
+
+## Patch 2507 — Solid Dunce cap and baseball, the Santa hat's pitch, two baseball looks (game only)
+
+**Problem.** The Dunce cap and baseball used the default polygon shader, which blends without depth writes: inside out, and drawn over a bat in front. The Santa hat negated `vectoangles`' pitch, which is already an entity's (`r_meshpitch -1`).
+
+**Change.** Opaque two-sided `$whiteimage` shaders (the blended one only while a body fades); the hat takes `vectoangles` as it is; `cl_baseball_style` 0 (lit, one closed seam) / 1 (flat).
+
+## Patch 2506 — No save menu in Battle/Bomb Surf (game only)
+
+**Change.** The save panel never opens and the save names (`+sl_hold`, `sl_save`...) do nothing when `btl_on`: no darkened screen, refusal text or mouse lag (Lex, 20 Dec).
+
 ## Patch 2505 — Water on brush entities shares the view's one capture (GL and Vulkan, client engine)
 
 **Problem.** Lex, 20 Dec (Battle Surf play test): "water reflections massive performance drain on surf_greatriver_xtreme_v4"; a player's click and mouse lag there eased with the water off. All of that map's water is on 30 func_water_analog entities (116 faces, 92 planes, rig/vbspwater.py), none on the world. Patch 879's per-view choice only weighed world water, so it chose nothing, and every entity water batch in the frustum -- on screen or not, behind walls, the downward `$bottommaterial` copies included -- rendered its own reflection and refraction: 88 pairs in one frame at the T spawn (`r_capturelog`). Default water (hl2_water -1 = 2) ran 14-62 fps at 1080p, MSAA 4, RTX 2080 SUPER, against 570-930 with hl2_water 0/4; Vulkan 46 against 1050. At those frame rates input waits on frames, which is the lag the player felt.
@@ -12,6 +818,12 @@
 **Verified.** Local server + client, 1920x1080, vid_multisample 4, RTX 2080 SUPER (rig battle-1219-cc rig/perf2505.sh, in-run alternation of hl2_water; avg fps / 1% / 0.1% tail). greatriver, OpenGL, default water: T spawn 34 -> 680-713 (1% 25 -> 269-416), mid spawn 24 -> 604-624, river 62 -> 826-829, CT above 14 -> 491-499; hl2_water 0 there 696-951. The same frames log one choice and "shared"/"kept" for every other water batch instead of 88 reflect + 88 refract renders. Vulkan, default water: T spawn 46 -> 581-591, mid spawn 30 -> 491-492, river 83-85 -> 575-591, CT above 18 -> 391-395 (hl2_water 0: 802-1171); its slide and canal pictures 0.19% and 0.36% apart (one screenshot per run, see below). Pictures against the old build (water in view: pool, canal, slide, under the pool): 0.00-0.22% of pixels more than 16 levels apart, the water's own animation; a first cut that shared the chosen pool plane's cut refraction drew the slide dark (13.9%). surf_rebel_resistance, _final11, _final3 (world water, already one shared pair): unchanged, default within noise of hl2_water 0.
 
 **Not done.** Reflections on water sharing another plane's capture are that plane's mirror (as P1386 already accepts for world walls and slopes). "Water on the bottom faces": none of the four maps has a downward water face in its BSP; greatriver's func_water_analog brushes carry `$bottommaterial` copies of their tops (drawn only from below, as authored) and 48 vertical water faces (the sides of its water volumes, drawn as authored); not changed. Vulkan rig traps (not fixed): after a `screenshot`, `r_frametime_dump` reports the recorder off for the rest of the session even with `r_frametime 1` set again, and every later screenshot repeats the first image.
+
+## Patch 2504 — Bomb hits and whacks take their swing from P2500's predicted swing (game only)
+
+**Change.** The shown bomb hit and baseball whack start from `wp_swingat` (the swing the bat draws), a Battle Surf right-click swing with no toss up is predicted, a taken-back swing takes its shown hit with it, and your own just-sent bomb is not shown hit again (server HB_SW_OWN).
+
+**Verified.** Rigs battle-1219-cc rig/p3.cfg, w1.cfg, w2.cfg at 0-500 ms.
 
 ## Patch 2503 — Vulkan prepares masked props' sun shadow pipelines at load (client engine)
 
@@ -49,6 +861,12 @@
 **Change.** `WP_SwingInputFrame` (CSQC_Input_Frame) starts all three on the command that carries the click, under the server's own gates (cooldown, draw delay, run timer, crash camera; a Battle Surf right click stays the server's). The echo is taken as that swing; no echo within ping + 0.25 s takes it back. `cl_predict_swing 0` waits for the echo; the lag-compensation report is sent either way. `wp_swingat`/`wp_swingalt` are shared for Battle/Bomb Surf.
 
 **Verified.** As P2501; the predicted swing starts on the click frame in every arm run (developer 2 "predicted swing" line beside the server's echo).
+
+## Patch 2497/2498 — Bomb Surf and baseballs at real ping (game only)
+
+**Change.** The bomb server judges a swing against where the swinger saw the bomb (full-ping rewind and grace up to ~600 ms); the client shows its own hit at once and runs the server's flight ahead by its round trip (`Bomb_SimAdvance`/`Bomb_SimReseed`); the toss draws from the right click and a timed whack flies at once (`Battle_BallRun`). Shipped in 0.2.2.
+
+**Verified.** Rigs battle-1219-cc rig/p3.cfg and w1.cfg (sv_minping 0/300/500): returns 10-17/0 blown by a return, whacks 3/3.
 
 ## Patch 2496 — Vulkan sun shadows from solid props off camera (hl2 plugin)
 

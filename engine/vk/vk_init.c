@@ -17,7 +17,7 @@ cvar_t vk_stagingbuffers						= CVARFD ("vk_stagingbuffers",			"uev", CVAR_RENDE
 static cvar_t vk_submissionthread				= CVARD	("vk_submissionthread",			"1", "Execute submits+presents on a thread dedicated to executing them. This may be a significant speedup on certain drivers.");
 static cvar_t vk_debug							= CVARFD("vk_debug",					"0", CVAR_VIDEOLATCH, "Register a debug handler to display driver/layer messages. 2 enables the standard validation layers.");
 static cvar_t vk_dualqueue						= CVARFD("vk_dualqueue",				"0", CVAR_VIDEOLATCH, "Attempt to use a separate queue for presentation. Blank for default.");
-static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulkan backbuffer, scene and first reflection/refraction spans (every N frames; 0 disables). Excludes acquire/present.");
+static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulkan GPU spans including the sorted render queue, and the slowest CPU acquire with its submission, presentation and image request timings (every N frames; 0 disables). GPU spans exclude acquire/present.");
 /*FTESurf Patch 2169: the three Source paths GL always draws, on.  Off, a Source map with HDR lighting stayed at exposure 1
   where GL meters it (surf_dragonfall's floor 38 against GL's 51; 51 with this on; MSAA, bloom and r_dither each off still
   meter), and the eye in Source water saw clear water where GL draws the volume's fog and $underwateroverlay (surf_tensor2:
@@ -25,6 +25,7 @@ static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulka
 static cvar_t vk_sourceoverlay = CVARD("vk_sourceoverlay", "1", "Vulkan only: draw the underwater overlay in Source water. 0 off, 1 on.");
 static cvar_t vk_sourcewaterfog = CVARD("vk_sourcewaterfog", "1", "Vulkan only: Source water fog underwater. 0 uses normal air fog.");
 static cvar_t vk_source_autoexposure = CVARD("vk_source_autoexposure", "1", "Vulkan only: Source HDR auto-exposure when auto-exposure is on. 0 keeps fixed exposure.");
+static cvar_t vk_acquire_refill = CVARD("vk_acquire_refill", "0", "NVIDIA Wayland immediate: experimental extra image poll after a missed prefetch. 0 off, 1 after a slow wait, 2 always try. The restart fix stays on.");
 static cvar_t vk_busywait						= CVARD ("vk_busywait",					"1", "Force busy waiting until the GPU finishes doing its thing.");
 static cvar_t vk_waitfence						= CVARD ("vk_waitfence",				"0", "Waits on fences, instead of semaphores. This is more likely to result in gpu stalls while the cpu waits.");
 static cvar_t vk_usememorypools					= CVARFD("vk_usememorypools",			"1",	CVAR_VIDEOLATCH, "Allocates memory pools for sub allocations. Vulkan has a limit to the number of memory allocations allowed so this should always be enabled, however at this time FTE is unable to reclaim pool memory, and would require periodic vid_restarts to flush them.");
@@ -128,6 +129,7 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_sourceoverlay, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_sourcewaterfog, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_source_autoexposure, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_acquire_refill, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_busywait,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_waitfence,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_usememorypools,			VKRENDEREROPTIONS);
@@ -538,6 +540,7 @@ static void VK_DestroyVkTexture_Delayed(void *w)
 	VK_DestroyVkTexture(w);
 }
 
+static qboolean vk_shotdraining;	//FTESurf Patch 2516: the renderer is going (VK_R_DeInit, VK_Shutdown): a screenshot is written inline, not on a loader
 static void VK_DestroySwapChain(void)
 {
 	uint32_t i;
@@ -689,6 +692,9 @@ static qboolean VK_CreateSwapChain(void)
 	vk_waitfence.modified = false;
 	vid_multisample.modified = false;
 
+	vk.acquireburst = 0;
+	memset(vk.acquiresource, 0, sizeof(vk.acquiresource));
+	vk.acquirecredits = vk.acquiremisses = vk.acquirelimit = vk.acquirerefilled = 0;
 	vk.triplebuffer = vid_triplebuffer.ival;
 	vk.vsync = vid_vsync.ival;
 
@@ -808,22 +814,44 @@ static qboolean VK_CreateSwapChain(void)
 			BOOST_SFLOAT	= 128;
 		}
 
-		VkAssert(vkGetPhysicalDeviceSurfaceFormatsKHR(vk.gpu, vk.surface, &fmtcount, NULL));
-		surffmts = malloc(sizeof(VkSurfaceFormatKHR)*fmtcount);
-		VkAssert(vkGetPhysicalDeviceSurfaceFormatsKHR(vk.gpu, vk.surface, &fmtcount, surffmts));
-
-		VkAssert(vkGetPhysicalDeviceSurfacePresentModesKHR(vk.gpu, vk.surface, &presentmodes, NULL));
-		presentmode = malloc(sizeof(VkPresentModeKHR)*presentmodes);
-		VkAssert(vkGetPhysicalDeviceSurfacePresentModesKHR(vk.gpu, vk.surface, &presentmodes, presentmode));
-
-		err = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.gpu, vk.surface, &surfcaps);
+		// P2555: a window can disappear between any two queries. Never
+		// consume an unwritten count or keep querying a lost surface.
+		const char *query = "vkGetPhysicalDeviceSurfaceFormatsKHR";
+		surffmts = NULL;
+		presentmode = NULL;
+		err = vkGetPhysicalDeviceSurfaceFormatsKHR(vk.gpu, vk.surface, &fmtcount, NULL);
+		if (err == VK_SUCCESS)
+		{
+			surffmts = malloc(sizeof(VkSurfaceFormatKHR)*fmtcount);
+			err = vkGetPhysicalDeviceSurfaceFormatsKHR(vk.gpu, vk.surface, &fmtcount, surffmts);
+		}
+		if (err == VK_SUCCESS)
+		{
+			query = "vkGetPhysicalDeviceSurfacePresentModesKHR";
+			err = vkGetPhysicalDeviceSurfacePresentModesKHR(vk.gpu, vk.surface, &presentmodes, NULL);
+		}
+		if (err == VK_SUCCESS)
+		{
+			presentmode = malloc(sizeof(VkPresentModeKHR)*presentmodes);
+			err = vkGetPhysicalDeviceSurfacePresentModesKHR(vk.gpu, vk.surface, &presentmodes, presentmode);
+		}
+		if (err == VK_SUCCESS)
+		{
+			query = "vkGetPhysicalDeviceSurfaceCapabilitiesKHR";
+			err = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.gpu, vk.surface, &surfcaps);
+		}
 		if (err != VK_SUCCESS || !surfcaps.currentExtent.width || !surfcaps.currentExtent.height)
 		{
 			free(presentmode);
 			free(surffmts);
-			if (err != VK_SUCCESS)
-				Sys_Error("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed with error %s\n", VK_VKErrorToString(err));
-			return false; // minimized: retry only when the drawable can be presented again
+			if (err == VK_ERROR_SURFACE_LOST_KHR)
+			{
+				Con_Printf(CON_WARNING"%s failed with error %s\n", query, VK_VKErrorToString(err));
+				vk.devicelost = true;
+			}
+			else if (err != VK_SUCCESS && err != VK_INCOMPLETE)
+				Sys_Error("%s failed with error %s\n", query, VK_VKErrorToString(err));
+			return false; // retry a minimized window or a changing format/mode list
 		}
 
 		swapinfo.surface = vk.surface;
@@ -1072,8 +1100,18 @@ static qboolean VK_CreateSwapChain(void)
         case VK_ERROR_SURFACE_LOST_KHR:
         case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR:
         case VK_ERROR_INITIALIZATION_FAILED:
+#ifdef ANDROID
+			//a recreation fails quietly: the surface comes back with the activity (destroy/recreateVulkanSwapChain)
 			if (!swapinfo.oldSwapchain)
                 Sys_Error("vkCreateSwapchainKHR(%u * %u) failed with error %s\n", swapinfo.imageExtent.width, swapinfo.imageExtent.height, VK_VKErrorToString(err));
+#else
+			if (err == VK_ERROR_SURFACE_LOST_KHR)
+				vk.devicelost = true;
+			if (swapinfo.oldSwapchain || vk.devicelost)
+				Con_Printf(CON_WARNING"vkCreateSwapchainKHR(%u * %u) failed with error %s\n", swapinfo.imageExtent.width, swapinfo.imageExtent.height, VK_VKErrorToString(err));
+			else
+				Sys_Error("vkCreateSwapchainKHR(%u * %u) failed with error %s\n", swapinfo.imageExtent.width, swapinfo.imageExtent.height, VK_VKErrorToString(err));
+#endif
 			VK_DestroySwapChain();
 			return false;
         }
@@ -1117,6 +1155,10 @@ static qboolean VK_CreateSwapChain(void)
 			VkAssert(vkAcquireNextImageKHR(vk.device, vk.swapchain, UINT64_MAX, vk.acquiresemaphores[vk.acquirelast%ACQUIRELIMIT], vk.acquirefences[vk.acquirelast%ACQUIRELIMIT], &vk.acquirebufferidx[vk.acquirelast%ACQUIRELIMIT]));
 			vk.acquirelast++;
 		}
+		vk.acquirelimit = vk.acquirecredits = vk.acquirelast;
+		if (vk_gpu_profile.ival > 0)
+			Con_Printf("Vulkan WSI: %u images, minimum %u, prefetch %u, %s, %s\n", vk.backbuf_count, surfcaps.minImageCount, vk.acquirecredits,
+				pipelineinfo.vkpresent, vk.acquirefences[0] ? "fence" : "semaphore");
 	}
 
 	oldms = vk.multisamplebits;
@@ -2690,7 +2732,9 @@ void	VK_R_DeInit					(void)
 	R_GAliasFlushSkinCache(true);
 	Surf_DeInit();
 	VK_Shutdown_PostProc();
+	vk_shotdraining = true;	//FTESurf Patch 2516: not for a swapchain rebuild (resize, vsync), only a renderer that goes
 	VK_DestroySwapChain();
+	vk_shotdraining = false;
 	VKAE_Reset();
 	VKBE_Shutdown();
 
@@ -2709,7 +2753,7 @@ void	VK_R_DeInit					(void)
 }
 
 /*FTESurf Patch 2203: r_taa on Vulkan, GL's Patch 2183 (gl_rmain.c R_TAA_*: read its comment). The same Halton jitter,
-  the same matrices from the unjittered camera, the same resets and the same shader (shaders/vulkan/sys/taa.h), with:
+  the same matrices from the unjittered camera, the same resets and the same shader (shaders/vulkan/ftesurf_taa.glsl), with:
   - the pass drawn into rt/$taa0/1 through VKBE_RT2D_BindTexture (GL: an FBO around them);
   - the scene target's own depth read in place (DEPTH_STENCIL_READ_ONLY_OPTIMAL around the pass) rather than a resolved
     copy; with vid_multisample ftesurf_taa_ms reads the multisampled depth's sample 0 (GL resolves depth by a blit);
@@ -2722,6 +2766,7 @@ static struct
 	float jx, jy;				//this frame's offset, in clip units
 	double curpv[16];			//this view's unjittered projection * view
 	double curpvfar[16];		//and with the view's translation removed: a point infinitely far away
+	float vmdepth;				//viewmodel depth limit of the captured view
 	float fardepth;				//window depth 1024 units ahead (the far answer is tried beyond it)
 	double prevpvfar[16];
 	qboolean curpvset;
@@ -2734,6 +2779,7 @@ static struct
 	const model_t *world;
 	qboolean valid;
 	unsigned int seq, parity;
+	shader_t *shader[2][2];		//single/MS depth, then which history target to write
 	struct vk_rendertarg out;	//the output texture, as the source of the post-processing after it
 } vktaa;
 static void VK_TAA_MatMul(const double *a, const double *b, double *out)
@@ -2798,6 +2844,7 @@ static void VK_TAA_SetupView(void)
 		v[i] = r_refdef.m_view[i];
 	}
 	VK_TAA_MatMul(p, v, vktaa.curpv);
+	vktaa.vmdepth = R_ViewmodelDepthLimit(r_refdef.m_projection_view);	//FTESurf Patch 2591: after the depth squeeze, as on GL
 	{	//the window depth of a point 1024 units ahead, by this projection (ftetransform keeps GL's window depth)
 		double cz = p[10] * -1024.0 + p[14], cw = p[11] * -1024.0 + p[15];
 		vktaa.fardepth = (cw > 0) ? 0.5 * (cz / cw) + 0.5 : 2;
@@ -2830,6 +2877,30 @@ static void VK_TAA_DepthLayout(struct vk_rendertarg *rt, qboolean read)
 	vkEndCommandBuffer(cbuf);
 	VK_Submit_Work(cbuf, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, NULL, NULL);
 }
+// R_RegisterShader takes a reference even on a hit. As on GL, keep one per
+// variant until the shader registry goes away, not one per frame.
+static shader_t *VK_TAA_Shader(qboolean ms, unsigned int parity)
+{
+	shader_t **slot = &vktaa.shader[ms][parity];
+	if (!*slot)
+		*slot = R_RegisterShader(va(ms ? "fte_taams%u" : "fte_taa%u", parity), SUF_NONE, va(
+			"{\n"
+				"program %s\n"
+				"affine\n"
+				"{\n"
+					"map $sourcecolour\n"
+					"nodepthtest\n"
+				"}\n"
+				"{\n"
+					"map $sourcedepth\n"
+				"}\n"
+				"{\n"
+					"map $rt:rt/$taa%u\n"
+				"}\n"
+			"}\n", ms ? "ftesurf_taa_ms" : "ftesurf_taa", !parity));
+	return *slot;
+}
+
 //the pass: right after the scene target ends, before any other post-processing. Returns the blended frame's target.
 static struct vk_rendertarg *VK_TAA_Pass(struct vk_rendertarg *scene)
 {
@@ -2849,21 +2920,7 @@ static struct vk_rendertarg *VK_TAA_Pass(struct vk_rendertarg *scene)
 	//both targets first: the shader maps the other one by name
 	R2D_RT_Configure(parity ? "rt/$taa0" : "rt/$taa1", w, h, PTI_RGBA16F, RT_IMAGEFLAGS);
 	out = R2D_RT_Configure(parity ? "rt/$taa1" : "rt/$taa0", w, h, PTI_RGBA16F, RT_IMAGEFLAGS);
-	sh = R_RegisterShader(va(ms ? "fte_taams%u" : "fte_taa%u", parity), SUF_NONE, va(
-		"{\n"
-			"program %s\n"
-			"affine\n"
-			"{\n"
-				"map $sourcecolour\n"
-				"nodepthtest\n"
-			"}\n"
-			"{\n"
-				"map $sourcedepth\n"
-			"}\n"
-			"{\n"
-				"map $rt:rt/$taa%u\n"
-			"}\n"
-		"}\n", ms ? "ftesurf_taa_ms" : "ftesurf_taa", !parity));
+	sh = VK_TAA_Shader(ms, parity);
 	if (!TEXVALID(out) || !out->vkimage || !sh || !sh->prog)
 		return scene;
 	VectorSubtract(r_refdef.vieworg, vktaa.prevorg, moved);
@@ -2890,7 +2947,7 @@ static struct vk_rendertarg *VK_TAA_Pass(struct vk_rendertarg *scene)
 	else
 		reset = true;
 	params[0] = reset ? 1 : bound(0.02, r_taa_blend.value, 1);
-	params[1] = 0.3333;	//GL's viewmodel depth range: window depth 0..1/3
+	params[1] = vktaa.vmdepth;
 	params[2] = vktaa.fardepth;
 	params[3] = max(0, r_taa_motion.value);
 	Vector4Set(size, w, h, 0, 0);
@@ -2933,6 +2990,8 @@ static struct vk_rendertarg *VK_TAA_Pass(struct vk_rendertarg *scene)
 	vktaa.out.q_colour.flags = out->flags;
 	return &vktaa.out;
 }
+
+#include "vk_speedblur.h"
 
 void VK_SetupViewPortProjection(qboolean flipy, const float eyematrix[12], const float fovoverrides[4], const float projmatrix[16])
 {
@@ -3043,14 +3102,16 @@ void VK_SetupViewPortProjection(qboolean flipy, const float eyematrix[12], const
 		Matrix4x4_CM_Projection_Offset(r_refdef.m_projection_std, fov_l, fov_r, fov_d, fov_u, r_refdef.mindist, r_refdef.maxdist, false);
 		Matrix4x4_CM_Projection_Offset(r_refdef.m_projection_view, -fovv_x/2, fovv_x/2, -fovv_y/2, fovv_y/2, r_refdef.mindist, r_refdef.maxdist, false);
 	}
-	if (vktaa.jitter && !flipy && !eyematrix && !projmatrix && r_refdef.useperspective)
-		VK_TAA_SetupView();	//FTESurf Patch 2203: before the copy, so portal and water views share the offset (as GL)
-	memcpy(r_refdef.m_projection_noclip, r_refdef.m_projection_std, sizeof(r_refdef.m_projection_noclip));	//GL Patch 771: a portal view's 3D sky ignores the door's oblique near plane
-
+	// The viewmodel limit is defined by the squeezed depth, not the world far plane.
 	r_refdef.m_projection_view[2+4*0] *= 0.333;
 	r_refdef.m_projection_view[2+4*1] *= 0.333;
 	r_refdef.m_projection_view[2+4*2] *= 0.333;
 	r_refdef.m_projection_view[2+4*3] *= 0.333;
+	if (speedblur.capture && !flipy && !eyematrix && !projmatrix && r_refdef.useperspective)
+		R_SpeedBlur_Capture();
+	if (vktaa.jitter && !flipy && !eyematrix && !projmatrix && r_refdef.useperspective)
+		VK_TAA_SetupView();	//FTESurf Patch 2203: before the copy, so portal and water views share the offset (as GL)
+	memcpy(r_refdef.m_projection_noclip, r_refdef.m_projection_std, sizeof(r_refdef.m_projection_noclip));	//GL Patch 771: a portal view's 3D sky ignores the door's oblique near plane
 }
 
 static void VK_Set2D_Target(const struct vk_rendertarg *t2d, qboolean keepclip)
@@ -3162,6 +3223,7 @@ static void VK_Shutdown_PostProc(void)
 			VKBE_RT_Gen(&postproc[i], NULL, 0, 0, true, RT_IMAGEFLAGS);
 		for (i = 0; i < countof(vkfsr_rt); i++)	//FTESurf Patch 2371
 			VKBE_RT_Gen(&vkfsr_rt[i], NULL, 0, 0, true, RT_IMAGEFLAGS);
+		VKBE_RT_Gen(&vkspeedblur_rt, NULL, 0, 0, true, RT_IMAGEFLAGS);
 		VK_R_BloomShutdown();
 	}
 
@@ -3170,7 +3232,9 @@ static void VK_Shutdown_PostProc(void)
 	vkfsr_easu = vkfsr_rcas = NULL;	//FTESurf Patch 2371
 	vk.scenepp_waterwarp = NULL;
 	vk.scenepp_antialias = NULL;
-	vktaa.valid = false;	//FTESurf Patch 2203: rt/$taa0/1 go with the textures
+	memset(&vktaa, 0, sizeof(vktaa));	//rt/$taa0/1 and the resolve shaders go with the registry
+	memset(&speedblur, 0, sizeof(speedblur));
+	vkspeedblur_shader[0] = vkspeedblur_shader[1] = NULL;
 	if (vk_sourceoverlay_shader)
 		R_UnloadShader(vk_sourceoverlay_shader);
 	vk_sourceoverlay_shader = NULL;
@@ -4149,6 +4213,8 @@ void	VK_R_RenderView				(void)
 	const qboolean rtview = *dest ? strcmp(dest, "megascreeny") != 0 : *r_refdef.rt_depth.texname != 0;
 	qboolean scenedepth, forcedtarget, hdrview;
 	qboolean taaview = false;	//FTESurf Patch 2203: r_taa jitters and blends this view
+	qboolean blurview, blurpass = false;
+	struct vk_rendertarg *blurscene = NULL;
 	qboolean fsrview;	//FTESurf Patch 2371: r_upscale's FSR upscales this view
 
 	VKBE_ScreenWaterNewView();	//FTESurf Patch 2490: screen water copies once per view
@@ -4400,7 +4466,16 @@ void	VK_R_RenderView				(void)
 	//that add past 1 (overbright lightmaps, additive glows) do not clip until the end. Vulkan's float scene format is
 	//RGBA16F alone: any nonzero value (a named format included) means it. Not into a CSQC target (its own format).
 	hdrview = !rtview && r_hdr_framebuffer.ival != 0;
-	forcedtarget = (scenedepth || taaview || hdrview) && !(r_refdef.flags & RDF_RENDERSCALE);
+	// FTESurf Patch 2575: keep the target even while slow. Never rebuild it on a speed crossing.
+	blurview = r_speedblur.ival && !scr_disabled_for_loading && !rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
+		r_refdef.stereomethod == STEREO_OFF && r_refdef.useperspective && !vid.vr && !r_refdef.recurse &&
+		speedblur.view_frame != scr_frame_serial;
+	if (blurview)
+	{
+		speedblur.view_frame = scr_frame_serial;
+		blurpass = R_SpeedBlur_Begin() > 0;
+	}
+	forcedtarget = (scenedepth || taaview || hdrview || blurview) && !(r_refdef.flags & RDF_RENDERSCALE);
 	if (forcedtarget)
 		r_refdef.flags |= RDF_RENDERSCALE;
 
@@ -4433,7 +4508,12 @@ void	VK_R_RenderView				(void)
 	}
 	else
 	{
+		speedblur.capture = blurpass;
+		speedblur.captured = false;
 		VK_SetupViewPortProjection(false, NULL, NULL, NULL);
+		speedblur.capture = false;
+		if (blurpass && rt != rtscreen)
+			blurscene = rt;
 
 		if (rt != rtscreen)
 		{
@@ -4510,6 +4590,8 @@ void	VK_R_RenderView				(void)
 	vktaa.jitter = false;	//FTESurf Patch 2203
 	if (taaview && rt != rtscreen)
 		rt = VK_TAA_Pass(rt);	//first, on the scene as drawn (as GL)
+	if (blurscene)
+		rt = VK_SpeedBlur_Pass(rt, blurscene);	// post-TAA colour, original scene depth
 	if (fsrview && rt != rtscreen)
 		rt = VK_FSR_Pass(rt, rtscreen, &screenrect);	//FTESurf Patch 2371: then FSR (rtscreen if it drew the screen)
 
@@ -4730,6 +4812,135 @@ void VKVID_QueueGetRGBData			(void (*gotrgbdata) (void *rgbdata, intptr_t bytest
 	set_image_layout(vk.rendertarg->cbuf, vk.frame->backbuf->colour.image, VK_IMAGE_ASPECT_COLOR_BIT,
 			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+}
+
+//FTESurf Patch 2516: screenshots. SCR_ScreenShot_f queues a request; VK_SCR_UpdateScreen copies the frame
+//it just drew (one request a frame) after the render pass, and the file is written when that frame's fence
+//passes. VKVID_GetRGBInfo between frames acquired an image of its own and kept vk.frame, which
+//VK_SCR_UpdateScreen refuses to draw past since P2109: the first screenshot froze the game for good.
+typedef void (*vkshotgot_t) (void *ctx, void *rgbdata, qintptr_t bytestride, size_t width, size_t height, enum uploadfmt fmt, qboolean now);
+static struct
+{
+	vkshotgot_t got;
+	void *ctx;
+} vk_shotreq[8];
+static int vk_shotreqs;
+typedef struct
+{
+	vkshotgot_t got;
+	void *ctx;
+	VkImage image;
+	VkDeviceMemory imagememory;
+	VkBuffer buffer;
+	VkDeviceMemory buffermemory;
+	uint32_t width, height;
+	enum uploadfmt fmt;
+} vkshot_t;
+qboolean VKVID_RequestScreenShot(vkshotgot_t got, void *ctx)
+{
+	if (vk_shotreqs == countof(vk_shotreq))
+		return false;
+	vk_shotreq[vk_shotreqs].got = got;
+	vk_shotreq[vk_shotreqs].ctx = ctx;
+	vk_shotreqs++;
+	return true;
+}
+static void VK_ScreenShotDone(void *work)
+{	//the frame's fence passed: the buffer holds what it showed
+	vkshot_t *shot = work;
+	void *data;
+	VkMappedMemoryRange range = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+	if (vkMapMemory(vk.device, shot->buffermemory, 0, VK_WHOLE_SIZE, 0, &data) == VK_SUCCESS)
+	{
+		range.memory = shot->buffermemory;
+		range.size = VK_WHOLE_SIZE;
+		vkInvalidateMappedMemoryRanges(vk.device, 1, &range);	//it may be HOST_CACHED without HOST_COHERENT
+		shot->got(shot->ctx, data, shot->width*4, shot->width, shot->height, shot->fmt, vk_shotdraining);
+		vkUnmapMemory(vk.device, shot->buffermemory);
+	}
+	else
+		shot->got(shot->ctx, NULL, 0, 0, 0, 0, vk_shotdraining);
+	vkDestroyImage(vk.device, shot->image, vkallocationcb);
+	vkFreeMemory(vk.device, shot->imagememory, vkallocationcb);
+	vkDestroyBuffer(vk.device, shot->buffer, vkallocationcb);
+	vkFreeMemory(vk.device, shot->buffermemory, vkallocationcb);
+}
+//After the backbuffer's render pass: blit it to 8-bit BGRA (the backbuffer may be 10-bit or half-float),
+//copy that to a host buffer, and leave the backbuffer in the layout it was found in.
+static void VK_RecordScreenShot(VkCommandBuffer cbuf, struct vk_image_s *colour, VkImageLayout layout)
+{
+	vkshot_t shot = {vk_shotreq[0].got, vk_shotreq[0].ctx};
+	VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+	VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+	VkMemoryRequirements mem_reqs;
+	VkMemoryAllocateInfo memAllocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	VkImageBlit iblt = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0,0,0},{0,0,1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0,0,0},{0,0,1}}};
+	VkBufferImageCopy icpy = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0,0,0}, {0,0,1}};
+
+	memmove(vk_shotreq, vk_shotreq+1, sizeof(*vk_shotreq)*(--vk_shotreqs));
+	shot.width = colour->width;
+	shot.height = colour->height;
+	shot.fmt = PTI_BGRA8;
+
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = (vid.flags & VID_SRGB_FB) ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM;
+	ici.extent.width = shot.width;
+	ici.extent.height = shot.height;
+	ici.extent.depth = 1;
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	VkAssert(vkCreateImage(vk.device, &ici, vkallocationcb, &shot.image));
+	vkGetImageMemoryRequirements(vk.device, shot.image, &mem_reqs);
+	memAllocInfo.allocationSize = mem_reqs.size;
+	memAllocInfo.memoryTypeIndex = vk_find_memory_require(mem_reqs.memoryTypeBits, 0);
+	VkAssert(vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &shot.imagememory));
+	VkAssert(vkBindImageMemory(vk.device, shot.image, shot.imagememory, 0));
+
+	bci.size = (VkDeviceSize)shot.width*shot.height*4;
+	bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	VkAssert(vkCreateBuffer(vk.device, &bci, vkallocationcb, &shot.buffer));
+	vkGetBufferMemoryRequirements(vk.device, shot.buffer, &mem_reqs);
+	memAllocInfo.allocationSize = mem_reqs.size;
+	memAllocInfo.memoryTypeIndex = vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+	if (memAllocInfo.memoryTypeIndex == ~0u)
+		memAllocInfo.memoryTypeIndex = vk_find_memory_require(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+	VkAssert(vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &shot.buffermemory));
+	VkAssert(vkBindBufferMemory(vk.device, shot.buffer, shot.buffermemory, 0));
+
+	set_image_layout(cbuf, colour->image, VK_IMAGE_ASPECT_COLOR_BIT,
+			layout, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+	set_image_layout(cbuf, shot.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_UNDEFINED, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+	iblt.srcOffsets[1].x = iblt.dstOffsets[1].x = shot.width;
+	iblt.srcOffsets[1].y = iblt.dstOffsets[1].y = shot.height;
+	vkCmdBlitImage(cbuf, colour->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shot.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &iblt, VK_FILTER_NEAREST);
+	set_image_layout(cbuf, shot.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+	icpy.imageExtent.width = shot.width;
+	icpy.imageExtent.height = shot.height;
+	vkCmdCopyImageToBuffer(cbuf, shot.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shot.buffer, 1, &icpy);
+	set_image_layout(cbuf, colour->image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			layout, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+	{	//the host reads the buffer after the frame's fence
+		VkBufferMemoryBarrier bmb = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+		bmb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		bmb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+		bmb.srcQueueFamilyIndex = bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		bmb.buffer = shot.buffer;
+		bmb.size = VK_WHOLE_SIZE;
+		vkCmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &bmb, 0, NULL);
+	}
+	VK_AtFrameEnd(VK_ScreenShotDone, &shot, sizeof(shot));
 }
 
 char	*VKVID_GetRGBInfo			(int *bytestride, int *truevidwidth, int *truevidheight, enum uploadfmt *fmt)
@@ -5190,10 +5401,57 @@ static void VK_PipelineHud_FrameDone(struct vkframe *frame)
 	}
 }
 
+// P2611: publish the index and its producer timings together. The other
+// direction protects the slot until its fence and metadata have been consumed.
+static unsigned int VK_AcquireRead(const volatile unsigned int *seq)
+{
+#if defined(__GNUC__)
+	return __atomic_load_n(seq, __ATOMIC_ACQUIRE);
+#elif defined(_MSC_VER)
+	return _InterlockedCompareExchange((volatile long *)seq, 0, 0);
+#else
+	return *seq;
+#endif
+}
+static void VK_AcquireAdvance(volatile unsigned int *seq)
+{
+#if defined(__GNUC__)
+	__atomic_store_n(seq, __atomic_load_n(seq, __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
+#elif defined(_MSC_VER)
+	_InterlockedIncrement((volatile long *)seq);
+#else
+	(*seq)++;
+#endif
+}
+
+// A spare poll on every frame costs driver work even on CPU-bound maps.
+// Allow a short burst after the wait exceeds one 500 us fence interval.
+// This budget belongs to the rendering thread, not the submission worker.
+static int VK_AcquirePolicy(qboolean eligible, int mode, double waited)
+{
+	if (!eligible || mode != 1)
+	{
+		vk.acquireburst = 0;
+		if (!eligible)
+			return 0;
+		return mode == 2 ? 2 : 1;
+	}
+	if (waited >= 0.0005)
+		vk.acquireburst = 16;
+	if (!vk.acquireburst)
+		return 1;	// avoid spurious restart, no extra driver call
+	--vk.acquireburst;
+	return 2;
+}
+
 qboolean VK_SCR_GrabBackBuffer(void)
 {
 	VkSemaphore sem;
 	RSpeedLocals();
+	const qboolean profile = vk.timestampbits && vk_gpu_profile.ival > 0;
+	double prepared = 0, ready = 0;
+	struct vk_acquire_source source;
+	unsigned int retries = 0;
 
 	if (vk.frame)	//erk, we already have one...
 		return true;
@@ -5213,7 +5471,9 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		vk.unusedframes = newframe;
 	}
 
-	while (vk.acquirenext == vk.acquirelast)
+	if (profile)
+		prepared = Sys_DoubleTime();
+	while (vk.acquirenext == VK_AcquireRead(&vk.acquirelast))
 	{	//we're still waiting for the render thread to increment acquirelast.
 		//shouldn't really happen, but can if the gpu is slow.
 		if (vk.neednewswapchain)
@@ -5239,6 +5499,8 @@ qboolean VK_SCR_GrabBackBuffer(void)
 #endif
 	}
 
+	if (profile)
+		ready = Sys_DoubleTime();
 	if (vk.acquirefences[vk.acquirenext%ACQUIRELIMIT] != VK_NULL_HANDLE)
 	{
 		//wait for the queued acquire to actually finish
@@ -5276,7 +5538,10 @@ qboolean VK_SCR_GrabBackBuffer(void)
 				VkResult err = vkWaitForFences(vk.device, 1, &vk.acquirefences[vk.acquirenext%ACQUIRELIMIT], VK_FALSE, ns);
 
 				if (err == VK_SUCCESS)
+				{
+					retries = timeouts;
 					break;
+				}
 				else if (err == VK_TIMEOUT)
 				{
 					if (++timeouts >= shortwaits + 5 || (shortwaits && Sys_DoubleTime() >= deadline))
@@ -5296,7 +5561,9 @@ qboolean VK_SCR_GrabBackBuffer(void)
 	vkph.wait = Sys_DoubleTime() - vkph.waitstart;	//FTESurf Patch 2204
 
 	sem = vk.acquiresemaphores[vk.acquirenext%ACQUIRELIMIT];
-	vk.acquirenext++;
+	if (profile)
+		source = vk.acquiresource[vk.acquirenext%ACQUIRELIMIT];
+	VK_AcquireAdvance(&vk.acquirenext);
 
 	//grab the first unused
 	Sys_LockConditional(vk.submitcondition);
@@ -5339,8 +5606,17 @@ qboolean VK_SCR_GrabBackBuffer(void)
 	vk.frame->profileactive = vk.frame->profilescenerecorded = false;
 	vk.frame->profilewatermask = vk.frame->profilestagemask = 0;
 	vk.frame->profiletarget = NULL;
-	if (vk.timestampbits && vk_gpu_profile.ival > 0)
+	if (profile)
 	{
+		// P2585: measure the consumer's existing vkph.wait interval. Ring time
+		// precedes the fence wait; fence time includes reset and reading the index.
+		vk.frame->profileacquire.prep = prepared - vkph.waitstart;
+		vk.frame->profileacquire.ring = ready - prepared;
+		vk.frame->profileacquire.fence = vkph.wait - (ready - vkph.waitstart);
+		vk.frame->profileacquire.timeouts = retries;
+		vk.frame->profileacquire.source = source;
+		vk.frame->profileacquire.prepared = prepared;
+		vk.frame->profileacquire.ready = ready;
 		if (!vk.frame->profilepool)
 		{
 			VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -5362,6 +5638,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		vk.profileframes = vk.profilesceneframes = 0;
 		memset(vk.profilewater, 0, sizeof(vk.profilewater));
 		memset(vk.profilestages, 0, sizeof(vk.profilestages));
+		memset(&vk.profileworst, 0, sizeof(vk.profileworst));
 	}
 	VK_PipelineHud_FrameStart();	//FTESurf Patch 2204
 
@@ -5463,6 +5740,11 @@ static qboolean VK_ProfileSpan(VkQueryPool pool, unsigned int start, double *ms)
 	return true;
 }
 
+static double VK_AcquireSeconds(const struct vk_acquire_profile *a)
+{
+	return a->prep + a->ring + a->fence;
+}
+
 void VK_Presented(void *fw)
 {
 	struct vk_presented *pres = fw;
@@ -5488,9 +5770,27 @@ void VK_Presented(void *fw)
 		}
 		if (frame->profilescenerecorded && VK_ProfileSpan(frame->profilepool, 2, &vk.profilescenems))
 			++vk.profilesceneframes;
-		if (VK_ProfileSpan(frame->profilepool, 0, &vk.profilems) &&
-			++vk.profileframes >= (unsigned int)vk_gpu_profile.ival)
+		if (VK_ProfileSpan(frame->profilepool, 0, &vk.profilems))
 		{
+			if (VK_AcquireSeconds(&frame->profileacquire) > VK_AcquireSeconds(&vk.profileworst))
+				vk.profileworst = frame->profileacquire;
+			++vk.profileframes;
+		}
+		if (vk.profileframes >= (unsigned int)vk_gpu_profile.ival)
+		{
+			const struct vk_acquire_profile *a = &vk.profileworst;
+			Con_Printf("vk_gpu_profile: worst CPU acquire %.3f ms (prep %.3f, ring %.3f, fence %.3f, %u timeouts)\n",
+				1000 * VK_AcquireSeconds(a), 1000 * a->prep, 1000 * a->ring, 1000 * a->fence, a->timeouts);
+			if (a->source.returned)
+			{
+				const struct vk_acquire_source *s = &a->source;
+				Con_Printf("vk_gpu_profile: producer %u (credits %u, misses %u, %s) queue %.3f submit %.3f gap %.3f present %.3f next %.3f ms; returned vs ring start %+.3f ms, observed %.3f ms later; refills %u\n",
+					s->serial, s->credits, s->misses, s->blocking ? "blocking" : "poll",
+					1000*(s->submit-s->queued), 1000*(s->submitted-s->submit), 1000*(s->present-s->submitted),
+					1000*(s->presented-s->present), 1000*(s->returned-s->request),
+					1000*(s->returned-a->prepared), 1000*(a->ready-s->returned), s->refilled);
+			}
+			memset(&vk.profileworst, 0, sizeof(vk.profileworst));
 			if (vk.profilesceneframes)
 				Con_Printf("vk_gpu_profile: %.3f ms scene RTT (%u), %.3f ms backbuffer (%u) GPU span\n",
 					vk.profilescenems / vk.profilesceneframes, vk.profilesceneframes,
@@ -5507,7 +5807,7 @@ void VK_Presented(void *fw)
 			}
 			if (frame->profilescenerecorded && frame->profilestagemask)
 			{
-				static const char *const names[VK_PROFILE_SCENE_STAGES] = {"sky", "opaque", "transparent", "realtime lights"};
+				static const char *const names[VK_PROFILE_SCENE_STAGES] = {"sky", "opaque", "transparent", "realtime lights", "render queue"};
 				for (i = 0; i < VK_PROFILE_SCENE_STAGES; ++i)
 				{
 					unsigned int n = vk.profilestages[i].samples;
@@ -5636,6 +5936,9 @@ qboolean	VK_SCR_UpdateScreen			(void)
 	vkCmdEndRenderPass(vk.rendertarg->cbuf);
 
 	fblayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	if (vk_shotreqs)	//FTESurf Patch 2516
+		VK_RecordScreenShot(vk.rendertarg->cbuf, &vk.frame->backbuf->colour,
+				(vk.frame->backbuf->rpassflags & RP_PRESENTABLE) ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : fblayout);
 	/*if (0)
 	{
 		vkscreencapture_t *capt = VK_AtFrameEnd(atframeend, sizeof(vkscreencapture_t));
@@ -5709,6 +6012,10 @@ qboolean	VK_SCR_UpdateScreen			(void)
 		vk.frameendjobs = NULL;
 
 		phsubmit = Sys_DoubleTime();	//FTESurf Patch 2204: the frame's CPU work ends here (GL: the swap starts)
+		if (vk.frame->profileactive)
+			vk.frame->profilesubmit.queued = phsubmit;
+		vk.frame->refill = VK_AcquirePolicy(vk_short_acquire_wait && vk.submitthread && vk.dopresent == VK_DoPresent &&
+			vk.acquirefences[0], vk_acquire_refill.ival, vkph.wait);
 		VK_Submit_Work(vk.rendertarg->cbuf, vk.frame->acquiresemaphore, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk.frame->backbuf->presentsemaphore, vk.frame->finishedfence, vk.frame, &fw->fw);
 	}
 
@@ -5943,9 +6250,11 @@ void VK_DoPresent(struct vkframe *theframe)
 {
 	VkResult err;
 	uint32_t framenum;
+	struct vk_acquire_source *source;
 	VkPresentInfoKHR presinfo = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
 	if (!theframe)
 		return;	//used to ensure that the queue is flushed at shutdown
+	source = (vk.dopresent == VK_DoPresent && theframe->profileactive) ? &theframe->profilesubmit : NULL;
 	framenum = theframe->backbuf - vk.backbufs;
 	presinfo.waitSemaphoreCount = 1;
 	presinfo.pWaitSemaphores = &theframe->backbuf->presentsemaphore;
@@ -5963,7 +6272,11 @@ void VK_DoPresent(struct vkframe *theframe)
 #endif
 	{
 		RSpeedMark();
+		if (source)
+			source->present = Sys_DoubleTime();
 		err = vkQueuePresentKHR(vk.queue_present, &presinfo);
+		if (source)
+			source->presented = Sys_DoubleTime();
 		RSpeedEnd(RSPEED_PRESENT);
 	}
 	{
@@ -5980,26 +6293,56 @@ void VK_DoPresent(struct vkframe *theframe)
 		}
 		else
 		{
-			int r = vk.acquirelast%ACQUIRELIMIT;
-			uint64_t timeout = (vk.acquirelast==vk.acquirenext)?UINT64_MAX:0;	//
+			// P2611: only the producer accounts for images not yet presented.
+			// A ring entry consumed during a poll may be drawing or queued.
+			qboolean refill = false;
+			int r;
+			uint64_t timeout;
+			--vk.acquirecredits;
+		request:
+			r = vk.acquirelast%ACQUIRELIMIT;
+			timeout = !refill && vk.acquirelast == VK_AcquireRead(&vk.acquirenext) ? UINT64_MAX : 0;
+			if (source)
+				source->request = Sys_DoubleTime();
 			err = vkAcquireNextImageKHR(vk.device, vk.swapchain, timeout, vk.acquiresemaphores[r], vk.acquirefences[r], &vk.acquirebufferidx[r]);
 			switch(err)
 			{
-			case VK_SUBOPTIMAL_KHR:	//success, but with a warning.
-				vk.neednewswapchain = true;
-				vk.acquirelast++;
-				break;
-			case VK_SUCCESS:	//success
-				vk.acquirelast++;
+			case VK_SUBOPTIMAL_KHR:
+			case VK_SUCCESS:
+				++vk.acquirecredits;
+				if (refill)
+					++vk.acquirerefilled;
+				if (source)
+				{
+					source->returned = Sys_DoubleTime();
+					source->serial = vk.acquirelast;
+					source->credits = vk.acquirecredits;
+					source->misses = vk.acquiremisses;
+					source->refilled = vk.acquirerefilled;
+					source->blocking = timeout != 0;
+					vk.acquiresource[r] = *source;
+				}
+				else
+					vk.acquiresource[r].returned = 0;
+				VK_AcquireAdvance(&vk.acquirelast);
+				if (err == VK_SUBOPTIMAL_KHR)
+					vk.neednewswapchain = true;
+				else if (!refill && theframe->refill == 2 && vk.acquirecredits < vk.acquirelimit)
+				{
+					// Do not sample the main thread's restart flag here. Teardown
+					// joins this worker before draining its published images.
+					refill = true;	// publish first, then one nonblocking attempt
+					goto request;
+				}
 				break;
 
-			//we gave the presentation engine an image, but its refusing to give us one back.
-			//logically this means the implementation lied about its VkSurfaceCapabilitiesKHR::minImageCount
 			case VK_TIMEOUT:	//'success', yet still no result
 			case VK_NOT_READY:
-				//no idea how to handle. let it slip?
-				if (vk.acquirelast == vk.acquirenext)
-					vk.neednewswapchain = true;	//slipped too much
+				++vk.acquiremisses;
+				// A real last-image miss needs recovery. A poll losing a race
+				// with the consumer does not: that frame still owes us a present.
+				if (theframe->refill ? !vk.acquirecredits : vk.acquirelast == VK_AcquireRead(&vk.acquirenext))
+					vk.neednewswapchain = true;
 				break;
 
 			case VK_ERROR_OUT_OF_DATE_KHR:
@@ -6079,7 +6422,11 @@ static void VK_Submit_DoWork(void)
 	if (subcount || waitfence)
 	{
 		RSpeedMark();
+		if (present && present->profileactive)
+			present->profilesubmit.submit = Sys_DoubleTime();
 		err = vkQueueSubmit(subqueue, subcount, subinfo, waitfence);
+		if (present && present->profileactive)
+			present->profilesubmit.submitted = Sys_DoubleTime();
 		if (err)
 		{
 			if (!vk.devicelost)
@@ -7390,6 +7737,8 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		}
 #endif
 	}
+	else if (vk.devicelost)
+		return false; // try another mode/backend; only in-game loss needs a vid_restart
 	if (info->srgb > 0 && (vid.flags & VID_SRGB_FB))
 		vid.flags |= VID_SRGBAWARE;
 
@@ -7405,9 +7754,16 @@ void VK_Shutdown(void)
 {
 	uint32_t i;
 
+	while (vk_shotreqs)	//FTESurf Patch 2516: requested, but no frame was drawn to copy (recorded ones finish below)
+	{
+		vk_shotreqs--;
+		vk_shotreq[vk_shotreqs].got(vk_shotreq[vk_shotreqs].ctx, NULL, 0, 0, 0, 0, true);
+	}
 	// Queue cube destruction before the swapchain drains frame-end jobs.
 	VKBE_RT_Gen_Cube(&vk_rt_cubemap, 0);
+	vk_shotdraining = true;
 	VK_DestroySwapChain();
+	vk_shotdraining = false;
 	VK_FreeUploadFences();
 	VK_FreeTextureStages();
 
