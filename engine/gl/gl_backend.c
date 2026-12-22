@@ -1730,34 +1730,53 @@ static void BE_StreamFlush(GLenum target, size_t ofs, size_t bytes)
 	if (bytes)
 		qglFlushMappedBufferRange(target, ofs, bytes);
 }
+//gl_shadow.c: a mesh in the streams lives as long as its frame's segment (BE_STREAM_FRAMES frames): the frame it was
+//written in, and whether it is still there
+unsigned int GLBE_StreamFrame(void)
+{
+	return be_streamframe;
+}
+qboolean GLBE_StreamCurrent(unsigned int frame)
+{
+	return be_streamframe - frame < BE_STREAM_FRAMES;
+}
 //gl_shadow.c SHM_FinishShadowMesh: a dynamic light's shadow mesh, drawn this frame, into the streams: buf/ofs [0] the
 //vertices, [1] the indices, [2] the per-face indices (faceidx may be NULL); false: its own buffers as before
 qboolean GLBE_StreamShadowMesh(const vecV_t *verts, size_t numverts, const index_t *idx, size_t numidx, const index_t *faceidx, size_t numfaceidx, GLuint *buf, size_t *ofs)
-{
-	size_t vbytes = numverts*sizeof(vecV_t), ibytes = numidx*sizeof(index_t), fbytes = faceidx ? numfaceidx*sizeof(index_t) : 0;
-	void *vptr, *iptr, *fptr = NULL;
-	if (!vbytes || !ibytes)
+{	//(a part may be empty: a shadowless light's mesh has no shadow indices, a temporary one no per-face ones)
+	size_t vbytes = verts ? numverts*sizeof(vecV_t) : 0, ibytes = idx ? numidx*sizeof(index_t) : 0, fbytes = faceidx ? numfaceidx*sizeof(index_t) : 0;
+	void *vptr = NULL, *iptr = NULL, *fptr = NULL;
+	buf[0] = buf[1] = buf[2] = 0;
+	ofs[0] = ofs[1] = ofs[2] = 0;
+	if (!BE_StreamsUsable())
 		return false;
-	if (!BE_StreamAlloc(&be_stream_shverts, vbytes, 16, vbytes, &ofs[0], &buf[0], &vptr) ||
-		!BE_StreamAlloc(&be_stream_shidx, ibytes, 16, ibytes, &ofs[1], &buf[1], &iptr))
+	if (vbytes && !BE_StreamAlloc(&be_stream_shverts, vbytes, 16, vbytes, &ofs[0], &buf[0], &vptr))
+		return false;
+	if (ibytes && !BE_StreamAlloc(&be_stream_shidx, ibytes, 16, ibytes, &ofs[1], &buf[1], &iptr))
 		return false;
 	if (fbytes && !BE_StreamAlloc(&be_stream_shidx, fbytes, 16, fbytes, &ofs[2], &buf[2], &fptr))
-		return false;	//(a growth there moved [1] to the old store, which stays valid: still nothing is written into it)
-	if (!fbytes)
-		buf[2] = 0, ofs[2] = 0;
-	if (fbytes && buf[2] != buf[1])
-		return false;	//(the index store grew between the two: [1] is in the old one; the old path once)
-	memcpy(vptr, verts, vbytes);
-	memcpy(iptr, idx, ibytes);
+		return false;
+	if (ibytes && fbytes && buf[2] != buf[1])
+		return false;	//(the index store grew between the two: [1] was in the old one; the old path once)
+	GL_DeselectVAO();
+	if (vbytes)
+	{
+		memcpy(vptr, verts, vbytes);
+		GL_SelectVBO(buf[0]);
+		BE_StreamFlush(GL_ARRAY_BUFFER_ARB, ofs[0], vbytes);
+	}
+	if (ibytes)
+		memcpy(iptr, idx, ibytes);
 	if (fbytes)
 		memcpy(fptr, faceidx, fbytes);
-	GL_DeselectVAO();
-	GL_SelectVBO(buf[0]);
-	BE_StreamFlush(GL_ARRAY_BUFFER_ARB, ofs[0], vbytes);
-	GL_SelectEBO(buf[1]);
-	BE_StreamFlush(GL_ELEMENT_ARRAY_BUFFER_ARB, ofs[1], ibytes);
-	if (fbytes)
-		BE_StreamFlush(GL_ELEMENT_ARRAY_BUFFER_ARB, ofs[2], fbytes);
+	if (ibytes || fbytes)
+	{
+		GL_SelectEBO(ibytes ? buf[1] : buf[2]);
+		if (ibytes)
+			BE_StreamFlush(GL_ELEMENT_ARRAY_BUFFER_ARB, ofs[1], ibytes);
+		if (fbytes)
+			BE_StreamFlush(GL_ELEMENT_ARRAY_BUFFER_ARB, ofs[2], fbytes);
+	}
 	return true;
 }
 //GLVID_SwapBuffers, before the swap: the frame's fence (when it wrote into its segment), and the next frame

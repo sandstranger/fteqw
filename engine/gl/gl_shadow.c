@@ -41,6 +41,8 @@ void D3D11BE_DoneShadows(void);
 #endif
 void GLBE_RenderShadowBuffer(unsigned int numverts, int vbo, vecV_t *verts, unsigned numindicies, int ibo, index_t *indicies);
 qboolean GLBE_StreamShadowMesh(const vecV_t *verts, size_t numverts, const index_t *idx, size_t numidx, const index_t *faceidx, size_t numfaceidx, GLuint *buf, size_t *ofs);	//FTESurf: gl_backend.c
+unsigned int GLBE_StreamFrame(void);
+qboolean GLBE_StreamCurrent(unsigned int frame);
 
 static void SHM_Shutdown(void);
 
@@ -416,6 +418,7 @@ typedef struct shadowmesh_s
 	qboolean inring;
 	GLuint ringbuf[3];
 	size_t ringofs[3];
+	unsigned int ringframe;	//the streams' frame it was written in: BE_STREAM_FRAMES later its segment is another frame's
 #endif
 #ifdef D3D9QUAKE
 	IDirect3DVertexBuffer9	*d3d9_vbuffer;
@@ -910,11 +913,15 @@ static struct shadowmesh_s *SHM_FinishShadowMesh(dlight_t *dl)
 				index_t *faceindexes;
 				size_t faceindexcount = SHM_GenWorldFaceIndexes(&faceindexes);
 
-				//FTESurf: a dynamic light's mesh, rebuilt every frame: into the persistent streams, no orphaned stores
-				sh_shmesh->inring = sh_shmesh == &sh_tempshmesh && GLBE_StreamShadowMesh(sh_shmesh->verts, sh_shmesh->numverts,
+				//FTESurf: a dynamic light's mesh, made again nearly every frame (the temporary one, and a client light's own:
+				//Quake 2 adds its lights anew every frame, CL_ClearDlight asks each for a new mesh): into the persistent
+				//streams, no orphaned stores (3 glBufferData a light a frame). Its frame's segment holds it BE_STREAM_FRAMES
+				//frames; older, Sh_LightMeshAge has it made again before anything reads it.
+				sh_shmesh->inring = (sh_shmesh == &sh_tempshmesh || (dl->flags & LFLAG_DYNAMIC)) && GLBE_StreamShadowMesh(sh_shmesh->verts, sh_shmesh->numverts,
 					sh_shmesh->indicies, sh_shmesh->numindicies, faceindexes, faceindexcount, sh_shmesh->ringbuf, sh_shmesh->ringofs);
 				if (sh_shmesh->inring)
 				{
+					sh_shmesh->ringframe = GLBE_StreamFrame();
 					sh_shmesh->mdislot.epoch = 0;
 					sh_shmesh->havefaceebo = faceindexes != NULL;
 					BZ_Free(faceindexes);
@@ -2047,7 +2054,11 @@ static struct shadowmesh_s *SHM_BuildShadowMesh(dlight_t *dl, unsigned char *lvi
 	float *v1, *v2;
 	vec3_t v3, v4;
 
-	if (dl->worldshadowmesh && !dl->rebuildcache && dl->worldshadowmesh->type == type)
+	if (dl->worldshadowmesh && !dl->rebuildcache && dl->worldshadowmesh->type == type
+#ifdef GLQUAKE
+		&& !(dl->worldshadowmesh->inring && !GLBE_StreamCurrent(dl->worldshadowmesh->ringframe))	//FTESurf: its segment is another frame's
+#endif
+		)
 		return dl->worldshadowmesh;
 
 	if (!lvis)
@@ -2810,7 +2821,7 @@ static void Sh_GenShadowFace(dlight_t *l, vec3_t axis[3], int lighttype, shadowm
 		GL_CullFace(SHADER_CULL_FRONT);
 		//FTESurf: a cached light's world into the shadow atlas: queued for the multi draw indirect after the last light (its
 		//matrix, this face's cell and culling), and this face's viewport only if its models draw (GLBE_DeferViewport)
-		queued = smesh && sh_premaking && !sh_fakecell_active && smesh != &sh_tempshmesh && !(lighttype & (LSHADER_ORTHO|LSHADER_FAKESHADOWS)) &&
+		queued = smesh && sh_premaking && !sh_fakecell_active && smesh != &sh_tempshmesh && !smesh->inring && !(lighttype & (LSHADER_ORTHO|LSHADER_FAKESHADOWS)) &&
 			GLBE_ShadowWorldQueue(&smesh->mdislot, smesh->numverts, smesh->vefbo[0], smesh->numindicies, smesh->vefbo[1]);
 		if (queued)
 			GLBE_DeferViewport();
@@ -8159,6 +8170,16 @@ static void Sh_CrepAdd(texid_t src, shader_t *shader, dlight_t *dl, float *colou
 
 unsigned int Sh_LightIgnoreFlags(void);
 qboolean Sh_LightFrameColour(dlight_t *dl, int i, vec3_t colour);
+//FTESurf: a light's mesh in the persistent streams (SHM_FinishShadowMesh) is made again once its frame's segment is another
+//frame's, before this frame's first use of it: the frame's light loops ask first
+static void Sh_LightMeshAge(dlight_t *dl)
+{
+#ifdef GLQUAKE
+	shadowmesh_t *sm = dl->worldshadowmesh;
+	if (qrenderer == QR_OPENGL && sm && sm->inring && !GLBE_StreamCurrent(sm->ringframe))
+		dl->rebuildcache = true;
+#endif
+}
 void Com_ParseVector(char *str, vec3_t out);
 //FTESurf: the r_sun_colour sun of this view (false: none to draw)
 static qboolean Sh_SunRays(dlight_t *sun, vec3_t colour)
@@ -8226,6 +8247,7 @@ void Sh_PrepareCrepuscular(void)
 			continue;
 		if (GLBE_FillLightSkip(dl))
 			continue;
+		Sh_LightMeshAge(dl);
 		if (!Sh_LightFrameColour(dl, i, colours[n]))
 			continue;
 		if (Sh_LightUnseen(dl))
@@ -8781,6 +8803,7 @@ void Sh_DrawLights(qbyte *vis)
 			continue;	//FTESurf Patch 2171: every lit draw of this view summed it (before any per-light work)
 #endif
 
+		Sh_LightMeshAge(dl);
 		if (!Sh_LightFrameColour(dl, i, colour))
 			continue;
 		if (Sh_LightUnseen(dl))
@@ -8940,6 +8963,7 @@ void Sh_PrepareShadowMaps(qbyte *vis)
 		if (GLBE_FillLightSkip(dl))
 			continue;
 #endif
+		Sh_LightMeshAge(dl);
 		if (!Sh_LightFrameColour(dl, i, colour))
 			continue;
 		if (Sh_LightUnseen(dl))
