@@ -8195,6 +8195,7 @@ static qboolean Sh_SunRays(dlight_t *sun, vec3_t colour)
 }
 
 //FTESurf: TBDR: this view's mask and its lights' rays, before its colour pass (crepview_t)
+static void Sh_TakeLightSettings(void);
 void Sh_PrepareCrepuscular(void)
 {
 	static dlight_t sun;
@@ -8210,12 +8211,7 @@ void Sh_PrepareCrepuscular(void)
 	cv->made = false;
 	if (!gl_config.ext_framebuffer_objects || !GLBE_PremadeShadowMapsWanted() || !cl.worldmodel)
 		return;
-	//settings changing: Sh_DrawLights takes them in first (as Sh_PrepareShadowMaps)
-	if (r_shadow_realtime_world.modified || r_shadow_realtime_world_shadows.modified ||
-		r_shadow_realtime_world_importlightentitiesfrommap.modified || r_source_rtlights.modified ||
-		r_shadow_realtime_dlight.modified || r_shadow_realtime_dlight_shadows.modified ||
-		r_shadow_shadowmapping.modified || r_shadow_raytrace.modified)
-		return;
+	Sh_TakeLightSettings();	//(settings changing: taken in here, the frame's first)
 	ignoreflags = Sh_LightIgnoreFlags();
 	if (!ignoreflags)
 		return;	//(Sh_DrawLights draws no light, and no sun)
@@ -8724,15 +8720,12 @@ unsigned int Sh_LightIgnoreFlags(void)
 		| ((r_dynamic.ival&&!r_dlightlightmaps)?LFLAG_LIGHTMAP:0);
 }
 
-void Sh_DrawLights(qbyte *vis)
+/*the realtime lighting settings changed: taken in by whichever of the frame's light functions runs first. FTESurf: TBDR:
+Sh_PrepareCrepuscular and Sh_PrepareShadowMaps used to leave the change to Sh_DrawLights and so made no premade maps that
+frame: every light's map in the middle of the view's pass (Quake 2 on the phone: up to 103 passes and 92 loads in that
+frame), and the interrupted multisampled render to texture pass put the scene's MSAA on explicit resolves for 600 frames.*/
+static void Sh_TakeLightSettings(void)
 {
-	vec3_t rotated[3];
-	vec3_t *axis;
-	vec3_t colour;
-	dlight_t *dl;
-	int i;
-	unsigned int ignoreflags;
-
 	if (r_shadow_realtime_world.modified ||
 		r_shadow_realtime_world_shadows.modified ||
 		r_shadow_realtime_world_importlightentitiesfrommap.modified ||
@@ -8753,6 +8746,18 @@ void Sh_DrawLights(qbyte *vis)
 		//make sure the lighting is reloaded
 		Sh_PreGenerateLights();
 	}
+}
+
+void Sh_DrawLights(qbyte *vis)
+{
+	vec3_t rotated[3];
+	vec3_t *axis;
+	vec3_t colour;
+	dlight_t *dl;
+	int i;
+	unsigned int ignoreflags;
+
+	Sh_TakeLightSettings();
 
 	if (r_lightprepass)
 		return;
@@ -8916,11 +8921,8 @@ void Sh_PrepareShadowMaps(qbyte *vis)
 	}
 	if (r_lightprepass || !GLBE_PremadeShadowMapsWanted() || !cl.worldmodel)
 		return;
-	//settings changing: Sh_DrawLights takes them in first, and makes this frame's maps itself
-	if (r_shadow_realtime_world.modified || r_shadow_realtime_world_shadows.modified ||
-		r_shadow_realtime_world_importlightentitiesfrommap.modified || r_source_rtlights.modified ||
-		r_shadow_realtime_dlight.modified || r_shadow_realtime_dlight_shadows.modified ||
-		r_shadow_shadowmapping.modified || r_shadow_raytrace.modified || r_shadow_raytrace.ival)
+	Sh_TakeLightSettings();	//settings changing: taken in now, and this frame's maps premade all the same
+	if (r_shadow_raytrace.ival)
 		return;
 	ignoreflags = (r_shadow_realtime_world.ival?LFLAG_REALTIMEMODE:0)
 				| (r_shadow_realtime_dlight.ival?LFLAG_NORMALMODE:0)
