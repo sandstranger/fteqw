@@ -40,6 +40,7 @@ void D3D11BE_DoneShadows(void);
 #ifdef VKQUAKE
 #endif
 void GLBE_RenderShadowBuffer(unsigned int numverts, int vbo, vecV_t *verts, unsigned numindicies, int ibo, index_t *indicies);
+qboolean GLBE_StreamShadowMesh(const vecV_t *verts, size_t numverts, const index_t *idx, size_t numidx, const index_t *faceidx, size_t numfaceidx, GLuint *buf, size_t *ofs);	//FTESurf: gl_backend.c
 
 static void SHM_Shutdown(void);
 
@@ -409,6 +410,12 @@ typedef struct shadowmesh_s
 	GLuint vefbo[3];
 	qboolean havefaceebo;
 	bemdislot_t mdislot;	//FTESurf: its place in the multi draw indirect pool (GLBE_ShadowWorldQueue)
+	//FTESurf: a dynamic light's mesh (sh_tempshmesh), rebuilt every frame, in the backend's persistent streams instead of
+	//vefbo (GLBE_StreamShadowMesh): the stores (not ours: never deleted here) and the offsets of the vertices, the
+	//indices and the per-face indices
+	qboolean inring;
+	GLuint ringbuf[3];
+	size_t ringofs[3];
 #endif
 #ifdef D3D9QUAKE
 	IDirect3DVertexBuffer9	*d3d9_vbuffer;
@@ -689,6 +696,7 @@ static void SH_FreeShadowMesh_(shadowmesh_t *sm)
 		sm->vefbo[2] = 0;
 		sm->mdislot.epoch = 0;	//FTESurf
 		sm->havefaceebo = false;
+		sm->inring = false;
 		break;
 #endif
 #ifdef VKQUAKE
@@ -901,6 +909,17 @@ static struct shadowmesh_s *SHM_FinishShadowMesh(dlight_t *dl)
 			{	//generate a per-face buffer.
 				index_t *faceindexes;
 				size_t faceindexcount = SHM_GenWorldFaceIndexes(&faceindexes);
+
+				//FTESurf: a dynamic light's mesh, rebuilt every frame: into the persistent streams, no orphaned stores
+				sh_shmesh->inring = sh_shmesh == &sh_tempshmesh && GLBE_StreamShadowMesh(sh_shmesh->verts, sh_shmesh->numverts,
+					sh_shmesh->indicies, sh_shmesh->numindicies, faceindexes, faceindexcount, sh_shmesh->ringbuf, sh_shmesh->ringofs);
+				if (sh_shmesh->inring)
+				{
+					sh_shmesh->mdislot.epoch = 0;
+					sh_shmesh->havefaceebo = faceindexes != NULL;
+					BZ_Free(faceindexes);
+					break;
+				}
 
 				if (!sh_shmesh->vefbo[0])
 					qglGenBuffersARB(3, sh_shmesh->vefbo);
@@ -2799,7 +2818,9 @@ static void Sh_GenShadowFace(dlight_t *l, vec3_t axis[3], int lighttype, shadowm
 			GL_ViewportUpdate();
 		if (sh_drawsunworld && (lighttype & LSHADER_FAKESHADOWS))
 			Sh_DrawSunWorldChunks(l);	//FTESurf Patch 1765: the world into a sun cascade, culled to it
-		if (smesh && !queued)
+		if (smesh && !queued && smesh->inring)	//FTESurf: offsets in the persistent streams' stores
+			GLBE_RenderShadowBuffer(smesh->numverts, smesh->ringbuf[0], (vecV_t*)(quintptr_t)smesh->ringofs[0], smesh->numindicies, smesh->ringbuf[1], (index_t*)(quintptr_t)smesh->ringofs[1]);
+		else if (smesh && !queued)
 			GLBE_RenderShadowBuffer(smesh->numverts, smesh->vefbo[0], smesh->verts, smesh->numindicies, smesh->vefbo[1], smesh->indicies);
 		}
 		break;
@@ -6993,8 +7014,8 @@ static void Sh_DrawEntLighting(dlight_t *light, vec3_t colour, qbyte *pvs, qbool
 				unimesh.numindexes = sm->batches[tno].faceidxcount;
 				unimesh.numvertexes = cl.worldmodel->shadowbatches[tno].vbo->vertcount;
 				unimesh.vbofirstelement = sm->batches[tno].faceidxfirst;
-				cl.worldmodel->shadowbatches[tno].vbo->indicies.gl.vbo = sm->vefbo[2];
-				cl.worldmodel->shadowbatches[tno].vbo->indicies.gl.addr = NULL;
+				cl.worldmodel->shadowbatches[tno].vbo->indicies.gl.vbo = sm->inring ? sm->ringbuf[2] : sm->vefbo[2];
+				cl.worldmodel->shadowbatches[tno].vbo->indicies.gl.addr = sm->inring ? (void*)(quintptr_t)sm->ringofs[2] : NULL;	//FTESurf
 
 				BE_DrawMesh_List(shader, 1, &unimeshptr, cl.worldmodel->shadowbatches[tno].vbo, NULL, 0);
 				cl.worldmodel->shadowbatches[tno].vbo->indicies = oldidx;
@@ -7480,7 +7501,10 @@ static void Sh_DrawStencilLightShadows(dlight_t *dl, qbyte *lvis, qbyte *vvis, q
 #endif
 #ifdef GLQUAKE
 		case QR_OPENGL:
-			GLBE_RenderShadowBuffer(sm->numverts, sm->vefbo[0], sm->verts, sm->numindicies, sm->vefbo[1], sm->indicies);
+			if (sm->inring)	//FTESurf: offsets in the persistent streams' stores
+				GLBE_RenderShadowBuffer(sm->numverts, sm->ringbuf[0], (vecV_t*)(quintptr_t)sm->ringofs[0], sm->numindicies, sm->ringbuf[1], (index_t*)(quintptr_t)sm->ringofs[1]);
+			else
+				GLBE_RenderShadowBuffer(sm->numverts, sm->vefbo[0], sm->verts, sm->numindicies, sm->vefbo[1], sm->indicies);
 			break;
 #endif
 #ifdef VKQUAKE

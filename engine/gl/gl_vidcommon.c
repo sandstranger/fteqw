@@ -262,6 +262,13 @@ void (APIENTRY *qglUniformBlockBinding)(GLuint program, GLuint index, GLuint bin
 int gl_instubo_max;
 int gl_instubo_align;
 void (APIENTRY *qglBufferStorage)(GLenum target, GLsizeiptr size, const GLvoid *data, GLbitfield flags);
+//FTESurf: the backend's persistent streams (gl_backend.c BE_StreamAlloc) have entry points of their own: nothing else
+//starts waiting on fences (qglFenceSync stays NULL on Android) nor takes immutable storage because of them
+void (APIENTRY *qglStreamBufferStorage)(GLenum target, GLsizeiptr size, const GLvoid *data, GLbitfield flags);
+void (APIENTRY *qglFlushMappedBufferRange)(GLenum target, GLintptr offset, GLsizeiptr length);
+GLsync (APIENTRY *qglStreamFenceSync)(GLenum condition, GLbitfield flags);
+GLenum (APIENTRY *qglStreamClientWaitSync)(GLsync sync, GLbitfield flags, unsigned long long timeout);
+void (APIENTRY *qglStreamDeleteSync)(GLsync sync);
 
 void (APIENTRY *qglTexStorage2D)(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height);		//gl4.2
 void (APIENTRY *qglTexStorage3D)(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth);	//gl4.2
@@ -1103,6 +1110,37 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 		if ((!gl_config.gles && gl_config.glversion >= 4.4) || GL_CheckExtension("GL_ARB_buffer_storage"))
 			if (gl_immutable_buffers.ival)
 				qglBufferStorage = (void *)getglext("glBufferStorage");	//no arb postfix even with the extension form of it.
+	}
+
+	//FTESurf: the persistent streams (gl_backend.c): immutable storage mapped for good, explicit flushes, a fence a frame
+	qglStreamBufferStorage = NULL;
+	qglFlushMappedBufferRange = NULL;
+	qglStreamFenceSync = NULL;
+	qglStreamClientWaitSync = NULL;
+	qglStreamDeleteSync = NULL;
+	if (qglBufferSubDataARB && qglMapBufferRange)
+	{
+		if (gl_config.gles)
+		{
+			if (GL_CheckExtension("GL_EXT_buffer_storage"))
+				qglStreamBufferStorage = (void *)getglext("glBufferStorageEXT");
+			if (gl_config.glversion >= 3)
+				qglFlushMappedBufferRange = (void *)getglext("glFlushMappedBufferRange");
+			else if (GL_CheckExtension("GL_EXT_map_buffer_range"))
+				qglFlushMappedBufferRange = (void *)getglext("glFlushMappedBufferRangeEXT");
+		}
+		else
+		{
+			if (gl_config.glversion >= 4.4 || GL_CheckExtension("GL_ARB_buffer_storage"))
+				qglStreamBufferStorage = (void *)getglext("glBufferStorage");
+			qglFlushMappedBufferRange = (void *)getglext("glFlushMappedBufferRange");
+		}
+		if ((gl_config.gles && gl_config.glversion >= 3) || (!gl_config.gles && (gl_config.glversion >= 3.2 || GL_CheckExtension("GL_ARB_sync"))))
+		{	//(gles2 has no sync objects: no streams there)
+			qglStreamFenceSync = (void *)getglext("glFenceSync");
+			qglStreamClientWaitSync = (void *)getglext("glClientWaitSync");
+			qglStreamDeleteSync = (void *)getglext("glDeleteSync");
+		}
 	}
 
 #ifdef GL_STATIC
@@ -4166,6 +4204,11 @@ void GL_ForgetPointers(void)
 	qglLockArraysEXT = NULL;
 	qglUnlockArraysEXT = NULL;
 	qglBufferStorage	= NULL;
+	qglStreamBufferStorage		= NULL;
+	qglFlushMappedBufferRange	= NULL;
+	qglStreamFenceSync			= NULL;
+	qglStreamClientWaitSync		= NULL;
+	qglStreamDeleteSync			= NULL;
 #if !defined(GL_STATIC)
 	qglGenBuffersARB	= NULL;
 	qglDeleteBuffersARB	= NULL;

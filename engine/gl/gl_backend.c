@@ -1589,6 +1589,221 @@ static qboolean BE_ES32_EnableShaderAttributes(unsigned int progattrmask)
 	return true;
 }
 
+/*FTESurf: the per-frame streams on GL_EXT_buffer_storage (gl_persistent_streams): the merged index lists, the
+fte_instances block, the CPU-generated vertices, the shadow atlas's multi draw instances and commands, the stencil volumes.
+Each mapped and unmapped (or orphaned with glBufferData) at every write: 17 to 190 maps a frame on Quake 2 (ANGLE, Adreno
+830). Now a stream is one immutable store mapped for good (write | persistent, flush explicit, no coherent mapping), cut in
+BE_STREAM_FRAMES segments, a frame's writes in one of them: a memcpy and a glFlushMappedBufferRange before the draw. The
+swap's fence of a frame (GLBE_StreamsEndFrame) is waited for before its segment is written again, BE_STREAM_FRAMES frames
+later, once a frame. A frame that outgrows its segment gets a store twice the size (immutable storage can't grow; the draws
+queued from the old one keep it). Without buffer storage, sync objects or explicit flushes (gles2, a driver without the
+extension), or before the platform's swap ever ended a frame here, each caller keeps its old path.*/
+#ifndef GL_COPY_WRITE_BUFFER
+#define GL_COPY_WRITE_BUFFER 0x8F37
+#endif
+static cvar_t gl_persistent_streams = CVARD("gl_persistent_streams", "1", "The renderer's per-frame streams (merged indices, instance data, generated vertices, multi draw commands, stencil volumes) in persistently mapped buffers with explicit flushes and a fence a frame, where the driver has buffer storage. 0: mapped or orphaned at every write.");
+#define BE_STREAM_FRAMES 4
+typedef struct
+{
+	const char		*name;
+	size_t			initsize;	//a frame's bytes at first
+	size_t			segsize;	//a frame's bytes (the store holds BE_STREAM_FRAMES of them)
+	GLuint			buf;
+	qbyte			*map;
+	size_t			pos;		//the next free byte of the frame's segment
+	unsigned int	frame;		//be_streamframe that pos counts in
+	qboolean		refused;	//the driver refused the store: the caller's old path from now on
+} bestream_t;
+static bestream_t be_stream_ibo = {"merged indices", 256*1024};
+static bestream_t be_stream_inst = {"instance data", 512*1024};
+static bestream_t be_stream_verts = {"generated vertices", 256*1024};
+static bestream_t be_stream_mdiinst = {"multi draw instances", 64*1024};
+static bestream_t be_stream_mdicmd = {"multi draw commands", 16*1024};
+static bestream_t be_stream_volverts = {"stencil volume vertices", 256*1024};
+static bestream_t be_stream_volidx = {"stencil volume indices", 256*1024};
+static bestream_t be_stream_shverts = {"dynamic light shadow mesh vertices", 256*1024};
+static bestream_t be_stream_shidx = {"dynamic light shadow mesh indices", 256*1024};
+static bestream_t *const be_streams[] = {&be_stream_ibo, &be_stream_inst, &be_stream_verts, &be_stream_mdiinst, &be_stream_mdicmd,
+	&be_stream_volverts, &be_stream_volidx, &be_stream_shverts, &be_stream_shidx};
+static unsigned int be_streamframe;			//frames ended (GLBE_StreamsEndFrame)
+static GLsync be_streamfence[BE_STREAM_FRAMES];	//the fence of the last frame that wrote into each segment
+static unsigned int be_streamwaited = ~0u;	//the frame whose segment is known free
+static qboolean be_streamwrote;				//this frame wrote into its segment
+static qboolean be_streamticking;			//a swap ended a frame here: without that no segment would ever be free again
+
+static qboolean BE_StreamsUsable(void)
+{
+	return be_streamticking && gl_persistent_streams.ival && qglStreamBufferStorage && qglFlushMappedBufferRange &&
+		qglStreamFenceSync && qglStreamClientWaitSync && qglStreamDeleteSync && qglMapBufferRange && qglGenBuffersARB;
+}
+/*the frame's segment free: the fence of the frame that wrote it BE_STREAM_FRAMES frames ago signalled. Waited for with flags
+0, never GL_SYNC_FLUSH_COMMANDS_BIT (a flush ends the tiler's render pass): GLBE_StreamsEndFrame puts the fence in right
+before SDL_GL_SwapWindow, whose swap flushes it, and it is waited for only BE_STREAM_FRAMES swaps later.*/
+static void BE_StreamWait(void)
+{
+	unsigned int seg = be_streamframe % BE_STREAM_FRAMES, tries;
+	if (be_streamwaited == be_streamframe)
+		return;
+	be_streamwaited = be_streamframe;
+	if (!be_streamfence[seg])
+		return;
+	for (tries = 0; tries < 100; tries++)
+	{	//50 ms a try, 5 seconds at most (a lost GPU)
+		GLenum r = qglStreamClientWaitSync(be_streamfence[seg], 0, 50*1000*1000);
+		if (r == 0x911A/*GL_ALREADY_SIGNALED*/ || r == 0x911C/*GL_CONDITION_SATISFIED*/ || r == 0x911D/*GL_WAIT_FAILED*/)
+			break;
+	}
+	qglStreamDeleteSync(be_streamfence[seg]);
+	be_streamfence[seg] = NULL;
+}
+static qboolean BE_StreamCreate(bestream_t *s, size_t segsize)
+{
+	GLuint old = s->buf, b = 0;
+	void *map;
+	qglGenBuffersARB(1, &b);
+	if (!b)
+	{
+		s->refused = true;
+		return false;
+	}
+	while (qglGetError() != GL_NO_ERROR)
+		;
+	qglBindBufferARB(GL_COPY_WRITE_BUFFER, b);
+	qglStreamBufferStorage(GL_COPY_WRITE_BUFFER, segsize*BE_STREAM_FRAMES, NULL, GL_MAP_WRITE_BIT|0x0040/*GL_MAP_PERSISTENT_BIT*/);
+	map = qglMapBufferRange(GL_COPY_WRITE_BUFFER, 0, segsize*BE_STREAM_FRAMES, GL_MAP_WRITE_BIT|0x0040/*persistent*/|0x0010/*GL_MAP_FLUSH_EXPLICIT_BIT*/);
+	qglBindBufferARB(GL_COPY_WRITE_BUFFER, 0);
+	if (!map || qglGetError() != GL_NO_ERROR)
+	{
+		qglDeleteBuffersARB(1, &b);
+		while (qglGetError() != GL_NO_ERROR)
+			;
+		s->refused = true;
+		Con_DPrintf("gl_persistent_streams: no persistent store for the %s (%u KB): mapped at every write\n", s->name, (unsigned)(segsize*BE_STREAM_FRAMES/1024));
+		return false;
+	}
+	if (old)
+	{	//(deleting it unmaps it; the draws queued from it keep it alive)
+		GL_ForgetBufferBinding(old);
+		qglDeleteBuffersARB(1, &old);
+	}
+	s->buf = b;
+	s->map = map;
+	s->segsize = segsize;
+	return true;
+}
+/*room bytes at an offset aligned to align in this frame's segment of the stream, of which the caller writes bytes (room is
+more where a draw binds a whole block: the fte_instances one); false: the caller's old path. *ofs is the offset in *buf,
+*ptr where to write; BE_StreamFlush after the write, before the draw.*/
+static qboolean BE_StreamAlloc(bestream_t *s, size_t room, size_t align, size_t bytes, size_t *ofs, GLuint *buf, void **ptr)
+{
+	size_t at, size;
+	if (s->refused || !BE_StreamsUsable())
+		return false;
+	BE_StreamWait();
+	if (s->frame != be_streamframe)
+	{
+		s->frame = be_streamframe;
+		s->pos = 0;
+	}
+	if (align < 16)
+		align = 16;
+	at = (s->pos + align-1) & ~(align-1);
+	if (!s->buf || at + room > s->segsize)
+	{
+		size = s->buf ? s->segsize*2 : max(s->initsize, s->segsize);
+		while (size < room)
+			size *= 2;
+		if (!BE_StreamCreate(s, size))
+			return false;
+		at = 0;
+	}
+	*ofs = (size_t)(be_streamframe % BE_STREAM_FRAMES)*s->segsize + at;
+	*buf = s->buf;
+	*ptr = s->map + *ofs;
+	s->pos = at + bytes;
+	be_streamwrote = true;
+	return true;
+}
+//what was written becomes visible to the draws issued after this; the stream's store is bound to target
+static void BE_StreamFlush(GLenum target, size_t ofs, size_t bytes)
+{
+	if (bytes)
+		qglFlushMappedBufferRange(target, ofs, bytes);
+}
+//gl_shadow.c SHM_FinishShadowMesh: a dynamic light's shadow mesh, drawn this frame, into the streams: buf/ofs [0] the
+//vertices, [1] the indices, [2] the per-face indices (faceidx may be NULL); false: its own buffers as before
+qboolean GLBE_StreamShadowMesh(const vecV_t *verts, size_t numverts, const index_t *idx, size_t numidx, const index_t *faceidx, size_t numfaceidx, GLuint *buf, size_t *ofs)
+{
+	size_t vbytes = numverts*sizeof(vecV_t), ibytes = numidx*sizeof(index_t), fbytes = faceidx ? numfaceidx*sizeof(index_t) : 0;
+	void *vptr, *iptr, *fptr = NULL;
+	if (!vbytes || !ibytes)
+		return false;
+	if (!BE_StreamAlloc(&be_stream_shverts, vbytes, 16, vbytes, &ofs[0], &buf[0], &vptr) ||
+		!BE_StreamAlloc(&be_stream_shidx, ibytes, 16, ibytes, &ofs[1], &buf[1], &iptr))
+		return false;
+	if (fbytes && !BE_StreamAlloc(&be_stream_shidx, fbytes, 16, fbytes, &ofs[2], &buf[2], &fptr))
+		return false;	//(a growth there moved [1] to the old store, which stays valid: still nothing is written into it)
+	if (!fbytes)
+		buf[2] = 0, ofs[2] = 0;
+	if (fbytes && buf[2] != buf[1])
+		return false;	//(the index store grew between the two: [1] is in the old one; the old path once)
+	memcpy(vptr, verts, vbytes);
+	memcpy(iptr, idx, ibytes);
+	if (fbytes)
+		memcpy(fptr, faceidx, fbytes);
+	GL_DeselectVAO();
+	GL_SelectVBO(buf[0]);
+	BE_StreamFlush(GL_ARRAY_BUFFER_ARB, ofs[0], vbytes);
+	GL_SelectEBO(buf[1]);
+	BE_StreamFlush(GL_ELEMENT_ARRAY_BUFFER_ARB, ofs[1], ibytes);
+	if (fbytes)
+		BE_StreamFlush(GL_ELEMENT_ARRAY_BUFFER_ARB, ofs[2], fbytes);
+	return true;
+}
+//GLVID_SwapBuffers, before the swap: the frame's fence (when it wrote into its segment), and the next frame
+void GLBE_StreamsEndFrame(void)
+{
+	unsigned int seg = be_streamframe % BE_STREAM_FRAMES;
+	be_streamticking = true;
+	if (be_streamwrote && qglStreamFenceSync)
+	{
+		if (be_streamfence[seg])
+			qglStreamDeleteSync(be_streamfence[seg]);	//(waited for before the first write)
+		be_streamfence[seg] = qglStreamFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	}
+	be_streamwrote = false;
+	be_streamframe++;
+}
+//GLBE_Shutdown, the context still current: the stores and the fences
+static void GLBE_StreamsShutdown(void)
+{
+	size_t i;
+	for (i = 0; i < countof(be_streams); i++)
+	{
+		bestream_t *s = be_streams[i];
+		if (s->buf && qglDeleteBuffersARB)
+		{
+			GL_ForgetBufferBinding(s->buf);
+			qglDeleteBuffersARB(1, &s->buf);
+		}
+		s->buf = 0;
+		s->map = NULL;
+		s->segsize = 0;
+		s->pos = 0;
+		s->frame = 0;
+		s->refused = false;
+	}
+	for (i = 0; i < BE_STREAM_FRAMES; i++)
+	{
+		if (be_streamfence[i] && qglStreamDeleteSync)
+			qglStreamDeleteSync(be_streamfence[i]);
+		be_streamfence[i] = NULL;
+	}
+	be_streamwaited = ~0u;
+	be_streamwrote = false;
+	be_streamticking = false;
+}
+
 //gles3.2: the merged index list of BE_SubmitMeshChainDraw, written straight into a streamed element buffer (each draw
 //a fresh range, mapped unsynchronised; orphaned when full) and drawn from there. false: it could not be streamed.
 static qboolean BE_ES32_DrawMergedIndices(int batchtype)
@@ -1618,6 +1833,27 @@ static qboolean BE_ES32_DrawMergedIndices(int batchtype)
 	bytes = (size_t)endi * sizeof(index_t);
 	if (!endi || bytes > size)
 		return false;
+
+	{	//FTESurf: the persistent stream (no map, no orphan)
+		size_t ofs;
+		GLuint buf;
+		if (BE_StreamAlloc(&be_stream_ibo, bytes, 16, bytes, &ofs, &buf, (void**)&out))
+		{
+			GL_SelectEBO(buf);
+			for (endi = 0, m = 0; m < shaderstate.meshcount; m++)
+			{
+				mesh = shaderstate.meshes[m];
+				for (starti = 0; starti < mesh->numindexes; starti++)
+					out[endi++] = mesh->vbofirstvert + mesh->indexes[starti];
+			}
+			BE_StreamFlush(GL_ELEMENT_ARRAY_BUFFER_ARB, ofs, bytes);
+			qglDrawRangeElements(batchtype, startv, endv - 1, endi, GL_INDEX_TYPE, (const void*)(quintptr_t)ofs);
+			RQuantAdd(RQUANT_DRAWS, 1);
+			DRAWCALL("BE_SubmitMeshChain N (streamed)");
+			RQuantAdd(RQUANT_PRIMITIVEINDICIES, endi);
+			return true;
+		}
+	}
 
 	if (!be_es32.ibo)
 	{
@@ -2144,7 +2380,7 @@ qboolean GLBE_ShadowWorldQueue(bemdislot_t *slot, unsigned int numverts, unsigne
 void GLBE_ShadowWorldFlush(void)
 {
 	unsigned int cullsdone = 0, cull, oldcull = shaderstate.curcull, oldflip = r_refdef.flipcull, oldflags = shaderstate.flags;
-	size_t i, n, ncmd, first;
+	size_t i, n, ncmd, first, cmdofs = 0;
 	if (!be_mdi.nq)
 		return;
 	if (be_mdi.maxinsts < be_mdi.nq)
@@ -2210,12 +2446,33 @@ void GLBE_ShadowWorldFlush(void)
 		ngroups++;
 	}
 
-	qglBindBufferARB(GL_COPY_WRITE_BUFFER, be_mdi.inst);
-	qglBufferDataARB(GL_COPY_WRITE_BUFFER, sizeof(float)*BE_MDI_INSTFLOATS*n, be_mdi.insts, GL_STREAM_DRAW_ARB);
-	qglBindBufferARB(GL_DRAW_INDIRECT_BUFFER, be_mdi.cmd);
-	qglBufferDataARB(GL_DRAW_INDIRECT_BUFFER, sizeof(bemdicmd_t)*ncmd, be_mdi.cmds, GL_STREAM_DRAW_ARB);
-
-	GL_SetVAO(be_mdi.vao);
+	{	//FTESurf: the persistent streams (else a fresh store each, as before)
+		size_t ibytes = sizeof(float)*BE_MDI_INSTFLOATS*n, cbytes = sizeof(bemdicmd_t)*ncmd, iofs = 0;
+		GLuint ibuf, cbuf;
+		void *iptr, *cptr;
+		if (BE_StreamAlloc(&be_stream_mdiinst, ibytes, 16, ibytes, &iofs, &ibuf, &iptr) &&
+			BE_StreamAlloc(&be_stream_mdicmd, cbytes, 16, cbytes, &cmdofs, &cbuf, &cptr))
+		{
+			memcpy(iptr, be_mdi.insts, ibytes);
+			qglBindBufferARB(GL_COPY_WRITE_BUFFER, ibuf);
+			BE_StreamFlush(GL_COPY_WRITE_BUFFER, iofs, ibytes);
+			memcpy(cptr, be_mdi.cmds, cbytes);
+			qglBindBufferARB(GL_DRAW_INDIRECT_BUFFER, cbuf);
+			BE_StreamFlush(GL_DRAW_INDIRECT_BUFFER, cmdofs, cbytes);
+			GL_SetVAO(be_mdi.vao);
+			qglBindVertexBuffer(1, ibuf, iofs, sizeof(float)*BE_MDI_INSTFLOATS);
+		}
+		else
+		{
+			cmdofs = 0;
+			qglBindBufferARB(GL_COPY_WRITE_BUFFER, be_mdi.inst);
+			qglBufferDataARB(GL_COPY_WRITE_BUFFER, ibytes, be_mdi.insts, GL_STREAM_DRAW_ARB);
+			qglBindBufferARB(GL_DRAW_INDIRECT_BUFFER, be_mdi.cmd);
+			qglBufferDataARB(GL_DRAW_INDIRECT_BUFFER, cbytes, be_mdi.cmds, GL_STREAM_DRAW_ARB);
+			GL_SetVAO(be_mdi.vao);
+			qglBindVertexBuffer(1, be_mdi.inst, 0, sizeof(float)*BE_MDI_INSTFLOATS);	//(a stream's store may be bound there)
+		}
+	}
 	GL_SelectProgram(be_mdi.prog);
 	shaderstate.lastuniform = 0;
 	GLBE_PolyOffsetShadowMap();
@@ -2227,7 +2484,7 @@ void GLBE_ShadowWorldFlush(void)
 	for (i = 0; i < (size_t)ngroups; i++)
 	{
 		GL_CullFace(groups[i].cull);
-		qglMultiDrawElementsIndirect(GL_TRIANGLES, GL_INDEX_TYPE, (void*)(groups[i].first*sizeof(bemdicmd_t)), groups[i].count, sizeof(bemdicmd_t));
+		qglMultiDrawElementsIndirect(GL_TRIANGLES, GL_INDEX_TYPE, (void*)(cmdofs + groups[i].first*sizeof(bemdicmd_t)), groups[i].count, sizeof(bemdicmd_t));
 		RQuantAdd(RQUANT_DRAWS, 1);
 		DRAWCALL("GLBE_ShadowWorldFlush");
 	}
@@ -2296,6 +2553,8 @@ int GLBE_StencilVolumesMax(void)
 }
 void GLBE_RenderStencilVolumes(unsigned int numverts, vecV_t *verts, unsigned int numindicies, index_t *indicies, const float *mvps, int nummodels)
 {
+	GLuint volvbo, volebo;		//FTESurf: the persistent streams' stores, or the old buffers
+	size_t volvofs, voliofs;
 	if (!numindicies || !nummodels)
 		return;
 	if (!shaderstate.volshader.glsl.handle)
@@ -2324,29 +2583,49 @@ void GLBE_RenderStencilVolumes(unsigned int numverts, vecV_t *verts, unsigned in
 		nummodels = GLBE_StencilVolumesMax();	//(the caller keeps within it)
 
 	GL_DeselectVAO();
-	if (!shaderstate.volvbo)
-	{
-		qglGenBuffersARB(1, &shaderstate.volvbo);
-		qglGenBuffersARB(1, &shaderstate.volebo);
+	{	//FTESurf: the persistent streams (else a fresh store each, as before)
+		size_t vbytes = (numverts+1)*sizeof(vecV_t), ibytes = numindicies*sizeof(index_t);
+		void *vptr, *iptr;
+		if (BE_StreamAlloc(&be_stream_volverts, vbytes, 16, vbytes, &volvofs, &volvbo, &vptr) &&
+			BE_StreamAlloc(&be_stream_volidx, ibytes, 16, ibytes, &voliofs, &volebo, &iptr))
+		{
+			memcpy(vptr, verts, vbytes);
+			GL_SelectVBO(volvbo);
+			BE_StreamFlush(GL_ARRAY_BUFFER_ARB, volvofs, vbytes);
+			memcpy(iptr, indicies, ibytes);
+			GL_SelectEBO(volebo);
+			BE_StreamFlush(GL_ELEMENT_ARRAY_BUFFER_ARB, voliofs, ibytes);
+		}
+		else
+		{
+			if (!shaderstate.volvbo)
+			{
+				qglGenBuffersARB(1, &shaderstate.volvbo);
+				qglGenBuffersARB(1, &shaderstate.volebo);
+			}
+			volvbo = shaderstate.volvbo;
+			volebo = shaderstate.volebo;
+			volvofs = voliofs = 0;
+			GL_SelectVBO(volvbo);
+			qglBufferDataARB(GL_ARRAY_BUFFER_ARB, vbytes, verts, GL_STREAM_DRAW_ARB);
+			GL_SelectEBO(volebo);
+			qglBufferDataARB(GL_ELEMENT_ARRAY_BUFFER_ARB, ibytes, indicies, GL_STREAM_DRAW_ARB);
+		}
 	}
-	GL_SelectVBO(shaderstate.volvbo);
-	qglBufferDataARB(GL_ARRAY_BUFFER_ARB, (numverts+1)*sizeof(vecV_t), verts, GL_STREAM_DRAW_ARB);
-	GL_SelectEBO(shaderstate.volebo);
-	qglBufferDataARB(GL_ELEMENT_ARRAY_BUFFER_ARB, numindicies*sizeof(index_t), indicies, GL_STREAM_DRAW_ARB);
 
 	GL_SelectProgram(shaderstate.volshader.glsl.handle);
 	qglUniformMatrix4fvARB(shaderstate.vol_mvp, nummodels, false, mvps);
 	shaderstate.lastuniform = 0;
 
-	shaderstate.pendingvertexvbo = shaderstate.volvbo;
-	shaderstate.pendingvertexpointer = NULL;
+	shaderstate.pendingvertexvbo = volvbo;
+	shaderstate.pendingvertexpointer = (void*)(quintptr_t)volvofs;
 	shaderstate.sourcevbo = &shaderstate.dummyvbo;
-	shaderstate.dummyvbo.coord2.gl.vbo = shaderstate.volvbo;
-	shaderstate.dummyvbo.coord2.gl.addr = (void*)(sizeof(float)*3);
-	shaderstate.dummyvbo.indicies.gl.vbo = shaderstate.volebo;
+	shaderstate.dummyvbo.coord2.gl.vbo = volvbo;
+	shaderstate.dummyvbo.coord2.gl.addr = (void*)(quintptr_t)(volvofs + sizeof(float)*3);
+	shaderstate.dummyvbo.indicies.gl.vbo = volebo;
 	BE_EnableShaderAttributes((1u<<VATTR_VERTEX1)|(1u<<VATTR_VERTEX2), 0);
-	GL_SelectEBO(shaderstate.volebo);
-	qglDrawRangeElements(GL_TRIANGLES, 0, numverts - 1, numindicies, GL_INDEX_TYPE, NULL);
+	GL_SelectEBO(volebo);
+	qglDrawRangeElements(GL_TRIANGLES, 0, numverts - 1, numindicies, GL_INDEX_TYPE, (const void*)(quintptr_t)voliofs);
 	RQuantAdd(RQUANT_DRAWS, 1);
 	DRAWCALL("GLBE_RenderStencilVolumes");
 	RQuantAdd(RQUANT_SHADOWINDICIES, numindicies);
@@ -4856,6 +5135,7 @@ void GLBE_Shutdown(void)
 	GLBE_DestroyFBOs();
 	GLRT_Shutdown(true);	//the context is still current here (GLDraw_DeInit, GLBE_Init)
 	GLBE_InstancePoseShutdown();	//FTESurf: the same for the instanced casters' pose textures
+	GLBE_StreamsShutdown();	//FTESurf: the persistent streams
 	GLBE_ES32_Shutdown();
 	be_numpendingclears = 0;
 
@@ -5060,6 +5340,7 @@ void GLBE_Init(void)
 			Cvar_Register(&gl_workaround_mali3809560, "GL Renderer Options");
 			Cvar_Register(&gl_fbo_depth16, "GL Renderer Options");
 			Cvar_Register(&gl_multidrawindirect, "GL Renderer Options");	//FTESurf
+			Cvar_Register(&gl_persistent_streams, "GL Renderer Options");	//FTESurf
 		}
 	}
 	GLRT_Init();
@@ -6354,6 +6635,20 @@ static void BE_StreamGeneratedVertexes(void)
 	if (last <= first || last > MAX_ARRAY_VERTS)
 		return;	//nothing generated, or not from vertexarray. leave it as a client array.
 
+	{	//FTESurf: the persistent stream; the store keeps [0,last) so the absolute vertex numbers hold, written from first
+		size_t ofs;
+		GLuint buf;
+		void *ptr;
+		if (BE_StreamAlloc(&be_stream_verts, sizeof(vecV_t)*last, sizeof(vecV_t)*4, sizeof(vecV_t)*last, &ofs, &buf, &ptr))
+		{
+			memcpy((qbyte*)ptr + sizeof(vecV_t)*first, vertexarray+first, sizeof(vecV_t)*(last-first));
+			GL_SelectVBO(buf);
+			BE_StreamFlush(GL_ARRAY_BUFFER_ARB, ofs + sizeof(vecV_t)*first, sizeof(vecV_t)*(last-first));
+			shaderstate.pendingvertexvbo = buf;
+			shaderstate.pendingvertexpointer = (void*)(quintptr_t)ofs;
+			return;
+		}
+	}
 	if (!shaderstate.deformvbo)
 		qglGenBuffersARB(1, &shaderstate.deformvbo);
 	GL_SelectVBO(shaderstate.deformvbo);
@@ -12001,7 +12296,8 @@ range of inst_buf written unsynchronised, the block's whole declared size bound 
 */
 static GLuint inst_buf, inst_tex;
 static size_t inst_bufsize, inst_bufused;	//bytes
-static size_t inst_ubooffset;			//GLES (gl_instubo_max): where the run's fte_instances range starts in inst_buf
+static size_t inst_ubooffset;			//GLES (gl_instubo_max): where the run's fte_instances range starts in inst_ubobuf
+static GLuint inst_ubobuf;				//FTESurf: inst_buf, or the persistent stream's store (be_stream_inst)
 static float *inst_data;
 static size_t inst_cap;					//floats
 static qboolean inst_broken;			//a program had no INSTANCED permutation: off until a restart
@@ -12015,10 +12311,28 @@ static void GLBE_InstanceReset(void)
 	inst_buf = inst_tex = 0;
 	inst_bufsize = inst_bufused = 0;
 	inst_ubooffset = 0;
+	inst_ubobuf = 0;
 	inst_broken = false;
 	inst_broken_skel = false;
 	inst_broken_depth = false;
 	inst_broken_light = false;
+}
+//FTESurf: a run's fte_instances range in the persistent stream (room for the whole declared block after its start, as
+//the old store kept); false: the caller writes inst_buf as before
+static qboolean GLBE_InstanceStreamUBO(size_t bytes)
+{
+	size_t range = (size_t)gl_instubo_max*INST_TEXELS*16, ofs;
+	GLuint buf;
+	void *ptr;
+	if (!BE_StreamAlloc(&be_stream_inst, max(range, bytes), gl_instubo_align, bytes, &ofs, &buf, &ptr))
+		return false;
+	memcpy(ptr, inst_data, bytes);
+	qglBindBufferARB(GL_COPY_WRITE_BUFFER, buf);
+	BE_StreamFlush(GL_COPY_WRITE_BUFFER, ofs, bytes);
+	inst_ubobuf = buf;
+	inst_ubooffset = ofs;
+	be_instancebase = 0;
+	return true;
 }
 extern int host_framecount;
 GLuint VertLightPool_Texture(void);
@@ -12142,7 +12456,7 @@ static void GLBE_BindInstanceData(const struct programpermu_s *permu)
 {
 	if (gl_instubo_max)
 	{	//GLES: the whole range the block declares (INST_UBO_MAX models); the run's are at its start
-		qglBindBufferRange(GL_UNIFORM_BUFFER, GL_INSTUBO_BINDING, inst_buf, inst_ubooffset, (size_t)gl_instubo_max*INST_TEXELS*16);
+		qglBindBufferRange(GL_UNIFORM_BUFFER, GL_INSTUBO_BINDING, inst_ubobuf, inst_ubooffset, (size_t)gl_instubo_max*INST_TEXELS*16);
 		if (permu->poseuniform != -1)
 		{	//FTESurf: an instanced depth or light run's frames (GLBE_SubmitPassInstancedRun); its other runs read none of it
 			GL_LazyBind(INST_TMU_DATA, be_instposetex ? be_instposetex : r_blackimage);
@@ -12521,19 +12835,17 @@ joins:
 	if (first->meshes != 1)
 		return 0;
 
-	if (!inst_buf)
-	{
-		qglGenBuffersARB(1, &inst_buf);
-		if (!gl_instubo_max)
-			qglGenTextures(1, &inst_tex);
-	}
-	if (gl_instubo_max)
+	if (gl_instubo_max && GLBE_InstanceStreamUBO(bytes))
+		;	//FTESurf: the persistent stream
+	else if (gl_instubo_max)
 	{	//GLES: the fte_instances uniform block. Each run takes a fresh range, written without waiting: no
 		//draw reads it yet, and the ranges before it are only read where their own runs' models are. The
 		//whole declared block is bound, so the store keeps room for it after the last run's start.
 		size_t range = (size_t)gl_instubo_max*INST_TEXELS*16;
 		size_t ofs = (inst_bufused + gl_instubo_align-1) & ~(size_t)(gl_instubo_align-1);
 		void *map;
+		if (!inst_buf)
+			qglGenBuffersARB(1, &inst_buf);
 		qglBindBufferARB(GL_UNIFORM_BUFFER, inst_buf);
 		if (!inst_bufsize || ofs + range > inst_bufsize)
 		{	//a fresh store; the driver keeps the old one for draws still reading it
@@ -12551,12 +12863,18 @@ joins:
 		else
 			qglBufferSubDataARB(GL_UNIFORM_BUFFER, ofs, bytes, inst_data);
 		qglBindBufferARB(GL_UNIFORM_BUFFER, 0);
+		inst_ubobuf = inst_buf;
 		inst_ubooffset = ofs;
 		inst_bufused = ofs + bytes;
 		be_instancebase = 0;
 	}
 	else
 	{
+		if (!inst_buf)
+		{
+			qglGenBuffersARB(1, &inst_buf);
+			qglGenTextures(1, &inst_tex);
+		}
 		qglBindBufferARB(GL_TEXTURE_BUFFER_FTE, inst_buf);
 		if (inst_bufused + bytes > inst_bufsize)
 		{	//a fresh store; the driver keeps the old one for draws still reading it
@@ -12783,6 +13101,8 @@ static void GLBE_InstanceWriteUBO(size_t bytes)
 	size_t range = (size_t)gl_instubo_max*INST_TEXELS*16;
 	size_t ofs = (inst_bufused + gl_instubo_align-1) & ~(size_t)(gl_instubo_align-1);
 	void *map;
+	if (GLBE_InstanceStreamUBO(bytes))
+		return;	//FTESurf: the persistent stream
 	if (!inst_buf)
 		qglGenBuffersARB(1, &inst_buf);
 	qglBindBufferARB(GL_UNIFORM_BUFFER, inst_buf);
@@ -12802,6 +13122,7 @@ static void GLBE_InstanceWriteUBO(size_t bytes)
 	else
 		qglBufferSubDataARB(GL_UNIFORM_BUFFER, ofs, bytes, inst_data);
 	qglBindBufferARB(GL_UNIFORM_BUFFER, 0);
+	inst_ubobuf = inst_buf;
 	inst_ubooffset = ofs;
 	inst_bufused = ofs + bytes;
 	be_instancebase = 0;

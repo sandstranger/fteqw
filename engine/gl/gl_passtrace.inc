@@ -89,10 +89,10 @@ typedef struct
 #define PT_TEXTMAX (4u<<20)
 
 //the uploads a frame
-enum {PTU_BUFFERDATA, PTU_BUFFERSUBDATA, PTU_MAPRANGE, PTU_MAP, PTU_UNMAP, PTU_COPYBUFFER, PTU_BUFFERSTORAGE,
+enum {PTU_BUFFERDATA, PTU_BUFFERSUBDATA, PTU_MAPRANGE, PTU_MAP, PTU_UNMAP, PTU_FLUSHMAPPED, PTU_FENCEWAIT, PTU_COPYBUFFER, PTU_BUFFERSTORAGE,
 	PTU_TEXIMAGE, PTU_TEXSUBIMAGE, PTU_COMPRESSED, PTU_TEXSTORAGE, PTU_MIPMAP, PTU_NUM};
 static const char *pt_uploadname[PTU_NUM] = {"BufferData", "BufferSubData", "MapBufferRange", "MapBuffer", "UnmapBuffer",
-	"CopyBufferSubData", "BufferStorage", "TexImage", "TexSubImage", "CompressedTex(Sub)Image", "TexStorage", "GenerateMipmap"};
+	"FlushMappedBufferRange", "FenceWaits", "CopyBufferSubData", "BufferStorage", "TexImage", "TexSubImage", "CompressedTex(Sub)Image", "TexStorage", "GenerateMipmap"};
 
 static pttext_t	pt_frametext;
 static int		pt_framepasses, pt_frameloads, pt_framecolorloads, pt_framedepthloads;
@@ -1244,6 +1244,22 @@ static void APIENTRY PT_GenerateMipmap(GLenum target)
 	PT_Upload(PTU_MIPMAP, 0);
 	PT_CALL("glGenerateMipmap", pt_real_GenerateMipmap(target));
 }
+//the persistent streams (gl_backend.c): their explicit flushes, and the fence waits that did wait (the GPU still on the segment)
+static void (APIENTRY *pt_real_FlushMappedBufferRange)(GLenum target, GLintptr offset, GLsizeiptr length);
+static void APIENTRY PT_FlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length)
+{
+	PT_Upload(PTU_FLUSHMAPPED, length / 1e6);
+	PT_CALL("glFlushMappedBufferRange", pt_real_FlushMappedBufferRange(target, offset, length));
+}
+static GLenum (APIENTRY *pt_real_StreamClientWaitSync)(GLsync sync, GLbitfield flags, unsigned long long timeout);
+static GLenum APIENTRY PT_StreamClientWaitSync(GLsync sync, GLbitfield flags, unsigned long long timeout)
+{
+	GLenum r;
+	PT_CALL("glClientWaitSync", r = pt_real_StreamClientWaitSync(sync, flags, timeout));
+	if (r == 0x911C/*GL_CONDITION_SATISFIED: it waited*/)
+		PT_Upload(PTU_FENCEWAIT, 0);
+	return r;
+}
 //only ANGLE's counters around them (r_passtrace_angle): the draw and read buffer choices
 static void (APIENTRY *pt_real_DrawBuffers)(GLsizei n, GLsizei *ids);
 static void APIENTRY PT_DrawBuffers(GLsizei n, GLsizei *ids)
@@ -1281,6 +1297,7 @@ static pthook_t pt_hooks[] =
 	PT_HOOK(qglCompressedTexSubImage2D, CompressedTexSubImage2D), PT_HOOK(qglCompressedTexImage3D, CompressedTexImage3D),
 	PT_HOOK(qglCompressedTexSubImage3D, CompressedTexSubImage3D), PT_HOOK(qglTexStorage2D, TexStorage2D), PT_HOOK(qglTexStorage3D, TexStorage3D),
 	PT_HOOK(qglGenerateMipmap, GenerateMipmap), PT_HOOK(qglDrawBuffers, DrawBuffers), PT_HOOK(qglReadBuffer, ReadBuffer),
+	PT_HOOK(qglFlushMappedBufferRange, FlushMappedBufferRange), PT_HOOK(qglStreamClientWaitSync, StreamClientWaitSync),
 };
 static qboolean pt_hooked[countof(pt_hooks)];
 

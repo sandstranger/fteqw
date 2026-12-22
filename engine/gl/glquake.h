@@ -825,6 +825,13 @@ extern void (APIENTRY *qglUniformBlockBinding)(GLuint program, GLuint index, GLu
 extern int gl_instubo_max;		//models one instanced draw takes from the fte_instances block; 0: no such path (texture buffers, or none)
 extern int gl_instubo_align;	//GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT
 extern void (APIENTRY *qglBufferStorage)(GLenum target, GLsizeiptr size, const GLvoid *data, GLbitfield flags);		//gl4.4
+//FTESurf: the backend's persistent streams (gl_backend.c BE_StreamAlloc): GL_EXT/ARB_buffer_storage, explicit flushes, fences
+extern void (APIENTRY *qglStreamBufferStorage)(GLenum target, GLsizeiptr size, const GLvoid *data, GLbitfield flags);
+extern void (APIENTRY *qglFlushMappedBufferRange)(GLenum target, GLintptr offset, GLsizeiptr length);
+extern GLsync (APIENTRY *qglStreamFenceSync)(GLenum condition, GLbitfield flags);
+extern GLenum (APIENTRY *qglStreamClientWaitSync)(GLsync sync, GLbitfield flags, unsigned long long timeout);
+extern void (APIENTRY *qglStreamDeleteSync)(GLsync sync);
+void GLBE_StreamsEndFrame(void);	//GLVID_SwapBuffers, before the swap: the frame's fence (gl_backend.c)
 
 extern void (APIENTRY *qglGenQueriesARB)(GLsizei n, GLuint *ids);
 extern void (APIENTRY *qglDeleteQueriesARB)(GLsizei n, const GLuint *ids);
