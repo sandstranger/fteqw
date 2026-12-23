@@ -3920,8 +3920,8 @@ static int MSAA_Possible(bemsaa_t *t, int *maxsamples)
 		*maxsamples = t->maxsamples;
 		return MSAAB_DESKTOP;
 	}
-	if (gl_config.defaultfb_samples > 1)
-		return MSAAB_NONE;	//the EGL surface is multisampled already: the scene draws straight into it
+	//(a multisampled EGL surface: the scene draws straight into it, see gl_rmain.c; a view that needs the scene
+	//target anyway still gets its own samples there, or it would lose its msaa)
 	if (!Q_strcasecmp(r_msaa_backend.string, "off"))
 		return MSAAB_NONE;
 	if (gl_config.msrtt && Q_strcasecmp(r_msaa_backend.string, "blit") && !(MSAA_Mali3809560() && gl_config.es3_maxsamples > 1) && !MSAA_AngleAvoidsRTT())
