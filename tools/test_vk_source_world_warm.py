@@ -73,18 +73,26 @@ fixture = r'''
 #define Q_strncasecmp strncasecmp
 #undef Z_Malloc
 #define Z_Malloc(n) calloc(1,n)
+static unsigned queue_allocations;
+static void *fixture_alloc(size_t size) {
+    void *p = malloc(size);
+    assert(p);
+    ++queue_allocations;
+    return p;
+}
 #undef BZ_Malloc
-#define BZ_Malloc(n) malloc(n)
+#define BZ_Malloc(n) fixture_alloc(n)
 #undef BZF_Malloc
-#define BZF_Malloc(n) malloc(n)
+#define BZF_Malloc(n) fixture_alloc(n)
 #undef BZ_Free
-#define BZ_Free(p) free(p)
+#define BZ_Free(p) do { if (p) { assert(queue_allocations); --queue_allocations; free(p); } } while (0)
 #undef BZ_Realloc
 #define BZ_Realloc(p, n) realloc(p, n)
 #undef Mod_Extradata
 #define Mod_Extradata(m) ((m)->meshinfo)
 #undef Sys_Error
-#define Sys_Error(...) longjmp(fatal, 1)
+static char fatal_message[256];
+#define Sys_Error(...) do { snprintf(fatal_message, sizeof(fatal_message), __VA_ARGS__); longjmp(fatal, 1); } while (0)
 #undef vkCmdBindPipeline
 #define vkCmdBindPipeline(cmd, point, pipe) do { assert(pipe); ++binds; } while (0)
 #undef r_refdef
@@ -133,17 +141,20 @@ cvar_t vk_gpu_skinning;
 entity_state_t *cl_baselines;
 int cl_baselines_count;
 entity_t r_worldentity;
+shader_t *shader_draw_fill_trans;
 #undef Q_snprintfz
 #define Q_snprintfz snprintf
 #undef Q_strncpyz
 #define Q_strncpyz(d, s, n) snprintf(d, n, "%s", s)
-static program_t sunvariant, sky, flakes, sprite, twice, motes, depthprog, flash, flame, blur, blurms;
+static program_t sunvariant, sky, flakes, sprite, twice, motes, depthprog, flash, flame, blur, blurms, sunglow;
+static cvar_t *sun_depth;
 #undef Cvar_FindVar
 static cvar_t test_cva, test_cvb, mapfog;
 static int mapfog_registered;
 static cvar_t *mock_findvar(const char *name)
 {   // the game's other lookups (r_snow, r_shadows) stay unset, as before
     if (!strcmp(name, "vbsp_fog")) return mapfog_registered ? &mapfog : NULL;
+    if (!strcmp(name, "vbsp_sun_depth")) return sun_depth;
     return !strcmp(name, "test_cva") ? &test_cva : !strcmp(name, "test_cvb") ? &test_cvb : NULL;
 }
 #define Cvar_FindVar mock_findvar
@@ -158,6 +169,7 @@ program_t *Shader_FindGeneric(char *name, int qrtype)
     if (!strcmp(name, "ftesurf_speedblur")) return &blur;
     if (!strcmp(name, "ftesurf_speedblur_ms")) return &blurms;
     if (!strcmp(name, "ftesurf_flame")) return flame.vert ? &flame : NULL;
+    if (!strcmp(name, "vmt/unlit#ADDITIVE#VERTEXCOL#VERTEXALPHA")) return sunglow.vert ? &sunglow : NULL;
     if (!strcmp(name, "defaultsprite")) return sprite.vert ? &sprite : NULL;
     if (!strcmp(name, "defaultsprite#TWICE")) return twice.vert ? &twice : NULL;
     if (!strcmp(name, "ftesurf_motes#GAIN=1")) return motes.vert ? &motes : NULL;
@@ -166,7 +178,7 @@ program_t *Shader_FindGeneric(char *name, int qrtype)
     ++sunlookups;
     return sunvariant.vert ? &sunvariant : NULL;
 }
-void Shader_ReleaseGeneric(program_t *prog) { assert(prog == &sunvariant || prog == &sky || prog == &flakes || prog==&sprite || prog==&twice || prog==&motes || prog==&depthprog || prog==&flash || prog==&flame || prog==&blur || prog==&blurms); }
+void Shader_ReleaseGeneric(program_t *prog) { assert(prog == &sunvariant || prog == &sky || prog == &flakes || prog==&sprite || prog==&twice || prog==&motes || prog==&depthprog || prog==&flash || prog==&flame || prog==&blur || prog==&blurms || prog==&sunglow); }
 #undef qrenderer
 #define qrenderer QR_VULKAN
 #undef Sys_IsMainThread
@@ -573,7 +585,7 @@ int main(void)
     vk_source_world_warm_threads.ival = 0;
     cl.fog[FOGTYPE_AIR].density = 0;
     // The link loop (the path the game runs): a failed compile is counted, not cached, and retried by the
-    // next warm-up; a lost device is fatal and leaves no queue pointing at the dead stack array.
+    // next warm-up; a lost device is fatal but must still release the detached queue.
     p.name = "vmt/lightmapped#ENVTINT=0.5";
     sun_expected = false;
     status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -590,7 +602,8 @@ int main(void)
         assert(!"device loss in the warm-up must not be swallowed");
     }
     finishes = cards;  // Sys_Error never returns in the game; the fixture's longjmp skipped the card's end
-    assert(creates == 28 && !p.pipelines && !vkwarm.job);
+    assert(creates == 28 && !p.pipelines && !vkwarm.job && !queue_allocations);
+    assert(strstr(fatal_message, "vmt/lightmapped#ENVTINT=0.5 for material <map preparation>"));
     status = VK_SUCCESS;
     assert(VKBE_WarmSourceBatch(&batch, target, 0, false, false, false, false) == 1 && p.pipelines);
     clear();
@@ -695,6 +708,16 @@ int main(void)
             assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
             assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target));
             assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target | PERMUTATION_SOURCE_LINEAR_BLEND));
+            clear();
+            // P2637: fog stays on a faded cutout, but coverage and authored alpha do not.
+            assert(VKBE_WarmSourceMaterial(&s, target, 0, true) == 2);
+            assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | PERMUTATION_FOG | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
+            assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target | PERMUTATION_FOG));
+            clear();
+            s.materialnofog = true;
+            assert(VKBE_WarmSourceMaterial(&s, target, 0, true) == 2);
+            assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target));
+            s.materialnofog = false;
             clear();
             p.sourcecutoutcoverage = false;
             p.name = "vmt/unlit";
@@ -996,8 +1019,8 @@ int main(void)
             assert(!p.pipelines && !sprite.pipelines && !motes.pipelines);
             // First flash, tile flecks and knife cuts: the main target, no fog key.
             flash = p;
-            VKBE_WarmWeaponEffects(target, 0);
-            VKBE_WarmWeaponEffects(target, 0);
+            VKBE_WarmWeaponEffects(target, 0, false);
+            VKBE_WarmWeaponEffects(target, 0, false);
             assert(vkwarm.count==14);
             assert(jobs[11].p==&flash && jobs[11].bits==0x400022 && jobs[11].flags==0);
             assert(jobs[12].p==&p && jobs[12].bits==0x400065 && jobs[12].flags==0);
@@ -1005,14 +1028,14 @@ int main(void)
             assert(jobs[11].perm==target && jobs[12].perm==target && jobs[13].perm==target);
             // P2573: no extra fire work for empty, unrelated or expired maps.
             flame=p;
-            VKBE_WarmFire(target,0,NULL);
-            VKBE_WarmFire(target,0,"\"env_firesource\"");
+            VKBE_WarmFire(target,0,true,NULL);
+            VKBE_WarmFire(target,0,true,"\"env_firesource\"");
             vkwarm.deadline=now;
-            VKBE_WarmFire(target,0,"\"env_fire\"");
+            VKBE_WarmFire(target,0,true,"\"env_fire\"");
             assert(vkwarm.count==14);
             vkwarm.deadline=now+50;
-            VKBE_WarmFire(target,0,"\"env_fire\"");
-            VKBE_WarmFire(target,0,"\"env_fire\"");
+            VKBE_WarmFire(target,0,false,"\"env_fire\"");
+            VKBE_WarmFire(target,0,false,"\"env_fire\"");
             assert(vkwarm.count==17);
             assert(jobs[14].p==&flame && jobs[14].bits==0x400062 && jobs[14].flags==0x40);
             assert(jobs[15].p==&sprite && jobs[15].bits==0x400025 && jobs[15].flags==0x48);
@@ -1035,6 +1058,37 @@ int main(void)
                 assert(jobs[i].flags==8 && jobs[i].bits==0x420000 && jobs[i].perm==(i==18 ? 0 : PERMUTATION_BEM_FP16));
             r_taa.ival=r_speedblur.ival=0;
             puts("PASS: opt-in speed blur, matching depth input, single-sample LDR, HDR and TAA targets");
+            // P2643: main-view decals, not covered by the single-sample water target.
+            r_fog_progless.ival=0;
+            VKBE_WarmWeaponEffects(target,0,true);
+            assert(vkwarm.count==20);
+            r_fog_progless.ival=1;
+            VKBE_WarmWeaponEffects(target,0,true);
+            VKBE_WarmWeaponEffects(target,0,true);
+            assert(vkwarm.count==21 && jobs[20].p==&flat && jobs[20].bits==0x400093);
+            assert(jobs[20].perm==(target|PERMUTATION_FOG) && jobs[20].flags==0x48);
+            // P2648: CSQC may not register the sun material until well into the run.
+            sunglow=p;
+            vkwarm.deadline=now+10;
+            VKBE_WarmSunGlow(target,0,true,0,true,NULL);
+            VKBE_WarmSunGlow(target,0,true,0,true,"\"env_sun_other\"");
+            assert(vkwarm.count==21);
+            VKBE_WarmSunGlow(target,0,true,0,true,"\"env_sun\"");
+            VKBE_WarmSunGlow(target,0,true,0,true,"\"env_sun\"");
+            assert(vkwarm.count==24);
+            assert(jobs[21].p==&sunglow && jobs[21].bits==0x400025 && jobs[21].flags==8 && jobs[21].perm==target);
+            assert(jobs[22].p==&sunglow && jobs[22].bits==0x400025 && jobs[22].flags==8 && !jobs[22].perm);
+            assert(jobs[23].p==&sunglow && jobs[23].bits==0x400025 && jobs[23].flags==16 && !jobs[23].perm);
+            cvar_t no_depth={0}; sun_depth=&no_depth;
+            VKBE_WarmSunGlow(target,SHADER_CULL_FLIP,false,0,false,"\"env_sun\"");
+            assert(vkwarm.count==26 && jobs[24].bits==0x420025 && jobs[24].flags==16);
+            sun_depth=NULL; sunglow.vert=NULL;
+            flame.vert=p.vert;
+            VKBE_WarmFire(target,0,true,"\"env_fire\"");
+            flame.vert=NULL;
+            assert(vkwarm.count==31 && jobs[26].p==&flame && !jobs[26].perm && jobs[26].bits==0x400062);
+            assert(jobs[27].p==&sprite && jobs[27].flags==0x48 && !jobs[27].perm);
+            assert(jobs[29].p==&sprite && jobs[29].flags==0x50 && !jobs[29].perm);
             // Subsequent brush-only map tests count every compile; leave no weapon programs loaded.
             flash.vert = NULL;
             shaderstate.programfixedemu[0] = shaderstate.programfixedemu[1] = NULL;
@@ -1281,9 +1335,10 @@ int main(void)
             gs = s; gs.remapto = gb.shader = &gs; gs.prog = NULL; gs.passes[0].prog = &gp; gs.uses = 1; gs.flags = SHADER_CULL_FRONT;
             gs.materialnofog = true; gs.numpasses = 1;
             gs.passes[0].shaderbits = SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE;
-            assert(VKBE_WarmSourceMaterial(&gs, target, 0, false) == 2);
+            assert(VKBE_WarmSourceMaterial(&gs, target, 0, false) == 3);
             assert(BE_FindPipeline(&gp, SHADER_CULL_FRONT, SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE, target));
             assert(BE_FindPipeline(&gp, SHADER_CULL_FRONT, add, target));
+            assert(BE_FindPipeline(&gp, SHADER_CULL_FRONT, add | SBITS_MISC_NODEPTHTEST, target));
             while (gp.pipelines) { struct pipeline_s *nx = gp.pipelines->next; free(gp.pipelines); gp.pipelines = nx; }
             gs.passes[0].shaderbits = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
             assert(VKBE_WarmSourceMaterial(&gs, target, 0, false) == 1);
@@ -1298,11 +1353,39 @@ int main(void)
             assert(VKBE_WarmProglessBatch(&gb, target, 0, true) == 2);
             assert(BE_FindPipeline(&emuflat, SHADER_CULL_FRONT, gs.passes[0].shaderbits, target | PERMUTATION_FOG) && !emuflat.pipelines->next);
             assert(BE_FindPipeline(&emu, SHADER_CULL_FRONT, gs.passes[1].shaderbits, target | PERMUTATION_FOG) && !emu.pipelines->next);
+            // P2648: line materials match the actual device capability and view winding.
+            gs.wireframe=true; gs.numpasses=1; gs.passes[0]=gs.passes[1];
+            gs.passes[0].shaderbits=SBITS_MISC_FULLRATE|SBITS_MISC_DEPTHWRITE|SBITS_SRCBLEND_ONE|SBITS_DSTBLEND_ZERO;
+            vk.fillmodenonsolid=true;
+            assert(VKBE_WarmProglessBatch(&gb,0,SHADER_CULL_FLIP,false)==1);
+            assert(BE_FindPipeline(&emu,SHADER_CULL_BACK,0x410012,PERMUTATION_MATERIAL_LINES));
+            vk.fillmodenonsolid=false;
+            assert(VKBE_WarmProglessBatch(&gb,target,0,false)==1);
+            assert(BE_FindPipeline(&emu,SHADER_CULL_FRONT,0x410012,target));
+            gs.wireframe=false;
             gs.prog = &gp;  // a shader program: not progless
             assert(!VKBE_WarmProglessBatch(&gb, target, 0, true));
-            free(emu.pipelines); free(emuflat.pipelines);
+            while (emu.pipelines) { struct pipeline_s *nx = emu.pipelines->next; free(emu.pipelines); emu.pipelines = nx; }
+            free(emuflat.pipelines);
             shaderstate.programfixedemu[0] = e0; shaderstate.programfixedemu[1] = e1;
-            assert(creates == before + 5);
+            assert(creates == before + 8);
+        }
+        {   // P2637: scene lines in a reflected view use fill_trans, not every defaultfill.
+            const unsigned int linebits = SBITS_MASK_ALPHA | SBITS_MISC_FULLRATE |
+                SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+            program_t fill = p;
+            shader_t lines = s;
+            lines.remapto = &lines; lines.uses = lines.numpasses = 1;
+            lines.prog = &fill; lines.flags = SHADER_CULL_FRONT;
+            lines.passes[0].shaderbits = linebits;
+            fill.name = "defaultfill"; fill.pipelines = NULL;
+            fill.sourcelinearblend = fill.sourcecutoutcoverage = false;
+            assert(!VKBE_WarmSourceMaterial(&lines, 0, SHADER_CULL_FLIP, true));
+            shader_draw_fill_trans = &lines;
+            assert(VKBE_WarmSourceMaterial(&lines, 0, SHADER_CULL_FLIP, true) == 1);
+            assert(BE_FindPipeline(&fill, SHADER_CULL_BACK, linebits | SBITS_LINES, 0));
+            shader_draw_fill_trans = NULL;
+            free(fill.pipelines);
         }
         {   // The main view's sky faces and the sky's depth mask, not only the captures'.
             unsigned int scanned = 0, before = creates;
@@ -1590,6 +1673,76 @@ int main(void)
             }
         assert(fades == 4);
         puts("PASS: P2574 main-view scrolling fades, no duplicate or reflected expansion");
+        // P2637: both scroll layers can fade in fog. Keep the cap and respect $nofog.
+        for (int i = 0; i < 7; ++i) layer[i].supportedpermutations = PERMUTATION_FOG;
+        material[4].materialnofog = true;
+        vkwarm.count = scanned = fades = 0;
+        memset(vkwarm_hash, 0, sizeof(vkwarm_hash));
+        VKBE_WarmVisibleMaterials(target,0,true,true,0,false,&scanned);
+        for (unsigned int j = 0; j < vkwarm.count; ++j)
+            if ((jobs[j].bits & SBITS_BLEND_BITS) == (SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA)) {
+                assert(jobs[j].perm == (target | (jobs[j].p == &layer[3] ? 0 : PERMUTATION_FOG)));
+                assert(jobs[j].flags == SHADER_CULL_FRONT);
+                ++fades;
+            }
+        assert(fades == 4);
+        puts("PASS: P2637 fogged and no-fog fades, glow depth override and mirrored line keys");
+        // P2648: defaultskin outside the menu uses a plain world target. Two
+        // references to the same loaded program must only add one such key.
+        layer[0].name="defaultskin";
+        r_numshaders=2;
+        vkwarm.count=scanned=0;
+        memset(vkwarm_hash,0,sizeof(vkwarm_hash));
+        VKBE_WarmVisibleMaterials(target,0,true,true,0,true,&scanned);
+        unsigned int plainkeys=0;
+        for (unsigned int j=0; j<vkwarm.count; ++j)
+            if (jobs[j].p==&layer[0]) {
+                assert(jobs[j].flags==8 && jobs[j].bits==0x410012);
+                assert(jobs[j].perm==(target|PERMUTATION_FOG));
+                ++plainkeys;
+            }
+        assert(plainkeys==1);
+        layer[0].name="ftesurf_smoke#FOUT=0.5#SFS=0.7";
+        vkwarm.count=scanned=0;
+        memset(vkwarm_hash,0,sizeof(vkwarm_hash));
+        VKBE_WarmVisibleMaterials(target,0,false,true,0,true,&scanned);
+        unsigned int smoke=0;
+        for (unsigned int j=0; j<vkwarm.count; ++j)
+            if (jobs[j].p==&layer[0]) {
+                assert(jobs[j].flags==0x40 && jobs[j].bits==0x400062);
+                smoke |= jobs[j].perm==target ? 1 : !jobs[j].perm ? 2 : 4;
+            }
+        assert(smoke==3);
+        layer[0].name="vmt/animated#ADDITIVE#ANIMRATE=30.000000#UNLIT=1";
+        material[0].passes[0].shaderbits=0x400025;
+        material[0].sort=SHADER_SORT_ADDITIVE;
+        assert(VKBE_WarmSourceMaterial(material,target,0,false)==1);
+        assert(jobs[vkwarm.count-1].bits==0x400025 && jobs[vkwarm.count-1].perm==target);
+        // A model's constant-colour wire mesh need not have any world batch.
+        // Keep non-wire and remapped materials out of this path.
+        material[0].passes[0].prog=material[1].passes[0].prog=NULL;
+        material[0].passes[0].shaderbits=SBITS_MISC_FULLRATE | SBITS_MISC_DEPTHWRITE;
+        material[0].passes[0].flags=material[1].passes[0].flags=SHADER_PASS_NOCOLORARRAY;
+        material[1].passes[0].shaderbits=0x410012;
+        material[0].wireframe=true;
+        shaderstate.programfixedemu[1]=&layer[0];
+        vk.fillmodenonsolid=true;
+        vkwarm.count=scanned=0;
+        memset(vkwarm_hash,0,sizeof(vkwarm_hash));
+        VKBE_WarmVisibleMaterials(target,0,false,false,0,false,&scanned);
+        unsigned int lines=0;
+        for (unsigned int j=0; j<vkwarm.count; ++j)
+            if (jobs[j].p==&layer[0]) {
+                assert(jobs[j].bits==0x410000 && jobs[j].flags==8);
+                assert(jobs[j].perm==(target|PERMUTATION_MATERIAL_LINES));
+                ++lines;
+            }
+        assert(lines==1);
+        material[0].remapto=&material[1];
+        assert(!VKBE_WarmProglessMaterial(material,0,0,false));
+        vk.fillmodenonsolid=false;
+        shaderstate.programfixedemu[1]=NULL;
+        puts("PASS: P2648 world skin, line materials and props, sun glow, animated signs and smoke in water");
     }
     {   // P2503: a masked prop's sun caster -- its depth override, clamped, in the sun atlas -- when the sun casts
         struct vk_warmjob jobs[VK_WARM_JOBS] = {{0}};
