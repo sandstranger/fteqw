@@ -947,6 +947,9 @@ void GL_MTBind(int tmu, int target, texid_t texnum)
 //freed name straight back from the next glGenTextures. A stale cache entry then makes GL_MTBind/GL_LazyBind
 //skip binding the NEW texture, so its storage+uploads land on texture 0 and it stays incomplete (eg: a lightmap
 //page or a resized shadowmap created right after a delete - the latter leaves an incomplete fbo and no shadows).
+#ifndef GL_STATIC
+static void MSAA_ForgetTexture(GLuint num);
+#endif
 void GL_ForgetTextureBinding(GLuint texnum)
 {
 	int tmu;
@@ -957,6 +960,14 @@ void GL_ForgetTextureBinding(GLuint texnum)
 		if (shaderstate.currenttextures[tmu] == texnum)
 			shaderstate.currenttextures[tmu] = 0;
 	}
+	//nor for a framebuffer that attaches it only when the name changes (a framebuffer not bound at the deletion keeps
+	//the deleted object, the name's next texture would never be attached): the shadow maps' (shadow_fbo_depth_num,
+	//as GLBE_ShadowmapTexture already did for itself) and the multisampled targets'
+	if (shadow_fbo_depth_num == (int)texnum)
+		shadow_fbo_depth_num = 0;
+#ifndef GL_STATIC
+	MSAA_ForgetTexture(texnum);
+#endif
 }
 
 #if 0//def GLSLONLY
@@ -3745,6 +3756,7 @@ typedef struct
 	qboolean hazard;		//this rtt pass was interrupted after drawing: its depth was lost
 	unsigned int holdblit;	//activations left using the explicit resolve after a hazard
 	qboolean stencil;		//depth renderbuffer carries stencil
+	qboolean stale;			//its colour or depth texture's GL name was deleted: made again at the next activation
 	int clamped;			//request*1024+samples last reported as limited by the hardware
 	int builds;				//storage builds, for r_mapready_info (Patch 1575)
 } bemsaa_t;
@@ -4108,6 +4120,22 @@ static void MSAA_SetTileSamples(GLuint num, int samples)
 	e->num = num;
 	e->samples = samples;
 }
+/*
+A GL texture name is deleted (GL_ForgetTextureBinding: GL_DestroyTexture, or an upload that makes the texture again: a
+glTexStorage target is a new object, and its old name usually comes straight back). A framebuffer that is not bound
+at the deletion keeps the deleted object attached, so a multisampled target that checks its textures by name would
+go on drawing into the dead one: under ANGLE (render-to-texture msaa) Quake 2's view stayed black under the HUD after
+some map changes, the scene resolving into the old rt/$lastgameview. The target is made again at its next
+activation, not now: the deletion may come while it is bound for the view.
+*/
+static void MSAA_ForgetTexture(GLuint num)
+{
+	bemsaa_t *targets[2] = {&be_msaa, &be_reflmsaa};
+	size_t i;
+	for (i = 0; i < countof(targets); i++)
+		if (targets[i]->fbo && ((GLuint)targets[i]->colnum == num || (targets[i]->depnum && (GLuint)targets[i]->depnum == num)))
+			targets[i]->stale = true;
+}
 //drawn single-sampled from now on (MSAA off or refused): only for a texture the table holds
 static void MSAA_NoteSingleSampled(GLuint num)
 {
@@ -4211,7 +4239,7 @@ static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth,
 		if (grow && t->fbo && t->backend == backend)
 			w = max(w, t->w), h = max(h, t->h);
 		if (!t->fbo || t->backend != backend || t->w != w || t->h != h || t->samples != samples || t->key != key ||
-			t->colnum != col->num || t->depnum != depnum || t->stencil != stencil)
+			t->colnum != col->num || t->depnum != depnum || t->stencil != stencil || t->stale)
 		{
 			//no depth texture: GLBE_FBO_Update's depth renderbuffer
 			GLint dfmt = depnum ? GLBE_TexInternalFormat(depth) : GLBE_DepthRenderbufferFormat(stencil);
@@ -4226,6 +4254,7 @@ static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth,
 					depnum = depth->num;
 			}
 			MSAA_Free(t);
+			t->stale = false;	//(MSAA_RenewTexture above may have deleted a name of it)
 			while (qglGetError())
 				;
 			qglGenFramebuffersEXT(1, &t->fbo);
