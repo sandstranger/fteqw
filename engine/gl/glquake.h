@@ -831,7 +831,8 @@ extern void (APIENTRY *qglFlushMappedBufferRange)(GLenum target, GLintptr offset
 extern GLsync (APIENTRY *qglStreamFenceSync)(GLenum condition, GLbitfield flags);
 extern GLenum (APIENTRY *qglStreamClientWaitSync)(GLsync sync, GLbitfield flags, unsigned long long timeout);
 extern void (APIENTRY *qglStreamDeleteSync)(GLsync sync);
-void GLBE_StreamsEndFrame(void);	//GLVID_SwapBuffers, before the swap: the frame's fence (gl_backend.c)
+void GLBE_StreamsEndFrame(void);	//GLVID_SwapBuffers, before the swap: the streams' frame ends (gl_backend.c)
+void GLBE_StreamsPresented(void);	//GLVID_SwapBuffers, right after it (no render pass open): the frame's fence, the pending ones asked once
 
 extern void (APIENTRY *qglGenQueriesARB)(GLsizei n, GLuint *ids);
 extern void (APIENTRY *qglDeleteQueriesARB)(GLsizei n, const GLuint *ids);

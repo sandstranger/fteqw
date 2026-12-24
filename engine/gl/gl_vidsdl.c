@@ -947,7 +947,7 @@ void GLVID_SwapBuffers (void)
 #ifdef OPENGL_SDL
 	case QR_OPENGL:
 		GL_PassTrace_EndFrame();	//r_passtrace (gl_passtrace.inc): the frame's render passes
-		GLBE_StreamsEndFrame();	//FTESurf: the persistent streams' fence of the frame (gl_backend.c)
+		GLBE_StreamsEndFrame();	//FTESurf: the persistent streams' frame ends (gl_backend.c)
 #if SDL_VERSION_ATLEAST(2,0,0)
 		if (vid_vsync.modified)
 		{
@@ -976,6 +976,7 @@ void GLVID_SwapBuffers (void)
 #else
 		SDL_GL_SwapBuffers();
 #endif
+		GLBE_StreamsPresented();	//FTESurf: the frame's fence after its swap, where no render pass is open (gl_backend.c)
 		break;
 #endif
 	default:

@@ -1606,16 +1606,20 @@ static qboolean BE_ES32_EnableShaderAttributes(unsigned int progattrmask)
 fte_instances block, the CPU-generated vertices, the shadow atlas's multi draw instances and commands, the stencil volumes.
 Each mapped and unmapped (or orphaned with glBufferData) at every write: 17 to 190 maps a frame on Quake 2 (ANGLE, Adreno
 830). Now a stream is one immutable store mapped for good (write | persistent, flush explicit, no coherent mapping), cut in
-BE_STREAM_FRAMES segments, a frame's writes in one of them: a memcpy and a glFlushMappedBufferRange before the draw. The
-swap's fence of a frame (GLBE_StreamsEndFrame) is waited for before its segment is written again, BE_STREAM_FRAMES frames
-later, once a frame. A frame that outgrows its segment gets a store twice the size (immutable storage can't grow; the draws
-queued from the old one keep it). Without buffer storage, sync objects or explicit flushes (gles2, a driver without the
-extension), or before the platform's swap ever ended a frame here, each caller keeps its old path.*/
+BE_STREAM_FRAMES segments, a frame's writes in one of them: a memcpy and a glFlushMappedBufferRange before the draw. A
+segment is written again BE_STREAM_FRAMES frames later if the GPU is done with the frame that wrote it. That is known from
+one fence a frame, made right after the swap, where no render pass is open (GLBE_StreamsPresented: a fence in the frame's
+pass ends the pass under ANGLE), and asked at the same place once a frame with no timeout and no
+GL_SYNC_FLUSH_COMMANDS_BIT. Nothing waits for the GPU: a segment it may still read is left alone and that frame's writes
+take the callers' old paths. A frame that outgrows its segment gets a store twice the size (immutable storage can't grow;
+the draws queued from the old one keep it). Without buffer storage, sync objects or explicit flushes (gles2, a driver
+without the extension), or before the platform's swap ever ended a frame here, each caller keeps its old path.*/
 #ifndef GL_COPY_WRITE_BUFFER
 #define GL_COPY_WRITE_BUFFER 0x8F37
 #endif
 static cvar_t gl_persistent_streams = CVARD("gl_persistent_streams", "1", "The renderer's per-frame streams (merged indices, instance data, generated vertices, multi draw commands, stencil volumes) in persistently mapped buffers with explicit flushes and a fence a frame, where the driver has buffer storage. 0: mapped or orphaned at every write.");
 #define BE_STREAM_FRAMES 4
+#define BE_STREAM_FENCES 8	//fences of swaps the GPU has not passed yet (the swaps let two or three through)
 typedef struct
 {
 	const char		*name;
@@ -1639,8 +1643,21 @@ static bestream_t be_stream_shidx = {"dynamic light shadow mesh indices", 256*10
 static bestream_t *const be_streams[] = {&be_stream_ibo, &be_stream_inst, &be_stream_verts, &be_stream_mdiinst, &be_stream_mdicmd,
 	&be_stream_volverts, &be_stream_volidx, &be_stream_shverts, &be_stream_shidx};
 static unsigned int be_streamframe;			//frames ended (GLBE_StreamsEndFrame)
-static GLsync be_streamfence[BE_STREAM_FRAMES];	//the fence of the last frame that wrote into each segment
-static unsigned int be_streamwaited = ~0u;	//the frame whose segment is known free
+static struct
+{
+	GLsync			fence;
+	unsigned int	frames;					//the frames ended before it
+} be_streamfences[BE_STREAM_FENCES];		//the swaps' fences the GPU has not passed yet, oldest first
+static int be_streamfencecount;
+static unsigned int be_streamfenced;		//the frames below this have a fence behind them
+static unsigned int be_streamdone;			//the GPU is done with the frames below this (as of the last swap)
+static unsigned int be_streamsegframe[BE_STREAM_FRAMES];	//the frame that wrote into each segment last
+static qboolean be_streamsegwrote[BE_STREAM_FRAMES];		//...if one did
+static unsigned int be_streamlastwrite;		//the last frame that wrote into the streams
+static qboolean be_streamanywrite;			//...if one did since the last fence
+static unsigned int be_streamasked = ~0u;	//the frame whose segment was looked at
+static qboolean be_streambusy;				//...and the GPU may still read it: the callers' old paths this frame
+static unsigned int be_streambusyframes;	//such frames so far (for the log)
 static qboolean be_streamwrote;				//this frame wrote into its segment
 static qboolean be_streamticking;			//a swap ended a frame here: without that no segment would ever be free again
 
@@ -1649,25 +1666,26 @@ static qboolean BE_StreamsUsable(void)
 	return be_streamticking && gl_persistent_streams.ival && qglStreamBufferStorage && qglFlushMappedBufferRange &&
 		qglStreamFenceSync && qglStreamClientWaitSync && qglStreamDeleteSync && qglMapBufferRange && qglGenBuffersARB;
 }
-/*the frame's segment free: the fence of the frame that wrote it BE_STREAM_FRAMES frames ago signalled. Waited for with flags
-0, never GL_SYNC_FLUSH_COMMANDS_BIT (a flush ends the tiler's render pass): GLBE_StreamsEndFrame puts the fence in right
-before SDL_GL_SwapWindow, whose swap flushes it, and it is waited for only BE_STREAM_FRAMES swaps later.*/
-static void BE_StreamWait(void)
+/*the frame's segment, written BE_STREAM_FRAMES frames ago: free if the GPU is done with that frame. Looked at once a frame,
+at its first write. The GL is not asked here, inside the frame's render pass (GLBE_StreamsPresented asked after the last
+swap), and nothing waits for the GPU: a segment it may still read is left alone, and this frame's writes take the callers'
+old paths (mapped or orphaned at every write) - it takes a GPU BE_STREAM_FRAMES frames behind to get there.*/
+static qboolean BE_StreamSegmentFree(void)
 {
-	unsigned int seg = be_streamframe % BE_STREAM_FRAMES, tries;
-	if (be_streamwaited == be_streamframe)
-		return;
-	be_streamwaited = be_streamframe;
-	if (!be_streamfence[seg])
-		return;
-	for (tries = 0; tries < 100; tries++)
-	{	//50 ms a try, 5 seconds at most (a lost GPU)
-		GLenum r = qglStreamClientWaitSync(be_streamfence[seg], 0, 50*1000*1000);
-		if (r == 0x911A/*GL_ALREADY_SIGNALED*/ || r == 0x911C/*GL_CONDITION_SATISFIED*/ || r == 0x911D/*GL_WAIT_FAILED*/)
-			break;
+	unsigned int seg = be_streamframe % BE_STREAM_FRAMES;
+	if (be_streamasked != be_streamframe)
+	{
+		be_streamasked = be_streamframe;
+		be_streambusy = be_streamsegwrote[seg] && (int)(be_streamdone - be_streamsegframe[seg]) <= 0;
+		if (!be_streambusy)
+			be_streamsegwrote[seg] = false;
+		else if (++be_streambusyframes <= 4 || !(be_streambusyframes & (be_streambusyframes-1)))
+		{	//(the first times and then now and again: a GPU that stays behind would fill the console)
+			Con_DPrintf("gl_persistent_streams: the GPU is not done with frame %u at frame %u: mapped at every write this frame, no wait (%u so far)\n",
+				be_streamsegframe[seg], be_streamframe, be_streambusyframes);
+		}
 	}
-	qglStreamDeleteSync(be_streamfence[seg]);
-	be_streamfence[seg] = NULL;
+	return !be_streambusy;
 }
 static qboolean BE_StreamCreate(bestream_t *s, size_t segsize)
 {
@@ -1710,9 +1728,8 @@ more where a draw binds a whole block: the fte_instances one); false: the caller
 static qboolean BE_StreamAlloc(bestream_t *s, size_t room, size_t align, size_t bytes, size_t *ofs, GLuint *buf, void **ptr)
 {
 	size_t at, size;
-	if (s->refused || !BE_StreamsUsable())
+	if (s->refused || !BE_StreamsUsable() || !BE_StreamSegmentFree())
 		return false;
-	BE_StreamWait();
 	if (s->frame != be_streamframe)
 	{
 		s->frame = be_streamframe;
@@ -1792,19 +1809,60 @@ qboolean GLBE_StreamShadowMesh(const vecV_t *verts, size_t numverts, const index
 	}
 	return true;
 }
-//GLVID_SwapBuffers, before the swap: the frame's fence (when it wrote into its segment), and the next frame
+//GLVID_SwapBuffers, before the swap: the frame wrote into its segment or not, and the next frame. (No fence here, inside
+//the frame's last render pass: GLBE_StreamsPresented makes it after the swap.)
 void GLBE_StreamsEndFrame(void)
 {
 	unsigned int seg = be_streamframe % BE_STREAM_FRAMES;
-	be_streamticking = true;
-	if (be_streamwrote && qglStreamFenceSync)
+	if (be_streamwrote)
 	{
-		if (be_streamfence[seg])
-			qglStreamDeleteSync(be_streamfence[seg]);	//(waited for before the first write)
-		be_streamfence[seg] = qglStreamFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		be_streamsegframe[seg] = be_streamframe;
+		be_streamsegwrote[seg] = true;
+		be_streamlastwrite = be_streamframe;
+		be_streamanywrite = true;
 	}
 	be_streamwrote = false;
 	be_streamframe++;
+}
+/*GLVID_SwapBuffers, right after the swap, where no render pass is open. The one question of a frame about the frames
+before it: the pending fences oldest first (a fence passes after the ones before it) with no timeout - the call returns at
+once - and no GL_SYNC_FLUSH_COMMANDS_BIT - it submits nothing. Then the fence of the frame presented, if a frame wrote into
+the streams since the last one: under ANGLE it takes the serial of what the swap submitted, a native driver sends it with
+the next swap.*/
+void GLBE_StreamsPresented(void)
+{
+	int done = 0, i;
+	be_streamticking = true;
+	if (!qglStreamFenceSync || !qglStreamClientWaitSync || !qglStreamDeleteSync)
+		return;
+	//(anything but "not yet" ends the fence: an error must not leave the streams without segments forever)
+	while (done < be_streamfencecount && qglStreamClientWaitSync(be_streamfences[done].fence, 0, 0) != 0x911B/*GL_TIMEOUT_EXPIRED*/)
+	{
+		be_streamdone = be_streamfences[done].frames;
+		qglStreamDeleteSync(be_streamfences[done].fence);
+		done++;
+	}
+	if (done)
+	{
+		for (i = done; i < be_streamfencecount; i++)
+			be_streamfences[i-done] = be_streamfences[i];
+		be_streamfencecount -= done;
+	}
+	if (be_streamanywrite && (int)(be_streamlastwrite - be_streamfenced) >= 0)
+	{
+		GLsync fence;
+		if (be_streamfencecount == BE_STREAM_FENCES)	//more frames behind than the swaps let through: the newest fence stands for the frames since it, too
+			qglStreamDeleteSync(be_streamfences[--be_streamfencecount].fence);
+		fence = qglStreamFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		if (fence)
+		{
+			be_streamfences[be_streamfencecount].fence = fence;
+			be_streamfences[be_streamfencecount].frames = be_streamframe;
+			be_streamfencecount++;
+			be_streamfenced = be_streamframe;
+			be_streamanywrite = false;
+		}
+	}
 }
 //GLBE_Shutdown, the context still current: the stores and the fences
 static void GLBE_StreamsShutdown(void)
@@ -1825,13 +1883,18 @@ static void GLBE_StreamsShutdown(void)
 		s->frame = 0;
 		s->refused = false;
 	}
-	for (i = 0; i < BE_STREAM_FRAMES; i++)
+	for (i = 0; i < (size_t)be_streamfencecount; i++)
 	{
-		if (be_streamfence[i] && qglStreamDeleteSync)
-			qglStreamDeleteSync(be_streamfence[i]);
-		be_streamfence[i] = NULL;
+		if (qglStreamDeleteSync)
+			qglStreamDeleteSync(be_streamfences[i].fence);
 	}
-	be_streamwaited = ~0u;
+	be_streamfencecount = 0;
+	//(a new context reads nothing of this one's frames)
+	be_streamfenced = be_streamdone = be_streamframe;
+	memset(be_streamsegwrote, 0, sizeof(be_streamsegwrote));
+	be_streamanywrite = false;
+	be_streamasked = ~0u;
+	be_streambusy = false;
 	be_streamwrote = false;
 	be_streamticking = false;
 }
