@@ -1375,8 +1375,10 @@ static void BIH_TestBoxInPatch (struct bihtrace_s *fte_restrict tr, q2cbrush_t *
 
 
 // Use packed binary32 only in builds where the scalar multiply and add do not fuse.
-#if defined(BIH_USEBIH) && defined(__x86_64__) && defined(__SSE2__) && !defined(__FMA__) && !defined(__FMA4__) && !defined(__FAST_MATH__)
-#include <emmintrin.h>
+// (Android's arm64 takes it too, on NEON through sse2neon (fte_sse2.h): the scalar lines below fuse there, the packed
+// ones do not, so a trace's sub-bounds are x86's bit for bit - one path a build either way, nothing to keep in step)
+#include "fte_sse2.h"
+#if defined(BIH_USEBIH) && ((defined(__x86_64__) && defined(__SSE2__) && !defined(__FMA__) && !defined(__FMA4__) && !defined(__FAST_MATH__)) || defined(FTE_SSE2_NEON))
 #define BIH_SIMD_CLIP
 static inline __m128 BIH_WalkLoad3(const vec3_t v)
 {

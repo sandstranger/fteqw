@@ -3,15 +3,24 @@
 // component in a packed vec3 or change the padding in a vecV_t.
 #ifndef FTE_POSE_RIGID_H
 #define FTE_POSE_RIGID_H
-#if (defined(__SSE2__) || defined(_M_X64)) && !defined(SERVERONLY) && !defined(FTE_TARGET_WEB)
+#include "fte_sse2.h"
+#if defined(FTE_SSE2) && !defined(SERVERONLY) && !defined(FTE_TARGET_WEB)
 #define FTE_POSE_SIMD
-#include <emmintrin.h>
+// Android's arm64 (FTE_SSE2_NEON, the intrinsics on NEON): 33 instructions a vertex with one bone against the scalar
+// loop's 81, 77 against 151 with four. The values are those of the scalar loop without fused multiply-adds, bit for
+// bit; the compiler fuses them in the scalar loop there, so r_pose_simd 0 and 1 differ in the last bits on arm64.
 extern cvar_t r_pose_simd;
 
 static inline void Pose_Store3(float *v, __m128 x)
 {
+#ifdef FTE_SSE2_NEON
+	// sse2neon's _mm_storel_pi stores through an 8-byte aligned integer type: these three floats are neither.
+	vst1_f32(v, vget_low_f32(x));
+	vst1q_lane_f32(v+2, x, 2);
+#else
 	_mm_storel_pi((__m64 *)(void *)v, x);
 	_mm_store_ss(v+2, _mm_movehl_ps(x, x));
+#endif
 }
 
 static inline __m128 Pose_Linear(__m128 x, __m128 y, __m128 z, const float *v)

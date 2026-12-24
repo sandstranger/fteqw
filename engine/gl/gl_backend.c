@@ -18,9 +18,12 @@ void DumpGLState(void);
 #include "com_mesh.h"	//FTESurf: galiasinfo_t, for the pose textures of instanced shadow casters (GLBE_InstancePoseTex)
 
 // Match the scalar lighting cull, without changes in FP contraction or NaN handling.
-#if defined(RTLIGHTS) && defined(__x86_64__) && defined(__SSE2__) && !defined(__FMA__) && !defined(__FMA4__) && !defined(__FAST_MATH__)
+// (Android's arm64 takes it too, on NEON through sse2neon (fte_sse2.h): four lights a compare. The scalar loop that
+// ends a list fuses its multiplies there, so a light exactly on the bound may fall either way: the bound is a sphere
+// around the model, not a result)
+#include "fte_sse2.h"
+#if defined(RTLIGHTS) && ((defined(__x86_64__) && defined(__SSE2__) && !defined(__FMA__) && !defined(__FMA4__) && !defined(__FAST_MATH__)) || defined(FTE_SSE2_NEON))
 #define GL_SOURCE_GROUP_SIMD
-#include <emmintrin.h>
 #endif
 
 #ifdef FORCESTATE
@@ -5333,7 +5336,7 @@ static vec4_t gl_source_prepared_attn[countof(gl_source_lights)];	//FTESurf Patc
 static shader_t *gl_source_shader;
 #ifdef GL_SOURCE_GROUP_SIMD
 static cvar_t r_gl_rt_simdcull = CVARFD("r_gl_rt_simdcull", "1", CVAR_NOTFROMSERVER,
-	"Use SSE2 for the OpenGL Source grouped-light receiver cull.");
+	"Use SSE2 (NEON on arm64) for the OpenGL Source grouped-light receiver cull.");
 static float gl_source_cull[4][countof(gl_source_lights)];
 #endif
 static vec4_t gl_source_pos[GL_SOURCE_GROUP_SIZE], gl_source_rgb[GL_SOURCE_GROUP_SIZE], gl_source_attn[GL_SOURCE_GROUP_SIZE];
