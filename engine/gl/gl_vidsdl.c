@@ -507,13 +507,13 @@ static qboolean SDLVID_Init (rendererstate_t *info, unsigned char *palette, r_qr
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
 #endif
 #ifdef ANDROID
-		//gles3 on the system's driver: vid_multisample in the window surface itself. Its samples live in tile memory
+		//gles3: vid_multisample in the window surface itself. Its samples live in tile memory
 		//and are resolved as each tile is written out, so the scene draws straight into the window: one render
 		//pass, no scene target, no resolve into rt/$lastgameview and no draw of it into the window (with the scene
 		//target that is a second pass and the frame's size written twice). A view that needs the scene target
 		//anyway (post-processing, TAA, its depth read afterwards) keeps its own msaa there (gl_backend.c MSAA_*).
-		//gles3 under ANGLE: the scene's own target as before (EXT_multisampled_render_to_texture or multisample
-		//renderbuffers + blit): a multisampled window with Swappy's frame fence is slow there.
+		//Under ANGLE too: the frame's pass resolves the window while it is still open at the swap, and Swappy's fence,
+		//which ended it before, is made after the swap for such a window (the app's SwappyController.cpp).
 		//A gles2 driver without render-to-texture msaa has no msaa but a multisampled EGL surface. Which one this
 		//device is only shows once a context exists: GL_Init stores the sample count to ask the window for in
 		//gl_gles2_eglmsaa (0 where render-to-texture msaa exists), used from the next start.
@@ -521,7 +521,7 @@ static qboolean SDLVID_Init (rendererstate_t *info, unsigned char *palette, r_qr
 			int eglsamples = 0;
 			if (info->multisample > 1 && useLegacyOpenGLES2_0)
 				eglsamples = min(info->multisample, Cvar_Get("gl_gles2_eglmsaa", "0", CVAR_ARCHIVE, "GL")->ival);
-			else if (info->multisample > 1 && !angle_enabled())
+			else if (info->multisample > 1)
 				eglsamples = min(info->multisample, 4);	//4 at most, as the scene's own msaa (tile memory)
 			SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, (eglsamples > 1) ? eglsamples : 0);
 			SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, (eglsamples > 1) ? 1 : 0);

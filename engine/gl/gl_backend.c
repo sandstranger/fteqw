@@ -12,6 +12,8 @@ void DumpGLState(void);
 #include "shader.h"
 #if ANDROID
 #include "AngleShaderCache.h"	//angle_msrtss_native: ANGLE's render-to-texture on the driver's Vulkan extension
+#include "SwappyController.h"	//SwappyWindowPassBroken
+#include "WindowRead.h"	//a multisampled window read through its samples resolved
 #endif
 #include "com_mesh.h"	//FTESurf: galiasinfo_t, for the pose textures of instanced shadow casters (GLBE_InstancePoseTex)
 
@@ -3511,6 +3513,10 @@ static void BE_BindFBO(int newfbo)
 	if (shaderstate.fbo_current != newfbo)
 	{
 		GLBE_MSAA_NoteSwitch(newfbo);
+#if ANDROID
+		if (!shaderstate.fbo_current && be_fbodrawn && gl_config.defaultfb_samples > 1)
+			SwappyWindowPassBroken();	//the window's pass ends in the middle of the frame (a shadow map built then)
+#endif
 		be_fbodrawn = false;
 		be_pass.binds++;
 	}
@@ -3548,26 +3554,53 @@ static void APIENTRY BE_Hook_MultiDrawElements(GLenum mode, const GLsizei * coun
 	BE_TILECHECK();
 	be_real_MultiDrawElements(mode, count, type, indices, drawcount);
 }
+//a multisampled window (vid_multisample in the window surface) cannot be read or copied: its samples resolved first
+static qboolean BE_WindowReadBegin(GLint x, GLint y, GLsizei width, GLsizei height)
+{
+#if ANDROID
+	return !shaderstate.fbo_current && gl_config.defaultfb_samples > 1 && AndroidWindowReadBegin(x, y, width, height);
+#else
+	return false;
+#endif
+}
+static void BE_WindowReadEnd(void)
+{
+#if ANDROID
+	AndroidWindowReadEnd();
+#endif
+}
 static void APIENTRY BE_Hook_CopyTexImage2D(GLenum target, GLint level, GLenum internalFormat, GLint x, GLint y, GLsizei width, GLsizei height, GLint border)
 {
+	qboolean window;
 	GLBE_MSAA_NoteRead();	//before the check below marks the framebuffer drawn
 	BE_TILECHECK();
 	be_pass.copies++;
+	window = BE_WindowReadBegin(x, y, width, height);
 	be_real_CopyTexImage2D(target, level, internalFormat, x, y, width, height, border);
+	if (window)
+		BE_WindowReadEnd();
 }
 static void APIENTRY BE_Hook_CopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height)
 {
+	qboolean window;
 	GLBE_MSAA_NoteRead();	//before the check below marks the framebuffer drawn
 	BE_TILECHECK();
 	be_pass.copies++;
+	window = BE_WindowReadBegin(x, y, width, height);
 	be_real_CopyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height);
+	if (window)
+		BE_WindowReadEnd();
 }
 static void APIENTRY BE_Hook_ReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid *pixels)
 {
+	qboolean window;
 	GLBE_MSAA_NoteRead();	//before the check below marks the framebuffer drawn
 	BE_TILECHECK();
 	be_pass.reads++;
+	window = format != GL_DEPTH_COMPONENT && BE_WindowReadBegin(x, y, width, height);
 	be_real_ReadPixels(x, y, width, height, format, type, pixels);
+	if (window)
+		BE_WindowReadEnd();
 }
 static void APIENTRY BE_Hook_Clear(GLbitfield mask)
 {
