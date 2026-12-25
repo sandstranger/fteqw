@@ -906,6 +906,9 @@ extern	cvar_t	r_glsl_offsetmapping;
 extern	cvar_t	r_skyfog;	//additional fog alpha on sky
 extern	cvar_t	r_shadow_playershadows;
 extern	cvar_t	r_shadow_realtime_dlight, r_shadow_realtime_dlight_shadows;
+#ifdef Q2CLIENT
+void R_Q2ModelShade(struct entity_s *e, const vec3_t colour);	//Quake II: a model in this light, as yquake2 shades it
+#endif
 extern	cvar_t	r_shadows_bmodels;	//nettest: 0 = only models + the world cast shadows, not func_ brush entities. Read in Surf_GenBrushBatches.
 extern	cvar_t	r_hidetextures;		//nettest: comma-separated BSP texture names to draw as nothing. Read in Mod_FinishTexture (gl_model.c).
 extern	cvar_t	r_goldsrc_worldmask;//nettest: GoldSrc '{' textures draw opaque on world faces. Read in Mod_MaskedTextureIsWorldOnly (gl_model.c).

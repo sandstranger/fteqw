@@ -337,7 +337,8 @@ typedef struct
 #define LFLAG_LINEARFALLOFF	(1<<14)	//(after upstream took 13 for LFLAG_SOURCE_RT) the Quake II rerelease's shadow lights: linear falloff, as KEX/Q2REPRO's (l_lightlinear), not 1-d²/r²
 
 #define LFLAG_SOURCE_RT		(1<<13)	//authored Source realtime light
-#define LFLAG_INTERNAL		(LFLAG_LIGHTMAP|LFLAG_FLASHBLEND|LFLAG_FORCECACHE|LFLAG_SOURCE_RT|LFLAG_LINEARFALLOFF)	//these are internal to FTE, and never written to disk (ie: .rtlights files shouldn't contain these)
+#define LFLAG_Q2FALLOFF		(1<<15)	//Quake II's dynamic lights: yquake2's falloff on the world (l_lightlinear below 0), and models lit by R_Q2ModelLighting
+#define LFLAG_INTERNAL		(LFLAG_LIGHTMAP|LFLAG_FLASHBLEND|LFLAG_FORCECACHE|LFLAG_SOURCE_RT|LFLAG_LINEARFALLOFF|LFLAG_Q2FALLOFF)	//these are internal to FTE, and never written to disk (ie: .rtlights files shouldn't contain these)
 #define LFLAG_DYNAMIC (LFLAG_LIGHTMAP | LFLAG_FLASHBLEND | LFLAG_NORMALMODE)
 
 typedef struct dlight_s
@@ -1998,6 +1999,9 @@ qboolean CLQ2_OpenMenu(const char *command);	//menu_main etc.; false when Quake 
 
 //clq2_fx.c: yquake2's effects (engine/client/q2fx): particles, trails, temp entities, muzzle flashes, dlights
 void CLQ2FX_Init(void);
+void CLQ2_ModelLook(entity_t *ent);	//its alpha and brightness as yquake2's OpenGL 3 renderer has them (just before it is added)
+void CLQ2_ShellLook(entity_t *ent, float alpha);	//a shell in its shaderRGBAf's colour
+void CLQ2_AddLight(int entnum, vec3_t org, float intensity, float r, float g, float b);	//0.2 is full, as V_AddLight's
 qboolean CLQ2FX_ParseTEnt(int type);	//true when the effects took this (vanilla) temp entity
 void CLQ2FX_ParseMuzzleFlash(void);
 void CLQ2FX_ParseMuzzleFlash2(void);

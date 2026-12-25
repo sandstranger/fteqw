@@ -16,7 +16,7 @@
 #include "q2fx_rename.h"	/* q2fx_ names: FTE has a randk too, maybe */
 #include <stdint.h>
 
-#define QSIZE 0x200000
+#define QSIZE 0x400	/* yquake2's 0x200000: 16 MB walked through, for sparks */
 #define CNG (cng = 6906969069ULL * cng + 13579)
 #define XS (xs ^= (xs << 13), xs ^= (xs >> 17), xs ^= (xs << 43))
 #define KISS (B64MWC() + CNG + XS)

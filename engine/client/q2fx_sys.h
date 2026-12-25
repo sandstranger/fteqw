@@ -11,6 +11,7 @@ in plain C types only.
 
 /* --- FTE calls the effects (q2fx/q2fx_bridge.c) --- */
 
+void Q2FX_Init(void);
 void Q2FX_ClearState(void);		/* map change / disconnect: particles, dlights, temp entities, sustains */
 void Q2FX_RegisterMedia(void);	/* the models and sounds the effects use (after the map loads) */
 void Q2FX_RendererRestarted(int reregister);	/* the models are new ones: temp entities holding the old go, the models are found again */

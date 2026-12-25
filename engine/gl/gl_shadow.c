@@ -8726,7 +8726,15 @@ qboolean Sh_LightFrameColour(dlight_t *dl, int i, vec3_t colour)
 	colour[2] *= r_refdef.hdr_value;
 
 	if (colour[0] < 0.001 && colour[1] < 0.001 && colour[2] < 0.001)
+	{
+#ifdef GLQUAKE
+		if (qrenderer == QR_OPENGL && qglBlendEquationSeparate && (dl->flags & LFLAG_Q2FALLOFF) &&
+			(colour[0] < -0.001 || colour[1] < -0.001 || colour[2] < -0.001))
+			;	//Quake II's trackers darken (Sh_LightSubtracts)
+		else
+#endif
 		return false;	//just switch these off.
+	}
 
 	if (!dl->lightcolourscales[0] && !dl->lightcolourscales[1] && !dl->lightcolourscales[2])
 		return false;	//these lights are just coronas.
@@ -8770,11 +8778,24 @@ static void Sh_TakeLightSettings(void)
 	}
 }
 
+//a light that takes light away (Quake II's trackers): drawn with its colour made positive and subtracted from the view.
+//true if colour was one
+static qboolean Sh_LightSubtracts(const dlight_t *dl, vec3_t colour)
+{
+	if (!(dl->flags & LFLAG_Q2FALLOFF) || (colour[0] >= 0 && colour[1] >= 0 && colour[2] >= 0))
+		return false;
+	colour[0] = max(0, -colour[0]);
+	colour[1] = max(0, -colour[1]);
+	colour[2] = max(0, -colour[2]);
+	return true;
+}
+
 void Sh_DrawLights(qbyte *vis)
 {
 	vec3_t rotated[3];
 	vec3_t *axis;
 	vec3_t colour;
+	qboolean subtracts;
 	dlight_t *dl;
 	int i;
 	unsigned int ignoreflags;
@@ -8831,6 +8852,11 @@ void Sh_DrawLights(qbyte *vis)
 			dl->fov || TEXLOADED(dl->cubetexture)))
 			VKBE_SourceLightBarrier();
 #endif
+		subtracts = Sh_LightSubtracts(dl, colour);
+#ifdef GLQUAKE
+		if (subtracts)
+			GLBE_LightSubtract(true);
+#endif
 		if (dl->flags & LFLAG_ORTHO)
 		{
 			vec3_t saveorg = {dl->origin[0], dl->origin[1], dl->origin[2]};
@@ -8861,6 +8887,10 @@ void Sh_DrawLights(qbyte *vis)
 		{
 			Sh_DrawStencilLight(dl, colour, axis, vis);
 		}
+#ifdef GLQUAKE
+		if (subtracts)
+			GLBE_LightSubtract(false);
+#endif
 	}
 
 #ifdef GLQUAKE

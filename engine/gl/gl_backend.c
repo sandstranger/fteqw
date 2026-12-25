@@ -3155,6 +3155,11 @@ qboolean GLBE_MultiLightAvailable(void)
 	}
 	return shaderstate.shader_lightmulti && shaderstate.shader_lightmulti->prog;
 }
+//the light passes from here on subtract from the view instead of adding to it (Quake II's dark lights: Sh_LightSubtracts)
+void GLBE_LightSubtract(qboolean on)
+{
+	qglBlendEquationSeparate(on ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, GL_FUNC_ADD);
+}
 //a material lit by the selected light that rtlightmulti.glsl may draw (none of its own light program for the light's mode)
 qboolean GLBE_MultiLightShaderOK(const shader_t *shader)
 {
@@ -3167,8 +3172,8 @@ qboolean GLBE_MultiLightCapture(const dlight_t *dl, float *s)
 	unsigned int mode = shaderstate.lightmode;
 	int txsize;
 	float kind;
-	if (shaderstate.curdlight != dl || shaderstate.source_light_shader || (mode & ~(LSHADER_SMAP|LSHADER_SPOT)))
-		return false;	//a cube filter, a sun, a ray query, a Source light
+	if (shaderstate.curdlight != dl || shaderstate.source_light_shader || (mode & ~(LSHADER_SMAP|LSHADER_SPOT)) || (dl->flags & LFLAG_Q2FALLOFF))
+		return false;	//a cube filter, a sun, a ray query, a Source light, Quake II's falloff
 	if (mode & LSHADER_SMAP)
 	{
 		if (!GLBE_PremadeShadowMap(dl, &txsize, false))
@@ -8286,7 +8291,9 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 			qglUniform1fARB(ph, shaderstate.lightradius);
 			break;
 		case SP_LIGHTLINEAR:
-			qglUniform1fARB(ph, (shaderstate.curdlight && (shaderstate.curdlight->flags & LFLAG_LINEARFALLOFF)) ? 64 : 0);
+			//64: LFLAG_LINEARFALLOFF; -52: LFLAG_Q2FALLOFF, what yquake2's shader takes off a light's reach
+			qglUniform1fARB(ph, !shaderstate.curdlight ? 0 : (shaderstate.curdlight->flags & LFLAG_LINEARFALLOFF) ? 64 :
+				(shaderstate.curdlight->flags & LFLAG_Q2FALLOFF) ? -52 : 0);
 			break;
 		case SP_LIGHTCOLOUR:
 			qglUniform3fvARB(ph, 1, shaderstate.lightcolours);

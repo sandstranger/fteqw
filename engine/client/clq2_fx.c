@@ -4,9 +4,9 @@ entities, explosions, beams, lasers, sustains, muzzle flashes and dlights for Qu
 as yquake2 keeps it, instead of FTE's particle scripts (q2part.cfg).
 
 This file gives that code what it asks for -- models, sounds, entities, lights and particles -- in FTE's
-terms, and tells it the client state it reads. Particles are drawn the way id's ref_gl drew them: one
-triangle with a round dot per particle, 1.5 units across up close, growing by 0.4% per unit of distance,
-coloured from the palette.
+terms, and tells it the client state it reads. Particles look as yquake2's OpenGL 3 renderer draws them:
+a round dot fading out at its rim, its size on the screen by its distance (gl3_particle_size 40 pixels at
+640x480, 10 units away), coloured from the palette. One triangle each.
 */
 #include "quakedef.h"
 #include "shader.h"
@@ -30,6 +30,7 @@ void CLQ2FX_Init(void)
 	Cvar_Register(&cl_laseralpha, "Quake 2 effects");
 	Cvar_Register(&cl_limitsparksounds, "Quake 2 effects");
 	Cvar_Register(&cl_footsteps, "Quake 2 effects");
+	Q2FX_Init();
 }
 
 /*
@@ -189,41 +190,113 @@ void Q2FXSYS_AddEntity(void *model, const float *origin, const float *angles, co
 		ent.model = model;
 		if (!ent.model)
 			return;
+		CLQ2_ModelLook(&ent);
 	}
 	V_AddEntity(&ent);
 }
 
+//a Quake II light for this frame (FTE's V_AddLight scales the colour by 5: 0.2 is full)
+void CLQ2_AddLight(int entnum, vec3_t org, float intensity, float r, float g, float b)
+{
+	dlight_t *dl;
+	if (intensity <= 0)
+		return;
+	dl = &cl_dlights[V_AddLight(entnum, org, intensity, r, g, b)];
+	dl->flags |= LFLAG_Q2FALLOFF;
+#ifdef RTLIGHTS
+	if (!r_shadow_realtime_dlight.ival)
+		VectorSet(dl->lightcolourscales, 0, 1, 0);	//the original's lights only: no shine
+#endif
+}
 void Q2FXSYS_AddLight(const float *org, float intensity, float r, float g, float b)
-{	//FTE's V_AddLight scales colours by 5
-	V_AddLight(0, (float*)org, intensity, r*0.2, g*0.2, b*0.2);
+{
+	CLQ2_AddLight(0, (float*)org, intensity, r*0.2, g*0.2, b*0.2);
+}
+
+/*yquake2's OpenGL 3 renderer draws a blended model at two thirds of its alpha, but its shader's overbright takes the alpha
+along (1.3); a sprite gets the textures' intensity (1.5)*/
+#define Q2_OVERBRIGHT	1.3
+#define Q2_MODELALPHA	(0.666*Q2_OVERBRIGHT)
+void CLQ2_ModelLook(entity_t *ent)
+{
+	if (!ent->model)
+		return;
+	if (ent->model->type == mod_alias)
+	{
+		if (ent->flags & RF_TRANSLUCENT)
+			ent->shaderRGBAf[3] = min(1, ent->shaderRGBAf[3] * Q2_MODELALPHA);
+	}
+	else if (ent->model->type == mod_sprite)
+		VectorScale(ent->shaderRGBAf, 1.5, ent->shaderRGBAf);
+}
+/*the power ups' shells and the power screen: plain colour, blended, every front face of the model grown by 4 units
+(POWERSUIT_SCALE; where the body overlaps itself the colour is stronger)*/
+void CLQ2_ShellLook(entity_t *ent, float alpha)
+{
+	int i;
+	for (i = 0; i < 3; i++)
+		ent->shaderRGBAf[i] = min(1, ent->shaderRGBAf[i] * Q2_OVERBRIGHT);
+	ent->shaderRGBAf[3] = alpha * Q2_MODELALPHA;
+	ent->fatness = 4;
+	ent->forcedshader = R_RegisterShader("q2/shell", SUF_NONE,
+		"{\n"
+			"sort seethrough\n"	//before the other blended things: shot effects in front stay visible
+			"surfaceparm nodlight\n"
+			"{\n"
+				"map $whiteimage\n"
+				"rgbgen entity\n"
+				"alphagen entity\n"
+				"blendfunc blend\n"
+			"}\n"
+		"}\n");
 }
 
 static shader_t *fx_particleshader;
 static int fx_particletris = -1;	//index: cl_stris may be reallocated by others later in the frame
 static int fx_particleframe = -1;
 static vec3_t fx_up, fx_right, fx_forward, fx_vieworg;
+static float fx_partsize;	//a particle's radius: yquake2's is a size on the screen by its distance, so one size in the world for a field of view
+
+//yquake2's dot: alpha 1.2 * (1 - r^2), so solid in the middle and gone at the rim
+#define FX_DOT (15/32.0)	//its radius in the texture, whose border is clear
+static void CLQ2FX_ParticleShader(void)
+{
+	qbyte data[32*32][4];
+	int x, y;
+	if (fx_particleshader)
+		return;
+	for (y = 0; y < 32; y++)
+		for (x = 0; x < 32; x++)
+		{
+			float r2 = ((x-15.5)*(x-15.5) + (y-15.5)*(y-15.5)) / (15*15.0);
+			qbyte *p = data[y*32+x];
+			p[0] = p[1] = p[2] = 255;
+			p[3] = 255 * bound(0, 1.2*(1-r2), 1);
+		}
+	Image_GetTexture("q2particle", "particles", IF_NOPICMIP|IF_CLAMP|IF_NOPURGE|IF_INEXACT, data, NULL, 32, 32, TF_RGBA32);
+	fx_particleshader = R_RegisterShader("particles_q2", SUF_NONE,
+		"{\n"
+			"program defaultsprite\n"
+			"surfaceparm nodlight\n"
+			"{\n"
+				"clampmap q2particle\n"
+				"rgbgen vertex\n"
+				"alphagen vertex\n"
+				"blendfunc blend\n"
+			"}\n"
+		"}\n");
+}
 
 void Q2FXSYS_AddParticle(const float *org, unsigned int color, float alpha)
 {
 	unsigned int c;
-	float scale;
+	float scale, dist;
+	vec3_t ofs;
 	scenetris_t *t;
 
 	if (fx_particleframe != cl_framecount || fx_particletris < 0)
 	{	//one batch a frame, after the scene's other triangles were cleared
-		if (!fx_particleshader)
-			fx_particleshader = R_RegisterShader("particles_q2", SUF_NONE,
-				"{\n"
-					"program defaultsprite\n"
-					"nomipmaps\n"
-					"surfaceparm nodlight\n"
-					"{\n"
-						"clampmap classicparticle\n"
-						"rgbgen vertex\n"
-						"alphagen vertex\n"
-						"blendfunc blend\n"
-					"}\n"
-				"}\n");
+		CLQ2FX_ParticleShader();
 		if (cl_numstris == cl_maxstris)
 		{
 			cl_maxstris += 8;
@@ -240,12 +313,12 @@ void Q2FXSYS_AddParticle(const float *org, unsigned int color, float alpha)
 	}
 	t = &cl_stris[fx_particletris];
 
-	//as id's GL_DrawParticles
-	scale = (org[0] - fx_vieworg[0]) * fx_forward[0] + (org[1] - fx_vieworg[1]) * fx_forward[1] + (org[2] - fx_vieworg[2]) * fx_forward[2];
-	if (scale < 20)
-		scale = 1;
-	else
-		scale = 1 + scale * 0.004;
+	//its size goes by the distance, not by the depth: smaller towards the view's edges
+	VectorSubtract(org, fx_vieworg, ofs);
+	dist = DotProduct(ofs, fx_forward);
+	if (dist <= 0)
+		return;	//behind the view
+	scale = fx_partsize * dist / sqrt(DotProduct(ofs, ofs));
 
 	if (cl_numstrisvert+3 > cl_maxstrisvert)
 		cl_stris_ExpandVerts(cl_numstrisvert+1024*3);
@@ -260,13 +333,15 @@ void Q2FXSYS_AddParticle(const float *org, unsigned int color, float alpha)
 	Vector4Copy(cl_strisvertc[cl_numstrisvert+0], cl_strisvertc[cl_numstrisvert+1]);
 	Vector4Copy(cl_strisvertc[cl_numstrisvert+0], cl_strisvertc[cl_numstrisvert+2]);
 
-	Vector2Set(cl_strisvertt[cl_numstrisvert+0], 0, 0);
-	Vector2Set(cl_strisvertt[cl_numstrisvert+1], 1, 0);
-	Vector2Set(cl_strisvertt[cl_numstrisvert+2], 0, 1);
+	//a right triangle around the dot: its legs are 2+sqrt(2) of the radius, its corner one radius down and left of the middle
+	Vector2Set(cl_strisvertt[cl_numstrisvert+0], 0.5-FX_DOT, 0.5-FX_DOT);
+	Vector2Set(cl_strisvertt[cl_numstrisvert+1], 0.5+2.4142136*FX_DOT, 0.5-FX_DOT);
+	Vector2Set(cl_strisvertt[cl_numstrisvert+2], 0.5-FX_DOT, 0.5+2.4142136*FX_DOT);
 
-	VectorCopy(org, cl_strisvertv[cl_numstrisvert+0]);
-	VectorMA(org, scale, fx_up, cl_strisvertv[cl_numstrisvert+1]);
-	VectorMA(org, scale, fx_right, cl_strisvertv[cl_numstrisvert+2]);
+	VectorMA(org, -scale, fx_up, ofs);
+	VectorMA(ofs, -scale, fx_right, cl_strisvertv[cl_numstrisvert+0]);
+	VectorMA(cl_strisvertv[cl_numstrisvert+0], scale*3.4142136, fx_up, cl_strisvertv[cl_numstrisvert+1]);
+	VectorMA(cl_strisvertv[cl_numstrisvert+0], scale*3.4142136, fx_right, cl_strisvertv[cl_numstrisvert+2]);
 
 	cl_strisidx[cl_numstrisidx++] = (cl_numstrisvert - t->firstvert) + 0;
 	cl_strisidx[cl_numstrisidx++] = (cl_numstrisvert - t->firstvert) + 1;
@@ -319,14 +394,13 @@ void CLQ2FX_RereleaseParticles(int effect, const vec3_t origin)
 void CLQ2FX_BeginFrame(void)
 {
 	playerview_t *pv = &cl.playerview[0];
-	vec3_t right, up;
+	float fovy = r_refdef.fov_y;	//the last frame's: this one's is not worked out yet
 
 	CLQ2FX_UpdateFrame();
 
-	//id's particles: 1.5 units of the view's up and right
-	AngleVectors(pv->simangles, fx_forward, right, up);
-	VectorScale(up, 1.5, fx_up);
-	VectorScale(right, 1.5, fx_right);
+	AngleVectors(pv->simangles, fx_forward, fx_right, fx_up);
+	//40 pixels of 480 over a tenth of the distance = 0.8333 of the view's height over the distance
+	fx_partsize = 0.5 * (40*10/480.0) * 2*tan(((fovy > 1 && fovy < 170) ? fovy : 73.74) * (M_PI/360));
 	VectorCopy(pv->simorg, fx_vieworg);
 	fx_particletris = -1;
 }
@@ -344,6 +418,7 @@ void CLQ2FX_ClearState(void)
 }
 void CLQ2FX_RegisterMedia(void)
 {
+	CLQ2FX_ParticleShader();	//now, not at the first spark: its texture takes a frame
 	Q2FX_RegisterMedia();
 }
 /* the renderer restarted (vid_reload, a graphics preset): the old one's models and shaders are freed */
@@ -351,6 +426,8 @@ void CLQ2FX_RendererRestarted(void)
 {
 	fx_particleshader = NULL;
 	fx_particletris = -1;
+	if (cls.protocol == CP_QUAKE2 && cl.worldmodel)
+		CLQ2FX_ParticleShader();
 	Q2FX_RendererRestarted(cls.protocol == CP_QUAKE2 && cl.worldmodel);	/* else when a Quake 2 map loads */
 }
 

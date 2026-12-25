@@ -860,6 +860,11 @@ void GLBudget_Reset(void);		//the context went away with its queries
 extern void (APIENTRY *qglDrawBuffers)(GLsizei n, GLsizei *ids);	//gl2
 #ifndef GL_STATIC
 extern void (APIENTRY *qglBlendFuncSeparate)(GLenum srgb, GLenum drgb, GLenum sa, GLenum da);	//gl1.4, FTESurf Patch 871
+extern void (APIENTRY *qglBlendEquationSeparate)(GLenum rgb, GLenum alpha);	//gl2.0, gles2: GLBE_LightSubtract
+#ifndef GL_FUNC_REVERSE_SUBTRACT
+	#define GL_FUNC_ADD					0x8006
+	#define GL_FUNC_REVERSE_SUBTRACT	0x800B
+#endif
 #endif
 
 extern GLenum (APIENTRY *qglGetGraphicsResetStatus) (void);

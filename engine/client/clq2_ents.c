@@ -2976,11 +2976,11 @@ static void CLQ2_AddPacketEntities (q2frame_t *frame)
 		}
 		if (renderfx & Q2EXRF_CUSTOM_LIGHT)
 		{	//0xRRGGBBXX apparently
-			V_AddLight (ent.keynum, ent.origin,
+			CLQ2_AddLight (ent.keynum, ent.origin,
 						ent.framestate.g[FS_REG].frame[0]/*radius*/,
-						((ent.skinnum >> 24) & 0xFF)/255.0/*r*/,
-						((ent.skinnum >> 16) & 0xFF)/255.0/*g*/,
-						((ent.skinnum >>  8) & 0xFF)/255.0/*b*/);
+						((ent.skinnum >> 24) & 0xFF)*0.2/255.0/*r*/,
+						((ent.skinnum >> 16) & 0xFF)*0.2/255.0/*g*/,
+						((ent.skinnum >>  8) & 0xFF)*0.2/255.0/*b*/);
 			continue;	//probably modelindex 1. we don't want to actually draw that. but probably do want to lerp it.
 		}
 		if (renderfx & Q2REX_CASTSHADOW)
@@ -3064,7 +3064,9 @@ static void CLQ2_AddPacketEntities (q2frame_t *frame)
 		}
 
 		// only used for black hole model right now, FIXME: do better
-		if ((renderfx & RF_TRANSLUCENT) && !(renderfx & Q2RF_BEAM))	//yquake2 tests the bit: == missed any combination
+		if (renderfx & Q2RF_BEAM)
+			;	//(a laser has its 0.30 already)
+		else if (renderfx & RF_TRANSLUCENT)	//yquake2 tests the bit: == missed any combination
 			ent.shaderRGBAf[3] = 0.70;
 		else if (s1->trans != 255)
 		{
@@ -3099,7 +3101,7 @@ static void CLQ2_AddPacketEntities (q2frame_t *frame)
 
 				AngleVectors (ent.angles, forward, NULL, NULL);
 				VectorMA (ent.origin, 64, forward, start);
-				V_AddLight (ent.keynum, start, 100, 0.2, 0, 0);
+				CLQ2_AddLight (ent.keynum, start, 100, 0.2, 0, 0);
 			}
 		}
 		else
@@ -3125,13 +3127,13 @@ static void CLQ2_AddPacketEntities (q2frame_t *frame)
 			renderfx |= RF_EXTERNALMODEL;
 
 			if (effects & Q2EF_FLAG1)
-				V_AddLight (ent.keynum, ent.origin, 225, 0.2, 0.05, 0.05);
+				CLQ2_AddLight (ent.keynum, ent.origin, 225, 0.2, 0.02, 0.02);
 			else if (effects & Q2EF_FLAG2)
-				V_AddLight (ent.keynum, ent.origin, 225, 0.05, 0.05, 0.2);
+				CLQ2_AddLight (ent.keynum, ent.origin, 225, 0.02, 0.02, 0.2);
 			else if (effects & Q2EF_TAGTRAIL)						//PGM
-				V_AddLight (ent.keynum, ent.origin, 225, 0.2, 0.2, 0.0);	//PGM
+				CLQ2_AddLight (ent.keynum, ent.origin, 225, 0.2, 0.2, 0.0);	//PGM
 			else if (effects & Q2EF_TRACKERTRAIL)					//PGM
-				V_AddLight (ent.keynum, ent.origin, 225, -0.2, -0.2, -0.2);	//PGM
+				CLQ2_AddLight (ent.keynum, ent.origin, 225, -0.2, -0.2, -0.2);	//PGM
 		}
 
 		if (s1->u.q2.effects2 & Q2EXEF2_FLASHLIGHT)
@@ -3153,10 +3155,10 @@ static void CLQ2_AddPacketEntities (q2frame_t *frame)
 			//smooth out its jumps in distance
 			cent->flashlightfrac += bound(-host_frametime, tr.fraction - cent->flashlightfrac, host_frametime);
 			VectorMA(start, 256*cent->flashlightfrac, forward, end);
-			V_AddLight (0, end, 256, 0.2, 0.2, 0.2);
+			CLQ2_AddLight (0, end, 256, 0.2, 0.2, 0.2);
 		}
 		if (s1->u.q2.effects2 & Q2EXEF2_GRENADE_LIGHT)
-			V_AddLight (0, ent.origin, 100, 0.2, 0.2, 0);
+			CLQ2_AddLight (0, ent.origin, 100, 0.2, 0.2, 0);
 		if (s1->u.q2.effects2 & Q2EXEF2_HOLOGRAM)
 			CLQ2FX_RereleaseParticles (1, ent.origin);
 
@@ -3198,16 +3200,12 @@ static void CLQ2_AddPacketEntities (q2frame_t *frame)
 
 		if ((renderfx & Q2RF_IR_VISIBLE) && (r_refdef.flags & Q2RDF_IRGOGGLES))
 		{
-			//IR googles make ir visible ents visible in pure red.
-			ent.shaderRGBAf[0] = 1;
-			ent.shaderRGBAf[1] = 0;
-			ent.shaderRGBAf[2] = 0;
-			//bypasses world lighting
-			ent.light_known = true;
-			VectorSet(ent.light_avg, 1, 1, 1);
-			VectorSet(ent.light_range, 0, 0, 0);
-			//(yes, its a bit shit. not even a post-process thing)
+			//IR googles make ir visible ents visible in pure red: a red light instead of the world's
+			static const vec3_t red = {1, 0, 0};
+			R_Q2ModelShade(&ent, red);
 		}
+
+		CLQ2_ModelLook(&ent);
 
 		// add to refresh list
 		V_AddEntity (&ent);
@@ -3257,7 +3255,6 @@ static void CLQ2_AddPacketEntities (q2frame_t *frame)
 			}
 			// pmm
 			ent.flags = renderfx;
-			ent.shaderRGBAf[3] = 0.30;	//yquake2's shell alpha
 			//the colours as the renderers (id's, yquake2's, Q2REPRO's) mix them
 			VectorClear(ent.shaderRGBAf);
 			if (dualfire)
@@ -3275,8 +3272,7 @@ static void CLQ2_AddPacketEntities (q2frame_t *frame)
 				ent.shaderRGBAf[1] = 1;
 			if (renderfx & Q2RF_SHELL_BLUE)
 				ent.shaderRGBAf[2] = 1;
-			ent.forcedshader = R_RegisterCustom(NULL, "q2/shell", SUF_NONE, Shader_DefaultSkinShell, NULL);
-			ent.fatness = 2;
+			CLQ2_ShellLook(&ent, 0.30);
 			V_AddEntity (&ent);
 			ent.fatness = 0;
 		}
@@ -3285,7 +3281,7 @@ static void CLQ2_AddPacketEntities (q2frame_t *frame)
 //		ent.skin = NULL;		// never use a custom skin on others
 		ent.skinnum = 0;
 		ent.flags &= RF_EXTERNALMODEL;
-		ent.shaderRGBAf[3] = 1;
+		Vector4Set(ent.shaderRGBAf, 1, 1, 1, 1);	//(not the shell's colour)
 
 		// duplicate for linked models
 		if (s1->modelindex2)
@@ -3320,10 +3316,11 @@ static void CLQ2_AddPacketEntities (q2frame_t *frame)
 
 			// PMM - check for the defender sphere shell .. make it translucent
 			// replaces the previous version which used the high bit on modelindex2 to determine transparency
-/*			if (!Q_strcasecmp (cl.model_name[(s1->modelindex2)], "models/items/shell/tris.md2"))
+			if (s1->modelindex2 != 255 && ent.model && !Q_strcasecmp(ent.model->name, "models/items/shell/tris.md2"))
 			{
-				ent.alpha = 0.32;
-				ent.flags |= Q2RF_TRANSLUCENT;
+				ent.shaderRGBAf[3] = 0.32;
+				ent.flags |= RF_TRANSLUCENT;
+				CLQ2_ModelLook(&ent);
 
 				V_AddEntity (&ent);
 
@@ -3332,7 +3329,7 @@ static void CLQ2_AddPacketEntities (q2frame_t *frame)
 				ent.shaderRGBAf[3] = 1;
 			}
 			else
-*/			// pmm
+			// pmm
 
 			V_AddEntity (&ent);
 		}
@@ -3348,13 +3345,16 @@ static void CLQ2_AddPacketEntities (q2frame_t *frame)
 		}
 
 		if ( effects & Q2EF_POWERSCREEN )
-		{
+		{	//a shell too: plain green, no skin
 			ent.model = Mod_ForName("models/items/armor/effect/tris.md2", MLV_WARN);
 			ent.framestate.g[FS_REG].frame[0] = 0;
-			ent.framestate.g[FS_REG].frame[0] = 0;
+			ent.framestate.g[FS_REG].frame[1] = 0;
 			ent.flags |= (RF_TRANSLUCENT | Q2RF_SHELL_GREEN);
-			ent.shaderRGBAf[3] = 0.30;
+			VectorSet(ent.shaderRGBAf, 0, 1, 0);
+			CLQ2_ShellLook(&ent, 0.30);
 			V_AddEntity (&ent);
+			ent.forcedshader = NULL;
+			ent.fatness = 0;
 		}
 
 		// add automatic particle trails: yquake2's (clq2_fx.c), with their lights. It keeps where each entity

@@ -376,6 +376,9 @@ void main ()
 	//the Quake II rerelease's shadow lights (LFLAG_LINEARFALLOFF): linear, as KEX/Q2REPRO's dynamic lights
 	if (l_lightlinear > 0.0)
 		colorscale = max(l_lightradius - length(lightvector), 0.0) / (l_lightradius + l_lightlinear);
+	//Quake II's dynamic lights (LFLAG_Q2FALLOFF), as yquake2's OpenGL 3 shader adds them to the lightmap (256 = one, shown twice as bright)
+	else if (l_lightlinear < 0.0)
+		colorscale = lightvector.z > 0.0 ? max(l_lightradius + l_lightlinear - length(lightvector), 0.0) * (2.0/256.0) : 0.0;
 #endif
 #ifdef SOURCERT
 	if (l_sourceattn.x > 0.0 && colorscale > 0.0)
@@ -528,7 +531,12 @@ void main ()
 		//surface can only support ambient lighting, even for lights that try to avoid it.
 		diff = bases.rgb * (l_lightcolourscale.x+l_lightcolourscale.y);
 	#else
-		mediump vec3 nl = normalize(lightvector);
+		#ifdef FTE_LIGHTLINEAR
+			//yquake2 raises the light 32 units off the surface: one right at a wall lights it too
+			mediump vec3 nl = normalize(vec3(lightvector.xy, lightvector.z + (l_lightlinear < 0.0 ? 32.0 : 0.0)));
+		#else
+			mediump vec3 nl = normalize(lightvector);
+		#endif
 		#ifdef BUMP
 			diff = bases.rgb * (l_lightcolourscale.x + l_lightcolourscale.y * max(dot(bumps, nl), 0.0));
 		#else

@@ -136,6 +136,11 @@ centity_t *CL_AllocEntity(int entnum)
 
 /* --- what FTE calls --- */
 
+void Q2FX_Init(void)
+{
+	randk_seed();	/* as yquake2's Qcommon_Init: unseeded, an effect's particles all get one colour */
+}
+
 void Q2FX_ClearState(void)
 {
 	CL_ClearEffects();	/* particles, dlights, lightstyles */

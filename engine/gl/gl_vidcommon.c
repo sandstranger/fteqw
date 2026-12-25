@@ -295,6 +295,7 @@ void (APIENTRY * qglGetPointerv) (GLenum pname, GLvoid **parms);
 void (APIENTRY *qglDrawBuffers)(GLsizei n, GLsizei *ids);	//gl2
 #ifndef GL_STATIC
 void (APIENTRY *qglBlendFuncSeparate)(GLenum srgb, GLenum drgb, GLenum sa, GLenum da);	//gl1.4, FTESurf Patch 871
+void (APIENTRY *qglBlendEquationSeparate)(GLenum rgb, GLenum alpha);	//gl2.0, gles2
 void (APIENTRY *qglGenRenderbuffersEXT)(GLsizei n, GLuint *ids);
 void (APIENTRY *qglBindRenderbufferEXT)(GLenum target, GLuint id);
 void (APIENTRY *qglRenderbufferStorageEXT)(GLenum target, GLenum internalFormat, GLsizei width, GLsizei height);
@@ -4336,6 +4337,7 @@ void GL_ForgetPointers(void)
 	qglDrawBuffers = NULL;
 #ifndef GL_STATIC
 	qglBlendFuncSeparate = NULL;
+	qglBlendEquationSeparate = NULL;
 #endif
 
 	qglLoadMatrixf = NULL;
@@ -4672,6 +4674,8 @@ qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name))
 		qglBlendFuncSeparate = (void *)getglext("glBlendFuncSeparate");
 	else
 		qglBlendFuncSeparate = NULL;
+	if (gl_config.glversion >= 2)
+		qglBlendEquationSeparate = (void *)getglext("glBlendEquationSeparate");
 #endif
 
 	if (gl_config.gles && gl_config.glversion >= 2)

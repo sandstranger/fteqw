@@ -1687,6 +1687,78 @@ static void R_ModelSrcLight(entity_t *e, model_t *clmodel, const float *samplepo
 	}
 }
 
+#ifdef Q2CLIENT
+/*Quake II's models are lit as yquake2's OpenGL 3 renderer lights them (GL3_LightPoint, GL3_DrawAliasModel and its shader),
+not by the QuakeWorld rules below: the light under the model plus every dynamic light in reach (a shot lights the gun and the
+monsters), one light from ahead and above by the model's yaw (id's anorm_dots.h: 0.7 in the shade to 2), times gl3_overbrightbits
+and gl3_intensity.
+FTE's vertex shader makes the same sum from an average, a range and a direction.*/
+qboolean R_Q2ModelLights(void)
+{
+	return cls.protocol == CP_QUAKE2 && cl.worldmodel && cl.worldmodel->fromgame == fg_quake2 &&
+		!(r_refdef.flags & RDF_NOWORLDMODEL) && !r_softwarebanding && !r_fullbright.ival;
+}
+//a dynamic light that is only on the lightmaps under the current settings: its light on models is R_Q2ModelLighting's,
+//and its pass draws the world alone
+qboolean R_Q2LightOnModels(const dlight_t *dl)
+{
+	unsigned int realtimeflags = 0;
+#ifdef RTLIGHTS
+	realtimeflags = (r_shadow_realtime_world.ival?LFLAG_REALTIMEMODE:0) | (r_shadow_realtime_dlight.ival?LFLAG_NORMALMODE:0);
+#endif
+	return (dl->flags & LFLAG_LIGHTMAP) && !(dl->flags & realtimeflags) && dl - cl_dlights < RTL_FIRST;
+}
+//colour: 1 = the skin as it is, before the renderer's intensity
+void R_Q2ModelShade(entity_t *e, const vec3_t colour)
+{
+	const float intensity = 1.5, overbright = 1.3;	//gl3_intensity, gl3_overbrightbits
+	float yaw = e->angles[1] * (M_PI/180);
+	int i;
+	if (e->flags & RF_WEAPONMODEL)
+		yaw += r_refdef.viewangles[1] * (M_PI/180);
+	for (i = 0; i < 3; i++)
+	{	//yquake2's shader stops all but the intensity at 1.5
+		float avg = bound(0, colour[i] * overbright, 1.5);
+		e->light_avg[i] = avg * intensity;
+		e->light_range[i] = min(avg, 1.5 - avg) * intensity;
+	}
+	e->light_dir[0] = cos(yaw) * 0.70710678f;
+	e->light_dir[1] = -sin(yaw) * 0.70710678f;
+	e->light_dir[2] = 0.70710678f;
+	e->light_known = 1;
+}
+static void R_Q2ModelLighting(entity_t *e, const vec3_t sample)
+{
+	vec3_t colour, dist;
+	const float *org = (e->flags & RF_WEAPONMODEL) ? r_refdef.vieworg : e->origin;
+	float add;
+	int i;
+	VectorScale(sample, 1/255.0, colour);
+	if (r_dynamic.ival)
+	{
+		for (i = rtlights_first; i < RTL_FIRST; i++)
+		{
+			const dlight_t *dl = &cl_dlights[i];
+			if (!dl->radius || !R_Q2LightOnModels(dl))
+				continue;
+			VectorSubtract(org, dl->origin, dist);
+			add = (dl->radius - Length(dist)) * (1/256.0);
+			if (add > 0)
+				VectorMA(colour, add, dl->color, colour);
+		}
+	}
+	if ((e->flags & (RF_WEAPONMODEL|Q2RF_MINLIGHT)) && colour[0] <= 0.1 && colour[1] <= 0.1 && colour[2] <= 0.1)
+		VectorSet(colour, 0.1, 0.1, 0.1);
+	if (e->flags & Q2RF_GLOW)
+	{	//the items pulse
+		add = 0.1 * sin(cl.time*7);
+		for (i = 0; i < 3; i++)
+			colour[i] = max(colour[i] + add, colour[i] * 0.8);
+	}
+	R_Q2ModelShade(e, colour);
+}
+#endif
+
 static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const float *samplepoint)
 {
 	vec3_t lightdir;
@@ -1697,6 +1769,11 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 	vec3_t bakedmean = {0,0,0};	//nettest: this prop's mean baked colour (0-1), if it has an RGBPROPLIGHT record
 	modellightcache_t *cache = NULL;	//Patch 105: non-NULL = this entity is cacheable
 	qboolean foldlit = false;	//FTESurf Patch 1717: the sample is LightPointFold's (Source's scale and split)
+#ifdef Q2CLIENT
+	const qboolean q2lit = R_Q2ModelLights();
+#else
+	const qboolean q2lit = false;
+#endif
 
 	//The alternate sampling API is for world models, not eye-sampled weapons.
 	if (e->flags & RF_WEAPONMODEL)
@@ -1743,6 +1820,14 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 		(e->flags & RF_FULLBRIGHT) ||	//DP feature
 		(r_fb_models.ival == 1 && ruleset_allow_fbmodels.ival && (clmodel->engineflags & MDLF_EZQUAKEFBCHEAT) && cls.protocol == CP_QUAKEWORLD && cl.deathmatch && cls.allow_fbskins>0))	//ezquake cheat
 	{
+#ifdef Q2CLIENT
+		if (q2lit)
+		{	//the skin at full light, shaded all the same
+			static const vec3_t full = {1, 1, 1};
+			R_Q2ModelShade(e, full);
+			return e->light_known-1;
+		}
+#endif
 		e->light_avg[0] = e->light_avg[1] = e->light_avg[2] = 1;
 		e->light_range[0] = e->light_range[1] = e->light_range[2] = 0;
 		e->light_known = 2;
@@ -1791,7 +1876,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 				VectorCopy(ambientlight, vmlightcache.ambientlight);
 				VectorCopy(lightdir, vmlightcache.lightdir);
 			}
-			for (i = 0; i < 3; i++)
+			for (i = 0; i < 3 && !q2lit; i++)
 			{	/*viewmodels may not be pure black*/
 				if (foldlit)
 				{	//Patch 1717: the fold's range is lit-unlit, ~0 in even light; floor its base instead
@@ -1923,6 +2008,14 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 		lightdir[1] = 1;
 		lightdir[2] = 1;
 	}
+
+#ifdef Q2CLIENT
+	if (q2lit)
+	{
+		R_Q2ModelLighting(e, shadelight);
+		return e->light_known-1;
+	}
+#endif
 
 	if (e->vertlightcolors)
 	{	//nettest: baked static-prop lighting. Take the prop's absolute brightness from its OWN baked mean
@@ -3646,6 +3739,91 @@ void GL_GenerateNormals(float *orgs, float *normals, int *indicies, int numtris,
 
 #if defined(Q2CLIENT) || defined(Q3CLIENT)
 //q3 lightning gun / q3 railgun / q2 beams
+#ifdef Q2CLIENT
+/*Quake II's lasers, as yquake2's GL3_DrawBeam: a six sided tube as wide as the entity's frame, one plain blended colour. Only the
+sides towards the eye (the original's face culling).*/
+static void R_Q2Beam_GenerateTrisoup(entity_t *e)
+{
+	const unsigned int batchflags = BEF_NOSHADOWS|BEF_NODLIGHT;
+	shader_t *shader = R_RegisterShader("q2laser", SUF_NONE,
+		"{\n"
+			"cull disable\n"
+			"surfaceparm nodlight\n"
+			"{\n"
+				"map $whiteimage\n"
+				"rgbgen vertex\n"
+				"alphagen vertex\n"
+				"blendfunc blend\n"
+			"}\n"
+		"}\n");
+	scenetris_t *t;
+	vec3_t dir, along, side[6], mid, v;
+	int i, j, first;
+
+	VectorSubtract(e->oldorigin, e->origin, along);
+	VectorCopy(along, dir);
+	if (!VectorNormalize(dir))
+		return;
+	PerpendicularVector(v, dir);
+	VectorScale(v, (e->framestate.g[FS_REG].frame[0]/2), v);	//(the original's whole number)
+	for (i = 0; i < 6; i++)
+		RotatePointAroundVector(side[i], dir, v, 60*i);
+
+	if (cl_numstris && cl_stris[cl_numstris-1].shader == shader && cl_stris[cl_numstris-1].flags == batchflags)
+		t = &cl_stris[cl_numstris-1];
+	else
+	{
+		if (cl_numstris == cl_maxstris)
+		{
+			cl_maxstris += 8;
+			cl_stris = BZ_Realloc(cl_stris, sizeof(*cl_stris)*cl_maxstris);
+		}
+		t = &cl_stris[cl_numstris++];
+		memset(t, 0, sizeof(*t));
+		t->shader = shader;
+		t->firstidx = cl_numstrisidx;
+		t->firstvert = cl_numstrisvert;
+		t->flags = batchflags;
+	}
+	if (cl_numstrisidx+6*6 > cl_maxstrisidx)
+	{
+		cl_maxstrisidx = cl_numstrisidx+6*6 + 64;
+		cl_strisidx = BZ_Realloc(cl_strisidx, sizeof(*cl_strisidx)*cl_maxstrisidx);
+	}
+	if (cl_numstrisvert+6*4 > cl_maxstrisvert)
+		cl_stris_ExpandVerts(cl_numstrisvert+6*4+64);
+
+	for (i = 0; i < 6; i++)
+	{
+		const float *a = side[i], *b = side[(i+1)%6];
+		VectorAdd(a, b, mid);	//(the side's way out)
+		VectorMA(e->origin, 0.5, mid, v);
+		VectorSubtract(r_refdef.vieworg, v, v);
+		if (DotProduct(v, mid) <= 0)
+			continue;
+		first = t->numvert;
+		VectorAdd(e->origin, a, cl_strisvertv[cl_numstrisvert+0]);
+		VectorAdd(cl_strisvertv[cl_numstrisvert+0], along, cl_strisvertv[cl_numstrisvert+1]);
+		VectorAdd(e->origin, b, cl_strisvertv[cl_numstrisvert+2]);
+		VectorAdd(cl_strisvertv[cl_numstrisvert+2], along, cl_strisvertv[cl_numstrisvert+3]);
+		for (j = 0; j < 4; j++)
+		{
+			Vector2Set(cl_strisvertt[cl_numstrisvert+j], 0, 0);
+			Vector4Copy(e->shaderRGBAf, cl_strisvertc[cl_numstrisvert+j]);
+		}
+		cl_strisidx[cl_numstrisidx++] = first+0;
+		cl_strisidx[cl_numstrisidx++] = first+1;
+		cl_strisidx[cl_numstrisidx++] = first+2;
+		cl_strisidx[cl_numstrisidx++] = first+2;
+		cl_strisidx[cl_numstrisidx++] = first+1;
+		cl_strisidx[cl_numstrisidx++] = first+3;
+		cl_numstrisvert += 4;
+		t->numvert += 4;
+		t->numidx += 6;
+	}
+}
+#endif
+
 static void R_Beam_GenerateTrisoup(entity_t *e, int bemode)
 {
 	float lightmap;
@@ -3657,6 +3835,14 @@ static void R_Beam_GenerateTrisoup(entity_t *e, int bemode)
 	shader_t *shader = NULL;
 	float scale, length;
 	vec3_t dir, v, cr;
+
+#ifdef Q2CLIENT
+	if ((e->flags & Q2RF_BEAM) && !e->forcedshader && e->framestate.g[FS_REG].frame[0] > 0)
+	{
+		R_Q2Beam_GenerateTrisoup(e);
+		return;
+	}
+#endif
 
 	shader = e->forcedshader;
 	if (!shader)
@@ -4591,6 +4777,7 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 	extern int r_entpvs_culled, r_entpvs_norecord, r_entpvs_split, r_entpvs_splitq;
 	extern cvar_t r_entpvs_exact;
 	qboolean recordsonly = false;
+	qboolean brushonly = false;
 #ifdef HALFLIFEMODELS
 	extern qboolean R_HalfLife_CullStaticModel(const entity_t *rent);
 	extern void R_HalfLife_GenerateMainBatches(entity_t *rent, batch_t **batches);
@@ -4701,6 +4888,9 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 			r_vs_entskipped += skipto - skipfrom;
 	}
 	r_galias_depthpass = (bemode == BEM_DEPTHONLY || bemode == BEM_STENCIL);	//FTESurf Patch 1911
+#ifdef Q2CLIENT
+	brushonly = bemode == BEM_LIGHT && dl && R_Q2ModelLights() && R_Q2LightOnModels(dl);	//its models have the light already
+#endif
 	// draw sprites seperately, because of alpha blending
 	for (i=r_refdef.firstvisedict ; i<cl_numvisedicts ; i++)
 	{
@@ -4726,6 +4916,8 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 			continue;
 		if ((ent->flags & RF_SHADOWONLY) && bemode != BEM_DEPTHONLY && bemode != BEM_STENCIL)
 			continue;	//FTESurf Patch 1766: a shadow caster only, in no view, mirror or portal
+		if (brushonly && ent->rtype == RT_MODEL && ent->model && ent->model->type == mod_alias)
+			continue;
 
 #ifdef RTLIGHTS
 		if (bemode == BEM_STENCIL || bemode == BEM_DEPTHONLY)

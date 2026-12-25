@@ -1107,6 +1107,7 @@ qboolean GLBE_MultiLightCapture(const dlight_t *dl, float *snapshot);
 qboolean GLBE_MultiLightShaderOK(const shader_t *shader);
 void GLBE_MultiLightBegin(const float *snapshots, int count);
 void GLBE_MultiLightEnd(void);
+void GLBE_LightSubtract(qboolean on);
 
 //nettest P110: multi-direction fake shadows.  The single ortho depth map of r_shadows 2 carries ONE cast
 //direction by construction; these let gl_shadow.c render N of them into cells of the SAME texture, each

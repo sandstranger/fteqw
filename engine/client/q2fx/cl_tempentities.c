@@ -1539,7 +1539,7 @@ CL_AddHeatBeams(void)
 		   so put the start pos to the right
 		   that way the renderer mirrors it to the left
 		*/
-		if (by_us && hand_mul == -1.0f)
+		if (0 && by_us && hand_mul == -1.0f)	/* FTE: the beam stays in the world, nothing mirrors it */
 		{
 			AdjustToWeapon(b->offset, 1.0f, org);
 			VectorSubtract(b->end, org, dist);
@@ -1564,10 +1564,7 @@ CL_AddHeatBeams(void)
 		ent.flags = RF_FULLBRIGHT;
 
 		// DG: fix rogue heatbeam high FOV rendering
-		if (by_us && hand_mul != 0.0f)
-		{
-			ent.flags |= RF_WEAPONMODEL;
-		}
+		/* FTE: a RF_WEAPONMODEL entity is placed relative to the eye, this one is where it is in the world */
 
 		ent.angles[0] = -pitch;
 		ent.angles[1] = yaw + 180.0f;
