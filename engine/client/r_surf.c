@@ -502,6 +502,7 @@ static void Surf_AddDynamicLights_RGB (msurface_t *surf)
 	float r, g, b;
 	unsigned	*bl;
 	vec3_t lightofs;
+	qboolean h2;	//a Hexen II light, as uHexen2 adds it: twice FTE's, and up to full light together with the lightmap
 
 	smax = (surf->extents[0]>>surf->lmshift)+1;
 	tmax = (surf->extents[1]>>surf->lmshift)+1;
@@ -545,6 +546,13 @@ static void Surf_AddDynamicLights_RGB (msurface_t *surf)
 			r = cl_dlights[lnum].color[0]*128;
 			g = cl_dlights[lnum].color[1]*128;
 			b = cl_dlights[lnum].color[2]*128;
+		}
+		h2 = R_LightFalloff(&cl_dlights[lnum]) == -1;
+		if (h2)
+		{
+			r *= 2;
+			g *= 2;
+			b *= 2;
 		}
 
 		bl = blocklights;
@@ -595,9 +603,22 @@ static void Surf_AddDynamicLights_RGB (msurface_t *surf)
 						dist = td + sd*0.5;
 					if (dist < minlight)
 					{
-						bl[0] += (rad - dist)*r;
-						bl[1] += (rad - dist)*g;
-						bl[2] += (rad - dist)*b;
+						if (h2)
+						{	//full light: 128 in the map's file, by a lightstyle of 256
+							const unsigned int full = 128*256;
+							if (bl[0] < full)
+								bl[0] = min(full, bl[0] + (unsigned int)((rad - dist)*r));
+							if (bl[1] < full)
+								bl[1] = min(full, bl[1] + (unsigned int)((rad - dist)*g));
+							if (bl[2] < full)
+								bl[2] = min(full, bl[2] + (unsigned int)((rad - dist)*b));
+						}
+						else
+						{
+							bl[0] += (rad - dist)*r;
+							bl[1] += (rad - dist)*g;
+							bl[2] += (rad - dist)*b;
+						}
 					}
 					bl += 3;
 				}
@@ -3863,10 +3884,15 @@ static void Surf_SimpleWorld_Q1BSP(struct webostate_s *es, qbyte *pvs)
 	mesh_t		*mesh;
 	model_t *wmodel = es->wmodel;
 	int l = wmodel->numclusters;
-	int fc = es->framecount;
+	//FTESurf: the faces taken already. Not in their visframe: this is a worker, and the main thread's walk marks the view's faces
+	//there meanwhile (their dynamic lights went out for a frame, now and then)
+	qbyte *done = BZF_Malloc((wmodel->numsurfaces+7)/8);
 	int i;
 	int s, f, lastface;
 	struct wesbatch_s *eb;
+	if (!done)
+		return;
+	memset(done, 0, (wmodel->numsurfaces+7)/8);
 	for (leaf = wmodel->leafs+l; l-- > 0; leaf--)
 	{
 		if ((pvs[l>>3] & (1u<<(l&7))) && leaf->nummarksurfaces)
@@ -3876,9 +3902,10 @@ static void Surf_SimpleWorld_Q1BSP(struct webostate_s *es, qbyte *pvs)
 			while(mark < end)
 			{
 				surf = *mark++;
-				if (surf->visframe != fc)
+				f = surf - wmodel->surfaces;
+				if (!(done[f>>3] & (1u<<(f&7))))
 				{
-					surf->visframe = fc;
+					done[f>>3] |= 1u<<(f&7);
 					Surf_RenderDynamicLightmaps_Worker (wmodel, surf, es->lightstylevalues);
 
 					mesh = surf->mesh;
@@ -3929,6 +3956,8 @@ static void Surf_SimpleWorld_Q1BSP(struct webostate_s *es, qbyte *pvs)
 		}
 	}
 
+	BZ_Free(done);
+
 	for (s = 1; s < wmodel->numsubmodels; s++)
 	{
 //		if (!es->bakedsubmodels[s])
@@ -3965,7 +3994,11 @@ static void Surf_SimpleWorld_Q3BSP(struct webostate_s *es, qbyte *pvs)
 	model_t *wmodel = es->wmodel;
 	int l = wmodel->numleafs;	//is this doing submodels too?
 	int c;
-	int fc = es->framecount;
+	size_t f;
+	qbyte *done = BZF_Malloc((wmodel->numsurfaces+7)/8);	//as Surf_SimpleWorld_Q1BSP
+	if (!done)
+		return;
+	memset(done, 0, (wmodel->numsurfaces+7)/8);
 	for (leaf = wmodel->leafs; l --> 0; leaf++)
 	{
 		c = leaf->cluster;
@@ -3978,11 +4011,12 @@ static void Surf_SimpleWorld_Q3BSP(struct webostate_s *es, qbyte *pvs)
 			while(mark < end)
 			{
 				surf = *mark++;
-				if (surf->visframe != fc)
+				f = surf - wmodel->surfaces;
+				if (!(done[f>>3] & (1u<<(f&7))))
 				{
 					int i;
 					struct wesbatch_s *eb;
-					surf->visframe = fc;
+					done[f>>3] |= 1u<<(f&7);
 
 					mesh = surf->mesh;
 					eb = &es->batches[surf->sbatch->user.bmodel.ebobatch];
@@ -4030,6 +4064,7 @@ static void Surf_SimpleWorld_Q3BSP(struct webostate_s *es, qbyte *pvs)
 			}
 		}
 	}
+	BZ_Free(done);
 }
 #endif
 void R_GenWorldEBO(void *ctx, void *data, size_t a, size_t b)

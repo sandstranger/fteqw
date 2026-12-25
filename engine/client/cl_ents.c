@@ -6929,6 +6929,14 @@ void CL_LinkPacketEntities (void)
 		VectorCopy(le->origin, ent->origin);
 
 		//bots or powerup glows. items always glow, bots can be disabled
+#ifdef HEXEN2
+		if (CLH2FX_Enabled())
+		{	//uHexen2's lights
+			if (!(r_refdef.flags & RDF_WORLDONLY))
+				CLH2FX_EntityLights(state->number, state->effects, false, flicker + state->number, ent->origin, le->angles);
+		}
+		else
+#endif
 		if (!(r_refdef.flags & RDF_WORLDONLY) && (state->modelindex != cl_playerindex || r_powerupglow.ival))
 		if (state->effects & (EF_GREEN | EF_BLUE | EF_RED | EF_BRIGHTLIGHT | EF_DIMLIGHT))
 		{
@@ -6978,7 +6986,11 @@ void CL_LinkPacketEntities (void)
 				}
 			}
 		}
+#ifdef HEXEN2
+		if (!(r_refdef.flags & RDF_WORLDONLY) && (state->effects & EF_H2DARKLIGHT) && !CLH2FX_Enabled())
+#else
 		if (!(r_refdef.flags & RDF_WORLDONLY) && (state->effects & EF_H2DARKLIGHT))
+#endif
 		{	//hexen2's darklight (the necromancer's invincibility): takes the light away around it, as uHexen2's.
 			//A lightmap light only: that is where a negative light subtracts (to black, no further).
 			dl = CL_NewDlight(state->number, ent->origin, 200 + ((flicker + state->number)&31), 0.1, -1, -1, -1);
@@ -8318,6 +8330,18 @@ void CL_LinkPlayers (void)
 		}
 
 		// spawn light flashes, even ones coming from invisible objects
+#ifdef HEXEN2
+		if (CLH2FX_Enabled())
+		{	//uHexen2's lights, ours from where we are predicted to be
+			vec3_t org;
+			VectorCopy(state->origin, org);
+			for (pnum = 0; pnum < cl.splitclients; pnum++)
+				if (cl.playerview[pnum].playernum == j)
+					VectorCopy(cl.playerview[pnum].simorg, org);
+			CLH2FX_EntityLights(j+1, state->effects, false, rand(), org, state->viewangles);
+		}
+		else
+#endif
 		if (r_powerupglow.value && !(r_powerupglow.value == 2 && j == cl.playerview[0].playernum)
 			&& (state->effects & (EF_BLUE|EF_RED|EF_GREEN|EF_BRIGHTLIGHT|EF_DIMLIGHT)))
 		{
@@ -8382,7 +8406,11 @@ void CL_LinkPlayers (void)
 				CL_NewDlight(j+1, org, radius, 0.1, colour[0], colour[1], colour[2])->flags &= ~LFLAG_FLASHBLEND;
 			}
 		}
+#ifdef HEXEN2
+		if ((state->effects & EF_H2DARKLIGHT) && !CLH2FX_Enabled())
+#else
 		if (state->effects & EF_H2DARKLIGHT)
+#endif
 		{	//hexen2's darklight (the necromancer's invincibility), as for other entities: a lightmap light that subtracts
 			vec3_t org;
 			dlight_t *dl;
@@ -8749,6 +8777,8 @@ void CL_LinkViewModel(void)
 			{
 				playereffects = le->entstate->effects;
 #ifdef HEXEN2
+				if ((le->entstate->hexen2flags & MLS_MASK) == MLS_POWERMODE)
+					ent.drawflags |= MLS_POWERMODE;	//uHexen2: the tome lights the weapon up as it does its owner
 				if (!le->entstate->modelindex || (le->entstate->hexen2flags & DRF_TRANSLUCENT))
 				{	//urgh.
 					ent.shaderRGBAf[3] *= .5;

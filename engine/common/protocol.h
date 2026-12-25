@@ -2087,6 +2087,7 @@ typedef struct q1usercmd_s
 #define MLS_LIGHTSTYLE28		4	//...
 #define MLS_LIGHTSTYLE29		5	//duh
 #define MLS_ADDLIGHT			6	//adds abslight to normal lighting
+#define MLS_POWERMODE			2	//lightstyle 26, the tome of power's
 #define MLS_ABSLIGHT			(MLS_MASK)	//uses abslight specifically.
 #define SCALE_TYPE_MASK			(SCALE_TYPE_UNIFORM|SCALE_TYPE_XYONLY|SCALE_TYPE_ZONLY)
 #define SCALE_TYPE_UNIFORM		0	// Scale X, Y, and Z

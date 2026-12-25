@@ -393,6 +393,7 @@ static struct {
 		vec3_t lightcolours;
 		vec3_t lightcolourscale;
 		float lightradius;
+		float lightfalloff;	//l_lightlinear
 		texid_t lighttexture;
 		texid_t lightcubemap;
 		float lightprojmatrix[16]; /*world space*/
@@ -3172,7 +3173,7 @@ qboolean GLBE_MultiLightCapture(const dlight_t *dl, float *s)
 	unsigned int mode = shaderstate.lightmode;
 	int txsize;
 	float kind;
-	if (shaderstate.curdlight != dl || shaderstate.source_light_shader || (mode & ~(LSHADER_SMAP|LSHADER_SPOT)) || (dl->flags & LFLAG_Q2FALLOFF))
+	if (shaderstate.curdlight != dl || shaderstate.source_light_shader || (mode & ~(LSHADER_SMAP|LSHADER_SPOT)) || R_LightFalloff(dl) < 0)
 		return false;	//a cube filter, a sun, a ray query, a Source light, Quake II's falloff
 	if (mode & LSHADER_SMAP)
 	{
@@ -8291,9 +8292,7 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 			qglUniform1fARB(ph, shaderstate.lightradius);
 			break;
 		case SP_LIGHTLINEAR:
-			//64: LFLAG_LINEARFALLOFF; -52: LFLAG_Q2FALLOFF, what yquake2's shader takes off a light's reach
-			qglUniform1fARB(ph, !shaderstate.curdlight ? 0 : (shaderstate.curdlight->flags & LFLAG_LINEARFALLOFF) ? 64 :
-				(shaderstate.curdlight->flags & LFLAG_Q2FALLOFF) ? -52 : 0);
+			qglUniform1fARB(ph, shaderstate.lightfalloff);
 			break;
 		case SP_LIGHTCOLOUR:
 			qglUniform3fvARB(ph, 1, shaderstate.lightcolours);
@@ -8434,6 +8433,9 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 		/*static lighting info*/
 		case SP_E_L_DIR:
 			qglUniform3fvARB(ph, 1, (float*)shaderstate.curentity->light_dir);
+			break;
+		case SP_E_L_MAX:
+			qglUniform1fARB(ph, R_ModelLightMax());
 			break;
 		case SP_E_L_MUL:
 			if (shaderstate.mode == BEM_DEPTHDARK)
@@ -9176,7 +9178,15 @@ qboolean GLBE_SelectDLight(dlight_t *dl, vec3_t colour, vec3_t axis[3], unsigned
 	VectorCopy(axis[0], shaderstate.lightdir);
 	VectorCopy(colour, shaderstate.lightcolours);
 #ifdef RTLIGHTS
-	VectorCopy(dl->lightcolourscales, shaderstate.lightcolourscale);
+	shaderstate.lightfalloff = R_LightFalloff(dl);
+#ifdef HEXEN2
+	if (shaderstate.lightfalloff == -1)
+		shaderstate.lightfalloff = R_LightHeadroom(dl);
+#endif
+	if (shaderstate.lightfalloff < 0 && !r_shadow_realtime_dlight.ival)
+		VectorSet(shaderstate.lightcolourscale, 0, 1, 0);	//the original games' lights: no shine
+	else
+		VectorCopy(dl->lightcolourscales, shaderstate.lightcolourscale);
 	shaderstate.lightcolourscale[2] *= GLBE_SpecScale(dl);	//FTESurf Patch 2171
 	GLBE_LampFalloff(dl, shaderstate.lightsourceattn);	//FTESurf Patch 2189
 	if (lmode & (LSHADER_SPOT|LSHADER_ORTHO))

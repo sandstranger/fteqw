@@ -3622,6 +3622,7 @@ struct shader_field_names_s shader_unif_names[] =
 /**/{"e_lowercolour",			SP_E_BOTTOMCOLOURS},//q1 player colours
 /**/{"e_light_dir",				SP_E_L_DIR},		//lightgrid light dir. dotproducts should be clamped to 0-1.
 /**/{"e_light_mul",				SP_E_L_MUL},		//lightgrid light scaler.
+/**/{"e_light_max",				SP_E_L_MAX},		//the most of the two together
 /**/{"e_light_ambient",			SP_E_L_AMBIENT},	//lightgrid light value for the unlit side.
 /**/{"e_light_ambientcube[0]",	SP_E_L_AMBIENTCUBE},	//FTESurf Patch 268 C: Source's six-face ambient cube, world axes, +x -x +y -y +z -z
 /**/{"e_light_ambientcube",		SP_E_L_AMBIENTCUBE},

@@ -463,6 +463,7 @@ typedef struct {
 		SP_E_TIME,
 		SP_E_L_DIR, /*these light values are non-dynamic light as in classic quake*/
 		SP_E_L_MUL,
+		SP_E_L_MAX,	//R_ModelLightMax: where the sum of the three stops
 		SP_E_L_AMBIENT,
 		SP_E_L_AMBIENTCUBE,	//FTESurf Patch 268 C: vec3[6], Source's six-face ambient cube (entity_t::light_cube), world axes. GL only.
 		SP_E_SRCLIGHT,		//FTESurf Patch 1919: vec4[SRCLIGHT_VEC4S], Source's lighting state (entity_t::srclight), exposed. GL only.

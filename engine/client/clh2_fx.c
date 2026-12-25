@@ -22,6 +22,11 @@ Copyright (C) 1997-1998  Raven Software Corp.
 static cvar_t cl_h2effects = CVARFD("cl_h2effects", "1", CVAR_ARCHIVE, "Hexen II's effects, particles and trails as Hexen II (uHexen2) draws them. 0 uses FTE's particle scripts (h2part) instead.");
 static cvar_t snow_flurry = CVARFD("snow_flurry", "1", CVAR_ARCHIVE, "Hexen II's snow drifts about as it falls.");
 static cvar_t snow_active = CVARFD("snow_active", "1", CVAR_ARCHIVE, "Hexen II's snow falls.");
+//uHexen2's, on as its own default.cfg sets them
+static cvar_t gl_glows = CVARFD("gl_glows", "1", CVAR_ARCHIVE, "Hexen II: a glow around torches and flames.");
+static cvar_t gl_missile_glows = CVARFD("gl_missile_glows", "1", CVAR_ARCHIVE, "Hexen II: a glow around fireballs, spells and other missiles.");
+static cvar_t gl_other_glows = CVARFD("gl_other_glows", "1", CVAR_ARCHIVE, "Hexen II: a glow around mana.");
+static cvar_t gl_extra_dynamic_lights = CVARFD("gl_extra_dynamic_lights", "1", CVAR_ARCHIVE, "Hexen II: more missiles light up what they pass: magic missiles, the vorpal blade's, scarabs.");
 
 #define HX_FRAME_TIME	0.05
 #define MLS_TORCH		3	//uHexen2's, lightstyle 27 (24+3)
@@ -2741,6 +2746,460 @@ static void CL_LinkEntity (h2entity_t *e)
 	V_AddEntity(&ent);
 }
 
+/*
+=====================================================================
+uHexen2's streams (cl_tent.c): the staffs' beams, lightning, chains, the gaze
+=====================================================================
+*/
+#define MAX_H2STREAMS			32
+#define H2STREAM_ATTACHED		16
+
+typedef struct
+{
+	int		type;
+	int		entity;
+	int		tag;
+	int		flags;
+	int		skin;
+	model_t	*models[4];
+	vec3_t	source;
+	vec3_t	dest;
+	vec3_t	offset;
+	float	endTime;
+	float	lastTrailTime;
+} h2stream_t;
+static h2stream_t cl_Streams[MAX_H2STREAMS];
+
+//where the stream's owner is seen: our own player where it is predicted to be
+static qboolean H2FX_EntityOrigin(int ent, vec3_t org)
+{
+	int i;
+	packet_entities_t *pack;
+	for (i = 0; i < cl.splitclients; i++)
+		if (cl.playerview[i].playernum+1 == ent && !cl.playerview[i].nolocalplayer)
+		{
+			VectorCopy(cl.playerview[i].simorg, org);
+			return true;
+		}
+	if (ent > 0 && ent < cl.maxlerpents && cl.lerpents[ent].sequence == cl.lerpentssequence)
+	{
+		VectorCopy(cl.lerpents[ent].origin, org);
+		return true;
+	}
+	pack = &cl.inframes[cl.validsequence&UPDATE_MASK].packet_entities;
+	for (i = 0; i < pack->num_entities; i++)
+		if (pack->entities[i].number == ent)
+		{
+			VectorCopy(pack->entities[i].origin, org);
+			return true;
+		}
+	if (ent > 0 && ent <= cl.allocated_client_slots)
+	{
+		VectorCopy(cl.inframes[cl.validsequence&UPDATE_MASK].playerstate[ent-1].origin, org);
+		return true;
+	}
+	return false;
+}
+
+static h2stream_t *NewStream (int ent, int tag)
+{
+	h2stream_t *stream;
+	int i;
+
+	// Search for a stream with matching entity and tag
+	for (i = 0, stream = cl_Streams; i < MAX_H2STREAMS; i++, stream++)
+	{
+		if (stream->entity == ent && stream->tag == tag)
+			return stream;
+	}
+	// Search for a free stream
+	for (i = 0, stream = cl_Streams; i < MAX_H2STREAMS; i++, stream++)
+	{
+		if (!stream->models[0] || stream->endTime < cl.time)
+			return stream;
+	}
+	return NULL;
+}
+
+void CLH2FX_ParseStream (int type)
+{
+	static const struct {int type; const char *models[4];} streams[] =
+	{
+		{TEH2_STREAM_CHAIN,				{"models/stchain.mdl"}},
+		{TEH2_STREAM_SUNSTAFF1,			{"models/stsunsf1.mdl", "models/stsunsf2.mdl", "models/stsunsf3.mdl", "models/stsunsf4.mdl"}},
+		{TEH2_STREAM_SUNSTAFF2,			{"models/stsunsf5.mdl", NULL, "models/stsunsf3.mdl", "models/stsunsf4.mdl"}},
+		{TEH2_STREAM_LIGHTNING,			{"models/stlghtng.mdl"}},
+		{TEH2_STREAM_LIGHTNING_SMALL,	{"models/stltng2.mdl"}},
+		{TEH2_STREAM_FAMINE,			{"models/fambeam.mdl"}},
+		{TEH2_STREAM_COLORBEAM,			{"models/stclrbm.mdl"}},
+		{TEH2_STREAM_ICECHUNKS,			{"models/stice.mdl"}},
+		{TEH2_STREAM_GAZE,				{"models/stmedgaz.mdl"}},
+	};
+	int ent, flags, skin, i, j;
+	vec3_t source, dest, org;
+	float duration;
+	h2stream_t *stream;
+
+	ent = MSGCL_ReadEntity();
+	flags = MSG_ReadByte();
+	duration = (float)MSG_ReadByte()*0.05;
+	skin = 0;
+	if (type == TEH2_STREAM_COLORBEAM)
+		skin = MSG_ReadByte();
+	for (i = 0; i < 3; i++)
+		source[i] = MSG_ReadCoord();
+	for (i = 0; i < 3; i++)
+		dest[i] = MSG_ReadCoord();
+
+	for (i = 0; i < countof(streams) && streams[i].type != type; i++)
+		;
+	if (i == countof(streams))
+		return;
+	stream = NewStream(ent, flags&15);
+	if (!stream)
+	{
+		Con_DPrintf("stream list overflow\n");
+		return;
+	}
+	if (stream->type != type || !stream->models[0])
+		stream->lastTrailTime = 0;
+	stream->type = type;
+	stream->tag = flags&15;
+	stream->flags = flags;
+	stream->entity = ent;
+	stream->skin = skin;
+	for (j = 0; j < 4; j++)
+		stream->models[j] = streams[i].models[j]?H2FX_ModForName(streams[i].models[j]):NULL;
+	stream->endTime = cl.time + duration;
+	stream->lastTrailTime = 0;
+	VectorCopy(source, stream->source);
+	VectorCopy(dest, stream->dest);
+	VectorClear(stream->offset);
+	if (flags & H2STREAM_ATTACHED)
+	{
+		if (H2FX_EntityOrigin(ent, org))
+			VectorSubtract(source, org, stream->offset);
+		else
+			stream->flags &= ~H2STREAM_ATTACHED;
+	}
+}
+
+static void H2FX_AddStreamEntity (const vec3_t org, model_t *model, float pitch, float yaw, float roll, int frame, int skin, int scale, int drawflags, int abslight)
+{
+	h2entity_t ent;
+	memset(&ent, 0, sizeof(ent));
+	VectorCopy(org, ent.origin);
+	VectorSet(ent.angles, pitch, yaw, roll);
+	ent.model = model;
+	ent.frame = frame;
+	ent.skinnum = skin;
+	ent.scale = scale;
+	ent.drawflags = drawflags;
+	ent.abslight = abslight;
+	CL_LinkEntity(&ent);
+}
+
+static void CL_UpdateStreams (void)
+{
+	int			i, j, offset;
+	h2stream_t	*stream;
+	vec3_t		dist, org;
+	float		d, yaw, pitch, forward;
+
+	for (i = 0, stream = cl_Streams; i < MAX_H2STREAMS; i++, stream++)
+	{
+		if (!stream->models[0])
+			continue;	// Inactive
+		if (stream->endTime < cl.time)
+		{	// Inactive: the lightning fades out
+			if ((stream->type != TEH2_STREAM_LIGHTNING && stream->type != TEH2_STREAM_LIGHTNING_SMALL) || stream->endTime + 0.25 < cl.time)
+				continue;
+		}
+
+		if ((stream->flags & H2STREAM_ATTACHED) && stream->endTime >= cl.time && H2FX_EntityOrigin(stream->entity, org))
+			VectorAdd(org, stream->offset, stream->source);	// Attach the start position to owner
+
+		VectorSubtract(stream->dest, stream->source, dist);
+		if (dist[1] == 0 && dist[0] == 0)
+		{
+			yaw = 0;
+			pitch = (dist[2] > 0) ? 90 : 270;
+		}
+		else
+		{
+			yaw = atan2(dist[1], dist[0])*180/M_PI;
+			if (yaw < 0)
+				yaw += 360;
+			forward = sqrt(dist[0]*dist[0]+dist[1]*dist[1]);
+			pitch = atan2(dist[2], forward)*180/M_PI;
+			if (pitch < 0)
+				pitch += 360;
+		}
+
+		VectorCopy(stream->source, org);
+		d = VectorNormalize(dist);
+
+		if (stream->type == TEH2_STREAM_ICECHUNKS)
+		{
+			offset = (int)(cl.time*40)%30;
+			for (j = 0; j < 3; j++)
+				org[j] += dist[j]*offset;
+		}
+
+		while (d > 0)
+		{
+			switch (stream->type)
+			{
+			case TEH2_STREAM_SUNSTAFF1:
+				H2FX_AddStreamEntity(org, stream->models[0], pitch, yaw, (int)(cl.time*10)%360, 0, 0, 0, MLS_ABSLIGHT, 128);
+				H2FX_AddStreamEntity(org, stream->models[1], pitch, yaw, (int)(cl.time*50)%360, 0, 0, 0, MLS_ABSLIGHT|DRF_TRANSLUCENT, 128);
+				break;
+			case TEH2_STREAM_SUNSTAFF2:
+				H2FX_AddStreamEntity(org, stream->models[0], pitch, yaw, (int)(cl.time*10)%360, (int)(cl.time*10)%8, 0, 0, MLS_ABSLIGHT, 128);
+				break;
+			case TEH2_STREAM_LIGHTNING:
+			case TEH2_STREAM_LIGHTNING_SMALL:
+				if (stream->endTime < cl.time)
+					H2FX_AddStreamEntity(org, stream->models[0], pitch, yaw, 0, 0, 0, 0, MLS_ABSLIGHT|DRF_TRANSLUCENT, 128 + (stream->endTime - cl.time)*192);
+				else
+					H2FX_AddStreamEntity(org, stream->models[0], pitch, yaw, rand()%360, rand()%6, 0, 0, MLS_ABSLIGHT, 128);
+				break;
+			case TEH2_STREAM_FAMINE:
+				H2FX_AddStreamEntity(org, stream->models[0], pitch, yaw, rand()%360, 0, 0, 0, MLS_ABSLIGHT, 128);
+				break;
+			case TEH2_STREAM_GAZE:
+				H2FX_AddStreamEntity(org, stream->models[0], pitch, yaw, 0, (int)(cl.time*40)%36, 0, 0, MLS_ABSLIGHT, 128);
+				break;
+			case TEH2_STREAM_ICECHUNKS:
+				H2FX_AddStreamEntity(org, stream->models[0], pitch, yaw, rand()%360, rand()%5, 0, 0, MLS_ABSLIGHT, 128);
+				break;
+			default:	//the chain, the colour beam
+				H2FX_AddStreamEntity(org, stream->models[0], pitch, yaw, 0, 0, stream->skin, 0, MLS_ABSLIGHT, 128);
+				break;
+			}
+
+			for (j = 0; j < 3; j++)
+				org[j] += dist[j]*30;
+			d -= 30;
+		}
+
+		if (stream->type == TEH2_STREAM_SUNSTAFF1 || stream->type == TEH2_STREAM_SUNSTAFF2)
+		{
+			if (stream->lastTrailTime+0.2 < cl.time)
+			{
+				stream->lastTrailTime = cl.time;
+				R_SunStaffTrail(stream->source, stream->dest);
+			}
+			H2FX_AddStreamEntity(stream->dest, stream->models[2], 0, 0, 0, 0, 0, 80 + (rand()&15), MLS_ABSLIGHT, 128);
+			H2FX_AddStreamEntity(stream->dest, stream->models[3], 0, 0, 0, 0, 0, 150 + (rand()&15), MLS_ABSLIGHT|DRF_TRANSLUCENT, 128);
+		}
+	}
+}
+
+/*
+=====================================================================
+uHexen2's glows (gl_rmain.c R_DrawGlow, gl_model.c Mod_SetAliasModelExtraFlags)
+=====================================================================
+*/
+typedef enum {H2GLOW_NONE, H2GLOW_TORCH, H2GLOW_TORCH_EGYPT, H2GLOW_OTHER, H2GLOW_MISSILE} h2glowtype_t;
+static const struct
+{
+	const char *name;	//how the model's name starts, or all of it with a $
+	h2glowtype_t type;
+	vec3_t colour;
+} h2glows[] =
+{
+	{"models/rflmtrch",			H2GLOW_TORCH,	{0.8, 0.4, 0.1}},
+	{"models/cflmtrch",			H2GLOW_TORCH,	{0.8, 0.4, 0.1}},
+	{"models/castrch",			H2GLOW_TORCH,	{0.8, 0.4, 0.1}},
+	{"models/rometrch",			H2GLOW_TORCH,	{0.8, 0.4, 0.1}},
+	{"models/egtorch",			H2GLOW_TORCH,	{0.8, 0.4, 0.1}},
+	{"models/flame",			H2GLOW_TORCH,	{0.8, 0.4, 0.1}},
+	{"models/eflmtrch",			H2GLOW_TORCH_EGYPT,	{0.8, 0.4, 0.1}},
+	{"models/i_bmana",			H2GLOW_OTHER,	{0.25, 0.25, 1.0}},
+	{"models/i_gmana",			H2GLOW_OTHER,	{0.25, 1.0, 0.25}},
+	{"models/i_btmana",			H2GLOW_OTHER,	{1.0, 0.25, 0.25}},
+	{"models/drgnball",			H2GLOW_MISSILE,	{1.0, 0.75, 0.25}},
+	{"models/eidoball",			H2GLOW_MISSILE,	{1.0, 0.55, 0.25}},
+	{"models/lavaball",			H2GLOW_MISSILE,	{1.0, 0.75, 0.25}},
+	{"models/glowball",			H2GLOW_MISSILE,	{1.0, 0.75, 0.25}},
+	{"models/fireball",			H2GLOW_MISSILE,	{1.0, 0.25, 0.25}},
+	{"models/famshot",			H2GLOW_MISSILE,	{0.2, 0.8, 0.2}},
+	{"models/pestshot",			H2GLOW_MISSILE,	{0.2, 0.2, 0.2}},
+	{"models/mumshot",			H2GLOW_MISSILE,	{1.0, 0.75, 0.25}},
+	{"models/scrbstp1",			H2GLOW_MISSILE,	{1.0, 0.75, 0.05}},
+	{"models/scrbpbody",		H2GLOW_MISSILE,	{1.0, 0.75, 0.05}},
+	{"models/iceshot2",			H2GLOW_MISSILE,	{0.25, 0.25, 1.0}},
+	{"models/iceshot",			H2GLOW_MISSILE,	{0.25, 0.25, 1.0}},
+	{"models/flaming",			H2GLOW_MISSILE,	{1.0, 0.75, 0.55}},
+	{"models/sucwp1p",			H2GLOW_MISSILE,	{8.0, 0.2, 0.2}},
+	{"models/sucwp2p",			H2GLOW_MISSILE,	{0.2, 0.8, 0.2}},
+	{"models/goop",			H2GLOW_MISSILE,	{1.0, 0.8, 0.2}},
+	{"models/purfir1",			H2GLOW_MISSILE,	{1.0, 0.75, 0.25}},
+	{"models/golemmis",			H2GLOW_MISSILE,	{1.0, 0.25, 0.25}},
+	{"models/shard$",			H2GLOW_MISSILE,	{1.0, 0.25, 0.25}},
+	{"models/shardice",			H2GLOW_MISSILE,	{0.25, 0.25, 1.0}},
+	{"models/snakearr",			H2GLOW_MISSILE,	{1.0, 0.25, 0.25}},
+	{"models/spit",			H2GLOW_MISSILE,	{0.25, 1.0, 0.25}},
+	{"models/spike",			H2GLOW_MISSILE,	{1.0, 1.0, 1.0}},
+};
+static struct {const model_t *model; int glow;} h2glowcache[64];	//what each model glows as, -1 for not at all: a map's
+
+static int H2FX_ModelGlow (const model_t *model)
+{
+	int i;
+	size_t len;
+	unsigned int slot = ((unsigned int)((size_t)model>>4) ^ (unsigned int)((size_t)model>>10)) & (countof(h2glowcache)-1);
+	if (h2glowcache[slot].model == model)
+		return h2glowcache[slot].glow;
+	h2glowcache[slot].model = model;
+	h2glowcache[slot].glow = -1;
+	for (i = 0; i < countof(h2glows); i++)
+	{
+		len = strlen(h2glows[i].name);
+		if (h2glows[i].name[len-1] == '$')
+		{
+			if (Q_strncasecmp(model->name, h2glows[i].name, len-1) || model->name[len-1])
+				continue;
+		}
+		else if (Q_strncasecmp(model->name, h2glows[i].name, len))
+			continue;
+		h2glowcache[slot].glow = i;
+		break;
+	}
+	return h2glowcache[slot].glow;
+}
+
+static shader_t *h2fx_glowshader;
+
+//a cone of light towards the eye, added to the view: bright in the middle, gone 20 units out
+static void R_DrawAllGlows (void)
+{
+	static float circle[16][2];
+	const int batchflags = BEF_NODLIGHT|BEF_NOSHADOWS;
+	scenetris_t *t = NULL;
+	int i, j, k, glow, style, first, num = cl_numvisedicts;	//(ours, then the map's own: they join the scene later)
+	h2glowtype_t type;
+	const entity_t *e;
+	vec3_t org, dir, rgb;
+	float radius, distance, intensity;
+
+	if (!gl_glows.ival && !gl_missile_glows.ival && !gl_other_glows.ival)
+		return;
+	if (!circle[0][0])
+		for (i = 0; i < 16; i++)
+		{
+			circle[i][0] = cos(i * (M_PI/8));
+			circle[i][1] = sin(i * (M_PI/8));
+		}
+
+	for (i = 0; i < num + cl.num_statics; i++)
+	{
+		e = (i < num) ? &cl_visedicts[i] : &cl_static_entities[i-num].ent;
+		if (e->rtype != RT_MODEL || !e->model || e->model->type != mod_alias || (e->flags & RF_WEAPONMODEL))
+			continue;
+		glow = H2FX_ModelGlow(e->model);
+		if (glow < 0)
+			continue;
+		type = h2glows[glow].type;
+		if (type == H2GLOW_MISSILE)
+		{
+			if (!gl_missile_glows.ival)
+				continue;
+			style = 6;	/* Flicker	*/
+		}
+		else if (type == H2GLOW_OTHER)
+		{
+			if (!gl_other_glows.ival)
+				continue;
+			style = 11;	/* Slow pulse	*/
+		}
+		else
+		{
+			if (!gl_glows.ival)
+				continue;
+			style = 1;	/* Flicker	*/
+		}
+
+		VectorCopy(e->origin, org);
+		// for mana, make it bit bigger
+		radius = (type == H2GLOW_OTHER && !Q_strncasecmp(e->model->name, "models/i_btmana", 15)) ? 25 : 20;
+		VectorSubtract(org, r_refdef.vieworg, dir);
+		distance = VectorNormalize(dir);
+		if (distance <= radius)
+			continue;	// the view is inside the light
+		if (distance > radius*2 && DotProduct(dir, h2_vpn) < 0)
+			continue;	// behind
+		if (type == H2GLOW_TORCH_EGYPT)
+		{
+			org[0] += cos(e->angles[1]*(M_PI/180))*8;
+			org[1] += sin(e->angles[1]*(M_PI/180))*8;
+			org[2] += 16;
+		}
+		else if (type == H2GLOW_TORCH)
+			org[2] += 8;
+		//(the mana's floating is in its entity's origin here)
+		intensity = bound(0, distance/1024, 1);	//(fades as you approach)
+		j = cl_lightstyle[style].length;
+		if (j)
+			j = (cl_lightstyle[style].map[(int)(cl.time*10) % j] - 'a') * 22;
+		else
+			j = 256;
+		for (k = 0; k < 3; k++)
+			rgb[k] = bound(0, h2glows[glow].colour[k] * intensity * j/255.0, 1);
+
+		if (!t)
+		{
+			if (!h2fx_glowshader)
+				h2fx_glowshader = R_RegisterShader("glow_h2", SUF_NONE,
+					"{\n"
+						"cull disable\n"
+						"surfaceparm nodlight\n"
+						"{\n"
+							"map $whiteimage\n"
+							"rgbgen vertex\n"
+							"blendfunc add\n"
+						"}\n"
+					"}\n");
+			if (cl_numstris == cl_maxstris)
+			{
+				cl_maxstris += 8;
+				cl_stris = BZ_Realloc(cl_stris, sizeof(*cl_stris)*cl_maxstris);
+			}
+			t = &cl_stris[cl_numstris++];
+			memset(t, 0, sizeof(*t));
+			t->shader = h2fx_glowshader;
+			t->flags = batchflags;
+			t->firstidx = cl_numstrisidx;
+			t->firstvert = cl_numstrisvert;
+		}
+		if (cl_numstrisvert+17 > cl_maxstrisvert)
+			cl_stris_ExpandVerts(cl_numstrisvert+17+64);
+		if (cl_numstrisidx+16*3 > cl_maxstrisidx)
+		{
+			cl_maxstrisidx = cl_numstrisidx+16*3+256;
+			cl_strisidx = BZ_Realloc(cl_strisidx, sizeof(*cl_strisidx)*cl_maxstrisidx);
+		}
+		first = t->numvert;
+		VectorMA(org, -radius, dir, cl_strisvertv[cl_numstrisvert]);
+		Vector4Set(cl_strisvertc[cl_numstrisvert], rgb[0], rgb[1], rgb[2], 1);
+		Vector2Set(cl_strisvertt[cl_numstrisvert], 0, 0);
+		for (j = 0; j < 16; j++)
+		{
+			for (k = 0; k < 3; k++)
+				cl_strisvertv[cl_numstrisvert+1+j][k] = org[k] + (h2_vright[k]*circle[j][0] + h2_vup[k]*circle[j][1])*radius;
+			Vector4Set(cl_strisvertc[cl_numstrisvert+1+j], 0, 0, 0, 1);
+			Vector2Set(cl_strisvertt[cl_numstrisvert+1+j], 0, 0);
+			cl_strisidx[cl_numstrisidx++] = first;
+			cl_strisidx[cl_numstrisidx++] = first+1+j;
+			cl_strisidx[cl_numstrisidx++] = first+1+((j+1)&15);
+		}
+		cl_numstrisvert += 17;
+		t->numvert += 17;
+		t->numidx += 16*3;
+	}
+}
+
 static void CL_UpdateEffects (void)
 {
 	int		i;
@@ -3276,6 +3735,10 @@ void CLH2FX_Init(void)
 	Cvar_Register(&cl_h2effects, "Hexen II");
 	Cvar_Register(&snow_flurry, "Hexen II");
 	Cvar_Register(&snow_active, "Hexen II");
+	Cvar_Register(&gl_glows, "Hexen II");
+	Cvar_Register(&gl_missile_glows, "Hexen II");
+	Cvar_Register(&gl_other_glows, "Hexen II");
+	Cvar_Register(&gl_extra_dynamic_lights, "Hexen II");
 	Cmd_AddCommandD("h2fx_status", CLH2FX_Status_f, "Lists the Hexen II effects running, and the particles.");
 	R_InitParticles();
 	R_ClearParticles();
@@ -3300,8 +3763,19 @@ void CLH2FX_ClearState(void)
 	if (particles)
 		R_ClearParticles();
 	CL_ClearEffects();
+	memset(cl_Streams, 0, sizeof(cl_Streams));
+	memset(h2glowcache, 0, sizeof(h2glowcache));	//the models are the next map's
 	h2_lasttime = 0;
 	h2fx_particletris = -1;
+}
+//the renderer restarted (vid_reload, a graphics preset): the old one's shaders and models are freed
+void CLH2FX_RendererRestarted(void)
+{
+	h2fx_particleshader = NULL;
+	h2fx_glowshader = NULL;
+	h2fx_particletris = -1;
+	memset(cl_Streams, 0, sizeof(cl_Streams));
+	memset(h2glowcache, 0, sizeof(h2glowcache));
 }
 
 //svc_start_effect, svc_end_effect: kept even while drawn by FTE's scripts instead, as a level's rain lasts
@@ -3418,9 +3892,55 @@ void CLH2FX_DarkField(vec3_t org)
 }
 
 /*
+uHexen2's CL_RelinkEntities: the lights an entity's effects give it, with its coloured lights' colours. One light an entity: the
+last of them is the one. Where muzzleflash says so it is a muzzle flash only (it comes once, not with the entity).
+*/
+void CLH2FX_EntityLights(int key, unsigned int effects, qboolean muzzleflash, int flicker, const vec3_t origin, const vec3_t angles)
+{
+	dlight_t *dl = NULL;
+	vec3_t org, fv, rv, uv;
+
+	flicker &= 31;
+	VectorCopy(origin, org);
+	if (muzzleflash)
+	{
+		org[2] += 16;
+		AngleVectors(angles, fv, rv, uv);
+		VectorMA(org, 18, fv, org);
+		dl = CL_NewDlight(key, org, 200 + flicker, 0.1, 1, 1, 0.5);
+		dl->minlight = 32;
+		dl->corona = 0;
+		return;
+	}
+	if (effects & 4/*EF_BRIGHTLIGHT*/)
+	{
+		org[2] += 16;
+		dl = CL_NewDlight(key, org, 400 + flicker, 0.02, 0.8, 0.8, 1);
+		org[2] -= 16;
+	}
+	if (effects & 8/*EF_DIMLIGHT*/)
+		dl = CL_NewDlight(key, org, 200 + flicker, 0.02, 0.8, 0.6, 0.2);
+	if (effects & EF_H2DARKLIGHT)
+	{	//the necromancer's invincibility takes the light away around it: a lightmap light, that subtracts (to black, no further)
+		dl = CL_NewDlight(key, org, 200 + flicker, 0.02, -1, -1, -1);
+		dl->flags &= ~(LFLAG_NORMALMODE|LFLAG_REALTIMEMODE|LFLAG_FLASHBLEND);
+		dl->flags |= LFLAG_LIGHTMAP;
+	}
+	if (effects & 64/*Hexen II's EF_LIGHT*/)
+		dl = CL_NewDlight(key, org, 200, 0.02, 0.8, 0.4, 0.2);
+	if (dl)
+		dl->corona = 0;
+}
+
+/*
 uHexen2's CL_RelinkEntities: the trail (and light) a model's flags give it. False when it has none of those, for
 FTE's own trails to do.
 */
+static void H2FX_ExtraLight(int entnum, vec3_t origin, float r, float g, float b)
+{
+	if (gl_extra_dynamic_lights.ival)
+		CL_NewDlight(entnum, origin, 240 - (rand() % 20), 0.02, r, g, b)->corona = 0;
+}
 qboolean CLH2FX_ModelTrail(int entnum, unsigned int modelflags, vec3_t oldorg, vec3_t origin)
 {
 	dlight_t *dl;
@@ -3441,28 +3961,20 @@ qboolean CLH2FX_ModelTrail(int entnum, unsigned int modelflags, vec3_t oldorg, v
 	{
 		R_RocketTrail (oldorg, origin, h2rt_fireball);
 
-		dl = CL_NewDlight(entnum, origin, 120 - (rand() % 20), 0.01, 1.6, 0.4, 0.4);
+		dl = CL_NewDlight(entnum, origin, 120 - (rand() % 20), 0.02, 0.8, 0.2, 0.2);
 		dl->corona = 0;
 	}
 	else if (modelflags & MFH2_ACIDBALL)
 	{
 		R_RocketTrail (oldorg, origin, h2rt_acidball);
 
-		dl = CL_NewDlight(entnum, origin, 120 - (rand() % 20), 0.01, 0.4, 1.6, 0.4);
+		dl = CL_NewDlight(entnum, origin, 120 - (rand() % 20), 0.02, 0.2, 0.8, 0.2);
 		dl->corona = 0;
 	}
 	else if (modelflags & MFH2_ICE)
 		R_RocketTrail (oldorg, origin, h2rt_ice);
 	else if (modelflags & MFH2_SPIT)
-	{
-		R_RocketTrail (oldorg, origin, h2rt_spit);
-
-		//uHexen2: a negative radius, a light that darkens
-		dl = CL_NewDlight(entnum, origin, 120 + (rand() % 20), 0.05, -1, -1, -1);
-		dl->flags &= ~(LFLAG_NORMALMODE|LFLAG_REALTIMEMODE|LFLAG_FLASHBLEND);
-		dl->flags |= LFLAG_LIGHTMAP;
-		dl->corona = 0;
-	}
+		R_RocketTrail (oldorg, origin, h2rt_spit);	//(uHexen2 gives it a light of a negative radius too, which reaches nothing)
 	else if (modelflags & MFH2_SPELL)
 		R_RocketTrail (oldorg, origin, h2rt_spell);
 	else if (modelflags & MF_GRENADE)
@@ -3470,18 +3982,25 @@ qboolean CLH2FX_ModelTrail(int entnum, unsigned int modelflags, vec3_t oldorg, v
 	else if (modelflags & MF_TRACER3)
 		R_RocketTrail (oldorg, origin, h2rt_voor_trail);
 	else if (modelflags & MFH2_VORP_MISSILE)
+	{
 		R_RocketTrail (oldorg, origin, h2rt_vorpal);
+		H2FX_ExtraLight (entnum, origin, 0.3, 0.3, 0.8);
+	}
 	else if (modelflags & MFH2_SET_STAFF)
 		R_RocketTrail (oldorg, origin, h2rt_setstaff);
 	else if (modelflags & MFH2_MAGICMISSILE)
 	{
 		if ((rand() & 3) < 1)
 			R_RocketTrail (oldorg, origin, h2rt_magicmissile);
+		H2FX_ExtraLight (entnum, origin, 0.1, 0.1, 0.8);
 	}
 	else if (modelflags & MFH2_BONESHARD)
 		R_RocketTrail (oldorg, origin, h2rt_boneshard);
 	else if (modelflags & MFH2_SCARAB)
+	{
 		R_RocketTrail (oldorg, origin, h2rt_scarab);
+		H2FX_ExtraLight (entnum, origin, 0.9, 0.6, 0.1);
+	}
 	else
 		return false;
 	return true;
@@ -3566,6 +4085,8 @@ void CLH2FX_AddEntities(void)
 		}
 	}
 
+	CL_UpdateStreams();
+	R_DrawAllGlows();
 	R_DrawParticles();
 }
 #endif

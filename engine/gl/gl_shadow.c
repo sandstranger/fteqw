@@ -8728,9 +8728,9 @@ qboolean Sh_LightFrameColour(dlight_t *dl, int i, vec3_t colour)
 	if (colour[0] < 0.001 && colour[1] < 0.001 && colour[2] < 0.001)
 	{
 #ifdef GLQUAKE
-		if (qrenderer == QR_OPENGL && qglBlendEquationSeparate && (dl->flags & LFLAG_Q2FALLOFF) &&
+		if (qrenderer == QR_OPENGL && qglBlendEquationSeparate && R_LightFalloff(dl) < 0 &&
 			(colour[0] < -0.001 || colour[1] < -0.001 || colour[2] < -0.001))
-			;	//Quake II's trackers darken (Sh_LightSubtracts)
+			;	//Quake II's trackers and Hexen II's necromancer darken (Sh_LightSubtracts)
 		else
 #endif
 		return false;	//just switch these off.
@@ -8778,11 +8778,11 @@ static void Sh_TakeLightSettings(void)
 	}
 }
 
-//a light that takes light away (Quake II's trackers): drawn with its colour made positive and subtracted from the view.
+//a light that takes light away (Quake II's trackers, Hexen II's dark light): drawn with its colour made positive and subtracted from the view.
 //true if colour was one
 static qboolean Sh_LightSubtracts(const dlight_t *dl, vec3_t colour)
 {
-	if (!(dl->flags & LFLAG_Q2FALLOFF) || (colour[0] >= 0 && colour[1] >= 0 && colour[2] >= 0))
+	if (R_LightFalloff(dl) >= 0 || (colour[0] >= 0 && colour[1] >= 0 && colour[2] >= 0))
 		return false;
 	colour[0] = max(0, -colour[0]);
 	colour[1] = max(0, -colour[1]);

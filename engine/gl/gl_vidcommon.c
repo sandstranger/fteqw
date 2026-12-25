@@ -1961,6 +1961,8 @@ static const char *glsl_hdrs[] =
 				"uniform mediump vec3 e_light_dir;"
 				"uniform mediump vec3 e_light_mul;"
 				"uniform mediump vec3 e_light_ambient;"
+				"uniform mediump float e_light_max;\n"
+				"#define FTE_LIGHTMAX 1\n"
 				//FTESurf Patch 268 C: Source's six-face ambient cube, +x -x +y -y +z -z in WORLD
 				//axes, for vertexlit.glsl's #BUMPCUBE.  Here and not in the u_entityinfo block
 				//above: USEUBOS is never defined, and a std140 array would reshuffle that block.

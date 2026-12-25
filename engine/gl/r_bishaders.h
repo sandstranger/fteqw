@@ -4966,6 +4966,9 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "d *= 13.0/44.0; //a wtfery factor to approximate glquake's anorm_dots.h\n"
 "light.rgb += d * e_light_mul;\n"
 "#endif\n"
+"#ifdef FTE_LIGHTMAX\n"
+"light.rgb = min(light.rgb, vec3(e_light_max));\n"
+"#endif\n"
 "#else\n"
 "light.rgb = vec3(1.0);\n"
 "#endif\n"
@@ -16233,8 +16236,14 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "if (l_lightlinear > 0.0)\n"
 "colorscale = max(l_lightradius - length(lightvector), 0.0) / (l_lightradius + l_lightlinear);\n"
 //Quake II's dynamic lights (LFLAG_Q2FALLOFF), as yquake2's OpenGL 3 shader adds them to the lightmap (256 = one, shown twice as bright)
-"else if (l_lightlinear < 0.0)\n"
+"else if (l_lightlinear < -2.0)\n"
 "colorscale = lightvector.z > 0.0 ? max(l_lightradius + l_lightlinear - length(lightvector), 0.0) * (2.0/256.0) : 0.0;\n"
+//Hexen II's (0 to -1), as GLQuake adds them to the lightmap: by the distance to the wall, then along it; at most minus that, below
+"else if (l_lightlinear < 0.0)\n"
+"{\n"
+"vec2 along = abs(lightvector.xy);\n"
+"colorscale = lightvector.z > 0.0 ? max((l_lightradius - lightvector.z - max(along.x, along.y) - 0.5*min(along.x, along.y)) * (1.0/128.0), 0.0) : 0.0;\n"
+"}\n"
 "#endif\n"
 "#ifdef SOURCERT\n"
 "if (l_sourceattn.x > 0.0 && colorscale > 0.0)\n"
@@ -16389,7 +16398,8 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#else\n"
 "#ifdef FTE_LIGHTLINEAR\n"
 //yquake2 raises the light 32 units off the surface: one right at a wall lights it too
-"mediump vec3 nl = normalize(vec3(lightvector.xy, lightvector.z + (l_lightlinear < 0.0 ? 32.0 : 0.0)));\n"
+//(and GLQuake has no angle in it)
+"mediump vec3 nl = normalize(l_lightlinear < 0.0 ? (l_lightlinear < -2.0 ? vec3(lightvector.xy, lightvector.z + 32.0) : vec3(0.0, 0.0, 1.0)) : lightvector);\n"
 "#else\n"
 "mediump vec3 nl = normalize(lightvector);\n"
 "#endif\n"
@@ -16445,6 +16455,11 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 
 "#ifndef SOURCEGROUP\n"
 "mediump float lightfrac = colorscale; //(its reach worked out in highp: the offset squared exceeds mediump)\n"
+"#ifdef FTE_LIGHTLINEAR\n"
+"if (l_lightlinear < 0.0 && l_lightlinear > -2.0)\n"
+"diff *= min(lightfrac*l_lightcolour, vec3(-l_lightlinear));\n"	//each of its colours stops there
+"else\n"
+"#endif\n"
 "diff *= lightfrac*l_lightcolour;\n"
 "#endif\n"
 "#if defined(SPOT)\n"

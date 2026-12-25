@@ -906,6 +906,24 @@ void R_LightArrays(const entity_t *entity, vecV_t *coords, avec4_t *colours, int
 			}
 	#endif
 		}
+
+		l = R_ModelLightMax();
+		if (l < 1000)
+		{	//Quake II's and Hexen II's models: shaded as defaultskin.glsl shades them (darker away from the light), and no brighter than that
+			const float most = l*scale;
+			int k;
+			for (i = vertcount-1; i >= 0; i--)
+			{
+				l = DotProduct(normals[i], entity->light_dir);
+				if (l < 0)
+					l *= 13.0/44.0;
+				for (k = 0; k < 3; k++)
+				{
+					float lit = (entity->light_avg[k] + l*entity->light_range[k])*scale;
+					colours[i][k] = bound(0, lit, most) * (colormod?entity->shaderRGBAf[k]:1);
+				}
+			}
+		}
 	}
 
 	if (r_vertexdlights.ival && r_dynamic.ival > 0 && normals)

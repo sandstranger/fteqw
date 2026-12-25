@@ -203,10 +203,6 @@ void CLQ2_AddLight(int entnum, vec3_t org, float intensity, float r, float g, fl
 		return;
 	dl = &cl_dlights[V_AddLight(entnum, org, intensity, r, g, b)];
 	dl->flags |= LFLAG_Q2FALLOFF;
-#ifdef RTLIGHTS
-	if (!r_shadow_realtime_dlight.ival)
-		VectorSet(dl->lightcolourscales, 0, 1, 0);	//the original's lights only: no shine
-#endif
 }
 void Q2FXSYS_AddLight(const float *org, float intensity, float r, float g, float b)
 {

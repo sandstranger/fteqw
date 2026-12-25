@@ -229,7 +229,6 @@ struct beam_s {
 	trailkey_t trailstate;
 	trailkey_t emitstate;
 #ifdef HEXEN2
-	float	h2trailtime;	//the sun staff's trail, as uHexen2's (clh2_fx.c)
 #endif
 };
 
@@ -1177,7 +1176,7 @@ static qboolean CLH2_ParseTEnt(int type)
 		dl->radius = 350;
 		dl->die = cl.time + 0.5;
 		dl->decay = 300;
-		VectorSet(dl->color, 1.6, 0.4, 0.4);	//uHexen2's coloured lights: red
+		VectorSet(dl->color, 0.8, 0.2, 0.2);	//uHexen2's coloured lights: red
 		S_StartSound (0, 0, cl_sfx_r_exp3, pos, NULL, 1, 1, 0, 0, 0);
 		break;
 	case TE_LAVASPLASH:
@@ -1782,6 +1781,11 @@ void CL_ParseTEnt (void)
 	case TEH2_STREAM_ICECHUNKS:
 	case TEH2_STREAM_GAZE:
 	case TEH2_STREAM_FAMINE:
+#ifdef HEXEN2
+		if (CLH2FX_Enabled())
+			CLH2FX_ParseStream(type);	//uHexen2's
+		else
+#endif
 		CL_ParseStream (type);
 		break;
 
@@ -3243,17 +3247,6 @@ void CL_UpdateBeams (float frametime)
 				pitch += 360;
 		}
 
-#ifdef HEXEN2
-		if ((type == &beamtypes[BT_H2SUNSTAFF1] || type == &beamtypes[BT_H2SUNSTAFF2]) && CLH2FX_Enabled())
-		{	//uHexen2: the sun staff's stream leaves particles along it every 0.2 seconds (and no scripted ones)
-			if (b->h2trailtime + 0.2 < cl.time || b->h2trailtime > cl.time)
-			{
-				b->h2trailtime = cl.time;
-				CLH2FX_SunStaffTrail(org, b->end);
-			}
-		}
-		else
-#endif
 		if (ruleset_allow_particle_lightning.ival || !type->modelname)
 			if (type->ef_beam >= 0 && !P_ParticleTrail(org, b->end, type->ef_beam, frametime, b->entity, NULL, &b->trailstate))
 				continue;

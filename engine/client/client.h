@@ -1991,6 +1991,9 @@ void CLH2FX_LavaSplash(vec3_t org);
 void CLH2FX_TeleportSplash(vec3_t org);
 void CLH2FX_SunStaffTrail(vec3_t source, vec3_t dest);
 void CLH2FX_DarkField(vec3_t org);
+void CLH2FX_ParseStream(int type);
+void CLH2FX_EntityLights(int key, unsigned int effects, qboolean muzzleflash, int flicker, const vec3_t origin, const vec3_t angles);
+void CLH2FX_RendererRestarted(void);
 qboolean CLH2FX_ModelTrail(int entnum, unsigned int modelflags, vec3_t oldorg, vec3_t origin);
 void CLH2FX_AddEntities(void);
 #endif

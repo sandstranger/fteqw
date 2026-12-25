@@ -834,6 +834,32 @@ void R_RotateForEntity (float *m, float *modelview, const entity_t *e, const mod
 
 		Matrix4_Multiply(vm, em, m);
 	}
+#ifdef HEXEN2
+	else if (mod && (mod->flags & MFH2_FACE_VIEW) && mod->type == mod_alias && CLH2FX_Enabled())
+	{	//hexen2's models that always face the view (lightning shocks), as uHexen2's R_RotateForEntity2: its yaw and roll, then the
+		//pitch about the world's y axis
+		vec3_t dir;
+		float yaw, pitch, roll = e->angles[2] * (M_PI/180);
+		float sy, cy, sp, cp, sr, cr;
+		int i;
+		VectorSubtract(r_refdef.vieworg, e->origin, dir);
+		yaw = atan2(dir[1], dir[0]);
+		pitch = atan2(dir[2], sqrt(dir[0]*dir[0] + dir[1]*dir[1]));
+		sy = sin(yaw); cy = cos(yaw); sp = sin(pitch); cp = cos(pitch); sr = sin(roll); cr = cos(roll);
+		VectorSet(m+0, cy, sy, 0);
+		VectorSet(m+4, -sy*cr, cy*cr, -sr);
+		VectorSet(m+8, -sy*sr, cy*sr, cr);
+		for (i = 0; i < 3; i++)
+		{
+			float x = m[i*4+0], z = m[i*4+2];
+			m[i*4+0] = cp*x - sp*z;
+			m[i*4+2] = sp*x + cp*z;
+			m[i*4+3] = 0;
+		}
+		VectorCopy(e->origin, m+12);
+		m[15] = 1;
+	}
+#endif
 	else
 	{
 		m[0] = e->axis[0][0];
@@ -860,41 +886,40 @@ void R_RotateForEntity (float *m, float *modelview, const entity_t *e, const mod
 	if (e->scale != 1 && e->scale != 0)	//hexen 2 stuff
 	{
 #ifdef HEXEN2
-		float z;
-		float escale;
-		escale = e->scale;
-		switch(e->drawflags&SCALE_TYPE_MASK)
-		{
-		default:
-		case SCALE_TYPE_UNIFORM:
-			VectorScale((m+0), escale, (m+0));
-			VectorScale((m+4), escale, (m+4));
-			VectorScale((m+8), escale, (m+8));
-			break;
-		case SCALE_TYPE_XYONLY:
-			VectorScale((m+0), escale, (m+0));
-			VectorScale((m+4), escale, (m+4));
-			break;
-		case SCALE_TYPE_ZONLY:
-			VectorScale((m+8), escale, (m+8));
-			break;
+		//about the point the drawflags say, as uHexen2: the middle of the model's bounds across, and up its middle, bottom or top
+		const float escale = e->scale;
+		const int type = e->drawflags & SCALE_TYPE_MASK;
+		vec3_t fixed = {0, 0, 0};
+		if (mod && type != SCALE_TYPE_ZONLY && CLH2FX_Enabled())
+		{	//(other games' scaled models grow about their origin across)
+			fixed[0] = (mod->maxs[0] + mod->mins[0]) / 2;
+			fixed[1] = (mod->maxs[1] + mod->mins[1]) / 2;
 		}
-		if (mod && (e->drawflags&SCALE_TYPE_MASK) != SCALE_TYPE_XYONLY)
+		if (mod && type != SCALE_TYPE_XYONLY)
 		{
 			switch(e->drawflags&SCALE_ORIGIN_MASK)
 			{
 			case SCALE_ORIGIN_CENTER:
-				z = ((mod->maxs[2] + mod->mins[2]) * (1-escale))/2;
-				VectorMA((m+12), z, e->axis[2], (m+12));
+				fixed[2] = (mod->maxs[2] + mod->mins[2]) / 2;
 				break;
 			case SCALE_ORIGIN_BOTTOM:
-				VectorMA((m+12), mod->mins[2]*(1-escale), e->axis[2], (m+12));
+				fixed[2] = mod->mins[2];
 				break;
 			case SCALE_ORIGIN_TOP:
-				VectorMA((m+12), -mod->maxs[2], e->axis[2], (m+12));
+				fixed[2] = mod->maxs[2];
 				break;
 			}
 		}
+		VectorMA((m+12), fixed[0]*(1-escale), (m+0), (m+12));
+		VectorMA((m+12), fixed[1]*(1-escale), (m+4), (m+12));
+		VectorMA((m+12), fixed[2]*(1-escale), (m+8), (m+12));
+		if (type != SCALE_TYPE_ZONLY)
+		{
+			VectorScale((m+0), escale, (m+0));
+			VectorScale((m+4), escale, (m+4));
+		}
+		if (type != SCALE_TYPE_XYONLY)
+			VectorScale((m+8), escale, (m+8));
 #else
 		VectorScale((m+0), e->scale, (m+0));
 		VectorScale((m+4), e->scale, (m+4));

@@ -13626,7 +13626,7 @@ static qboolean Image_GenMip0(struct pendingtextureinfo *mips, unsigned int flag
 			if (p == 0)
 				;
 			else if (p&1)
-				rgbadata[i] |= 0x80000000;
+				rgbadata[i] |= 0x54000000;	//hexen2's r_wateralpha, 0.33
 			else
 				rgbadata[i] |= 0xff000000;
 		}

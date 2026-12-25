@@ -202,6 +202,7 @@ void R_AnimateLight (void)
 	else for (j=0 ; j<cl_max_lightstyles ; j++)
 	{
 		int v1, v2, vd;
+		float frac;
 		if (!cl_lightstyle[j].length)
 		{
 			d_lightstylevalue[j] = ('m'-'a')*22 * r_lightstylescale.value;
@@ -214,17 +215,29 @@ void R_AnimateLight (void)
 			continue;
 		}
 
-		v1 = i % cl_lightstyle[j].length;
-		v1 = cl_lightstyle[j].map[v1] - 'a';
+		if (cl_lightstyle[j].map[0] >= '1' && cl_lightstyle[j].map[0] <= '3' && cl_lightstyle[j].length > 1)
+		{	//hexen2: a leading digit is how many times 10 a second it goes, not a brightness (the tome of power's glow)
+			float fast = max(0, cl.time*r_lightstylespeed.value*(cl_lightstyle[j].map[0]-'0'));
+			int step = (int)fast, len = cl_lightstyle[j].length-1;
+			frac = fast - step;
+			v1 = cl_lightstyle[j].map[1 + step%len] - 'a';
+			v2 = cl_lightstyle[j].map[1 + (step+1)%len] - 'a';
+		}
+		else
+		{
+			frac = f;
+			v1 = i % cl_lightstyle[j].length;
+			v1 = cl_lightstyle[j].map[v1] - 'a';
 
-		v2 = (i+1) % cl_lightstyle[j].length;
-		v2 = cl_lightstyle[j].map[v2] - 'a';
+			v2 = (i+1) % cl_lightstyle[j].length;
+			v2 = cl_lightstyle[j].map[v2] - 'a';
+		}
 
 		vd = v1 - v2;
 		if (!r_lightstylesmooth.ival || vd < -r_lightstylesmooth_limit.ival || vd > r_lightstylesmooth_limit.ival)
 			d_lightstylevalue[j] = v1*22*r_lightstylescale.value;
 		else
-			d_lightstylevalue[j] = (v1*(1-f) + v2*(f))*22*r_lightstylescale.value;
+			d_lightstylevalue[j] = (v1*(1-frac) + v2*(frac))*22*r_lightstylescale.value;
 	}
 
 	if (r_fullbright.modified != fbmodcount)

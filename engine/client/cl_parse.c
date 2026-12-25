@@ -7555,6 +7555,22 @@ static void CL_MuzzleFlash (int entnum)
 	if (!dlightkey)
 		return;
 
+#ifdef HEXEN2
+	if (CLH2FX_Enabled())
+	{	//uHexen2's: from the entity's origin, whatever its hull
+		vec3_t ang;
+		if (dlightkey > 0)
+			VectorCopy(s1->angles, ang);
+		else
+		{
+			VectorCopy(pl->origin, org);
+			VectorCopy(pl->viewangles, ang);
+		}
+		CLH2FX_EntityLights(dlightkey, 0, true, rand(), org, ang);
+		return;
+	}
+#endif
+
 	if (P_RunParticleEffectType(org, axis[0], 1, pt_muzzleflash))
 	{
 		extern cvar_t r_muzzleflash_colour;

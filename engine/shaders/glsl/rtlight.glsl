@@ -377,8 +377,14 @@ void main ()
 	if (l_lightlinear > 0.0)
 		colorscale = max(l_lightradius - length(lightvector), 0.0) / (l_lightradius + l_lightlinear);
 	//Quake II's dynamic lights (LFLAG_Q2FALLOFF), as yquake2's OpenGL 3 shader adds them to the lightmap (256 = one, shown twice as bright)
-	else if (l_lightlinear < 0.0)
+	else if (l_lightlinear < -2.0)
 		colorscale = lightvector.z > 0.0 ? max(l_lightradius + l_lightlinear - length(lightvector), 0.0) * (2.0/256.0) : 0.0;
+	//Hexen II's (0 to -1), as GLQuake adds them to the lightmap: by the distance to the wall, then along it; at most minus that, below
+	else if (l_lightlinear < 0.0)
+	{
+		vec2 along = abs(lightvector.xy);
+		colorscale = lightvector.z > 0.0 ? max((l_lightradius - lightvector.z - max(along.x, along.y) - 0.5*min(along.x, along.y)) * (1.0/128.0), 0.0) : 0.0;
+	}
 #endif
 #ifdef SOURCERT
 	if (l_sourceattn.x > 0.0 && colorscale > 0.0)
@@ -533,7 +539,8 @@ void main ()
 	#else
 		#ifdef FTE_LIGHTLINEAR
 			//yquake2 raises the light 32 units off the surface: one right at a wall lights it too
-			mediump vec3 nl = normalize(vec3(lightvector.xy, lightvector.z + (l_lightlinear < 0.0 ? 32.0 : 0.0)));
+			//(and GLQuake has no angle in it)
+			mediump vec3 nl = normalize(l_lightlinear < 0.0 ? (l_lightlinear < -2.0 ? vec3(lightvector.xy, lightvector.z + 32.0) : vec3(0.0, 0.0, 1.0)) : lightvector);
 		#else
 			mediump vec3 nl = normalize(lightvector);
 		#endif
@@ -589,6 +596,11 @@ void main ()
 
 #ifndef SOURCEGROUP
 	mediump float lightfrac = colorscale;	//(its reach worked out in highp: the offset squared exceeds mediump)
+	#ifdef FTE_LIGHTLINEAR
+	if (l_lightlinear < 0.0 && l_lightlinear > -2.0)
+		diff *= min(lightfrac*l_lightcolour, vec3(-l_lightlinear));	//each of its colours stops there
+	else
+	#endif
 	diff *= lightfrac*l_lightcolour;
 #endif
 #if defined(SPOT)

@@ -1687,20 +1687,10 @@ static void R_ModelSrcLight(entity_t *e, model_t *clmodel, const float *samplepo
 	}
 }
 
-#ifdef Q2CLIENT
-/*Quake II's models are lit as yquake2's OpenGL 3 renderer lights them (GL3_LightPoint, GL3_DrawAliasModel and its shader),
-not by the QuakeWorld rules below: the light under the model plus every dynamic light in reach (a shot lights the gun and the
-monsters), one light from ahead and above by the model's yaw (id's anorm_dots.h: 0.7 in the shade to 2), times gl3_overbrightbits
-and gl3_intensity.
-FTE's vertex shader makes the same sum from an average, a range and a direction.*/
-qboolean R_Q2ModelLights(void)
-{
-	return cls.protocol == CP_QUAKE2 && cl.worldmodel && cl.worldmodel->fromgame == fg_quake2 &&
-		!(r_refdef.flags & RDF_NOWORLDMODEL) && !r_softwarebanding && !r_fullbright.ival;
-}
-//a dynamic light that is only on the lightmaps under the current settings: its light on models is R_Q2ModelLighting's,
-//and its pass draws the world alone
-qboolean R_Q2LightOnModels(const dlight_t *dl)
+#if defined(Q2CLIENT) || defined(HEXEN2)
+//a dynamic light that is only on the lightmaps under the current settings: its light on models is R_Q2ModelLighting's or
+//R_H2ModelLighting's, and its pass draws the world alone
+static qboolean R_LightOnModels(const dlight_t *dl)
 {
 	unsigned int realtimeflags = 0;
 #ifdef RTLIGHTS
@@ -1708,24 +1698,39 @@ qboolean R_Q2LightOnModels(const dlight_t *dl)
 #endif
 	return (dl->flags & LFLAG_LIGHTMAP) && !(dl->flags & realtimeflags) && dl - cl_dlights < RTL_FIRST;
 }
-//colour: 1 = the skin as it is, before the renderer's intensity
-void R_Q2ModelShade(entity_t *e, const vec3_t colour)
+//GLQuake's shading (id's anorm_dots.h, 0.7 in the shade to 2): the light comes from ahead and above by the model's yaw, however
+//it is pitched. FTE's vertex shader makes the same sum from an average, a range and a direction, up to R_ModelLightMax.
+static void R_YawShade(entity_t *e, const vec3_t light)
 {
-	const float intensity = 1.5, overbright = 1.3;	//gl3_intensity, gl3_overbrightbits
 	float yaw = e->angles[1] * (M_PI/180);
 	int i;
 	if (e->flags & RF_WEAPONMODEL)
 		yaw += r_refdef.viewangles[1] * (M_PI/180);
 	for (i = 0; i < 3; i++)
-	{	//yquake2's shader stops all but the intensity at 1.5
-		float avg = bound(0, colour[i] * overbright, 1.5);
-		e->light_avg[i] = avg * intensity;
-		e->light_range[i] = min(avg, 1.5 - avg) * intensity;
-	}
+		e->light_avg[i] = e->light_range[i] = max(0, light[i]);
 	e->light_dir[0] = cos(yaw) * 0.70710678f;
 	e->light_dir[1] = -sin(yaw) * 0.70710678f;
 	e->light_dir[2] = 0.70710678f;
 	e->light_known = 1;
+}
+#endif
+#ifdef Q2CLIENT
+/*Quake II's models are lit as yquake2's OpenGL 3 renderer lights them (GL3_LightPoint, GL3_DrawAliasModel and its shader),
+not by the QuakeWorld rules below: the light under the model plus every dynamic light in reach (a shot lights the gun and the
+monsters), shaded by yaw, times gl3_overbrightbits and gl3_intensity.*/
+qboolean R_Q2ModelLights(void)
+{
+	return cls.protocol == CP_QUAKE2 && cl.worldmodel && cl.worldmodel->fromgame == fg_quake2 &&
+		!(r_refdef.flags & RDF_NOWORLDMODEL) && !r_softwarebanding && !r_fullbright.ival;
+}
+#define Q2_OVERBRIGHT	1.3	//gl3_overbrightbits
+#define Q2_INTENSITY	1.5	//gl3_intensity
+//colour: 1 = the skin as it is, before the renderer's intensity
+void R_Q2ModelShade(entity_t *e, const vec3_t colour)
+{
+	vec3_t light;
+	VectorScale(colour, Q2_OVERBRIGHT*Q2_INTENSITY, light);
+	R_YawShade(e, light);
 }
 static void R_Q2ModelLighting(entity_t *e, const vec3_t sample)
 {
@@ -1739,7 +1744,7 @@ static void R_Q2ModelLighting(entity_t *e, const vec3_t sample)
 		for (i = rtlights_first; i < RTL_FIRST; i++)
 		{
 			const dlight_t *dl = &cl_dlights[i];
-			if (!dl->radius || !R_Q2LightOnModels(dl))
+			if (!dl->radius || !R_LightOnModels(dl))
 				continue;
 			VectorSubtract(org, dl->origin, dist);
 			add = (dl->radius - Length(dist)) * (1/256.0);
@@ -1759,6 +1764,99 @@ static void R_Q2ModelLighting(entity_t *e, const vec3_t sample)
 }
 #endif
 
+#ifdef HEXEN2
+/*Hexen II's models as uHexen2's OpenGL renderer lights them, with its coloured lights (R_DrawAliasModel, R_DrawViewModel): the
+light under the model plus every dynamic light in reach - the necromancer's dark light adds too, only the world gets dark -
+over 200, shaded by yaw, up to the skin as it is; the models with a light of their own have that alone.*/
+static qboolean R_H2ModelLights(void)
+{
+	return cl.worldmodel && cl.worldmodel->fromgame == fg_quake && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
+		!r_softwarebanding && !r_fullbright.ival && CLH2FX_Enabled();
+}
+static void R_H2ModelLighting(entity_t *e, model_t *clmodel, const vec3_t sample)
+{
+	vec3_t light, dist;
+	const float *org = (e->flags & RF_WEAPONMODEL) ? r_refdef.vieworg : e->origin;
+	float add;
+	int i, mls = e->drawflags & MLS_MASK;
+	if (clmodel->flags & MF_ROTATE)
+		light[0] = light[1] = light[2] = 60 + 34 + sin(e->origin[0] + e->origin[1] + cl.time*3.8) * 34;
+	else if (mls == MLS_ABSLIGHT)
+		light[0] = light[1] = light[2] = e->abslight;
+	else if (mls && mls != MLS_ADDLIGHT)
+		light[0] = light[1] = light[2] = d_lightstylevalue[24 + mls] / 2;	//the game's lightstyles 25 to 30
+	else
+	{
+		VectorCopy(sample, light);
+		if (e->flags & RF_WEAPONMODEL)
+			for (i = 0; i < 3; i++)
+				light[i] = max(light[i], 24);	//always give some light on gun
+		if (mls == MLS_ADDLIGHT)	//hexenworld's
+			for (i = 0; i < 3; i++)
+				light[i] += e->abslight;
+		for (i = rtlights_first; r_dynamic.ival && i < RTL_FIRST; i++)
+		{
+			const dlight_t *dl = &cl_dlights[i];
+			if (!dl->radius || !R_LightOnModels(dl))
+				continue;
+			VectorSubtract(org, dl->origin, dist);
+			add = dl->radius - Length(dist);
+			if (add > 0)
+			{
+				light[0] += add * fabs(dl->color[0]);
+				light[1] += add * fabs(dl->color[1]);
+				light[2] += add * fabs(dl->color[2]);
+			}
+		}
+	}
+	VectorScale(light, 1/200.0, light);
+	R_YawShade(e, light);
+}
+#endif
+
+//how bright a model's light gets at most: where the original renderers' colours stop
+float R_ModelLightMax(void)
+{
+#ifdef Q2CLIENT
+	if (R_Q2ModelLights())
+		return 1.5 * Q2_INTENSITY;	//all but the intensity stops at 1.5 in yquake2's shader
+#endif
+#ifdef HEXEN2
+	if (R_H2ModelLights())
+		return 1;	//OpenGL's vertex colours
+#endif
+	return 1000;
+}
+//l_lightlinear, how the light passes make a light fall off (rtlight.glsl): 0 FTE's way, 64 the Quake II rerelease's shadow lights,
+//-52 Quake II's dynamic lights, -1 Hexen II's (R_LightHeadroom)
+float R_LightFalloff(const dlight_t *dl)
+{
+	if (!dl)
+		return 0;
+	if (dl->flags & LFLAG_LINEARFALLOFF)
+		return 64;
+	if (dl->flags & LFLAG_Q2FALLOFF)
+		return -52;	//what yquake2's shader takes off a light's reach
+#ifdef HEXEN2
+	if (R_LightOnModels(dl) && R_H2ModelLights())
+		return -1;
+#endif
+	return 0;
+}
+
+#ifdef HEXEN2
+/*A Hexen II light's l_lightlinear for its pass: minus the most it may add. In the original the light and the lightmap stop at full
+together; a pass over the lit world does not know the lightmap, so what is lit around the light stands for it.*/
+float R_LightHeadroom(const dlight_t *dl)
+{
+	vec3_t light, ambient, dir;
+	if (dl->color[0] < 0 || dl->color[1] < 0 || dl->color[2] < 0 || !cl.worldmodel->funcs.LightPointValues)
+		return -1;	//(a dark light takes all there is)
+	cl.worldmodel->funcs.LightPointValues(cl.worldmodel, dl->origin, light, ambient, dir);
+	return -bound(0.1, 1 - (light[0]+light[1]+light[2]) * (1/(3*127.5)), 1);
+}
+#endif
+
 static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const float *samplepoint)
 {
 	vec3_t lightdir;
@@ -1773,6 +1871,11 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 	const qboolean q2lit = R_Q2ModelLights();
 #else
 	const qboolean q2lit = false;
+#endif
+#ifdef HEXEN2
+	const qboolean h2lit = R_H2ModelLights();
+#else
+	const qboolean h2lit = false;
 #endif
 
 	//The alternate sampling API is for world models, not eye-sampled weapons.
@@ -1799,6 +1902,11 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 
 	e->light_dir[0] = 0; e->light_dir[1] = 1; e->light_dir[2] = 0;
 #ifdef HEXEN2
+	if (h2lit && ((clmodel->flags & MF_ROTATE) || ((e->drawflags & MLS_MASK) && (e->drawflags & MLS_MASK) != MLS_ADDLIGHT)))
+	{	//a light of its own
+		R_H2ModelLighting(e, clmodel, vec3_origin);
+		return e->light_known-1;
+	}
 	if ((e->drawflags & MLS_MASK) == MLS_ABSLIGHT)
 	{	//per-entity fixed lighting
 		e->light_range[0] = e->light_range[1] = e->light_range[2] =
@@ -1876,7 +1984,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 				VectorCopy(ambientlight, vmlightcache.ambientlight);
 				VectorCopy(lightdir, vmlightcache.lightdir);
 			}
-			for (i = 0; i < 3 && !q2lit; i++)
+			for (i = 0; i < 3 && !q2lit && !h2lit; i++)
 			{	/*viewmodels may not be pure black*/
 				if (foldlit)
 				{	//Patch 1717: the fold's range is lit-unlit, ~0 in even light; floor its base instead
@@ -2013,6 +2121,13 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 	if (q2lit)
 	{
 		R_Q2ModelLighting(e, shadelight);
+		return e->light_known-1;
+	}
+#endif
+#ifdef HEXEN2
+	if (h2lit)
+	{
+		R_H2ModelLighting(e, clmodel, shadelight);
 		return e->light_known-1;
 	}
 #endif
@@ -4888,8 +5003,8 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 			r_vs_entskipped += skipto - skipfrom;
 	}
 	r_galias_depthpass = (bemode == BEM_DEPTHONLY || bemode == BEM_STENCIL);	//FTESurf Patch 1911
-#ifdef Q2CLIENT
-	brushonly = bemode == BEM_LIGHT && dl && R_Q2ModelLights() && R_Q2LightOnModels(dl);	//its models have the light already
+#if defined(Q2CLIENT) || defined(HEXEN2)
+	brushonly = bemode == BEM_LIGHT && dl && R_ModelLightMax() < 1000 && R_LightOnModels(dl);	//its models have the light already
 #endif
 	// draw sprites seperately, because of alpha blending
 	for (i=r_refdef.firstvisedict ; i<cl_numvisedicts ; i++)

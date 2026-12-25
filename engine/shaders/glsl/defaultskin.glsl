@@ -179,6 +179,9 @@ void main ()
 				d *= 13.0/44.0;	//a wtfery factor to approximate glquake's anorm_dots.h
 			light.rgb += d * e_light_mul;
 		#endif
+		#ifdef FTE_LIGHTMAX
+			light.rgb = min(light.rgb, vec3(e_light_max));
+		#endif
 	#else
 		light.rgb = vec3(1.0);
 	#endif

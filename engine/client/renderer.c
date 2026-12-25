@@ -3180,6 +3180,9 @@ TRACE(("dbg: R_ApplyRenderer: efrags\n"));
 #ifdef Q2CLIENT
 	CLQ2_RendererRestarted();
 #endif
+#ifdef HEXEN2
+	CLH2FX_RendererRestarted();
+#endif
 
 #ifdef SKELETALOBJECTS
 	skel_reload();
