@@ -48,6 +48,7 @@ cvar_t  cl_queueimpulses = CVARD("cl_queueimpulses", "0", "Queues unsent impulse
 cvar_t	cl_smartjump = CVARD("cl_smartjump", "1", "Makes the jump button act as +moveup when in water. This is typically quieter and faster.");
 cvar_t	cl_iDrive = CVARFD("cl_iDrive", "1", CVAR_SEMICHEAT, "Effectively releases movement keys when the opposing key is pressed. This avoids dead-time when both keys are pressed. This can be emulated with various scripts, but that's messy.");
 cvar_t	cl_run = CVARFD("cl_run", "0", CVAR_ARCHIVE, "Enables autorun, inverting the state of the +speed key. Saved with the config (Quake 2's Always Run menu option is this cvar).");
+cvar_t	cl_autoaim = CVARFD("cl_autoaim", "0", CVAR_ARCHIVE, "Auto aim: turns the view gently towards the enemy near the crosshair, whatever you aim with. 0: off, 1: low, 2: standard, 3: high. Only in games this computer runs.");
 cvar_t	cl_fastaccel = CVARD("cl_fastaccel", "1", "Begin moving at full speed instantly, instead of waiting a frame or so.");
 extern cvar_t cl_rollspeed;
 static cvar_t cl_sendchatstate = CVARD("cl_sendchatstate", "1", "Announce your chat state to the server in a privacy-violating kind of way. This allows other players to see your afk/at-console status.");
@@ -2282,6 +2283,129 @@ void CL_AngleHistoryFollow(int plnum, const vec3_t before)
 		VectorAdd(cl_anghist[plnum][i].ang, rot, cl_anghist[plnum][i].ang);
 }
 
+/*
+==============
+CL_AutoAim
+
+Turns the view gently towards the enemy near the crosshair, whatever the
+player aims with. This is the target adhesion of DOOM 3 BFG Edition's
+idAimAssist with its numbers: one step 60 times a second, at most so many
+degrees, and at most a quarter of that. The reach is BFG's by the height of
+the eyes (46 here, 68 there). Low is BFG's own strength, the others turn
+faster and reach wider. Only with the server in this process: others do not
+say who is an enemy.
+==============
+*/
+static void CL_AutoAim(int pnum, float frametime)
+{
+#ifdef HAVE_SERVER
+	static const struct
+	{
+		float step;		//degrees
+		float radius;	//how far from the line of sight a target may be
+	} levels[] = {{0, 0}, {0.6, 65}, {1.5, 87}, {3, 108}};
+	const float maxshare = 0.25, maxdist = 2000;
+	const int level = bound(0, cl_autoaim.ival, 3);
+	playerview_t *pv = &cl.playerview[pnum];
+	const int player = pv->playernum + 1;
+	vec3_t eye, angles, forward, org, point, dir, bestpoint;
+	float height, distance, along, share, score, steps, flat, yaw, pitch;
+	float bestscore = -1, bestshare = 0;
+	int number, i;
+
+	if (!level || cls.state != ca_active || cls.demoplayback || cls.netchan.remote_address.type != NA_LOOPBACK || sv.state != ss_active ||
+		cl.paused || cl.intermissionmode != IM_NONE || pv->spectator || CAM_ISLOCKED(pv) || player < 1 || player > sv.allocated_client_slots ||
+		Key_Dest_Has(kdm_menu|kdm_console|kdm_cwindows|kdm_prompt|kdm_message))
+		return;
+#ifdef HEXEN2
+	if (pv->stats[STAT_H2_CAMERAMODE])
+		return;
+#endif
+
+	VectorAdd(pv->viewangles, pv->viewanglechange, angles);
+	VectorCopy(pv->simorg, eye);
+#ifdef Q2CLIENT
+	if (cls.protocol == CP_QUAKE2)
+	{	//the server adds its own angles, and the origin is the eye's
+		q2player_state_t *ps = &cl.q2frame.seat[pnum].playerstate;
+		if (ps->pmove.pm_type != Q2PM_NORMAL)
+			return;
+		for (i = 0; i < 2; i++)
+			angles[i] += SHORT2ANGLE(ps->pmove.delta_angles[i]);
+	}
+	else
+#endif
+	{
+		if (pv->stats[STAT_HEALTH] <= 0)
+			return;
+		eye[2] += pv->viewheight;
+	}
+	angles[PITCH] -= 360*floor((angles[PITCH]+180)/360);
+	angles[ROLL] = 0;
+	AngleVectors(angles, forward, NULL, NULL);
+
+	for (number = SV_AutoAimEnemy(player, 0, org, &height); number; number = SV_AutoAimEnemy(player, number, org, &height))
+	{
+		//where it is drawn, not where the server's last frame left it. Those out of sight are not known here
+#ifdef Q2CLIENT
+		if (cls.protocol == CP_QUAKE2)
+		{
+			vec3_t o, a;
+			int m, f;
+			qboolean CLQ2_GetEntityState(int entnum, float *origin, float *angles, float *lerporigin, int *modelindex, int *frame);
+			if (!CLQ2_GetEntityState(number, o, a, org, &m, &f))
+				continue;
+		}
+		else
+#endif
+		if (number > sv.allocated_client_slots)
+		{
+			if (number >= cl.maxlerpents || !cl.lerpentssequence || cl.lerpents[number].sequence != cl.lerpentssequence)
+				continue;
+			VectorCopy(cl.lerpents[number].origin, org);
+		}
+
+		VectorCopy(org, point);
+		point[2] += height;
+		VectorSubtract(point, eye, dir);
+		distance = VectorLength(dir);
+		if (distance < 1 || distance > maxdist)
+			continue;
+
+		along = DotProduct(dir, forward)/distance;
+		if (along <= 0)
+			continue;
+
+		share = 1 - distance*sqrt(max(0, 1-along*along))/levels[level].radius;
+		if (share <= 0)
+			continue;
+
+		//mostly how directly the player looks at it, and a bit how near it is
+		score = along*0.8 + (1-distance/maxdist)*0.2;
+		if (score <= bestscore || !SV_AutoAimInSight(player, number, eye, point))
+			continue;
+
+		bestscore = score;
+		bestshare = min(share, maxshare);
+		VectorCopy(point, bestpoint);
+	}
+
+	if (bestshare <= 0)
+		return;
+
+	V_StopPitchDrift(pv);	//without mouse look the view levels itself, away from the target
+	steps = min(frametime*60, 2);	//two steps (30 fps) at most: more could swing past the target
+	VectorSubtract(bestpoint, eye, dir);
+	flat = sqrt(dir[0]*dir[0] + dir[1]*dir[1]);
+	yaw = atan2(dir[1], dir[0])*180/M_PI - angles[YAW];
+	yaw -= 360*floor((yaw+180)/360);
+	pitch = -atan2(dir[2], flat)*180/M_PI - angles[PITCH];
+
+	pv->viewanglechange[YAW] += bound(-levels[level].step, yaw, levels[level].step)*bestshare*steps;
+	pv->viewanglechange[PITCH] += bound(-levels[level].step, pitch, levels[level].step)*bestshare*steps;
+#endif
+}
+
 static void CL_AccumlateInput(int plnum, float frametime/*extra contribution*/, float framemsecs/*total accumulated*/, float cmdlag/*ms this cmd's nominal end is behind now*/)
 {
 	usercmd_t *cmd = &cl_pendingcmd[plnum];
@@ -2333,6 +2457,7 @@ static void CL_AccumlateInput(int plnum, float frametime/*extra contribution*/, 
 	if (!cmd->msec)
 		VectorClear(mousemovements[plnum]);
 	IN_Move (mousemovements[plnum], newmoves, plnum, frametime);
+	CL_AutoAim(plnum, frametime);
 	CL_ClampPitch(plnum, frametime);
 
 	/*FTESurf Patch 293: the 'v' record.  AFTER CL_ClampPitch, because until it runs
@@ -4333,6 +4458,7 @@ void CL_InitInput (void)
 	Cvar_Register (&cl_tickinput, inputnetworkcvargroup);	//FTESurf Patch 2275
 	Cvar_Register (&cl_tickinput_trace, inputnetworkcvargroup);
 	Cvar_Register (&cl_run, inputnetworkcvargroup);
+	Cvar_Register (&cl_autoaim, inputnetworkcvargroup);
 	Cvar_Register (&cl_iDrive, inputnetworkcvargroup);
 	Cvar_Register (&in_script_lapses, inputnetworkcvargroup);	/*FTESurf Patch 1646*/
 	Cvar_ForceSet (&in_script_lapses, "0");	//a launch +set of the name leaves its string behind

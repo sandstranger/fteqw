@@ -1218,6 +1218,10 @@ extern	cvar_t	sv_antilag_frac;
 extern	cvar_t	pr_ssqc_progs;
 extern	cvar_t	sv_csqcdebug;
 extern	cvar_t	spawn;
+//sv_user.c, for the auto aim of a player in this process (CL_AutoAim)
+int SV_AutoAimEnemy(int player, int number, vec3_t origin, float *height);
+qboolean SV_AutoAimInSight(int player, int number, vec3_t from, vec3_t to);
+
 extern	cvar_t	teamplay;
 extern	cvar_t	deathmatch;
 extern	cvar_t	coop;
@@ -1431,6 +1435,7 @@ void *SVQ2RR_GetGameAPI(void *GetGameAPI, void *fteimport);
 qboolean SVQ2RR_Active(void);
 void SVQ2RR_PrepFrame(void);
 void SVQ2RR_SetLevelTransition(qboolean transition);
+int SVQ2_AutoAimEnemy(int player, int number, float *height);	//svq2_game.c: see SV_AutoAimEnemy
 void SVQ2RR_ExtendedStats(struct q2edict_s *ent, short *out32);
 void SVQ2RR_ExtendedPmove(struct q2edict_s *ent, q2expmove_state_t *out);
 void SVQ2RR_EntityExtras(struct q2edict_s *ent, q2entityex_t *out);

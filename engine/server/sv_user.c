@@ -12994,4 +12994,92 @@ void SV_ClientThink (void)
 		SV_AirMove ();
 }
 
+/*
+=================
+SV_AutoAimEnemy
+
+For the auto aim of a player in this process (CL_AutoAim): the next living
+creature hostile to him after this entity number, 0 when there are no more.
+Every monster is, asleep or not, but those a player made or won over (Hexen II's
+summoned imps, the Horn of Conjuring's monsters) are friends, and Hexen II's fish
+are scenery: they can't attack. Bots are enemies in deathmatch, unless they are on his team. "height" is how far above the origin
+to aim. What Quake II's game says, see SVQ2_AutoAimEnemy.
+=================
+*/
+int SV_AutoAimEnemy(int player, int number, vec3_t origin, float *height)
+{
+	static const char *const masters[] = {"owner", "controller", "charmer"};
+	size_t i;
+
+	if (sv.state != ss_active)
+		return 0;
+#ifdef Q2SERVER
+	if (svs.gametype == GT_QUAKE2)
+	{
+		VectorClear(origin);
+		return SVQ2_AutoAimEnemy(player, number, height);
+	}
+#endif
+	if (svs.gametype != GT_PROGS || !svprogfuncs)
+		return 0;
+
+	while (++number < sv.world.num_edicts)
+	{
+		edict_t *ent = EDICT_NUM_PB(svprogfuncs, number);
+		if (!ent || ED_ISFREE(ent) || number == player || ent->v->health <= 0 || !ent->v->takedamage || ent->v->deadflag || !ent->v->modelindex ||
+			ent->v->solid == SOLID_NOT || ent->v->solid == SOLID_TRIGGER)
+			continue;
+
+		if (number <= sv.allocated_client_slots)
+		{
+			client_t *bot = &svs.clients[number-1];
+			if (!deathmatch.ival || bot->protocol != SCP_BAD || bot->state != cs_spawned || bot->spectator ||
+				(teamplay.ival && *bot->team && !strcmp(bot->team, svs.clients[player-1].team)))
+				continue;
+		}
+		else
+		{
+			if (!((int)ent->v->flags & FL_MONSTER))
+				continue;
+			for (i = 0; i < countof(masters); i++)
+			{
+				eval_t *master = svprogfuncs->GetEdictFieldValue(svprogfuncs, ent, masters[i], ev_entity, NULL);
+				if (master && master->edict)
+				{
+					int n = NUM_FOR_EDICT(svprogfuncs, PROG_TO_EDICT(svprogfuncs, master->edict));
+					if (n >= 1 && n <= sv.allocated_client_slots)
+						break;
+				}
+			}
+			if (i < countof(masters))
+				continue;
+#ifdef HEXEN2
+			if (progstype == PROG_H2 && !strcmp(PR_GetString(svprogfuncs, ent->v->classname), "monster_fish"))
+				continue;
+#endif
+		}
+
+		VectorCopy(ent->v->origin, origin);
+		*height = ent->v->mins[2] + (ent->v->maxs[2] - ent->v->mins[2])*0.6;
+		return number;
+	}
+	return 0;
+}
+
+//whether a shot of this player from here gets to there, or to this creature
+qboolean SV_AutoAimInSight(int player, int number, vec3_t from, vec3_t to)
+{
+	trace_t tr;
+#ifdef Q2SERVER
+	if (svs.gametype == GT_QUAKE2)
+	{
+		tr = WorldQ2_Move(&sv.world, from, vec3_origin, vec3_origin, to, Q2CONTENTS_SOLID|Q2CONTENTS_MONSTER|Q2CONTENTS_WINDOW|Q2CONTENTS_DEADMONSTER,
+			(q2edict_t*)((char*)ge->edicts + ge->edict_size*player));
+		return tr.fraction >= 1 || tr.ent == (void*)((char*)ge->edicts + ge->edict_size*number);
+	}
+#endif
+	tr = World_Move(&sv.world, from, vec3_origin, vec3_origin, to, MOVE_NORMAL, (wedict_t*)EDICT_NUM_PB(svprogfuncs, player));
+	return tr.fraction >= 1 || tr.ent == (void*)EDICT_NUM_PB(svprogfuncs, number);
+}
+
 #endif

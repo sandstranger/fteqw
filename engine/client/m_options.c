@@ -389,6 +389,22 @@ void M_Menu_Options_f (void)
 		NULL
 	};
 
+	static const char *autoaimopts[] = {
+		"Off",
+		"Low",
+		"Standard",
+		"High",
+		NULL
+	};
+	static const char *autoaimvals[] = {
+		"0",
+		"1",
+		"2",
+		"3",
+		NULL
+	};
+	extern cvar_t cl_autoaim;
+
 	extern cvar_t cfg_save_auto;
 	menubulk_t bulk[] = {
 		MB_CONSOLECMD("Save all settings", "cfg_save\n", "Writes changed settings out to a config file."),
@@ -404,6 +420,7 @@ void M_Menu_Options_f (void)
 		MB_COMBOCVAR("FOV Mode", scr_fov_mode, fovmodes, fovmodevalues, NULL),
 		MB_SLIDER("Field of View", scr_fov, 70, 360, 5, NULL),
 		MB_SLIDER("Mouse Speed", sensitivity, 1, 25, 0.2, NULL),
+		MB_COMBOCVAR("Auto Aim", cl_autoaim, autoaimopts, autoaimvals, "Turns the view gently towards the enemy near the crosshair."),
 		MB_SLIDER("Crosshair", crosshair, 0, 22, 1, NULL), // move this to hud setup?
 		MB_CHECKBOXFUNC("Always Run", M_Options_AlwaysRun, 0, "Set movement to run at fastest speed by default."),
 		MB_CHECKBOXFUNC("Invert Mouse", M_Options_InvertMouse, 0, "Invert vertical mouse movement."),

@@ -26,9 +26,11 @@ game_export_t	*ge;
 int svq2_maxclients;
 
 dllhandle_t *q2gamedll;
+static int (*q2autoaimisenemy)(q2edict_t *ent, q2edict_t *player);	//the app's libraries have it, others needn't
 void SVQ2_UnloadGame (void)
 {
 	ge = NULL;
+	q2autoaimisenemy = NULL;
 #ifdef HAVE_CLIENT
 	CLQ2CG_LibraryUnloading();	//the rerelease's cgame is in the same library
 #endif
@@ -148,6 +150,7 @@ void *SVQ2_GetGameAPI (void *parms)
 			q2gamedll = Sys_LoadLibrary(name, funcs);
 			if (q2gamedll)
 			{
+				q2autoaimisenemy = Sys_GetAddressForName(q2gamedll, "AutoAim_IsEnemy");
 				if (Sys_GetAddressForName(q2gamedll, "GetCGameAPI"))	//the rerelease's (KEX) game, API 2023: run through svq2_rerelease.c
 					ret = SVQ2RR_GetGameAPI((void*)GetGameAPI, parms);
 				else
@@ -159,6 +162,7 @@ void *SVQ2_GetGameAPI (void *parms)
 
 				Sys_CloseLibrary(q2gamedll);
 				q2gamedll = 0;
+				q2autoaimisenemy = NULL;
 			}
 		}
 	}
@@ -996,6 +1000,45 @@ cvar_t *VARGS Q2Cvar_ForceSet (const char *var_name, const char *value)
 }
 
 //==============================================
+
+/*
+===============
+SVQ2_AutoAimEnemy
+
+SV_AutoAimEnemy for Quake II. Only the game knows its friends (the marines of
+the prisons, actors: AI_GOOD_GUY) and bots, so it is asked: AutoAim_IsEnemy in
+the app's third_party/yquake2/src/main/jni/autoaim.c, built into each of its
+games. Of others' libraries every living monster is an enemy, but the marines.
+===============
+*/
+int SVQ2_AutoAimEnemy(int player, int number, float *height)
+{
+	if (!ge)
+		return 0;
+
+	while (++number < ge->num_edicts)
+	{
+		q2edict_t *ent = (q2edict_t*)((char*)ge->edicts + ge->edict_size*number);
+		if (!ent->inuse || number == player || (ent->svflags & (SVF_NOCLIENT|SVF_DEADMONSTER)) || ent->solid == Q2SOLID_NOT || ent->solid == Q2SOLID_TRIGGER)
+			continue;
+
+		if (q2autoaimisenemy)
+		{
+			if (!q2autoaimisenemy(ent, (q2edict_t*)((char*)ge->edicts + ge->edict_size*player)))
+				continue;
+		}
+		else
+		{
+			const char *model = (ent->s.modelindex > 0 && ent->s.modelindex < Q2MAX_MODELS)?sv.strings.configstring[Q2CS_MODELS+ent->s.modelindex]:NULL;
+			if (!(ent->svflags & SVF_MONSTER) || (model && strstr(model, "monsters/insane/")))
+				continue;
+		}
+
+		*height = ent->mins[2] + (ent->maxs[2] - ent->mins[2])*0.6;
+		return number;
+	}
+	return 0;
+}
 
 /*
 ===============

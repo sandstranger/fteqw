@@ -2307,6 +2307,7 @@ static menuaction_s s_options_customize_options_action;
 static menuaction_s s_options_customize_joy_action;
 static menuslider_s s_options_sensitivity_slider;
 static menulist_s s_options_freelook_box;
+static menulist_s s_options_autoaim_box;
 static menulist_s s_options_alwaysrun_box;
 static menulist_s s_options_invertmouse_box;
 static menulist_s s_options_lookstrafe_box;
@@ -2377,8 +2378,15 @@ FreeLookFunc(void *unused)
 }
 
 static void
+AutoAimFunc(void *unused)
+{
+	Cvar_SetValue("cl_autoaim", s_options_autoaim_box.curvalue);
+}
+
+static void
 ControlsSetMenuItemValues(void)
 {
+	s_options_autoaim_box.curvalue = ClampCvar(0, 3, Cvar_VariableValue("cl_autoaim"));
 	s_options_oggshuffle_box.curvalue = Cvar_VariableValue("ogg_shuffle");
 	s_options_oggenable_box.curvalue = (Cvar_VariableValue("ogg_enable") != 0);
 	s_options_quality_list.curvalue = (Cvar_VariableValue("s_openal") == 0);
@@ -2548,6 +2556,11 @@ Options_MenuInit(void)
 		"openal", "sdl", NULL
 	};
 
+	static const char *autoaim_names[] =
+	{
+		"off", "low", "standard", "high", NULL
+	};
+
 	static const char *yesno_names[] =
 	{
 		"no",
@@ -2660,6 +2673,13 @@ Options_MenuInit(void)
 	s_options_freelook_box.generic.callback = FreeLookFunc;
 	s_options_freelook_box.itemnames = yesno_names;
 
+	s_options_autoaim_box.generic.type = MTYPE_SPINCONTROL;
+	s_options_autoaim_box.generic.x = 0;
+	s_options_autoaim_box.generic.y = (y += 10);
+	s_options_autoaim_box.generic.name = "auto aim";
+	s_options_autoaim_box.generic.callback = AutoAimFunc;
+	s_options_autoaim_box.itemnames = autoaim_names;
+
 	s_options_crosshair_box.generic.type = MTYPE_SPINCONTROL;
 	s_options_crosshair_box.generic.x = 0;
 	s_options_crosshair_box.generic.y = (y += 10);
@@ -2715,6 +2735,7 @@ Options_MenuInit(void)
 	Menu_AddItem(&s_options_menu, (void *)&s_options_invertmouse_box);
 	Menu_AddItem(&s_options_menu, (void *)&s_options_lookstrafe_box);
 	Menu_AddItem(&s_options_menu, (void *)&s_options_freelook_box);
+	Menu_AddItem(&s_options_menu, (void *)&s_options_autoaim_box);
 	Menu_AddItem(&s_options_menu, (void *)&s_options_crosshair_box);
 	Menu_AddItem(&s_options_menu, (void *)&s_options_crosshair_color_box);
 
