@@ -29,6 +29,29 @@ uniform vec2 e_sourcesize;
 uniform float cvar_r_taa_sharpen;
 uniform float cvar_r_taa_clip;
 uniform float cvar_r_taa_debug;
+#ifdef TAA_SPLIT
+uniform float e_time;
+// The frame goes out in the scene's own format and the history into a target of its own, 10 bits a channel holding the
+// square root of the colour (TAA_HDR: of the colour over one plus its brightest channel, so values above 1 fit).
+vec3 packhistory(vec3 c)
+{
+#ifdef TAA_HDR
+	c /= 1.0 + max(c.r, max(c.g, c.b));
+#endif
+	return sqrt(c);
+}
+vec3 readhistory(vec2 uv)
+{
+	vec3 c = texture2D(s_history, uv).rgb;
+	c *= c;
+#ifdef TAA_HDR
+	c /= max(1.0 - max(c.r, max(c.g, c.b)), 1.0 / 1024.0);
+#endif
+	return c;
+}
+#else
+#define readhistory(uv) texture2D(s_history, uv).rgb
+#endif
 
 vec3 toycocg(vec3 c)
 {
@@ -54,11 +77,11 @@ vec3 historyat(vec2 uv)
 	vec2 t0 = (c1 - 1.0) / e_sourcesize;
 	vec2 t3 = (c1 + 2.0) / e_sourcesize;
 	vec2 t12 = (c1 + w2 / w12) / e_sourcesize;
-	vec3 r = texture2D(s_history, vec2(t12.x, t0.y)).rgb * (w12.x * w0.y) +
-		texture2D(s_history, vec2(t0.x, t12.y)).rgb * (w0.x * w12.y) +
-		texture2D(s_history, t12).rgb * (w12.x * w12.y) +
-		texture2D(s_history, vec2(t3.x, t12.y)).rgb * (w3.x * w12.y) +
-		texture2D(s_history, vec2(t12.x, t3.y)).rgb * (w12.x * w3.y);
+	vec3 r = readhistory(vec2(t12.x, t0.y)) * (w12.x * w0.y) +
+		readhistory(vec2(t0.x, t12.y)) * (w0.x * w12.y) +
+		readhistory(t12) * (w12.x * w12.y) +
+		readhistory(vec2(t3.x, t12.y)) * (w3.x * w12.y) +
+		readhistory(vec2(t12.x, t3.y)) * (w12.x * w3.y);
 	float w = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
 	return max(r / w, vec3(0.0));
 }
@@ -110,8 +133,8 @@ void main ()
 			a = 1.0;
 		else if (d > e_taaparams.z && far.w > 0.0)
 		{	// only for distant pixels: on near textured ground a chance colour match would pick the wrong one
-			float en = length(toycocg(texture2D(s_history, pn).rgb) - yc);
-			float ef = length(toycocg(texture2D(s_history, pf).rgb) - yc);
+			float en = length(toycocg(readhistory(pn)) - yc);
+			float ef = length(toycocg(readhistory(pf)) - yc);
 			if (ef < en)
 				prevtc = pf;
 		}
@@ -135,11 +158,18 @@ void main ()
 
 	// optional: give back some of the softness the blend takes
 	res += (cur - fromycocg(m1)) * cvar_r_taa_sharpen;
-	gl_FragColor = vec4(max(res, vec3(0.0)), 1.0);
+	res = max(res, vec3(0.0));
+	gl_FragColor = vec4(res, 1.0);
+#ifdef TAA_SPLIT
+// rounded up or down by chance, another way each frame: rounded to the nearest, a small weight of the new frame never
+// moved the history the last few steps
+	float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy + 5.588238 * floor(fract(e_time) * 61.0), vec2(0.06711056, 0.00583715))));
+	fte_fragdata1 = vec4(packhistory(res) + (dither - 0.5) / 1023.0, 1.0);
+#endif
 	if (cvar_r_taa_debug > 0.0)
 	{	// diagnostic: 1 = how far the reprojected history is from this frame (x8); 2 = the motion in pixels (r/g, /8)
 		if (cvar_r_taa_debug < 1.5)
-			gl_FragColor.rgb = abs(texture2D(s_history, prevtc).rgb - cur) * 8.0;
+			gl_FragColor.rgb = abs(readhistory(prevtc) - cur) * 8.0;
 		else
 			gl_FragColor.rgb = vec3(abs(prevtc - tc) * e_sourcesize / 8.0, 0.0);
 	}

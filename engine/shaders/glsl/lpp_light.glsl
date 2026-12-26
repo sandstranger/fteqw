@@ -38,8 +38,8 @@ void main ()
 	vec2 gc = (1.0 + fc) / 2.0;
 	float depth = texture2D(s_t0, gc).r;
 	vec4 data = texture2D(s_t1, gc);
-	vec3 norm = data.xyz;
-	float spec_exponent = data.a;
+	vec3 norm = data.xyz * 2.0 - 1.0;
+	float spec_exponent = data.a * FTE_SPECULAR_EXPONENT;
 
 	/* calc where the wall that generated this sample came from */
 	vec3 worldPos	= calcLightWorldPos(fc, depth);

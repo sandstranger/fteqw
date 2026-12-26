@@ -8106,9 +8106,11 @@ static qboolean Sh_CrepMake(crepview_t *cv, dlight_t **dls, vec3_t *colours, int
 	//FTESurf: tile gpus: the rays are the mask smeared over a hundred taps towards the sun, as smooth as the mask: worked
 	//out at the mask's size (a sixteenth of the pixels at r_sun_crepuscular_scale 0.25) in a target of their own, while the
 	//mask's pass is still the one bound (no pass of the scene in between), and that target is added onto the scene with
-	//one tap a pixel. Half floats where the gpu draws into them, so nothing above 1 is cut whatever the scene holds; else
-	//10 or 8 bits, where the scene has no more than that to add the rays to (the sum is cut at 1 there anyway).
-	if (sh_config.texfmt[PTI_RGBA16F] && (!gl_config.gles || gl_config.ext_color_buffer_half_float))
+	//one tap a pixel. Floats where the gpu draws into them (gles: packed ones), so nothing above 1 is cut whatever the scene
+	//holds; else 10 or 8 bits, where the scene has no more than that to add the rays to (the sum is cut at 1 there anyway).
+	if (gl_config.gles)
+		raysfmt = GLBE_RenderTargetFormat(PTI_RGBA16F);
+	else if (sh_config.texfmt[PTI_RGBA16F])
 		raysfmt = PTI_RGBA16F;
 	else if (sh_config.texfmt[PTI_A2BGR10] && (!gl_config.gles || gl_config.glversion >= 3))
 		raysfmt = PTI_A2BGR10;

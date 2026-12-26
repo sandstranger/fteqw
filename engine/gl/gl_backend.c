@@ -3459,6 +3459,17 @@ qboolean GLBE_TileRenderer(void)
 	return gl_config.gles && gl_config.ext_framebuffer_objects;
 }
 
+//gles: no render target is RGBA16F. 8 bytes a pixel are written and read back in every pass of a tile gpu; R11G11B10F keeps
+//the values above 1 in 4 (no alpha, nothing below 0), 10 or 8 bits a channel stand in where it cannot be drawn into.
+uploadfmt_t GLBE_RenderTargetFormat(uploadfmt_t fmt)
+{
+	if (fmt != PTI_RGBA16F || !gl_config.gles)
+		return fmt;
+	if (sh_config.texfmt[PTI_B10G11R11F] && gl_config.ext_color_buffer_float)
+		return PTI_B10G11R11F;
+	return (sh_config.texfmt[PTI_A2BGR10] && gl_config.glversion >= 3) ? PTI_A2BGR10 : PTI_RGBA8;
+}
+
 static struct bependingclear_s *GLBE_PendingClear(int fbo)
 {
 	unsigned int i;
@@ -3475,7 +3486,7 @@ static void GLBE_DropPendingClear(struct bependingclear_s *pc)
 
 static void GLBE_DoInvalidate(GLenum target, qboolean defaultfb, unsigned int which)
 {
-	GLenum att[3];
+	GLenum att[4];
 	int n = 0;
 	if (!which || !gl_config.fbo_invalidate)
 		return;
@@ -3490,6 +3501,7 @@ static void GLBE_DoInvalidate(GLenum target, qboolean defaultfb, unsigned int wh
 	else
 	{
 		if (which & BEPASS_COLOUR)	att[n++] = GL_COLOR_ATTACHMENT0_EXT;
+		if (which & BEPASS_COLOUR1)	att[n++] = GL_COLOR_ATTACHMENT1_EXT;
 		if (which & BEPASS_DEPTH)	att[n++] = GL_DEPTH_ATTACHMENT_EXT;
 		if (which & BEPASS_STENCIL)	att[n++] = GL_STENCIL_ATTACHMENT_EXT;
 	}
@@ -3795,10 +3807,15 @@ void GLBE_PassStats_Print(void)
 //returns what was allocated, so the image can say it (gles3.0 cannot be asked: no glGetTexLevelParameteriv)
 static uploadfmt_t GLBE_TexImageRenderTarget(int w, int h, qboolean fp16, qboolean srgb)
 {
-	if (fp16 && (!gl_config.gles || gl_config.ext_color_buffer_half_float))
+	if (fp16 && !gl_config.gles)
 	{
-		qglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, gl_config.gles?GL_HALF_FLOAT:GL_FLOAT, NULL);
+		qglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, NULL);
 		return PTI_RGBA16F;
+	}
+	else if (fp16 && GLBE_RenderTargetFormat(PTI_RGBA16F) == PTI_B10G11R11F)
+	{
+		qglTexImage2D(GL_TEXTURE_2D, 0, GL_R11F_G11F_B10F, w, h, 0, GL_RGB, GL_FLOAT, NULL);
+		return PTI_B10G11R11F;
 	}
 	else if (srgb)
 	{
@@ -4278,7 +4295,7 @@ static qboolean MSAA_RenewTexture(texid_t tex, GLenum attachment)
 		if (isdepth)
 			GLBE_TexImageDepth(tex->width, tex->height);
 		else
-			tex->format = GLBE_TexImageRenderTarget(tex->width, tex->height, tex->format == PTI_RGBA16F, tex->format == PTI_RGBA8_SRGB);
+			tex->format = GLBE_TexImageRenderTarget(tex->width, tex->height, tex->format == PTI_RGBA16F || tex->format == PTI_B10G11R11F, tex->format == PTI_RGBA8_SRGB);
 		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
 		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
 		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -12252,9 +12269,11 @@ static qboolean GLBE_GenerateBatchTextures(batch_t *batch, shader_t *bs)
 			shaderstate.tex_ripplemap[r_refdef.recurse]->width = r_refdef.pxrect.width;
 			shaderstate.tex_ripplemap[r_refdef.recurse]->height = r_refdef.pxrect.height;
 			GL_MTBind(0, GL_TEXTURE_2D, shaderstate.tex_ripplemap[r_refdef.recurse]);
-			//RGBA16F is only colour-renderable on gles3 with EXT_color_buffer_half_float, and does not exist on gles2:
-			//an incomplete fbo there dropped every ripple. 8-bit unorm keeps the waves (clamped) instead.
-			if (!gl_config.gles || gl_config.ext_color_buffer_half_float)
+			//gles: packed floats where the gpu draws into them (the waves are added up, never below 0), else 8-bit unorm keeps
+			//the waves (clamped): an incomplete fbo dropped every ripple.
+			if (GLBE_RenderTargetFormat(PTI_RGBA16F) == PTI_B10G11R11F)
+				qglTexImage2D(GL_TEXTURE_2D, 0, GL_R11F_G11F_B10F, r_refdef.pxrect.width, r_refdef.pxrect.height, 0, GL_RGB, GL_FLOAT, NULL);
+			else if (!gl_config.gles)
 				qglTexImage2D(GL_TEXTURE_2D, 0, /*(gl_config.glversion>3.1)?GL_RGBA8_SNORM:*/GL_RGBA16F, r_refdef.pxrect.width, r_refdef.pxrect.height, 0, GL_RGBA, GL_HALF_FLOAT, NULL);
 			else
 				qglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, r_refdef.pxrect.width, r_refdef.pxrect.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
@@ -17848,7 +17867,7 @@ void GLBE_DrawLightPrePass(void)
 	{
 		static const char *defualtfmts[countof(shaderstate.tex_gbuf)] =
 			//depth,	normals,	difflight,	speclight
-			{"depth",	"rgba16f",	"rgba16f",	"rgba8",	"", "", "", ""};
+			{"depth",	"rgba8",	"rgba16f",	"rgba8",	"", "", "", ""};
 
 		checkglerror();
 
@@ -17873,14 +17892,16 @@ void GLBE_DrawLightPrePass(void)
 			}
 			else if (!strcmp(var->string, "rgba16f"))
 			{
-				if (gl_config_gles)
-				{	//gles3
+				if (!gl_config_gles)
 					ifmt = GL_RGBA16F;
-					dfmt = GL_RGBA;
-					dtype = GL_HALF_FLOAT;
+				else if (GLBE_RenderTargetFormat(PTI_RGBA16F) == PTI_B10G11R11F)
+				{
+					ifmt = GL_R11F_G11F_B10F;
+					dfmt = GL_RGB;
+					dtype = GL_FLOAT;
 				}
 				else
-					ifmt = GL_RGBA16F;
+					ifmt = GL_RGBA;
 			}
 //			else if (!strcmp(var->string, "rgba8s"))
 //				ifmt = GL_RGBA8_SNORM;
@@ -18085,7 +18106,7 @@ static qboolean GLBE_DrawSkyroomScaled(shader_t *skyshader)
 		gl_config.glversion >= 3 && sh_config.texfmt[PTI_RGBA8_SRGB])
 		ifmt = GL_SRGB8_ALPHA8_EXT;	//FTESurf: as the scene there (R_SceneLinear8Bits): linear light in sRGB's 8 bits, half a float's bytes
 	else if (((r_refdef.flags & RDF_SCENEGAMMA) || r_hdr_framebuffer.ival || (vid.flags & (VID_SRGBAWARE|VID_FP16))) && sh_config.texfmt[PTI_RGBA16F])
-		ifmt = GL_RGBA16F;
+		ifmt = !gl_config.gles ? GL_RGBA16F : GLBE_RenderTargetFormat(PTI_RGBA16F) == PTI_B10G11R11F ? GL_R11F_G11F_B10F : GL_RGBA;	//as the scene there
 	else
 		ifmt = GL_RGBA;
 
@@ -18101,7 +18122,7 @@ static qboolean GLBE_DrawSkyroomScaled(shader_t *skyshader)
 		shaderstate.tex_skyroom->height = h;
 		be_skyroomifmt = ifmt;
 		GL_MTBind(0, GL_TEXTURE_2D, shaderstate.tex_skyroom);
-		qglTexImage2D(GL_TEXTURE_2D, 0, ifmt, w, h, 0, GL_RGBA, (ifmt == GL_RGBA16F) ? GL_FLOAT :
+		qglTexImage2D(GL_TEXTURE_2D, 0, ifmt, w, h, 0, (ifmt == GL_R11F_G11F_B10F) ? GL_RGB : GL_RGBA, (ifmt == GL_RGBA16F || ifmt == GL_R11F_G11F_B10F) ? GL_FLOAT :
 			(ifmt == GL_RGB10_A2) ? GL_UNSIGNED_INT_2_10_10_10_REV : GL_UNSIGNED_BYTE, NULL);	//gles3 pairs each sized format with its own type
 		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);

@@ -122,7 +122,7 @@ static fbostate_t fbo_postproc_cube;
 /*FTESurf Patch 2183: temporal anti-aliasing, r_taa (OpenGL).
 
   Each frame the main view's projection is offset by a sub-pixel amount (an 8-step Halton pattern), and a pass right after
-  the scene resolve blends the new frame into the previous output (two RGBA16F targets, alternated). The previous output is
+  the scene resolve blends the new frame into the previous output (two targets, alternated). The previous output is
   found per pixel by reprojecting its depth with last frame's camera (one matrix: this frame's UNJITTERED clip space to
   last frame's, built in double from the two cameras), and it is clipped to this frame's colours around the pixel
   (variance clipping in YCoCg) so moving and uncovered things do not ghost. The viewmodel (window depth under
@@ -133,6 +133,9 @@ static fbostate_t fbo_postproc_cube;
 extern cvar_t r_taa, r_taa_blend, r_taa_jitter, r_taa_reset, r_taa_motion;
 float r_taa_reproj[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};	//SP_M_TAAREPROJ
 float r_taa_params[4];											//SP_E_TAAPARAMS
+//what the history holds: the frame itself (it is the output too), or beside an output in the scene's own format the square
+//root of linear light, or of colours that go above 1
+enum {TAAK_OUTPUT, TAAK_LINEAR, TAAK_HDR, TAAK_NUM};
 float r_taa_reprojfar[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};	//SP_M_TAAREPROJFAR
 static struct
 {
@@ -153,9 +156,10 @@ static struct
 	const model_t *world;
 	qboolean lw2view;
 	qboolean valid;
+	int kind;					//TAAK_*, of the history
 	unsigned int seq, parity;
 	fbostate_t fbo;
-	shader_t *shader[2];		//writes target N, reads the other as its history
+	shader_t *shader[TAAK_NUM][2];	//writes target N, reads the other as its history
 } taa;
 /*FTESurf Patch 2278: r_taa_stats -- whether the pass runs and keeps its history, since the last call*/
 enum {TAAR_FIRST, TAAR_SIZE, TAAR_MAP, TAAR_GAP, TAAR_LW2, TAAR_JUMP, TAAR_MATRIX, TAAR_NUM};
@@ -271,12 +275,16 @@ static void R_TAA_SetupView(void)
 	r_refdef.m_projection_view[8] += taa.jx;
 	r_refdef.m_projection_view[9] += taa.jy;
 }
-static shader_t *R_TAA_Shader(unsigned int parity)
+static shader_t *R_TAA_Shader(int kind, unsigned int parity)
 {
-	if (!taa.shader[parity])
-		taa.shader[parity] = R_RegisterShader(parity ? "fte_taa1" : "fte_taa0", SUF_NONE, va(
+	static const char *defines[TAAK_NUM] = {"", "#TAA_SPLIT", "#TAA_SPLIT#TAA_HDR"};
+	char name[32];
+	if (taa.shader[kind][parity])
+		return taa.shader[kind][parity];
+	Q_snprintfz(name, sizeof(name), kind ? "fte_taa%u_%i" : "fte_taa%u", parity, kind);
+	taa.shader[kind][parity] = R_RegisterShader(name, SUF_NONE, va(
 			"{\n"
-				"program ftesurf_taa\n"
+				"program ftesurf_taa%s\n"
 				"affine\n"
 				"{\n"
 					"map $sourcecolour\n"
@@ -288,17 +296,19 @@ static shader_t *R_TAA_Shader(unsigned int parity)
 				"{\n"
 					"map $rt:rt/$taa%u\n"
 				"}\n"
-			"}\n", !parity));
-	return taa.shader[parity];
+			"}\n", defines[kind], !parity));
+	return taa.shader[kind][parity];
 }
 static qboolean R_RTFormatRenderable(uploadfmt_t fmt);
-//the pass: right after the scene resolve, before any other post-processing. Returns the blended frame (RGB10A2 or RGBA16F).
+//the pass: right after the scene resolve, before any other post-processing. Returns the blended frame (RGB10A2, or the
+//scene's own format; RGBA16F on desktop gl).
 static texid_t R_TAA_Pass(texid_t sourcetex, texid_t sourcedepth, qboolean lw2view)
 {
 	unsigned int w = sourcetex->width, h = sourcetex->height, parity = taa.parity & 1;
 	shader_t *sh;
-	texid_t out;
+	texid_t out, targets[2];
 	uploadfmt_t fmt;
+	int kind = TAAK_OUTPUT;
 	vec3_t moved;
 	qboolean reset;
 	double inv[16], r[16];
@@ -310,22 +320,35 @@ static texid_t R_TAA_Pass(texid_t sourcetex, texid_t sourcedepth, qboolean lw2vi
 	}
 	//the history (and this frame's result): a scene in display space (8 or 10 bits unorm, gamma encoded) keeps 10 bits,
 	//4 bytes a pixel - a blend of r_taa_blend 0.1 a frame stays within about one 8-bit level of where half floats put
-	//it. Linear light (an sRGB scene) and float scenes keep half floats: 10 linear bits band the darks, and 8 bits or
-	//packed floats stop the blend several levels short of the picture.
-	fmt = (sourcetex->format == PTI_RGBA8 || sourcetex->format == PTI_RGBX8 || sourcetex->format == PTI_BGRA8 ||
-		sourcetex->format == PTI_BGRX8 || sourcetex->format == PTI_A2BGR10) && R_RTFormatRenderable(PTI_A2BGR10) ? PTI_A2BGR10 : PTI_RGBA16F;
+	//it. Linear light (an sRGB scene) and float scenes keep half floats on desktop gl: 10 linear bits band the darks, and 8
+	//bits or packed floats stop the blend several levels short of the picture. On gles the output is in the scene's format
+	//there and the history beside it in 10 bits of the colour's square root, dithered (TAAK_LINEAR, TAAK_HDR): 4 bytes a
+	//pixel each, half of what the half floats read in the next frame and in the passes after this one.
+	if (sourcetex->format == PTI_RGBA8 || sourcetex->format == PTI_RGBX8 || sourcetex->format == PTI_BGRA8 ||
+		sourcetex->format == PTI_BGRX8 || sourcetex->format == PTI_A2BGR10)
+		fmt = R_RTFormatRenderable(PTI_A2BGR10) ? PTI_A2BGR10 : gl_config.gles ? PTI_RGBA8 : PTI_RGBA16F;
+	else if (gl_config.gles && R_RTFormatRenderable(PTI_A2BGR10))
+	{
+		fmt = PTI_A2BGR10;
+		kind = (sourcetex->format == PTI_B10G11R11F) ? TAAK_HDR : TAAK_LINEAR;
+	}
+	else
+		fmt = PTI_RGBA16F;
 	//both targets first: the shader maps the other one by name
 	R2D_RT_Configure(parity ? "rt/$taa0" : "rt/$taa1", w, h, fmt, RT_IMAGEFLAGS);
-	out = R2D_RT_Configure(parity ? "rt/$taa1" : "rt/$taa0", w, h, fmt, RT_IMAGEFLAGS);
-	sh = R_TAA_Shader(parity);
+	targets[0] = targets[1] = R2D_RT_Configure(parity ? "rt/$taa1" : "rt/$taa0", w, h, fmt, RT_IMAGEFLAGS);
+	if (kind != TAAK_OUTPUT && TEXVALID(targets[1]))
+		targets[0] = R2D_RT_Configure("rt/$taaout", w, h, sourcetex->format, RT_IMAGEFLAGS);
+	out = targets[0];
+	sh = R_TAA_Shader(kind, parity);
 	if (!TEXVALID(out) || !sh || !sh->prog)
 	{
 		taastats.skipwhy = "its shader or target could not be made";
 		return sourcetex;
 	}
 	VectorSubtract(r_refdef.vieworg, taa.prevorg, moved);
-	if (!taa.valid)
-		why = TAAR_FIRST;
+	if (!taa.valid || taa.kind != kind)
+		why = TAAR_FIRST;	//(another kind: the history holds something else)
 	else if (taa.w != (int)w || taa.h != (int)h)
 		why = TAAR_SIZE;
 	else if (taa.world != cl.worldmodel || taa.map_serial != r_map_serial)
@@ -367,8 +390,8 @@ static texid_t R_TAA_Pass(texid_t sourcetex, texid_t sourcedepth, qboolean lw2vi
 	if (R2D_Flush)
 		R2D_Flush();
 	GLBE_FBO_Sources(sourcetex, sourcedepth);
-	oldfbo = GLBE_FBO_Update(&taa.fbo, 0, &out, 1, r_nulltex, w, h, 0);
-	GLBE_InvalidateAttachments(BEPASS_COLOUR);	//a full-target pass: nothing to load from memory
+	oldfbo = GLBE_FBO_Update(&taa.fbo, 0, targets, (kind != TAAK_OUTPUT) ? 2 : 1, r_nulltex, w, h, 0);
+	GLBE_InvalidateAttachments(BEPASS_COLOUR | ((kind != TAAK_OUTPUT) ? BEPASS_COLOUR1 : 0));	//a full-target pass: nothing to load from memory
 	qglViewport(0, 0, w, h);
 	R2D_ScalePic(0, 0, vid.fbvwidth, vid.fbvheight, sh);
 	if (R2D_Flush)
@@ -387,6 +410,7 @@ static texid_t R_TAA_Pass(texid_t sourcetex, texid_t sourcedepth, qboolean lw2vi
 	taa.h = h;
 	taa.world = cl.worldmodel;
 	taa.lw2view = lw2view;
+	taa.kind = kind;
 	taa.valid = true;
 	taa.parity ^= 1;
 	taastats.passes++;	//Patch 2278
@@ -623,7 +647,7 @@ void GL_InitSceneProcessingShaders (void)
 		GL_InitSceneProcessingShaders_WaterWarp();
 	}
 
-	taa.shader[0] = taa.shader[1] = NULL;	//FTESurf Patch 2183
+	memset(taa.shader, 0, sizeof(taa.shader));	//FTESurf Patch 2183
 	taa.valid = false;
 	speedblur_shader = NULL;
 	memset(&speedblur, 0, sizeof(speedblur));	//FTESurf Patch 2276
@@ -3544,8 +3568,8 @@ static qboolean R_RTFormatRenderable(uploadfmt_t fmt)
 		return true;
 	switch(fmt)
 	{
-	case PTI_RGBA16F:
-		return gl_config.ext_color_buffer_half_float;
+	case PTI_RGBA16F:	//never on gles: 8 bytes a pixel in every pass (GLBE_RenderTargetFormat)
+		return false;
 	case PTI_RGBA32F:
 	case PTI_B10G11R11F:
 		return gl_config.ext_color_buffer_float;
@@ -3604,6 +3628,8 @@ texid_t R_RenderPostProcess (texid_t sourcetex, texid_t sourcedepth, int type, s
 			// Keep the graded scene precise through exposure; never expand an 8-bit grade.
 			if (R_RTFormatRenderable(PTI_RGBA16F) && (sourcetex->format == PTI_RGBA16F || sourcetex->format == PTI_RGBA32F))
 				fmt = PTI_RGBA16F;	//a float scene stays float
+			else if (gl_config.gles && sourcetex->format == PTI_B10G11R11F && R_RTFormatRenderable(PTI_B10G11R11F))
+				fmt = PTI_B10G11R11F;	//and a packed one packed (gles has no other)
 			else if (R_SceneLinear8Bits())
 				fmt = PTI_RGBA8_SRGB;
 			else if (((r_refdef.flags & RDF_SCENEGAMMA) || shader == scenepp_gamma) && R_SceneGammaTenBits())
@@ -4589,7 +4615,7 @@ void GLR_RenderView (void)
 		fmt = PTI_RGBA8;
 		if (r_hdr_framebuffer.ival < 0)
 		{	//cvar change handler will set ival negative if it matches a known format name, doesn't mean its supported.
-			fmt = -r_hdr_framebuffer.ival;
+			fmt = GLBE_RenderTargetFormat(-r_hdr_framebuffer.ival);
 			if (fmt >= PTI_FIRSTCOMPRESSED || !R_RTFormatRenderable(fmt))
 				fmt = PTI_RGB565;
 		}

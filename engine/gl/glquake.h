@@ -1275,10 +1275,12 @@ extern void (APIENTRY *qglProgramBinary)(GLuint program, GLenum binaryFormat, co
 #define BEPASS_DEPTH		2u
 #define BEPASS_STENCIL		4u
 #define BEPASS_ALL			(BEPASS_COLOUR|BEPASS_DEPTH|BEPASS_STENCIL)
+#define BEPASS_COLOUR1		8u	//a framebuffer object's second colour target (invalidating only)
 void GLBE_InvalidateAttachments(unsigned int which);		//contents of the bound framebuffer's attachments are not needed any more
 void GLBE_DeferFullClear(unsigned int which, float r, float g, float b, float a);	//clear the bound fbo when the first real work hits it
 void GLBE_FlushPendingClear(void);							//issue a deferred clear now if its fbo is bound
 void GL_DepthClamp(qboolean on);								//where the driver has it
+uploadfmt_t GLBE_RenderTargetFormat(uploadfmt_t fmt);				//the format a render target asked for as fmt gets (gles: never RGBA16F)
 qboolean GLBE_TileRenderer(void);							//gles: optimise for tile memory (clears/invalidates are free, loads/stores are not)
 void GLBE_PassStats_FrameEnd(void);							//rolls the per-frame render-pass counters
 void GLBE_InstallTileHooks(void);							//gl_vidcommon.c: wraps the draw entry points for the deferred clear

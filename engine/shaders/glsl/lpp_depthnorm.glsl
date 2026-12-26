@@ -73,6 +73,7 @@ void main()
 	ospec = vec4(0.0, 0.0, 0.0, 0.0);
 #endif
 
-	gl_FragColor = vec4(onorm.xyz, ospec.a * FTE_SPECULAR_EXPONENT);
+	//in 0 to 1 (lpp_light unpacks it): the target needs no float format
+gl_FragColor = vec4(onorm.xyz * 0.5 + 0.5, ospec.a);
 }
 #endif

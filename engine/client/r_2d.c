@@ -2136,6 +2136,10 @@ texid_t R2D_RT_Configure(const char *id, int width, int height, uploadfmt_t rtfm
 			tid = Image_CreateTexture(id, NULL, imageflags);
 	}
 
+#ifdef GLQUAKE
+	if (qrenderer == QR_OPENGL)
+		rtfmt = GLBE_RenderTargetFormat(rtfmt);
+#endif
 	if (rtfmt)
 	{
 		if (tid->flags != ((tid->flags & ~(IF_NEAREST|IF_LINEAR)) | (imageflags & (IF_NEAREST|IF_LINEAR))))
