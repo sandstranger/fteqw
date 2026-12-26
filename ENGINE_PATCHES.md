@@ -1,5 +1,23 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2803 — A turn speed for the ground (engine client/cl_input.c, cl_pred.c, in_generic.c; menu and client QC; tools/hidcheck.py)
+
+**Problem.** Lex, 27 Dec: "We need a setting for "ground turn speed" that allows your +right +left to be modified to the ground turn speed, this is for the pre-strafe people do on tricksurfing." One `cl_yawspeed` served both: about 294 is right for a ground strafe on these maps and far too fast in the air.
+
+**Change.** `cl_yawspeed_ground` (archived, 0 = as `cl_yawspeed`): `+left`/`+right` turn at it while the player stands. `+left2`/`+right2` keep `cl_yawspeed2`. Standing is the mover's own word (`cl_predground`, new) for 0.03 s on end, so a bunny hop's one tick on the ground does not turn at it. Not `playerview.onground`: `CL_CatagorizePosition` replaces that every frame with a probe 1 u down, and a Source body rests up to 2 u over the floor after a landing, so it read airborne there until the player moved. The journal's `kt` record carries `KTURN_GROUND` on such a frame and its header the cvar, so the reader recomputes the turn as for the others. Settings has a row under Turn speed, the key panel (K) a slider.
+
+**Order.** A reader without this patch faults on the new bit: `hidcheck.py` goes live on the backend before any client with it is released.
+
+**Verified.** In game, 295 on the ground and 60 in the air, prediction at 40 ms: 295, 297 (on the spot after a landing) and 290 deg/s (strafing) on the ground, 60 and 59 in the air, the usual speed at 0. Its journals pass the reader; the reader before this one refuses them. test_kturn 155 checks, test_hidcheck 1,764, test_reccheck 1,511, 0 failed; 431 older journals read the same with both readers. Not tried by a person yet, nor on Windows.
+
+## Patches 2800 to 2802 — Trick Surf: triggers through walls, one long trick list, reset to where you left the start (server and client QC)
+
+**Problem.** Lex, 27 Dec: "Make the trick surf triggers always visable, I said disable seeing them though walls but it's next to impossible to know where you are trying to go without a line. Can you make the B menu larger, and my flowly? scrolling just switches pages, [...] maybe 1 big list with teirs buttons for jumping and a search [...] Also it would be nice if R/reset naturally placed you just before you left the start zone, because it's very common for start zones to be massive".
+
+**Change.** 2800: `cl_trickguide.qc` draws each step twice, without the depth test and then, brighter, with it; every step left shows for the whole attempt, fading with its place in the route. 2801: `cl_tricklist.qc`, one list with the full height from the first answer, rows asked for as they come into view (`tools/trick-surf.md` has the protocol); the server keeps each player's last search. 2802: while a player stands on the start, `Trick_Stood` keeps four places 0.15 s apart; a retry uses the newest that was at least 0.45 s old when they left. A `!startpos` spot comes first, and picking the trick afresh uses the automatic one, which is now on the floor and not up to 4 u over it.
+
+**Verified.** In game against a server with the full packs (5,435 tricks), OpenGL and Vulkan, 1920x1080 and 1280x720: triggers and labels through walls from the start, mid-route and after a failure; search, tier jumps, scrollbar, wheel, favourites, `!tricks fish` and `!tricks t5`; three retries within 14 u of each other, about 100 u before the edge, facing the same way; a server without a pack. No run was played through by a person.
+
 ## Patch 2790 — surf_courtyard on the Battle and Bomb Surf lobbies (lobby cfgs only)
 
 **Problem.** Lex, 26 Dec: "I made a new map surf_courtyard, put it on the bomb/battlesurf servers."
