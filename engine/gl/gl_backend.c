@@ -3470,6 +3470,18 @@ uploadfmt_t GLBE_RenderTargetFormat(uploadfmt_t fmt)
 	return (sh_config.texfmt[PTI_A2BGR10] && gl_config.glversion >= 3) ? PTI_A2BGR10 : PTI_RGBA8;
 }
 
+//FTESurf: gles copies a float framebuffer into a float texture only (into GL_RGB: INVALID_OPERATION, the copy stays
+//what it was): the framebuffers whose colour is one (r_hdr_framebuffer's scene), by name, for the scene's copies
+static qbyte be_fbofloat[256];
+static void GLBE_NoteFBOColour(int fbo, texid_t col)
+{
+	be_fbofloat[fbo&255] = fbo && col && (col->format == PTI_B10G11R11F || col->format == PTI_RGBA16F);
+}
+static qboolean GLBE_FloatSceneBound(void)
+{
+	return gl_config.gles && be_fbofloat[shaderstate.fbo_current&255];
+}
+
 static struct bependingclear_s *GLBE_PendingClear(int fbo)
 {
 	unsigned int i;
@@ -4458,6 +4470,7 @@ static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth,
 	}
 	t->ssfbo = shaderstate.fbo_current;
 	t->hazard = false;
+	GLBE_NoteFBOColour(t->fbo, col);
 	BE_BindFBO(t->fbo);
 	t->active = true;
 	return true;
@@ -4719,7 +4732,9 @@ static void T_Gen_CurrentRender(int tmu, qboolean pane)
 		}
 	}
 
-	if (vid.flags&VID_FP16)
+	if (GLBE_FloatSceneBound())
+		fmt = GL_R11F_G11F_B10F;	//the scene's own (GLBE_RenderTargetFormat)
+	else if (vid.flags&VID_FP16)
 		fmt = GL_RGBA16F;
 	else if (vid.flags&VID_SRGB_FB)
 		fmt = GL_SRGB8_EXT;
@@ -4795,7 +4810,7 @@ static void T_Gen_ScreenWater(int tmu, qboolean depth)
 	if (*done)
 		return;
 	*done = true;
-	if ((*tex)->width != w || (*tex)->height != h)
+	if ((*tex)->width != w || (*tex)->height != h || (!depth && gl_config.gles && ((*tex)->format == PTI_B10G11R11F) != GLBE_FloatSceneBound()))
 	{
 		while (qglGetError() != GL_NO_ERROR)
 			;
@@ -4807,10 +4822,13 @@ static void T_Gen_ScreenWater(int tmu, qboolean depth)
 		else if (gl_config.gles)
 		{	//gles: an unsized internal format must equal the format (GL_RGB with GL_RGBA data is INVALID_OPERATION,
 			//which left screen water sampling an unallocated texture), and float wants a float type
-			if (vid.flags&VID_FP16)
+			if (GLBE_FloatSceneBound())
 				(*tex)->format = GLBE_TexImageRenderTarget(w, h, true, false);
 			else
+			{
 				qglTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
+				(*tex)->format = PTI_RGBX8;
+			}
 		}
 		else
 			qglTexImage2D(GL_TEXTURE_2D, 0, (vid.flags&VID_FP16) ? GL_RGBA16F : ((vid.flags&VID_SRGB_FB) ? GL_SRGB8_EXT : GL_RGB),
@@ -17671,6 +17689,7 @@ int GLBE_FBO_Update(fbostate_t *state, unsigned int enables, texid_t *destcol, i
 			qglFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT+i, GL_TEXTURE_2D, destcol[i]->num, 0);
 		}
 	}
+	GLBE_NoteFBOColour(state->fbo, mrt ? destcol[0] : r_nulltex);
 
 	i = qglCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
 	if (GL_FRAMEBUFFER_COMPLETE_EXT != i)
