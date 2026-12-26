@@ -7979,8 +7979,9 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 			break;
 		case SP_M_INVMODELVIEWPROJECTION:
 			{
-				float m16[16], inv[16];
-				Matrix4_Multiply(shaderstate.projectionmatrix, shaderstate.modelviewmatrix, m16);
+				float m16[16], inv[16], proj[16];
+				R_InvertibleDepthRow(proj, shaderstate.projectionmatrix);
+				Matrix4_Multiply(proj, shaderstate.modelviewmatrix, m16);
 				Matrix4_Invert(m16, inv);
 				qglUniformMatrix4fvARB(ph, 1, false, inv);
 			}
@@ -8055,8 +8056,9 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 			break;
 		case SP_M_INVVIEWPROJECTION:
 			{
-				float m16[16], inv[16];
-				Matrix4_Multiply(shaderstate.projectionmatrix, r_refdef.m_view, m16);
+				float m16[16], inv[16], proj[16];
+				R_InvertibleDepthRow(proj, shaderstate.projectionmatrix);
+				Matrix4_Multiply(proj, r_refdef.m_view, m16);
 				Matrix4_Invert(m16, inv);
 				qglUniformMatrix4fvARB(ph, 1, false, inv);
 			}
@@ -9160,6 +9162,7 @@ void GLBE_SelectEntity(entity_t *ent)
 			memcpy(shaderstate.projectionmatrix, r_refdef.m_projection_view, sizeof(shaderstate.projectionmatrix));
 		else
 			memcpy(shaderstate.projectionmatrix, r_refdef.m_projection_std, sizeof(shaderstate.projectionmatrix));
+		R_ExactDepthRow(shaderstate.projectionmatrix);	//FTESurf Patch 2701
 
 		if (fl&RF_XFLIP)
 		{
@@ -11717,10 +11720,11 @@ static qboolean GLBE_CaptureStaggers(const shader_t *s)
 //translation the matrices also keep float precision at map coordinates of 10000+.
 static void GLBE_TurnVP(float *out)
 {
-	float v[16];
+	float v[16], proj[16];
 	memcpy(v, r_refdef.m_view, sizeof(v));
 	v[12] = v[13] = v[14] = 0;
-	Matrix4_Multiply(shaderstate.projectionmatrix, v, out);
+	R_InvertibleDepthRow(proj, shaderstate.projectionmatrix);	//P2701: callers invert it
+	Matrix4_Multiply(proj, v, out);
 }
 //last frame's captures of this plane, if nothing has written those targets since: the kinds of need they serve.
 //P1474: per group, for a shader that staggers (s); any other gets all of need or nothing. Where two groups would
@@ -12917,8 +12921,8 @@ static int GLBE_SubmitInstancedRun(batch_t *first, int count, int *alone)
 	batch_t *b, *runend;
 	entity_t *e;
 	int i, vc, joined, others, cap;
-	float *d, m[16], mv[16], inv[16];
-	const float *proj, *cube;
+	float *d, m[16], mv[16], inv[16], proj[16];
+	const float *cube;
 	vec3_t eye;
 	size_t bytes;
 	qboolean baked = false;
@@ -12945,7 +12949,8 @@ static int GLBE_SubmitInstancedRun(batch_t *first, int count, int *alone)
 		inst_data = BZ_Realloc(inst_data, inst_cap*sizeof(float));
 	}
 	//GLBE_SelectEntity's projection for an entity with neither flag
-	proj = shaderstate.usingweaponviewmatrix ? r_refdef.m_projection_std : shaderstate.projectionmatrix;
+	memcpy(proj, shaderstate.usingweaponviewmatrix ? r_refdef.m_projection_std : shaderstate.projectionmatrix, sizeof(proj));
+	R_ExactDepthRow(proj);	//FTESurf Patch 2701
 
 	joined = others = 0;
 	for (i = 0, b = first; i < count; i++, b = b->next)
@@ -13390,8 +13395,7 @@ static int GLBE_SubmitPassInstancedRun(batch_t *first, int count, int *alone)
 	batch_t *b, *runend;
 	entity_t *e;
 	int i, joined, others, cap, firstnb = 0, nb, f1, f2;
-	float *d, m[16], mv[16], inv[16];
-	const float *proj;
+	float *d, m[16], mv[16], inv[16], proj[16];
 	const qboolean brush = !first->buildmeshes;
 	const qboolean light = shaderstate.mode == BEM_LIGHT;
 	const int stride = light ? INST_LIGHT_TEXELS : INST_DEPTH_TEXELS;
@@ -13412,7 +13416,8 @@ static int GLBE_SubmitPassInstancedRun(batch_t *first, int count, int *alone)
 		inst_cap = (size_t)cap*stride*4*2;
 		inst_data = BZ_Realloc(inst_data, inst_cap*sizeof(float));
 	}
-	proj = shaderstate.usingweaponviewmatrix ? r_refdef.m_projection_std : shaderstate.projectionmatrix;	//as GLBE_SubmitInstancedRun
+	memcpy(proj, shaderstate.usingweaponviewmatrix ? r_refdef.m_projection_std : shaderstate.projectionmatrix, sizeof(proj));	//as GLBE_SubmitInstancedRun
+	R_ExactDepthRow(proj);
 
 	joined = others = 0;
 	for (i = 0, b = first; i < count; i++, b = b->next)

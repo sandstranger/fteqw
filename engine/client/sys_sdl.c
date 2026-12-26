@@ -1906,6 +1906,11 @@ qboolean Sys_ConditionWait(void *condv)
 	return true;
 }
 
+qboolean Sys_ConditionWaitMs(void *condv, unsigned int ms)
+{
+	return SDL_WaitConditionTimeout(((condvar_t *)condv)->cond, ((condvar_t *)condv)->mutex, ms);
+}
+
 qboolean Sys_ConditionSignal(void *condv)
 {
 	SDL_SignalCondition(((condvar_t *)condv)->cond);
@@ -1977,6 +1982,11 @@ qboolean Sys_UnlockConditional(void *condv)
 qboolean Sys_ConditionWait(void *condv)
 {
 	return !SDL_CondWait(((condvar_t *)condv)->cond, ((condvar_t *)condv)->mutex);
+}
+
+qboolean Sys_ConditionWaitMs(void *condv, unsigned int ms)
+{
+	return !SDL_CondWaitTimeout(((condvar_t *)condv)->cond, ((condvar_t *)condv)->mutex, ms);
 }
 
 qboolean Sys_ConditionSignal(void *condv)

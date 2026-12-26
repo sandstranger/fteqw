@@ -1369,6 +1369,12 @@ void CL_UpdatePersistentDecal(int handle, const vec3_t rgb, float alpha);
 void CL_EmitPersistentDecals(const qbyte *vis, const int *areas);	//FTESurf Patch 1698: vis/areas cull on Source maps (NULL: none)	//called from the world draw (r_surf.c) before BE_DrawWorld
 void CL_WipePersistentDecals(void);	//called from CL_ClearState
 void CL_PersistentDecals_Restarted(void);	//called on renderer restart (renderer.c) -> re-clip all next emit
+qboolean CL_WorldMesh_Set(const char *shadername, const float *verts, const int *tris, unsigned int numsurfs, unsigned int numverts);	//FTESurf Patch 2717
+qboolean CL_WorldMesh_Draw(float reach);
+void CL_WorldMesh_Report(unsigned int *drawn, unsigned int *offered);
+void CL_WorldMesh_Purge(void);	//R_Clutter_Purge
+void CL_WorldMesh_Free(void);	//CL_ClearState
+void CL_WorldMesh_Emit(struct batch_s **batches);	//BE_GenModelBatches
 
 extern char emodel_name[], pmodel_name[], prespawn_name[], modellist_name[], soundlist_name[];
 
@@ -1787,6 +1793,7 @@ void CL_CacheSourcePhase(int seat, const char *text); // P924: packet-time phase
 qboolean CL_GetSourcePracticeViewOffset(const playerview_t *pv, vec3_t out, float *viewheight); // camera-only paired feet/eye
 void CL_ApplyRotatingBrushView(playerview_t *pv, vec3_t eye);
 void CL_PredictMove (void);
+extern qboolean cl_predground[MAX_SPLITS];	//cl_pred.c, Patch 2803
 void CL_PropRingClear (void);	//FTESurf P2313
 void CL_PredictUsercmd (int seat, int entnum, player_state_t *from, player_state_t *to, usercmd_t *u);
 #ifdef Q2CLIENT

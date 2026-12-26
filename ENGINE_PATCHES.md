@@ -1,5 +1,584 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2803 — A turn speed for the ground (engine client/cl_input.c, cl_pred.c, in_generic.c; menu and client QC; tools/hidcheck.py)
+
+**Problem.** Lex, 27 Dec: "We need a setting for "ground turn speed" that allows your +right +left to be modified to the ground turn speed, this is for the pre-strafe people do on tricksurfing." One `cl_yawspeed` served both: about 294 is right for a ground strafe on these maps and far too fast in the air.
+
+**Change.** `cl_yawspeed_ground` (archived, 0 = as `cl_yawspeed`): `+left`/`+right` turn at it while the player stands. `+left2`/`+right2` keep `cl_yawspeed2`. Standing is the mover's own word (`cl_predground`, new) for 0.03 s on end, so a bunny hop's one tick on the ground does not turn at it. Not `playerview.onground`: `CL_CatagorizePosition` replaces that every frame with a probe 1 u down, and a Source body rests up to 2 u over the floor after a landing, so it read airborne there until the player moved. The journal's `kt` record carries `KTURN_GROUND` on such a frame and its header the cvar, so the reader recomputes the turn as for the others. Settings has a row under Turn speed, the key panel (K) a slider.
+
+**Order.** A reader without this patch faults on the new bit: `hidcheck.py` goes live on the backend before any client with it is released.
+
+**Verified.** In game, 295 on the ground and 60 in the air, prediction at 40 ms: 295, 297 (on the spot after a landing) and 290 deg/s (strafing) on the ground, 60 and 59 in the air, the usual speed at 0. Its journals pass the reader; the reader before this one refuses them. test_kturn 155 checks, test_hidcheck 1,764, test_reccheck 1,511, 0 failed; 431 older journals read the same with both readers. Not tried by a person yet, nor on Windows.
+
+## Patches 2800 to 2802 — Trick Surf: triggers through walls, one long trick list, reset to where you left the start (server and client QC)
+
+**Problem.** Lex, 27 Dec: "Make the trick surf triggers always visable, I said disable seeing them though walls but it's next to impossible to know where you are trying to go without a line. Can you make the B menu larger, and my flowly? scrolling just switches pages, [...] maybe 1 big list with teirs buttons for jumping and a search [...] Also it would be nice if R/reset naturally placed you just before you left the start zone, because it's very common for start zones to be massive".
+
+**Change.** 2800: `cl_trickguide.qc` draws each step twice, without the depth test and then, brighter, with it; every step left shows for the whole attempt, fading with its place in the route. 2801: `cl_tricklist.qc`, one list with the full height from the first answer, rows asked for as they come into view (`tools/trick-surf.md` has the protocol); the server keeps each player's last search. 2802: while a player stands on the start, `Trick_Stood` keeps four places 0.15 s apart; a retry uses the newest that was at least 0.45 s old when they left. A `!startpos` spot comes first, and picking the trick afresh uses the automatic one, which is now on the floor and not up to 4 u over it.
+
+**Verified.** In game against a server with the full packs (5,435 tricks), OpenGL and Vulkan, 1920x1080 and 1280x720: triggers and labels through walls from the start, mid-route and after a failure; search, tier jumps, scrollbar, wheel, favourites, `!tricks fish` and `!tricks t5`; three retries within 14 u of each other, about 100 u before the edge, facing the same way; a server without a pack. No run was played through by a person.
+
+## Patch 2790 — surf_courtyard on the Battle and Bomb Surf lobbies (lobby cfgs only)
+
+**Problem.** Lex, 26 Dec: "I made a new map surf_courtyard, put it on the bomb/battlesurf servers."
+
+**Change.** lobby11.cfg and lobby12.cfg list surf_courtyard third (an hour each, as before), lobby12.cfg's lobby_bomb_maps and lobby.cfg's lobby_battle_maps too. The BSP (a1ae9b8b, 26,475,460 bytes, BSP version 25) is in the Pi's map library. No QC or engine change. The live cfgs differ from main's in order and comments, so the live files were edited, not replaced by main's.
+
+**Verified.** ARM starts of the live server files with the new cfgs over them: courtyard in both modes, greatriver and a race map clean. Live since 26 Dec 12:03Z: only #11 and #12 restarted, both list three maps, the public download is the same file. The map has 16 spawns a side, so each side starts at its own. Its one weapon is an AWP: Battle Surf puts one stick there and no loose baseballs (P2537/P2538). Not checked: a round played on it, whether the sides are fair. The other ten lobbies read the new lobby_battle_maps at their next restart.
+
+## Patch 2782 — The Vulkan client froze after many maps (engine vk/vk_backend.c)
+
+**Problem.** Since Patch 2479 the client keeps a table of the pipelines queued at a map's start, so that none is queued twice. It was never cleared: an entry of an earlier map counted as free as long as the queue was shorter than its number, and as live again after that. Each map filled more of the 4,096 places. Once a queue was long enough and no place was free, the search for one never ended, and the client stood still for good while loading. 0.2.13 does it at the 19th map of a tour of 27.
+
+**Change.** The table is emptied when a map's queue begins (8 KB).
+
+**Verified.** The same 27 maps in one session: main and the released 0.2.13 both freeze at the 19th, surf_starlight; with it all 27 play. The stacks of the frozen clients: `VKBE_WarmSourcePipeline` under `VKBE_SourceWorldMapActive`. OpenGL has no such table.
+
+## Patch 2781 — The lobby scripts stop reading the whole map for avatars (server QC)
+
+**Problem.** Three times a tick `Lobby_Frame` and `Pose_Frame` searched for `lobbyavatar` from the first entity: on surf_trick_xmasjungle_b16_v4, at 100 ticks a second, past 1,524 entities of 12 KB of fields each. `EndFrame` published two stats for all 32 player slots, empty or not.
+
+**Change.** `Lobby_AvNext` starts at the lowest edict an avatar has had on this map, and searches nothing before the first one. `EndFrame` skips slots with nobody on them. `SV_TimerFinishFrame` walks the player slots.
+
+**Verified.** Beside the full search on every one of 6,500 ticks, with players joining and leaving on two maps: 12,926 avatars, all the same; a control starting one edict late failed 1,037 times. Trick map with nobody on it, two rounds each: 6.4 to 2.5 million TLB misses, 405 to 260 million instructions and 747 to 405 million cycles (the better round) in six seconds. With 8 players the saving is within the noise of the measurement.
+
+## Patch 2780 — Model slots are used again: the engine half of Patch 1648 (engine gl/gl_model.c)
+
+**Problem.** Every brush model of every map (`*12:maps/x.bsp`) took a slot in a table of 8,192 and kept it for good. A lobby changing its map 42 times in one run, 190 brush models a map, stopped with `mod_numknown == MAX_MOD_KNOWN` and everybody on it was dropped. An empty lobby avoids it by starting afresh after 12 maps (`lobby_maploads_max`, P1648); one that is never empty cannot. The live 0.2.11 server stops at the same map.
+
+**Change.** When the table is full, and only then, the slots of models that are unloaded and were last used at least two maps ago are used again. The client, which can reach the limit too, takes back brush models only, of six loads ago. The scripts' restart of an empty lobby stays: it also gives the memory back.
+
+**Verified.** One server through 128 map changes: all start, no error, memory levels off at about 300 MB. 40 of those maps loaded into used slots: `pm_dettest` gives a fresh server's 640 hashes. The client's half with a table of 2,048 slots: 27 maps in a row, slots taken back eight times, and surf_utopia and surf_kitsune at the end look as in the normal client.
+
+## Patch 2779 — Lobby scripts: zones, player list, room for 32 (server QC)
+
+**Problem.** On a map with many zones (surf_kitsune: 39) the timer's zone scan was a fifth of the script's time: every command swept the player against every zone. `SV_PlNext` outside StartFrame searched every entity of the map for the next player. And `maxclients` was never set: its default of 8 is what a join is checked against, so every lobby turned the ninth player away as full while `sv_playerslots` said 32.
+
+**Change.** A zone whose box the swept hull misses by more than a unit is passed over before the exact test, and the scan notes how far the nearest one is: until the player has moved that far, or a zone changes, the next scans are answered "none" at once. `SV_PlNext` walks the player slots only. `cfg/lobby/lobby.cfg` sets `maxclients 32`.
+
+**Verified.** Old scan beside new, 2.7 million sweeps on 7 maps (random walks and jumps, and 31 fake players), 4 to 19% of them touching a zone: every answer equal, 66 to 84% without a scan. The control, the noted distance made 31 units too long, gives 26,816 wrong. `SV_PlNext` beside `find()`: 1.2 million calls, equal. kitsune with 31 players: 7% fewer cycles, 13% fewer instructions.
+
+## Patch 2778 — Map loads on several cores on a dedicated server (engine common/com_bih.c, common/plugin.c, gl/gl_model.c, server/sv_init.c; HL2 plugin mod_vbsp.c)
+
+**Problem.** Patches 2719 and 2737 spread a load over the cores, but not on a dedicated server, and the plugin was only offered their interfaces in a client. A lobby loaded everything on one core. Two hashes of the whole map file, every brush's bevels, 2,000 texture names compared with each other, 1,400 model names compared with each other, all in a row.
+
+**Change.** A dedicated server uses as many threads as it may use cores; its helpers run at nice 5, for other lobbies have players on the same cores. The physics lump is unpacked beside the rest, both file hashes run beside the load, brush bounds and bevels are made in jobs of 64 brushes. Texture and model names go by hash. The client script's SHA-256 is not made on a dedicated server; nothing there reads it.
+
+**Verified.** 51 maps, compressed and plain, old plugin beside new: brushes, bevels, hulls, texture tables, file hashes: no difference (no broken control was run for this one). The map file mapped read-only: nothing writes to it. 20 players on kitsune while another server changes heavy maps on the same cores: reply gaps as without it (p99.9 30.6 ms against 31.6 with serial loads and 34.4 with none, within the noise).
+
+## Patch 2777 — SHA-256 with the CPU's own instructions on ARM (engine common/sha2.c)
+
+**Problem.** A lobby hashes 9 MB of scripts and the map file at every map's start, 80 ms for the scripts alone.
+
+**Change.** ARMv8's SHA-256 instructions where the CPU has them (asked at run time, Linux aarch64 only). About ten times as fast. Everything else keeps the C code.
+
+**Verified.** 3,000 digests (SHA-224, 256, 512, odd offsets, split writes) equal Python's hashlib. A control with one constant broken: 1,949 wrong.
+
+## Patch 2776 — A script load looks its fields up by hash (engine qclib/pr_edict.c, pr_multi.c)
+
+**Problem.** Loading the server's script looks 3,100 fields up by name and by offset, twice each, and each time went through all of them: 70 ms of a map's start on the NanoPi. The client's scripts pay it too.
+
+**Change.** Patch 2720's name hash is used while loading, one more is made for the script's own definitions, and a table by offset says which field came first and which vector covers it. A script that names an offset above a million is still looked through one by one.
+
+**Verified.** Old search beside new over many loads: 68,000 names, 30,000 definitions, 28,000 offsets, none differs.
+
+## Patch 2775 — One entity state for every player (engine server/sv_ents.c)
+
+**Problem.** A map's entity looks the same to every player and seldom changes, yet each reply built its 232 bytes from the entity's fields again, compared them with that client's copy of what it was last sent and wrote them back: 160 KB of cold memory a reply for 350 entities, a fifth of a full lobby's time.
+
+**Change.** An entity whose state asks nothing about the client is built once a send pass and gets a new serial number when it differs. Each client remembers the serial it was sent: the same serial means nothing to look at. Players, and whatever is hidden, attached, owned or drawn for one client only, are built for each client as before.
+
+**Verified.** Old path beside new, 110,000 replies and 22 million states: none differs. surf_trick_xmasjungle, 31 players, same load at once: 11,436 replies became 34,134, the usual gap between two 42 ms became 13.
+
+## Patch 2774 — The string collector skips the server's number tables (engine server/pr_cmds.c, sv_sys_unix.c, qclib; server QC)
+
+**Problem.** The collector copies and reads the whole script memory looking for strings: 112 MB on a full lobby, 34 ms on the main thread each time and 86 at worst, and nobody gets a reply meanwhile. Nearly all of it is recordings and saves, which are numbers.
+
+**Change.** `memnostrings` (Patch 763) is in the server's script too, and the tables of recordings, saves, tricks and prediction reports are marked with it (`sv_nummem.qc`). A lobby has a few for each player, so 256 may be marked, not 128. `M_MXFAST 0` on the dedicated server: 65,000 small blocks freed at once by the collector's thread no longer hold up the main thread's next allocation. `sv_perfdump` says what a collection costs.
+
+**Verified.** 31 players: 111.6 to 11.1 MB read, 33.6 to 4.6 ms a collection, worst 86 to 16.6. An older engine has no such builtin and the script does without.
+
+## Patch 2773 — An empty lobby ticks ten times a second (engine server/sv_main.c)
+
+**Problem.** Twelve lobbies, most of them empty, each ran 60 ticks a second for nobody: 6.6% of a small core each.
+
+**Change.** With nobody connected for a minute, ticks come every `sv_idletic` seconds (0.1; 0 turns it off). Any packet wakes the server at once.
+
+**Verified.** Beside the old engine for three minutes against a stand-in site: 6.6 to 1.2% of an A55; the one-second heartbeats, the map rotation (due at 130 s, done at 129.8) and the first joins as before.
+
+## Patch 2772 — One walk over the entities for all replies of a pass (engine server/sv_ents.c, sv_phys.c, sv_send.c)
+
+**Problem.** Every reply walked every entity to find those worth sending, each one a few cache misses in 12 KB of fields. With 31 players on surf_trick_xmasjungle that was 23% of the server.
+
+**Change.** The first reply of a send pass lists the entities anybody could be sent, and the others use the list. Each client still makes every test. That walk and the physics walk ask for the next entities' memory early.
+
+**Verified.** The list beside a walk over every entity, 70,000 replies and 22 million entities on three maps with 12 to 24 players: the same entities in the same order each time, with 938 of 1,535 looked at on xmasjungle and 141 of 240 on kitsune. A control that leaves one in 97 out: 348,239 wrong.
+
+## Patch 2771 — Ticks on time, and no wake that only reads (engine server/sv_main.c, common/net_wins.c)
+
+**Problem.** The server slept a whole tick from whenever its work ended, so a tick that a packet's wake just missed ran up to a tick late. And it read packets until the socket was empty, which on a full server it hardly ever is: one wake read for up to 50 ms, with no tick and no reply for anyone.
+
+**Change.** It sleeps until the next tick is due, to the microsecond (`epoll_pwait2`; whole milliseconds on a kernel before 5.11). Reads stop when a tick is due and go on right after it. A server that cannot keep up reads a little longer each time, so commands are not left behind. `sv_perfdump` says how late ticks ran and what the worst wake was busy with; `sv_showwakes <ms>` prints each one longer than that.
+
+**Verified.** With the whole set, below.
+
+## Patch 2770 — The lobbies' server is compiled for their processor (engine Makefile)
+
+**Problem.** The arm64 build was made for size and for any ARM.
+
+**Change.** `-O2 -mcpu=cortex-a76.cortex-a55+nofp16`, server and HL2 plugin. `-ffp-contract=off` stays.
+
+**Verified.** 11 to 15% fewer cycles for the same load; -O3, profile-guided builds and huge pages gave no more. Movement is bit for bit the same: `pm_dettest` on 64 maps (1,024 hashes) and 201 of the lobbies' recordings through `pm_verify` (140 replay and PASS), the live 0.2.11 server, the engine before these patches and this one: all output equal. A recording with one number changed is held.
+
+**Patches 2770 to 2780 together, NanoPi, one A76 core, fake players from the LAN.** Against the lobbies' engine of 0.2.11 and scripts of 0.2.13:
+
+| | live | now |
+|---|---|---|
+| Map change: surf_kitsune / surf_lux / bhop_arcane | 592 / 700 / 1601 ms | 150 / 250 / 587 ms |
+| surf_trick_xmasjungle_b16_v4 / bhop_canals | 1823 / 5568 ms | 708 / 1626 ms |
+| 8 players, million cycles a second: kitsune / benchpressed / xmasjungle / arcane | 737 / 1274 / 1620 / 1743 | 494 / 531 / 1134 / 1228 |
+| 31 players, usual reply time, same maps | 4.8 / 777 / 781 / 786 ms | 1.3 / 3.4 / 6.7 / 4.5 ms |
+
+Part of it is Patches 2707 to 2747, which the lobbies did not have yet. About 100 ms of each map change is the file index, made anew.
+
+These players send 66 packets a second. A client sends 100 on bhop and trick maps, and at that rate a full server (31 players that never stand still) answers later: xmasjungle 11 ms, 99% within 33, one A76 core at its limit; benchpressed 5.6 and 49. Several full servers at once on the four A76 cores, each map at its own rate, 27 Dec: with four (kitsune, utopia, xmasjungle, benchpressed; 124 players) the usual reply takes 1.2, 1.6, 11.5 and 4.9 ms and 99% come within 14, 15, 23 and 36. With six (lux and ace too; 186 players) it takes 5 to 17 ms, but 1% take longer than 50 to 280: four full servers are what the NanoPi carries smoothly. A core of its own for each server was no better than all four sharing them.
+
+## Patch 2747 — A player against triangles: planes made only when needed (engine common/com_bih.c)
+
+**Problem.** A sweep made all fourteen planes of each triangle near it, thirteen square roots, and only then tested the first. Pressed against a wall at bhop_canals' start the ramp fix's search runs, 27 sweeps a bump: 5 to 7 ms for each move, on the client and on the server. Frames of 40 to 69 ms for most of a second.
+
+**Change.** The box's own six planes are tested first; they need no root. The triangle's planes are made one at a time, in the old order, and the sweep leaves as soon as no later plane can change the answer. Same planes, same arithmetic, same tie-breaks.
+
+**Verified.** `tools/test_bih_triangle.py`, old code beside new, 40 million sweeps: no bit differs. `pm_dettest` on 28 maps and 38 recordings replayed with `pm_verify`, patch-2727 and this: all output equal. Held at that spot: 60 to 296 fps, worst frame 69 to 19 ms. What is left is the walk over the surfaces there.
+
+## Patch 2746 — Ramp wear is fetched once, not on every visit (client QC; engine client/pr_csqc.c)
+
+**Problem.** Online, every visit to a map fetched its ramp wear picture again (2.7 to 5.1 MB of text for a large one) though the same file was in the cache. The script unpacked it over hundreds of frames, hashed it twice and read the whole geometry file three times in single frames. Freezes in the first second of play: surf_monolith 69 and 26 ms, surf_666 67 and 28 ms; on a first visit 120 and 153 ms.
+
+**Change.** When the server's geometry file equals the cached one and the picture is whole on disk (its last PNG chunk is there), nothing more happens. New geometry with a known picture fetches no picture. One reader checks and keeps the file as it goes: all of it in `CSQC_WorldLoaded`, a few dozen lines a frame in play, and what was drawn stays until it is done. Base64 is decoded sixteen characters at a time through a table; one hash, the picture's own, in a frame of its own. `drawgetimagesize_async`, which the menu had, is in CSQC too, so the first draw does not wait for the PNG. Half a picture is no longer registered: the repaired one shows at once. `rampwear_download` still fetches everything.
+
+**Verified.** surf_monolith and surf_666 on a stand-in server on loopback, the first 9 s, worst frame: known map 69 and 67 ms to 4 and 8, first visit 120 and 153 to 12 and 20 (what is left is the hash of a 3.8 MB picture). Known map: one request, of the geometry, instead of two. Also: a picture cut short, geometry cut short on disk, new geometry with the same picture, and a bad file from the server, which is refused and the old one kept. Not verified: the real server.
+
+## Patch 2745 — The server script's first collection at map start (engine server/sv_init.c)
+
+**Problem.** The string collector's first run copies the whole script memory. The client's is done behind the loading card (Patch 1451); a local game's server did its own in the first seconds of play: 31 MB, 11 ms on bhop_canals.
+
+**Change.** `SV_SpawnServer` ends with `PrewarmGC` for the server's script. A dedicated server does it only when somebody is there; an empty one keeps the memory free until it is needed.
+
+**Verified.** See Patch 2731: the server script's first start in play now takes 0.6 to 2.6 ms, not 11 to 15.
+
+## Patch 2744 — Ramp wear's shader is prepared during loading (engine vk/vk_backend.c)
+
+**Problem.** Of everything drawn on 40 maps, one pipeline was still built in play with a cold driver cache: ramp wear's, 40 to 58 ms on the main thread when the first ramp with wear came into view, on 12 of the maps.
+
+**Change.** `VKBE_WarmRampWear` queues it with the other effects: the main view's, and the water views' on a map with water. Off when `r_rampwear` is 0.
+
+**Verified.** surf_monolith with an empty driver cache, first 6 s, twice: worst frame 49.7 and 48.1 ms to 2.8 and 3.1; the first-use line for `ftesurf_rampwear_v2` is gone. OpenGL has its own list and is unchanged.
+
+## Patch 2743 — Server traces skip empty cells of the area grid (engine server/world.c)
+
+**Problem.** `World_ClipToAllLinks` called the clip routine for each cell a trace's box covers, and nearly all are empty. `csqc_emptygrid`'s skip was for the client script's world only. 4.4% of a surf_tensor2 frame.
+
+**Change.** The same test for every world. Occupied cells are visited in the same order; an empty call did nothing. `csqc_emptygrid 0` turns it off in the client.
+
+**Verified.** With Patch 2736's lobby figures. `csqc_emptygrid` 0 and 1 give the same moves by construction; not traced side by side.
+
+## Patch 2742 — Models and textures share blocks of graphics memory (engine vk/vk_init.c, vk_backend.c)
+
+**Problem.** Every model made four driver allocations and every texture two. Each is a trip into the kernel of 0.2 ms or more, one after another on the main thread: 1.1 s of surf_affliction's load. The visible world's index buffer and decals paid it in play.
+
+**Change.** `VK_BlockAlloc`: 32 MB blocks for buffers, images and staging apart, with a first-fit list of free ranges that merge when given back. A request over a quarter of a block (half for staging), or one no block can be had for, gets its own allocation as before. One empty block of a kind is kept. `vk_memblocks 0` turns it off.
+
+**Verified.** surf_affliction, map command to playable, same build: 6.98 and 6.84 s off, 6.43 and 5.76 on. Models' main thread time 738 to 58 ms, texture uploads 269 to 89. `tools/test_vk_memblocks.py` makes and frees 300,000 pieces at random with failing allocations, under the address sanitizer: no overlap, all merged, all freed. Six map changes and a video restart in one run: memory follows the maps as before, no error, pictures alike. Not verified: an AMD or Intel card, the validation layers (not installed here).
+
+## Patch 2741 — A load waiting for a worker wakes when it is done (engine common.c, sys_linux_threads.c, sys_win_threads.c)
+
+**Problem.** Behind the menu's loading screen, `COM_WorkerPartialSync` slept 4 ms whatever happened, for nearly every model and texture of a map in turn.
+
+**Change.** `Sys_ConditionWaitMs`: it waits for a worker to post something, 4 ms at most so that the screen still moves. Monotonic clock on Linux, `SleepConditionVariableCS` or its stand-in on Windows.
+
+**Verified.** With that screen up, warm driver cache, map command to playable, before and with Patches 2737 to 2742: bhop_canals 10.1 and 10.0 s to 5.7 and 6.6, surf_affliction 9.0 to 5.6, surf_prosurf 5.8 to 3.3 twice. The screen keeps moving. The Windows half compiles; not run on Windows.
+
+## Patch 2740 — A texture's mip fade is looked up once a map (plugins/hl2/mat_vmt.c)
+
+**Problem.** Each material that uses a texture opened it to read its fade value. On surf_affliction one glass texture was unpacked 47 times, about 200 ms.
+
+**Change.** `VMT_MipFade` remembers the answers by name until the next map.
+
+**Verified.** With Patches 2737 to 2742; the same materials on 4 maps.
+
+## Patch 2739 — A map's packed files are unpacked while its light loads (engine common/fs_zip.c, gl/gl_model.c)
+
+**Problem.** The light of a large map is one LZMA stream: 175 MB, 1.9 s of one core on surf_affliction. The loader threads had nothing to do until it was done, and the textures and models then waited for their own unpacking.
+
+**Change.** `FSZIP_AheadStart`: the loader threads unpack the map's LZMA-packed .vtf, .vvd, .vtx, .phy and .vhv files of 32 KB and more, largest first, HDR textures last, 384 MB at most, a fortieth of the machine's memory if that is less. A read past a file's first 4 KB takes the finished buffer, waits for one in work, or calls off one not begun. What nobody read is freed when the map is up.
+
+**Verified.** Map command to playable, warm driver cache, before and with Patches 2737 to 2742: surf_affliction 8.7 to 6.1 s, bhop_canals 9.4 to 8.3 without the menu's loading screen; with it see Patch 2741. Peak memory: surf_affliction alone 2.0 to 2.4 GB, changing from surf_prosurf to it 2.9 to 3.5. Unpacked for nothing: 93 MB on surf_affliction (two HDR skies), 8 on surf_prosurf, 0.1 on bhop_canals.
+
+## Patch 2738 — Settings looked up by name find their last answer (engine common/cvar.c)
+
+**Problem.** Renderer, server and plugin code asks for settings by name every frame. Patch 1911 remembered the script's lookups only; the rest hashed the name each time.
+
+**Change.** Patch 1911's memo is in `Cvar_FindVar`: by the name's address, trusted only after an exact compare with the setting's own name, emptied when one is freed. `pr_cvarslots 0` turns it off.
+
+**Verified.** gdb on surf_tensor2: all per-frame lookups by name go through it. Gain not measured on its own.
+
+## Patch 2737 — Map light is unpacked and converted on several cores (engine common/com_bih.c, plugin.c; plugins/hl2/mod_vbsp.c)
+
+**Problem.** surf_affliction's 43 million light samples were unpacked, converted, and split into bump and sun parts on one core, 3.3 s, while the rest of the map waited.
+
+**Change.** The light lump is unpacked on a thread of its own (`FTESurfAsync/1`, NULL on an older engine) while the geometry loads. Conversion, bump basis and sun page run through `COM_ParallelFor`; faces that share samples stay in order on one thread.
+
+**Verified.** Conversion 1.4 to 0.3 s. Checksums of all light data are equal, old plugin and new, on surf_affliction, bhop_canals, surf_prosurf, ahop_coast, surf_demise, surf_nyx and surf_tensor2.
+
+## Patch 2736 — One walk over the entities a wake, not one a player (engine server/sv_ents.c, sv_send.c; server QC)
+
+**Problem.** Each player's update walked every entity for changed SendFlags: 5% of a lobby with nine players on surf_prosurf. `SV_TpEyeThink` asked three questions of every teleporter for every eye.
+
+**Change.** The flagged entities are gathered once and serve every client until script may have run again. The teleporter's box is tested before the questions.
+
+**Verified.** surf_prosurf, 8 bots and a player, server CPU a second with Patches 2728, 2735, 2743 and 2747, two pairs: 292 to 227 ms, 290 to 252; surf_utopia 102 and 105, no change.
+
+## Patch 2735 — Whether a node is visible, from its cluster range (plugins/hl2/mod_vbsp.c)
+
+**Problem.** An entity too large for its leaf list is tested by walking the map's tree. Patch 273 kept the last answers by buffer; a lobby asks for each player in turn from one buffer, so each dropped the last one's: 9% of the server on surf_prosurf.
+
+**Change.** Each node knows the first and last cluster under it and whether any between is missing. No bit of the run set: hidden; one set and no gap: visible; else its children are asked. `hl2_pvscache 0` walks the tree.
+
+**Verified.** 1.6 million questions on surf_prosurf and surf_tensor2 answered both ways: 0 differ.
+
+## Patch 2734 — Rounded boxes drawn by the engine (engine client/pr_menu.c, pr_csqc.c; shared QC)
+
+**Problem.** The rounded box behind panels, the replay bar and chat was a script loop: about 5% of the client script while watching a replay.
+
+**Change.** The builtin draws the same pieces. The script does it on an older engine.
+
+**Verified.** Watching a replay on two maps, 4 s each, `_sui_round_draw` and its helpers: 406 and 484 ms to 104 and 115. The plain HUD does not use it, so ordinary play gains nothing. Pictures alike.
+
+## Patch 2733 — Mouse trail, score and sprite scripts do less per frame (client QC)
+
+**Problem.** The mouse trail drew 120 strokes a frame for a line of twenty pixels. The run line's labels walked every distance bucket, the leaderboard every line of its cache three times, and the sprite list looked at 256 sprites a frame at any frame rate.
+
+**Change.** A trail sample is a pixel of movement or more. Up to 16 labels go into one sorted list. The leaderboard walks only when a line waits for something. The sprite list looks at 256 a frame up to 240 fps and at fewer above, down to 32: the same number a second.
+
+**Verified.** Pictures alike. Gain not measured on its own; the mouse trail's needs a moving mouse, which the runs do not have.
+
+## Patch 2732 — Emitters out of view cost no script (client QC)
+
+**Problem.** `Emit_Frame` handled every emitter of the map each frame: 1.9% of the client script.
+
+**Change.** `Emit_Cands` keeps a list of those in the view's PVS and within reach plus a margin. It is made again when the PVS answers, the drawing distance or the emitters change, or the eye has moved 64 units.
+
+**Verified.** `Emit_Frame` in 4 s of play: surf_despair 323 and 329 ms to 131, surf_monolith 139 and 150 to 40, surf_tensor2 59 and 52 to 18. Pictures alike but for the particles' own randomness.
+
+## Patch 2731 — The run line's memory is taken at load; two collector faults (client QC; engine qclib/initlib.c, common/pr_bgcmd.c)
+
+**Problem.** The first run on a map took the line's 69 MB in one frame of play, 28 ms, and the next collection copied the script's whole memory again (13 MB, 4 ms). So did a block given back: 31 MB, 11 to 15 ms, for bhop_canals' server. Freeing script memory could write four bytes into the start of the memory: the free list tested one block's next and wrote through another's. `memalloc` cleared everything twice.
+
+**Change.** `Line_Alloc` runs at load. A block added or given back since the last collection no longer voids its copy; only a freed block's range is copied. The memory is the same as before once a run has started. The free list tests the block it writes to. One clear.
+
+**Verified.** bhop_canals, worst frame of the first 6 s, with Patches 2745 and 2747: 34.7 and 35.0 ms to 5.4 and 7.3. `pr_gc_writewatch 2` over three maps: 36 snapshots, 0 bytes differ.
+
+## Patch 2730 — Trigger prediction looks only at triggers near the player (client QC)
+
+**Problem.** `TG_PredictMove` and `TG_ChainStart` tested every trigger of the map for every predicted command: 3.7% of the client script, more at a high ping, where 7 to 8 commands are predicted again each frame.
+
+**Change.** Four short lists: triggers whose box meets the last sweep's box and a margin of a quarter second's travel plus 512 units, those the client owns, those that set speed, and those the player is in. All ascending, so everything fires in the old order.
+
+**Verified.** Each short list against the full one: surf_helljumper 12,943 boxes, surf_sodacity 95,523, two walks 4,476: 0 differ. `TG_PredictMove` and `TG_ChainStart` in 4 s of play: surf_monolith 389 and 404 ms to 31, surf_tensor2 239 and 235 to 22, surf_despair 65 to 14.
+
+## Patch 2729 — One walk to tell whether a moving brush can be seen (engine gl/gl_alias.c)
+
+**Problem.** Whether a moving or turning brush is in view was asked by splitting its box into parts and looking each up, for every view, every frame. On surf_demise a fifth of the main thread.
+
+**Change.** The box is walked down the tree once and stops at the first leaf in the PVS. Splitting it into parts, as before, is left to boxes that stay where they are: a brush that moved had a new box every frame and was split again for every view.
+
+**Verified.** 677,873 questions answered both ways: 0 differ. surf_demise 481 and 478 to 571 and 585 fps with all of Patches 2728 to 2740; worst frame 36 to 7 ms.
+
+## Patch 2728 — Server and player info read through an index (engine common/common.c)
+
+**Problem.** This game's serverinfo has over 100 keys. Movement and script read several for each move and compared them one by one.
+
+**Change.** From 8 keys on, `infobuf_t` keeps a hash index. The functions that add or remove a key keep it; a read never writes.
+
+**Verified.** With Patch 2736's lobby figures.
+
+## Patch 2727 — Save files kept gzipped (engine client common/pr_bgcmd.c, fs.c, client QC)
+
+**Problem.** Each save in a run stores the run so far as text, its line (`trail.txt`) and its camera (`run.view`): 14.8 MB for one late save on bhop_canals. One player's saves came to 2.0 GB, 1.7 of them these two files.
+
+**Change.** `file_pack(handle)`, a CSQC builtin, before the fclose of a file under `data/saves/`. fclose writes the plain file as before. A thread gzips the same bytes, unpacks them again and compares, writes the result beside the file and sees it onto the disk; the main thread puts it in the file's place in one step (`FS_Swap`: rename, or `MoveFileExW` with replace on Windows, where `FS_Rename` refuses). fopen with FILE_READ, buf_loadfile and fcopy unpack it, and refuse one cut short. Writing, renaming or removing the file first drops its job; a quit drops them all and those files stay plain. Files under 16 KB are left alone. `saves_compact` does the same, one file at a time in the background, for the saves already there; nothing converts them by itself. `data/runs` is never packed; the Python tools read text, so gunzip a save's `run.view` before handing it to one. `VFSSTDIO_Close` now fails when fclose does: a full disk could pass for a good write.
+
+**Verified.** bhop_canals: a save's 5,852 camera lines and its line come back whole after a map change. `saves_compact` over a copy of 8,923 save files, under 55 s: 4,113 packed, 1,998 to 717 MB, every file unpacks to the original's bytes. The game killed 9 and 16 s into it: every file whole, plain or packed. On a disk with 4 KB left: nothing changed, nothing left behind; with 24 KB left it works through all of them. A packed file cut short is refused with a message, and the run still resumes. 0.2.13 finds no header in a packed file: the run resumes, without its line and camera from before the save. `MoveFileExW` under Wine: replaces, and leaves the old file when someone has it open. Not verified: a Windows PC.
+
+## Patch 2726 — Graphics presets, and lighter settings on a first launch without a graphics card (engine, client and menu QC)
+
+**Problem.** One set of defaults for every PC. On bhop_canals their shadows alone take 1.4 of 3.2 ms at 3840x2160's pixels on an RTX 2080 SUPER. A player on graphics built into the processor had to find the costly rows among 40.
+
+**Change.** Settings, Graphics, Preset: Low, Medium, High (`gfx_menu preset low|medium|high`). They set shadows, anti-aliasing, reflection AA, prop distance, bloom, water and glass; High is a fresh install's. Medium: no shadows, 2x, no reflection AA, props to 20,000 units. Low adds no anti-aliasing, no bloom, dithered water and glass, props to 12,000. Anti-aliasing is left alone while DLSS or FSR 3 or 4 runs. `vid_gpu_kind`, read-only, says integrated, discrete, virtual or software: Vulkan's device type, or on OpenGL a guess from the name, empty when unsure. When the terms are accepted for the first time and every graphics setting is at its default, integrated graphics start on Medium and software rendering on Low.
+
+**Verified.** High, Medium, Low, fps. bhop_canals, Vulkan: 540, 905, 871; at render scale 2: 306, 609, 836. surf_demise, OpenGL: 420, 514, 551; at 2: 200, 266, 300. A click on Low in Settings sets all seven. First launch, asked for directly because the terms take only a real key or click: Mesa's llvmpipe goes to Low; the same with r_shadows already changed, and an NVIDIA card, stay as they are. The name guess is right or empty on 25 names. Not verified: a real integrated chip.
+
+## Patch 2725 — Script work that runs every frame for nothing (client QC)
+
+**Problem.** Standing still on bhop_canals, the client's script spent 0.65 ms of a 1.16 ms frame. Part of it answered questions whose answer had not changed: who of 64 slots is ready (four player keys a slot), which of the queued unlock cards comes next (none, nearly always), and what both hands of a body can touch (two traces a hand). The trail's 13,000 faded points were read again each frame.
+
+**Change.** `Unl_Next` returns at once when nothing is queued. The player list's slots are read ten times a second (`Players_HereFrame`). A hand that touches nothing feels for a wall twenty times a second, and not at all in the air; one that touches is still traced every frame. A trail's points leave its count once they have faded (`PTrail_DrawOne`), and slots without a trail cost no call.
+
+**Verified.** Vulkan, bhop_canals, standing: script 0.65 to 0.56 ms a frame, 861 to 937 fps. Of 3 s of script: RM_Hand 95 to 8 ms, Players_DrawHud with Players_Ready 81 to 9, Unl_Next 38 to 1, PTrail_DrawOne 68 to 46. A player who joins or leaves shows in the list up to 0.1 s later. Not verified: two clients on a server; hands on a wall by eye.
+
+## Patch 2724 — Prediction keeps what it knows about each object (engine common/pmovetst.c, com_bih.c)
+
+**Problem.** On bhop_canals, holding forward cost 1.9 ms of prediction a frame against 0.10 standing: 264 fps against 669. Every one of the map's 2,060 solid props near the player was turned into place and traced in full for every step of every predicted command. Patch 1424's shortcut, which skips a prop out of reach, refused 337 of its models because a side of their hulls is tilted by 1e-8.
+
+**Change.** The rotation of each object, its box and its model's reach are kept from trace to trace (`pm_keep`, two a slot: a local game's server and client lists take turns). An object is refused in its model's own frame before any hull is looked at. `BIH_LeafClaims` takes a side as axial when the tilt moves it at most half a unit over the model, and refuses models with a reach over 1,024 units, for which half a unit is not enough.
+
+**Verified.** Canals, forward and jump held 4 s, Vulkan: prediction 1.67 to 0.48 ms a frame, the frame 3.25 to 1.88 ms, 308 to 532 fps; full hull checks 1.35 million to 26,000 a second. `pm_physentcull 2` traces what would be skipped and counts what it touched: 23 million skips on surf_nyx, bhop_canals, surf_kitsune2, surf_instantdeath, ahop_follow_freeman and surf_lt_omnific, 0 touched. Not verified: played by hand.
+
+## Patch 2723 — A video restart during a map change no longer crashes or hangs (engine client)
+
+**Problem.** A video restart makes a new model table. The client's lists of models were made again only with a world loaded; between two maps there is none, and up to 200 slots still pointed into the freed table. The client's script runs on and traces against them. 0.2.13 crashed (`CS_FindModel` read the missing world's name); with that alone put right, OpenGL waited for ever for a "model" whose state read as loading.
+
+**Change.** `R_ApplyRenderer` empties those slots, or finds them again by name when the new map's lists are part way loaded. With a world, slots past the first empty name are emptied too. The places in `pr_csqc.c` that read the world's name through its model ask for the model first: `CS_FindModel`, `setmodel`, the late precaches, `SetAreaPortalState` and `getlight`.
+
+**Verified.** `vid_restart` at 0.1 to 3 s into fourteen map changes between surf_nyx and surf_kitsune2, and the sequence that crashed 0.2.13 (surf_starlight, surf_nyx, restarts in between), run through on Vulkan and OpenGL. A paused replay on surf_nyx looks the same as 0.2.13's after a map change, on both renderers and outside the HUD's numbers, and the same again after a restart.
+
+## Patch 2722 — Map loads: names in zips, lightmap pages, batches and prop hulls (engine, hl2 plugin)
+
+**Problem.** Four searches from the front of a list. A file looked up in a map's own zip compared its name with every entry (60 million compares for bhop_canals). A lightmap's place on its page was tried a column at a time. A surface's batch was found by walking all batches of its shader. The hulls of 2,060 props were built one after another.
+
+**Change.** An index of names per zip, built once at open. The lightmap allocator steps past the column that was in the way. Batches are found through a hash. Prop hulls are built across the CPU's cores.
+
+**Verified.** bhop_canals: 8,192 zip lookups give the entry the old search gives, 98 checksums of batch lists and lightmap places are equal, the hulls' checksum is equal built serially and in parallel (12,312 pieces, 315,655 planes).
+
+## Patch 2721 — Lightmaps are painted once, across cores (engine client)
+
+**Problem.** Every brush model painted its lightmaps as it loaded, and `Surf_NewMap` then painted all of them again, on one core.
+
+**Change.** A model that `Surf_NewMap` will paint is not painted at its own load. `Surf_NewMap` spreads the pages over the cores (`COM_ParallelFor`), one thread to a page.
+
+**Verified.** Checksums of the painted pages, serial against parallel: bhop_canals 138 pages, surf_kitsune2 98 (OpenGL), surf_nyx 2, all equal.
+
+## Patch 2720 — Map loads: the collision tree, script names and entity text (engine, client QC)
+
+**Problem.** Building the collision tree moved its leaves, over 60 bytes each, at every level of every sort. Every script field and function was found by comparing names down a list. Twenty-three script files each read the map's whole entity text, most of them for one class.
+
+**Change.** The sorts work on eight-byte keys and the leaves move once, and a big tree's branches are built side by side; the tree is the same one. Names go through a hash table. `getentitytoken` takes an optional class filter, and the engine skips entities outside it; `Lump_Walk` in `cl_lump.qc` passes it. An older engine ignores the second argument and hands over everything, and the scripts still check the class.
+
+**Verified.** 132 trees compared with the old builder's, 0 different; 32,768 name lookups, 0 wrong. The script's state after loading nine maps, 23,870 globals and every entity, old against new: only clocks, positions and round-robin counters differ, the same ones that differ between two runs of the old build.
+
+## Patch 2719 — Map loads: work spread over the CPU's cores (engine, hl2 plugin)
+
+**Problem.** Unpacking a map's LZMA lumps and tracing the light on its props ran on one core. On surf_starlight the light alone took 4.6 s, half of it in one frozen frame after the map appeared.
+
+**Change.** `COM_ParallelFor` runs a loop on up to eight threads, the caller included; the plugin gets it as `FTESurfParallel/1`, which an older engine does not have and the plugin then does without. LZMA lumps and prop light use it. `hl2_lt_workers 0` goes back to one core. Within `hl2_lt_prewarm`'s time, a quarter is kept for the props whose rays were not reached, and a prop with its rays is always finished. With `sys_clocktype 1` on Windows, two threads reading the clock at once no longer count as a wrap.
+
+**Verified.** The light's checksum is equal serial and parallel (surf_nyx, surf_starlight). surf_starlight's prop light: 4,616 to 929 ms. With `hl2_lt_prewarm 300`, too little for that map, 719 of 1,873 props are lit before the first frame. The Windows server loads surf_fantasy_css under Wine. Not verified: a Windows PC.
+
+## Patch 2718 — The physics floor is built beside the game (engine common/com_phys_box3d.c)
+
+**Problem.** The first frame after a load built the map's mesh for ragdolls and debris: a freeze of 0.25 s on small maps, 0.75 s on surf_nyx, 1.5 s on bhop_canals.
+
+**Change.** A worker builds it. What asks for the floor earlier waits for it, as before. `physics_box3d_mapworker 0` builds it in the frame.
+
+**Verified.** Patches 2718 to 2722 and 2725 together, 0.2.13 then this, Vulkan, one load each; the load, then the frozen frames after it. surf_nyx 6.35 s + 0.76, now 2.48 + 0.01; bhop_canals 12.64 + 1.48, now 8.24 + 0.12; surf_starlight 14.98 + 2.24, now 9.23 + 0.02; surf_kitsune2 4.68 + 0.28, now 3.64 + 0.05; surf_tensor2 3.58 + 0.23, now 3.26 + 0.03. A crashed Ragdoll Man breaks and comes to rest on the floor as before (surf_kitsune). Map changes and `vid_restart` while the worker runs: no crash on either renderer.
+
+## Patch 2717 — Ramp wear drawn by the engine, only on ramps you can see (engine client, client QC)
+
+**Problem.** Client QC handed the ramp marks to the renderer as loose polygons, one triangle at a time, every frame: 1.3 ms of script on surf_nyx (9,706 triangles), near half of the frame. It had no PVS test either. Source does not draw a ramp, or the walls in front of it, whose leaves are out of the PVS, so the marks of another stage's ramp hung in the sky (reported; surf_colin_blaster_69000, replay 0:02). Patch 1698 fixed the same for decals.
+
+**Change.** New CSQC builtins `worldmesh_set` (shader, vertices, triangles per surface: handed over once), `worldmesh_draw` (reach: joins this scene) and `worldmesh_stats`. The engine keeps the mesh in a buffer on the GPU, cuts each triangle down the BSP for its clusters and areas on the first draw, and in every view draws the surfaces its PVS, areas, frustum and `r_rampwear_distance` let through, as one batch. `r_entpvs_source 0` turns the PVS test off, as for entities. On an engine without the builtins the QC draws runs of neighbouring ramps with `addtrisoup_simple`, with no PVS test. `rampwear_status` says who draws, and how many ramps.
+
+**Verified.** i9-9900K, RTX 2080 SUPER, 1920x1080, one replay moment each, 0.2.13 then this. surf_nyx 0:03 and 0:06: Vulkan 2.83 to 1.33 ms and 3.22 to 1.19; OpenGL 3.46 to 1.93 and 3.41 to 1.79. surf_mesa at five moments: 1.05-1.72 to 0.98-1.04. The new QC on the 0.2.13 engine: 1.60 and 1.57. Of 152 ramps in front of the camera at 0:06, 74 can be seen. The scratch in the sky of surf_colin_blaster_69000 is gone and the marks on its ramps are not. Screenshots of surf_nyx and surf_mesa match 0.2.13's outside the HUD, the replay bar and animated effects. A vid_restart and a map change keep the marks, on both renderers. Not verified: a view through a portal or water; Windows.
+
+## Patch 2716 — Trick Surf: trick.surf's acceleration, and wedge pads that boost (engine common/pm_source.c, cfg/maps)
+
+**Problem.** Players reported that a ground strafe on the Trick Surf maps stops near 290 u/s where trick.surf gives about 405. Patch 2618 set 100 Hz there and left surf's `sv_accelerate 5` and `sv_airaccelerate 150`. The maps' booster pads are wedges you run up and leave without a jump; `pm_fixslopes 2` (Patch 1709) takes that boost away in two places: StepMove keeps one attempt whole, and the uphill rule lands the launch back on the wedge a tick later.
+
+**Change.** The three `cfg/maps/map_surf_trick_*.cfg`: `sv_accelerate 10`, `sv_airaccelerate 1000`, `sv_stopspeed 100`, `pm_fixslopes 2.5`. New value 2.5: 2, with Source's StepMove, and with the uphill rule only while an autohop jump is held (PMSrc_WedgeBoost). Landings, the takeoff pin and jumps are 2's. An engine from before reads 2.5 as 2, so an older client only mispredicts such a launch. No new mover number: the pin records fixslopes, and Trick Surf has no ranked runs. At friction 4, maxspeed 260 and 100 Hz the best ground strafe is 404.76 u/s at 293.953 degrees a second. The values and both slope rules are those of another surf game's Tricksurf mode; its stopspeed of 100 is its default in every mode, not a trick.surf measurement.
+
+**Verified.** Linux server, no network, `pm_stepsim` in chain mode. Ground strafe, old cfgs against new, all three maps: 289.94 at 118.4 degrees a second and 202.38 at 293.95 before; 289.95 and 404.74 after. Back held in the air at 1000 u/s: 610 after one tick before, -30 now. Slopes: 298 of the maps' own walkable faces, run up at 405, 700 and 1200 u/s and with jump held at 405 and 1200 (89400 ticks a setting). 0.2.13 against this build at 0, 2 and 3: no tick differs. 0.2.13 at 2.5 equals 2. Here 2.5 equals Source's step and collision in all 894 runs without jump, and 2 in all 596 with it. Mean forward speed at launch, 2 then 2.5: Compact at 1200 945 and 1130, Christmas Jungle at 700 384 and 580, Appreciation at 1200 836 and 1047. pm_selftest passes; the lock restores the new values; surf_broomstick loaded next runs 5, 150, 75, 2 and 66.67 Hz. The ARM server, built on the lobby host, equals x86 on 30 run-ups (3900 ticks) and passes pm_selftest. Real client over a socket at 60 ms, run-ups at 450 u/s (a test sv_maxspeed) off a 22 degree wedge on Compact, four launches each: this server and client, no correction; a 0.2.13 client on this server, 3 to 4 of 4 to 7 units a launch; this client on the 0.2.13 server, 9 to 10. So a release swaps the lobby engine first, then the client. The Linux and Windows clients and servers build. The cfgs are on the lobbies since 2026-12-25T16:39Z, on the 0.2.11 engine, which reads 2.5 as 2. Not verified: played by hand.
+
+## Patch 2715 — The left stick's back in the air (client and menu QC)
+
+**Problem.** Move left and right share a stick with forward and back. In the air a sideways push that dips a little is also a pull back, which turns the wish direction and brakes. A keyboard has no such in-between (reported from a Steam Deck).
+
+**Change.** `pad_airback` (archived, 0.25; Lex asked for a default below 1): the share of a backward stick push that counts in the air, applied in CSQC_Input_Frame before the command is predicted and sent. Forward and sideways are untouched. Not on the ground (the predicted flag), on a ladder, swimming, in noclip or any other move type, and not while a key or button bound to +back is held. Settings, Controller, Back in the air, 0 to 100%. The input journal keeps the raw stick as before.
+
+**Verified.** Simulated pad, local game and a server on loopback, same numbers: a hop at 260 u/s, then the stick 20 degrees below left for 0.22 s: 241 forward and 85 sideways (256) at 1, 260 and 30 (262) at 0; straight back: -30 at 1, 260 at 0. The same at 0 and at 1: walking back from a standstill (-260), S held with the stick 12% down in the air, noclip (-1030), swimming (-208). The first cut read only the predicted ground flag, which is 0 where a teleport put you until you move, and could not walk back there; it now also takes the server flag while the vertical speed is 0. Ladders by reading only. Choosing the default, forward speed after the same hop with the stick 20 and 45 degrees below left, and straight back: 241, 109, -30 at 1; 254, 195, -30 at 0.5; 258, 238, -30 at 0.25; 259, 254, -30 at 0.1; 260, 260, 260 at 0. So with surf's air acceleration any share from 0.1 up keeps the deliberate brake.
+
+## Patch 2713 — Binding on a Steam Deck, and settings kept when Steam stops the game (client engine, menu QC, launcher)
+
+**Problem.** A Steam Deck player could not bind buttons on 0.2.10 and 0.2.11. Three causes. (1) Steam's layout decides whether a button arrives as a gamepad button or as a key; Settings, Controller refused keys and Settings, Key bindings refused buttons. (2) A bind made in Settings was written at the next map change or a normal quit only. Their log ends 4 of 7 Game Mode sessions with SIGINT, which is Steam's Exit game: the client treated it as a crash and called exit(1), so the binds were gone at the next start. SIGTERM and SIGHUP killed it with the same loss. (3) WOS-Launcher started without a terminal and with no saved update permission exited 1 with a message nobody sees (ftesurf.sh handles this itself and is what the player used).
+The same log shows a R5G6B5 swapchain every time: at the default `vid_bpp 0` a 24-bit format weighed 11 and a 16-bit one 16, and Mesa's Wayland surfaces, which gamescope's Vulkan layer uses, offer both.
+
+**Change.** SIGINT, SIGTERM and SIGHUP set a flag and the main loop quits as the console does (the server has since Patch 2164). A repeat 3 s later or more means the loop is stuck: SIGINT then prints its backtrace as before, the others exit. nohup keeps SIGHUP ignored. `vid_bpp 0` weighs as 24. Either bind page binds whatever arrives; one of the other kind is added to the row, never put in the slot's place, and from then on both pages list keys and buttons (mset_key_all, this session). Each bind runs `cfg_save` at once unless `cfg_save_auto` is 0. The Controller page has a Last press row with the name and kind of the last press. The launcher starts an installed game when it cannot ask, checks nothing and leaves permission unset; `--no-launch`, `--verify`, `--dry-run` and a folder with no game still refuse.
+
+**Verified.** gamescope (X11), 0.2.11 against this build, `cfg_save_auto 1` as shipped. A bind made in Settings, then SIGINT in the menu, SIGINT in a map, SIGTERM or SIGKILL: lost on 0.2.11, kept here (0.35 s to quit); a normal quit keeps it on both. `sensitivity`, which only the clean quit writes, after SIGINT or SIGTERM: lost, kept. SIGINT and SIGTERM 0.05 s apart during a map load: one clean quit, rc 0. Mesa's lavapipe on Wayland, vid_bpp 0: RGB565 buffers on 0.2.11, XRGB8888 here. Bind pages: 0 of 8 and 0 of 16 presses of the other kind on 0.2.11, 6 of 6 and 10 of 10 here, and as many of the page's own kind; Esc cancels, a click beside the slot cancels, on it is Mouse 1. Launcher, no terminal: exit 1 before, in a map after 8.8 s here. Simulated pads throughout; no real Deck.
+
+## Patch 2712 — The scope slows the mouse (client engine, client and menu QC)
+
+**Problem.** The Scout's zoom changed the field of view and left the mouse alone, so the same hand movement crossed the narrow view 2.25 or 6 times faster.
+
+**Change.** CS:S's rule: WP_ScopeSens gives `setsensitivityscaler` the zoomed field of view over 90 (40 or 15 degrees), times the new archived cvar `zoom_sensitivity_ratio` (Settings, General, Scope sensitivity). Only your own scope counts, not a spectated one. The input journal writes the scale's changes as a `c` record under the header's name, `sensitivityscale`, because the scale is no cvar. The QC looks for the new cvar's description first and leaves the mouse alone on an older engine.
+
+**Verified.** Nested compositor, relative mouse, sensitivity 0.5: 0.0110 degrees a count with no zoom, 0.004889 and 0.001833 at the two zooms, 0.009778 at the first zoom with a ratio of 2, 0.0110 again after unzooming and after changing weapon.
+
+## Patch 2710 — DLSS draws at r_renderscale (client engine, menu and client QC)
+
+**Problem.** Lex: `vk_dlss`'s five modes name a resolution with words, beside a Render scale setting that says it in numbers and that DLSS ignored.
+
+**Change.** `vk_dlss` is 0 or 1. The scene is drawn at `r_renderscale`, 0.33 to 1, as for FSR; NVIDIA's mode for the network is the nearest one, and the runtime takes sizes between its own. Outside that range the status says so. FSR's camera jitter length (VK_Upscale_Jitter) serves both. The menu moves an old mode to its scale once (`vk_dlss_rev`). On an older engine it keeps the five modes. `vid_multisample` no longer stops DLSS: while DLSS or Neural Rendering is on and can run, the images are made with one sample (VK_DLSS_OneSample), and the setting keeps its value for OpenGL and for DLSS off. A menu that switched it off and on had to remember the level across restarts and renderers, and got that wrong in five ways in review.
+
+Every r_renderscale change reloaded all shaders, because lightmapped.glsl reads it (Patch 1218's mip fade). It only looks at values above 1, so Cvar_SetCore skips the reload when both values are at or below 1. The first change after joining a map stopped the picture for up to 11 s before; now a change takes one frame, as the old modes did.
+
+**Verified.** RTX 2080 SUPER, surf_tendies in a 1280x694 window: 0.33, 0.4, 0.5, 0.59, 0.67, 0.77, 0.9 and 1 all Active, input 426x231 to 1280x694. So are 0.36, 0.42, 0.45, 0.55, 0.63, 0.7, 0.85 and 0.95. 1.5 gives the message, less than a third is drawn at a third, and 0.5 works again after them. A settings file with mode 4 starts at 0.5x. With 4x anti-aliasing saved, DLSS is Active, 4x stays set, and it is back when DLSS goes off or the renderer is OpenGL.
+
+**Left.** `r_projection` views, split screen and VR, which DLSS cannot draw, get one sample too while it is on. The network graph's "msaa" shows the setting, not what is used.
+
+## Patch 2706 — The engine of 0.2.11
+
+Patch 2695 to Patch 2703 on top of Patch 2694, with no other source change. The number is only the pin.
+
+## Patch 2704 — The portal gun's crosshair (client QC)
+
+**Problem.** The portal gun's own crosshair was the missing texture for a whole session: red and blue blocks on OpenGL, nothing on Vulkan. PG_Reticle drew `ftesurf_pg_reticle` in the frame the gun came out, one step before `fs_portal_mount` added Portal's files. A material keeps the texture it found first. Without Portal installed it could never be right.
+
+**Change.** PG_Assets, which already guards the portal ring and particles this way, also looks for materials/sprites/hud/portal_crosshairs.vtf. Until it is there, PG_Reticle leaves the picture alone and the HUD draws the player's normal crosshair.
+
+**Verified.** OpenGL and Vulkan, the old build beside this one, surf_colin_blaster_69000: blocks or nothing before; now Portal's crosshair at the first draw with either gun, with both portals up, after the knife and back, and after a map change. With no Portal folder: the normal crosshair. At the sizes of 900p to 1440p both renderers draw it whole; in a 720p window the centre ring loses its right edge to scaling, as the picture has one-pixel lines.
+
+## Patch 2703 — FSR 4 installs with one click (client engine, menu QC)
+
+**Problem.** FSR 4 needs two AMD files in `fsr/` beside the game (P2697), found and copied by hand. Lex: "a click download install like the Nvidia ones? make it super easy".
+
+**Change.** On a Radeon in the 64-bit Windows game on Vulkan, Settings, Graphics has a Get FSR 4 row until the files are there. Install calls the menu builtin `sys_fsr4_install(1)`. VK_FSR4_Install then downloads both DLLs from AMD's FidelityFX-SDK repository at the v2.4.0 commit into `fsr/*.part`; a file gets its real name only after its size and SHA-256 were right. As with sys_dlss_link, the addresses are in the engine and it needs a real click in the menu. The files stay AMD's own download: nothing is bundled or mirrored. `vk_fsr4_status` counts up while it downloads. Turn on sets `r_upscale 4` and `vid_multisample 0`, then restarts video, because the device has to be made again with the features FSR 4 looks for. `-fsr4` shows the row on any card, for testing. tools/fsr/README.md is the player guide.
+
+**Verified.** Windows build under Wine 11, RTX 2080 SUPER with `-fsr4`, real pointer clicks in a hidden display. From no `fsr` folder, FSR 1 and 2x MSAA: Install fetched both files with the right checksums, Turn on left `r_upscale 4` and MSAA 0, and a map ran on AMD's DLL (FSR 3.1.6 on this card). A wrong checksum, a wrong address and a file in the folder's place each gave a message, no DLL under its real name that failed its check, and the button again. Without `-fsr4` an NVIDIA card has no such row.
+
+**Residuals.** No Radeon here, so the row's own condition (vendor 0x1002) has not been seen working. If AMD ever removes that commit, the button fails and says so.
+
+## Patch 2702 — Workshop skins on Vulkan (client engine, Vulkan)
+
+**Problem.** The Huntsman knife was black on Vulkan. `weapon_catalog` (knife and gun finishes), `glove_catalog` and `knife_skin` (bare arms under fingerless gloves) came after the last sweep of Vulkan programs: they had GLSL only, and a material without a program draws black. So no workshop finish showed on any knife, gun or glove, not only on the Huntsman. A sweep of qc/ftesurf/glsl against r_vmtvulkan.h found only these three missing that a Vulkan client can still ask for.
+
+**Change.** The three are in shaders/vulkan and build-vmt-vulkan.py. GL reads their settings (`cl_wkit_*`, `cl_gkit_*`, `cl_wshop_*`) as uniforms, and Vulkan makes cvars into pipeline constants, so every kit change would have built a pipeline. They are a uniform block at binding 1 instead (VKBE_KitUniforms), read per draw as on GL because the QC sets them between a menu preview and the viewmodel. Binding 1 is the light block's, which these programs do not use, so no other draw pays. The material warm-up knows the three, posed.
+
+**Verified.** surf_colin_blaster_69000, headless, OpenGL beside Vulkan on an RTX card. The old build draws the Huntsman black. Now 14 knife views (Case Hardened by seed, pattern position and wear, Fade, plain paint, normal-mapped finishes, none), 12 glove kits on six glove models, bare fingers and 12 USP, Glock and Scout finishes look as on OpenGL. Builds with GCC 10, and for Windows.
+
+**Residuals.** The first draw of a newly picked finish builds its pipeline in play, 12 to 27 ms (a finish's constants are part of the program); two map changes later nothing was built again. Not run on AMD or Intel.
+
+## Patch 2701 — Ramp wear and portals no longer flicker (client engine, OpenGL and Vulkan)
+
+**Problem.** Ramp wear and portal gun portals flickered against the surface they lie on. Two causes:
+1. Both renderers. The infinite far plane keeps the projection's z row 2^-22 off its w row, so the GPU rounds z and w separately. Far from the map's origin (|x| 44,000 on surf_colin_blaster_69000) a vertex's depth jittered by hundreds of D24 steps as the view turned, more than any lift or polygon offset. Whole triangles of wear went.
+2. Vulkan only. It drew every polygon offset as -25/-0.05 and did not read `depthpush` (portals -8 and -2, the HL2 plugin's fake skies) or a static decal's two steps (P1218) at all, so a portal had none of the offset that keeps it in front of its wall.
+
+**Change.** R_ExactDepthRow (render.h) makes the two rows equal, so the errors cancel in z/w. Only the matrix vertices go through gets it, in both backends, instanced runs included. r_refdef's matrices keep the 2^-22: the frustum, inverse matrices and shaders that read a cleared depth need it finite (R_InvertibleDepthRow gives it back in GL). Vulkan pipelines with a polygon offset now take the amount per draw (VK_DYNAMIC_STATE_DEPTH_BIAS, VKBE_DepthBias, as GL's BE_PolyOffset), and a `depthpush` material warms that pipeline.
+
+**Verified.** surf_colin_blaster_69000, eight or 14 views 0.02 to 0.04 degrees apart per spot, lined up, the old build beside this one on P2697. Worst view, share missing: wear on far ramps 95% to 1.4% (Vulkan), 93% to 1.4% (OpenGL); portals on walls at x -32,000, 100% to 1.0% and 97% to 0.9% (without one spot whose 7 to 8% is an animated sign beside whole portals); portals on a ramp at x -44,000, 100% to 1.2% on Vulkan, and OpenGL held there before. The rest is edge pixels. bhop_canals with its water, surf_greatriver_xtreme_v4, surf_utopia with FSR 1 and FSR 3.1 on Vulkan and r_taa on OpenGL: no change but animated parts. Builds with GCC 10, and for Windows.
+
+**Residuals.** Oblique near planes (portal views, reflections) still round z and w apart. A shader that rebuilds a position from depth uses the old row: about 0.12% too near at 10,000 units, under two depth steps. `r_sky_forcedepth_push` and the submodel offsets stay OpenGL only.
+
+## Patch 2700 — LateWarp's Presenter on Vulkan, and no pause when the window's images are made again (client engine, menu QC)
+
+**Problem.** Lex, 25 Dec: wants `r_latewarp 2`, the Presenter, on Vulkan too. It was OpenGL only; Vulkan ran `r_latewarp 1` instead. Found on the way: on Vulkan every new swapchain (vsync or Reflex on or off, now the Presenter) froze the game for 1.2 to 1.4 s, because R2D_Console_Resize has every font loaded again.
+
+**Change.** vk_latewarp2.inc, Linux with Wayland. While the Presenter runs, the renderer draws into images of its own and a thread owns the window's swapchain. Each present takes the newest finished frame, reads the mouse, and a compute shader (vk_latewarp2.comp; tools/vk_latewarp2_spv.sh makes the header) turns it, moves it with the player by depth, and lays the HUD on top. The code OpenGL and Vulkan share (gate, input, pacing, statistics) is in r_latewarp2.h.
+- Showing a picture needs the graphics queue, which changes hands only between two jobs. A view that takes the card long is therefore sent in pieces of about 1.5 ms (`vk_latewarp_split`, for tests). A 10 ms frame in one job: 143 presents a second, 40 ms late. In 8 jobs: 357, 3 ms.
+- A thread compiles the shader the first time (1.3 s, once per driver version), with `r_latewarp 1` until then.
+- Reflex is off while the Presenter runs: the swapchain is not the frames'. The queue is held to 2 frames instead.
+- Fonts stay when the drawable's size did not change.
+- `r_latewarp_overscan` and `r_latewarp_posgrid` stay OpenGL only (the shader follows every pixel and needs no grid). The menu says so.
+
+What a run records is unchanged: the mode is latched at the run's start and declared by CSQC, and the .view keeps the simulated angles.
+
+**Verified.** Linux, RTX 2080 SUPER, 1920x1080, ahop_coast, nested compositor at 240 Hz.
+- 60 fps cap, 1000 Hz virtual mouse: 231 presents a second, each turned to the mouse.
+- A card that cannot keep up, uncapped. `r_renderscale 4`: 164 presents a second, mouse read to picture drawn 1.0 ms (mode 1: 107 shown, 7.7 ms). `r_renderscale 3` with MSAA 4: 195 and 1.0 ms (mode 1: 96 and 7.4 ms).
+- The cost there is the game's own fps: 156 against 154 in mode 1 and 191 off; with MSAA 127 against 194 and 207.
+- Pictures: unturned as without it (0.21 of 255; two pictures without it differ by 0.25), turned as mode 1 (0.01), moved 24 units 23.6 from the real camera there (43.3 when not moved).
+- Switching: one new swapchain, slowest frame 17 to 29 ms with and without Reflex; vsync the same. Text as before after vsync, the Presenter, a restart and a new text size.
+- vid_restart, MSAA, no submit thread, FSR, a new map, the menu, OpenGL and back, screenshots.
+- Merged with P2697 to P2704: with FSR 3.1 at 0.67x and at 1x, 230 to 232 presents a second at a 60 fps cap; FSR 4 falls back as before. FSR 3.1 itself stops the game for 0.7 to 1.6 s when it starts or its size changes, LateWarp on or off.
+- A recorded run without cheats: latched, declared, no restart at the start line, a change waits for the next run.
+- Builds with GCC 10 and for Windows (there 2 is 1).
+
+**Residuals.** Not tried on a real monitor, on AMD or Intel, or on X11 (mode 1 there). No finished run, so no run file from Vulkan was looked at. Where something moves out of the way the hole is filled from beside it; it shows most on thin things (a chain-link fence) and at the edge you turn towards, which is stretched. OpenGL's Presenter has an old fault, not touched here: on a full card without a cap it takes almost no new frames (1 of 720 at `r_renderscale 2`) and only turns the old one.
+
+## Patch 2699 — Bomb Surf: out is out, also alone (client QC only)
+
+**Problem.** Lex: alone in Bomb Surf the bomb blows you up and the ragdoll says "Press any key to get up". With nobody to spectate the server only holds you (Battle_Hold) until battle_warmko, so the crash camera was the ordinary one: any key, `firstperson`, a restart or a load dismissed it, and the first-person view stood there with the bat.
+
+**Change.** QP_Out: knocked out (`*bko`), or in Bomb Surf launched and the flag not seen yet (the bat never hits a player there, so a launch is a knockout). While it holds, no key route ends the crash camera (QP_KeyCut), no hint is drawn, the camera stays past its own time with hud_crash_hold 0, and the mouse still orbits it. The respawn ends it. With somebody standing the server spectates as before; where it offers no spectating (fs_spec 0, a local game with bots) Battle_AnyoneToWatch now says nobody, so your own crash camera plays there too instead of an empty first-person view. Out, no bat, crown or aura is drawn for the body that is not there.
+
+Milk_Supported believed `vid_renderer`, which still says vk after Vulkan failed to start and the engine fell back to OpenGL. The aura shaders then named Vulkan's programs, which OpenGL does not have, and Bomb Surf's composite drew its mask over the whole view: black with a white bomb. It now asks for the running renderer (FTESURF_VK_SNOW2, and FTESURF_RENDERTARGETS_2D on engines newer than it).
+
+**Verified.** Linux client, surf_beginner, sv_battle 2, 0.2.10 beside this build. Alone, OpenGL and Vulkan: 0.2.10 logs "crash: skipped by key" 0.8 s after the blast and stands there with the bat; now a key, firstperson and restart do nothing, no hint shows, and the ragdoll view lasts the 3 s to the respawn, also with hud_crash_hold 0. Always first person: no bat while out. A local game with a bot: your own ragdoll view instead of an empty one. The same with lobby_enable 1 (fs_spec 1): both builds watch the bot in third person, its bat in its hands. With a compositor Vulkan cannot present to, 0.2.10 falls back to OpenGL and goes black with a white bomb; this build does not.
+
+**Residuals.** Alone a time out lasts battle_warmko, 3 s: server side, not changed. `ragdoll_clear`, a test command, still ends the view.
+
+## Patch 2698 — Rocket launchers: grips, the remaster's fire frames, filtering, The Original's size (client engine and client QC)
+
+**Problem.** Lex: the third-person hands miss the handles; the remaster's launcher does not move when fired; TF2's launchers are point sampled as Quake's are, while the two Quake fireballs are not; The Original fills the screen. Measured: TF2's right hand 10 units behind the grip, The Original's about 4 above it, Quake's left hand 8 short of the front handle.
+
+**Change.** RM_Launcher (cl_carry.qc) has each mesh's two handles, measured on the vertices, the place of the rear one from the shoulders and the chest's turn (TF2 40 degrees with the tube on the shoulder, Quake 55). RM_Grip puts the middle of each glove, not the wrist, on its handle; RM_ShowProp seats the mesh by the same numbers. `rl_v_rock2.md5`'s `frames` splits the remaster's md5anim into 7 single-pose frames, so moving the time inside frame 0 did nothing: it now steps frames as Quake's does. The Original is drawn at 0.62, a little farther out.
+
+Engine: Mod_PlayerSkinFilter leaves TF2's four launcher and rocket models at Source's filtering. Mod_LoadSpriteFrame gives `progs/wos_rl/` sprites the same filter as the launchers (r_model_nearest), so both Quake fireballs are point sampled. `rl_demo orbit P Y` (developer 1) turns the third-person camera for shots.
+
+**Verified.** Linux client, OpenGL and Vulkan, all four looks. With a temporary print of the solved bones, the middle of each glove was 0.00 units from its handle in ten poses (level, 40 and 80 degrees up and down, turned, crouched, running, in the air, firing) for Quake, TF2 and The Original; the remaster holds Quake's mesh. Shots before and after: the remaster's launcher widens and flames when fired, The Original's fins went from 29% to 18% of the screen's width, both fireballs have hard pixels, TF2's skins do not. Builds with GCC 10 (Debian 11).
+
+**Residuals.** Other players' bodies use the same code but were not looked at. Not run on Windows. The sparks of Quake's explosion are round discs of the particle script and were left alone.
+
+## Patch 2697 — AMD FSR 3.1 on Vulkan, and FSR 4 through AMD's DLLs (client engine, menu and client QC)
+
+**Problem.** Lex: "3.1 and 4 if possible for people who can use it." The only temporal upscaler was DLSS, which needs an RTX card and files the player installs. Everyone else had FSR 1, which only sharpens the frame it is given.
+
+**Change.**
+- `r_upscale 3`, Vulkan: FSR 3.1.4 from AMD's FidelityFX SDK v1.1.4 (MIT), in vk/fsr3 (its README lists every change), built as one C++ file (vk_fsr3.cpp) without the C++ runtime library. It runs at any `r_renderscale` up to 1, where it is anti-aliasing, and needs vid_multisample 0. `r_upscale_sharpen` applies. DLSS SR wins when both are on. Anything it can't do (OpenGL, MSAA, stereo, a card or driver without what it needs) falls back to FSR 1. `vk_fsr_status` says what runs or why not.
+- `r_upscale 4`: AMD's signed `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll` (FSR SDK 2.4), which exist for 64-bit Windows only. The player puts them in `fsr/` beside the executable; they are loaded by full path and are not in this repository. On a Radeon with the files there, the device features AMD's sample asks for are enabled. `vk_fsr4_status` is empty where FSR 4 can never run, and the menu offers it only when it is not.
+- tools/fsr/build-shaders.py makes the shaders' SPIR-V. 16-bit ones only for the passes AMD uses them in: the SDK's 16-bit luma pyramid reads every pixel as black, which made the picture a third darker.
+- Motion of the sky, for DLSS too: pixels no world covers had zero motion, so a 3D sky's trees and hills smeared behind a moving view. VKBE_CopySkyDepth keeps the sky room's depth before it is cleared, and ftesurf_camera_motion places those pixels with the room's own camera; a skybox only turns. Motion is also written where the previous position was off screen.
+- `vk_gpu_profile` times the upscaler. The Upscaler row in both graphics menus has FSR 3.1 and FSR 4 with the live status.
+- Menu QC: Milk_Supported asks `video_renderer` which renderer runs. Menu engines answer checkextension by name alone, so since P2667 the main menu took OpenGL for Vulkan: it offered DLSS there and said ray tracing was not supported. The in-map panel was right.
+
+**Verified.** RTX 2080 SUPER, Linux, nested compositor, paused and playing board replays.
+- Picture: at 0.67x close to full size and clearly sharper than FSR 1; at 1x smoother edges than no anti-aliasing. ahop_coast's 3D-sky trees smeared at every scale before the sky change and are clean after it; bhop_canals is clean too. Same brightness as FSR 1. 16-bit and 32-bit shaders differ by at most 0.5 of 255 on average.
+- GPU time of the upscaler: 1080p 0.67 ms at 0.5x, 1.03 at 0.67x, 1.32 at 1x; 1440p 1.4, 1.5 to 1.7 and 2.3 to 2.8. The scene itself is lighter than that here, so FSR 3.1 costs frames: bhop_canals at 1440p 2.42 ms a frame at full size, 2.36 with FSR 1 at 0.67x, 2.82 with FSR 3.1 at 0.67x; with ray tracing 2.81, 2.70 and 2.99.
+- First use takes about 0.6 s to build its pipelines, a change of size about 12 ms. They are saved with the engine's pipeline cache.
+- Validation layer with synchronization checks, through scale changes, HDR, MSAA on and off, FSR 1 and back, vid_reload and quit: only WRITE_AFTER_PRESENT, which the engine before this patch reports as well.
+- GCC 10 (release chroot), GCC 16 and MinGW, no new warnings.
+- FSR 4 path: the Windows build under Wine 11 with AMD's two DLLs loaded them, changed size, switched to the built-in FSR 3.1 and quit without an error. On this card AMD's DLL runs its own FSR 3.1.6, as bright as the built-in one, 1.13 ms at 0.67x and 1.54 ms at 1x (1080p).
+
+**Residuals.** No Radeon or Intel card here: FSR 3.1 has only run on NVIDIA, and neither AMD's FSR 4 model nor the device features enabled for it have run at all. Players, props, movers and particles have no motion vectors of their own, so they can smear, and falling snow mostly disappears (no reactive mask). DLSS gets the same sky motion but was not run with it.
+
+## Patch 2696 — LateWarp on Vulkan reads the mouse after the frame is drawn (client engine)
+
+**Problem.** Lex, 25 Dec: LateWarp does not work on Vulkan, and Reflex has less lag. Patch 2657's warp did run and turned the picture correctly, but read the mouse as soon as the frame was recorded, with the graphics card still to draw it. And r_pipelinehud's "input to shown" counts from the frame's first mouse read, so no late read could ever show there.
+
+**Change.** r_latewarp.c calls `latewarp_waitscene`, when a backend sets it, just before its mouse read. vk_init.c's submits a fence behind the scene and the HUD, which are already on the queue, and waits for it; only the composite's own full-screen draw is left after the read. `vk_latewarp_wait` 1 (default) waits only within the time an FPS cap or vsync leaves over, less 0.5 ms, and then reads the mouse whether or not the card is done. 2 always waits. 0 is the old way. r_pipelinehud has a line for the turn's own lag, on OpenGL too, and r_latewarp_stats prints the wait. What a run records is unchanged: the read is the same one, later.
+
+**Verified.** Linux, RTX 2080 SUPER, 1920x1080, one view of ahop_coast, nested compositor. Mouse read to picture drawn, by GPU timestamps:
+- `r_renderscale 2`, cap 200: 1.8 ms before, 0.2 after; 200 fps both ways. With a 1000 Hz virtual mouse the late read caught 532 and 623 reports in 1.8 s before, 1042 and 1076 after.
+- `r_renderscale 0.5`, cap 340: about 0.3 before, 0.2 after; 340 fps both ways. That card has little left to do there.
+- `r_renderscale 2`, uncapped: 1 does nothing. 2 takes it from 2.7 to 0.2, and the fps from 473 to 333.
+
+Warped against the real camera 6 degrees away the difference is as before (15.2; 60.9 unwarped). Through vid_restart, with and without the submit thread and Reflex, vsync, and OpenGL and back. Windows: compiled, not run.
+
+**Residuals.** With a cap the card cannot reach, the wait runs out of time and the old lag stays (5 ms at `r_renderscale 3`). Turning only: clicks and movement keep the frame's first read. `r_latewarp 2`'s presenter, which helps when the frame rate is under the monitor's, came to Vulkan with Patch 2700. No recorded run was checked on Vulkan. Reflex measured no better than the frame queue limit of Patch 2656 on these views.
+
+## Patch 2695 — Steam's controller layout on a Wayland desktop, and room for its keyboard (client engine, menu QC)
+
+**Problem.** A Steam Deck player on 0.2.10: started from Steam in Desktop Mode, the left stick and the d-pad did the same thing, or nothing reached the game; Steam's keyboard opened behind the game. Steam gives a game its own controller layout only while it sees that game's window in front, and it sees X11 windows only. SteamOS 3.8's Desktop Mode is a Wayland session, where the game took a Wayland window, so Steam kept its Desktop layout: stick and d-pad are both the arrow keys and its virtual pad says nothing (controller_base/desktop_neptune.vdf). KWin keeps the active full-screen window above windows that are only "keep above", which is what Steam's keyboard is.
+
+**Change.** in_evdev.c, EVDEV_SteamLayouts: Steam started the game (SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD), there is an X display, and a controller is there or the machine is a Deck (DMI product Jupiter or Galileo). Then WL_GetPriority says 0, so `gl` and `vk` take the X11 window. `wlgl` and `wlvk` by name still mean Wayland. Such a window also stays full screen when focus goes (FocusOut used to shrink it to 640x480), as Steam's own windows take focus often.
+
+`vid_keyboardroom` (1): while a text field, chat, the console or a key binding waits for the keyboard, the game is a maximized window and lets go of the pointer; half a second after, it is full screen again. 1 is on a Deck in Desktop Mode, 2 is always, 0 is never. textfield_active without a size says that a key is wanted rather than text: no input method opens. `in_steamdesktop` (read only) is 1 on a Deck in Desktop Mode when Steam did not start the game; Settings, Controller then says to hold the Menu button, which is how Steam's desktop layout becomes a gamepad.
+
+**Verified.** KWin 6.8.4 with Xwayland, the shipped 0.2.10 beside this build, simulated pads, Steam's environment, a Deck by a bound DMI file. 0.2.10: X11 sees no window of ours in front, and none of a keep-above window over the game. Now: the game's window with its process id, OpenGL and Vulkan; that window is all visible while a field is open or a key is bound, and full screen is back after. Bound in Settings and tried on surf_beginner: d-pad up goes to the spawn, stick up walks. Without Steam, or without a controller on a PC, nothing changes. gamescope as before. Builds with GCC 10, and for Windows.
+
+**Residuals.** Steam itself was not run: that its layout follows an X11 window rests on Steam's tracker (steam-for-linux 10632, 8604) and on two other projects' Deck reports. A controller switched on after a Steam start on a PC gets a line in the console asking for vid_restart. "No buttons at all" in Game Mode was not reproduced.
+
 ## Patch 2694 — The engine of 0.2.10
 
 Patch 2693 merged with Patch 2692. One source change: `in_evdev.c` no longer includes `input.h` a second time (`quakedef.h` has it already). GCC 13 and later accept the repeated enum; the GCC 10 that release builds use does not. Before landing client C code, compile it with the release build's GCC 10 too.

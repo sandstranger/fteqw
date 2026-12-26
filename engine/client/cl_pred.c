@@ -3331,6 +3331,10 @@ void CL_ApplyRotatingBrushView(playerview_t *pv, vec3_t eye)
 #endif
 }
 
+/*Patch 2803: the mover's own word on the ground, false where nothing was predicted. pv->onground is not it: the
+  crouch smoothing's probe replaces it each frame and looks 1 u down, where Source stands a body up to 2 u up.*/
+qboolean	cl_predground[MAX_SPLITS];
+
 void CL_PredictMovePNum (int seat)
 {
 	//when this is called, the entity states have been interpolated.
@@ -3381,6 +3385,7 @@ void CL_PredictMovePNum (int seat)
 
 	pred_view[seat].to = 0;	//early return, no prediction or a partial command breaks the pair
 	pv->simrampcontact = 0;
+	cl_predground[seat] = false;
 	if (!rotatingview || pv->rotatingbrushview.player != pv->playernum ||
 		pv->rotatingbrushview.servercount != cl.servercount ||
 		pv->rotatingbrushview.saveseq != pv->statsf[STAT_FS_SLSEQ] ||
@@ -3991,7 +3996,8 @@ void CL_PredictMovePNum (int seat)
 				cl_pred_localchain = false;
 			}
 		}
-		pv->onground = pmove.onground;
+		pv->onground = pmove.onground;	//(CL_CatagorizePosition below asks again, 1 u down)
+		cl_predground[seat] = pmove.onground;
 		pv->pmovetype = to.state->pm_type;
 
 		// The newest local prediction, not an earlier replay or another player's pmove.

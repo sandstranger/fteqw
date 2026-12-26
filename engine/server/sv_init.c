@@ -1275,12 +1275,15 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 	if (file)
 	{
 		char text[64];
-		qbyte digest[32];
 		/*P1090: the served bytes' sha256, for tasrev_sign (cl_receipt.c): the cvar that named
 		  them is any CSQC's to change afterwards*/
-		CalcHash(&hash_sha2_256, digest, sizeof(digest), file, fsz);
-		Base16_EncodeBlock((const char*)digest, sizeof(digest), (qbyte*)sv_csqc_sha256, sizeof(sv_csqc_sha256));
-		sv_csqc_sha256[64] = 0;
+		if (!isDedicated)	//FTESurf Patch 2778: only a client asks
+		{
+			qbyte digest[32];
+			CalcHash(&hash_sha2_256, digest, sizeof(digest), file, fsz);
+			Base16_EncodeBlock((const char*)digest, sizeof(digest), (qbyte*)sv_csqc_sha256, sizeof(sv_csqc_sha256));
+			sv_csqc_sha256[64] = 0;
+		}
 		sv.csqcchecksum = CalcHashInt(&hash_md4, file, fsz);
 		sprintf(text, "0x%x", sv.csqcchecksum);
 		InfoBuf_SetValueForStarKey(&svs.info, "*csprogs", text);
@@ -2019,6 +2022,15 @@ MSV_OpenUserDatabase();
 	//there's a whole load of ugly debug crap there. make sure it stays hidden.
 	Con_ClearNotify();
 #endif
+
+	if (svs.gametype == GT_PROGS && svprogfuncs->PrewarmGC)
+	{	//FTESurf Patch 2745: the first collection copies the whole VM (bhop_canals: 31 MB, 11 ms): here and not in the first run.
+		//An empty lobby server can leave it, and the memory, until it is needed.
+		for (i = 0; i < sv.allocated_client_slots && svs.clients[i].state < cs_connected; i++)
+			;
+		if (!isDedicated || i < sv.allocated_client_slots)
+			svprogfuncs->PrewarmGC(svprogfuncs);
+	}
 
 #ifdef __GLIBC__
 	if (isDedicated)

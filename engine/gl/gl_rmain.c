@@ -1215,7 +1215,12 @@ static void R_SetupGL (const float eyematrix[12]/*can be null*/, const vec4_t fo
 	if (qglLoadMatrixf)
 	{
 		qglMatrixMode(GL_PROJECTION);
-		qglLoadMatrixf(r_refdef.m_projection_std);
+		{
+			float proj[16];
+			memcpy(proj, r_refdef.m_projection_std, sizeof(proj));
+			R_ExactDepthRow(proj);	//FTESurf Patch 2701: as GLBE_SelectEntity
+			qglLoadMatrixf(proj);
+		}
 
 		qglMatrixMode(GL_MODELVIEW);
 		qglLoadMatrixf(r_refdef.m_view);
@@ -2752,8 +2757,11 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 		batch_t *dmask = NULL;
 		if (qglLoadMatrixf)
 		{
+			float proj[16];
+			memcpy(proj, r_refdef.m_projection_std, sizeof(proj));
+			R_ExactDepthRow(proj);
 			qglMatrixMode(GL_PROJECTION);
-			qglLoadMatrixf(r_refdef.m_projection_std);
+			qglLoadMatrixf(proj);
 			qglMatrixMode(GL_MODELVIEW);
 		}
 		//portals to mask are relative to the old view still.
@@ -4470,7 +4478,7 @@ void GLR_RenderView (void)
 	if (mbview)
 		forcedfb = true;
 
-	fsrview = r_upscale.ival == 1 && renderscale > 0 && renderscale < 1 && !dofbo && !vid.vr &&
+	fsrview = r_upscale.ival >= 1 && renderscale > 0 && renderscale < 1 && !dofbo && !vid.vr &&
 		r_refdef.stereomethod == STEREO_OFF && r_refdef.useperspective && gl_config.arb_shader_objects &&
 		gl_config.ext_framebuffer_objects && sh_config.texture_non_power_of_two_pic && gl_config.maxglslversion >= 130;
 

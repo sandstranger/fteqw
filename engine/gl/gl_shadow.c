@@ -7219,7 +7219,7 @@ static void Sh_VolFlush(void)
 //room for nv vertexes and ni indexes of the model's (after a flush if need be); its slot, or -1 (too big for one draw)
 static int Sh_VolModel(entity_t *e, int nv, int ni)
 {
-	float m[16], mv[16];
+	float m[16], mv[16], proj[16];
 	if (nv+1 > MAX_INDICIES)
 		return -1;
 	if (sh_vol.nm >= min(64, GLBE_StencilVolumesMax()) || sh_vol.nv + nv + 1 > MAX_INDICIES)
@@ -7236,7 +7236,9 @@ static int Sh_VolModel(entity_t *e, int nv, int ni)
 	}
 	//its colour pass's model-view-projection (GLBE_SelectEntity, SP_M_MODELVIEWPROJECTION)
 	R_RotateForEntity(m, mv, e, e->model);
-	Matrix4_Multiply(r_refdef.m_projection_std, mv, sh_vol.mvp[sh_vol.nm]);
+	memcpy(proj, r_refdef.m_projection_std, sizeof(proj));
+	R_ExactDepthRow(proj);
+	Matrix4_Multiply(proj, mv, sh_vol.mvp[sh_vol.nm]);
 	return sh_vol.nm++;
 }
 static void Sh_VolAlias(entity_t *e, vec3_t lightpos, float radius)

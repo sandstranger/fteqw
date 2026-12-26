@@ -127,6 +127,11 @@ void Mod_LoadDoomSprite (model_t *mod);
 #endif
 
 #define	MAX_MOD_KNOWN	8192
+//FTESurf Patch 2778: mod_known by name. A map names each of its brush models, 1,400 on a trick map, and each name was compared
+//with every one before it (30 ms of the load). index+1; written under com_resourcemutex, read without it.
+static unsigned short mod_hash[2048], mod_hashnext[MAX_MOD_KNOWN];
+static unsigned short mod_freeslots;	//Patch 2780: index+1 of the first slot to use again; the next in mod_hashnext
+static void Mod_ForgetNames (void);
 model_t	*mod_known;
 int		mod_numknown;
 char mod_modifier[MAX_QPATH];	//postfix for ent files
@@ -555,6 +560,7 @@ void Mod_ResortShaders(void)
 }
 #endif
 
+unsigned int mod_entitiesgen;	//FTESurf Patch 2720: goes up whenever some model's entity text is made or dropped
 const char *Mod_GetEntitiesString(model_t *mod)
 {
 	size_t vl;
@@ -569,6 +575,7 @@ const char *Mod_GetEntitiesString(model_t *mod)
 	{
 		if (mod->loadstate != MLS_LOADED)
 			return NULL;
+		mod_entitiesgen++;
 		mod->entities_raw = FS_LoadMallocFile(va("%s.ent", mod->name), NULL);
 		if (!mod->entities_raw)
 			mod->entities_raw = FS_LoadMallocFile(va("%s.ent", mod->name), NULL);
@@ -605,6 +612,7 @@ const char *Mod_GetEntitiesString(model_t *mod)
 	}
 	o[sz+0] = 0;
 
+	mod_entitiesgen++;
 	mod->entities_raw = o;
 	return mod->entities_raw;
 }
@@ -618,6 +626,7 @@ void Mod_SetEntitiesString(model_t *mod, const char *str, qboolean docopy)
 	mod->entityinfo = NULL;
 	Z_Free((char*)mod->entities_raw);
 	mod->entities_raw = NULL;
+	mod_entitiesgen++;
 
 	if (str)
 	{
@@ -709,7 +718,13 @@ void Mod_LoadMapArchive(model_t *mod, void *archivedata, size_t archivesize)
 			VFS_WRITE(f, archivedata, archivesize);
 			mod->archive = FSZIP_LoadArchive(f, NULL, mod->name, mod->name, NULL);
 			if (mod->archive)
+			{
 				FS_LoadMapPackFile(mod->name, mod->archive);	//give it to the filesystem to use.
+#ifndef SERVERONLY
+				if (qrenderer != QR_NONE)
+					FSZIP_AheadStart(mod->archive);
+#endif
+			}
 			else
 				VFS_CLOSE(f);	//give up.
 		}
@@ -724,8 +739,14 @@ Mod_ClearAll
 called before new content is loaded.
 */
 static int mod_datasequence;
+#ifdef STATIC_BOX3D
+void Box3D_MapBakeStop(void);	//FTESurf Patch 2718: a worker may be reading the map
+#endif
 void Mod_ClearAll (void)
 {
+#ifdef STATIC_BOX3D
+	Box3D_MapBakeStop();
+#endif
 #ifdef RUNTIMELIGHTING
 	RelightTerminate(NULL);
 #endif
@@ -867,6 +888,9 @@ void Mod_Purge(enum mod_purge_e ptype)
 	model_t	*mod;
 	qboolean unused;
 
+#ifdef STATIC_BOX3D
+	Box3D_MapBakeStop();
+#endif
 	for (i=0 , mod=mod_known ; i<mod_numknown ; i++, mod++)
 	{
 		unused = mod->datasequence != mod_datasequence;
@@ -916,7 +940,7 @@ void Mod_Init (qboolean initial)
 	{
 		Mod_ClearAll();	//shouldn't be needed
 		Mod_Purge(MP_RESET);//shouldn't be needed
-		mod_numknown = 0;
+		Mod_ForgetNames();
 #ifdef Q1BSPS
 		Q1BSP_Init();
 #endif
@@ -1032,7 +1056,7 @@ void Mod_Shutdown (qboolean final)
 	}
 	free(mod_known);
 	mod_known = NULL;
-	mod_numknown = 0;
+	Mod_ForgetNames();
 
 #ifndef SERVERONLY
 	r_worldentity.model = NULL;	//just in case.
@@ -1089,6 +1113,55 @@ void Mod_FileWritten (const char *filename)
 		}
 }
 
+static unsigned int Mod_HashName (const char *name)
+{
+	unsigned int h = 2166136261u;
+	for (; *name; name++)
+		h = (h ^ (unsigned char)*name) * 16777619u;
+	return (h ^ (h>>15)) & (countof(mod_hash)-1);
+}
+static model_t *Mod_FindKnown (const char *name, unsigned int hash)
+{
+#ifdef __GNUC__
+	unsigned int i = __atomic_load_n(&mod_hash[hash], __ATOMIC_ACQUIRE);
+#else
+	unsigned int i = *(volatile unsigned short*)&mod_hash[hash];
+#endif
+	for (; i; i = mod_hashnext[i-1])
+		if (!strcmp (mod_known[i-1].publicname, name) )
+			return &mod_known[i-1];
+	return NULL;
+}
+static void Mod_ForgetNames (void)
+{
+	mod_numknown = 0;
+	mod_freeslots = 0;
+	memset(mod_hash, 0, sizeof(mod_hash));
+}
+/*FTESurf Patch 2780: the table is full. Each map's brush models ("*12:maps/x.bsp") kept their slots for good, so a server died of
+  it at its 42nd map or so, with everybody on it. Take back those of maps long gone, unloaded since; on a dedicated server, which
+  keeps no model from one map to the next, any such model. Under com_resourcemutex. A thread reading a chain meanwhile can only
+  miss a name, and then looks again under the mutex.*/
+static void Mod_ReclaimSlots (void)
+{
+	unsigned int h, i;
+	unsigned short *link;
+	model_t *mod;
+	for (h = 0; h < countof(mod_hash); h++)
+		for (link = &mod_hash[h]; (i = *link); )
+		{
+			mod = &mod_known[i-1];
+			if (mod->loadstate == MLS_NOTLOADED && mod_datasequence - mod->datasequence >= (isDedicated ? 2 : 6) && (isDedicated || *mod->publicname == '*'))
+			{
+				*link = mod_hashnext[i-1];
+				mod_hashnext[i-1] = mod_freeslots;
+				mod_freeslots = i;
+			}
+			else
+				link = &mod_hashnext[i-1];
+		}
+}
+
 /*
 ==================
 Mod_FindName
@@ -1097,7 +1170,7 @@ Mod_FindName
 */
 model_t *Mod_FindName (const char *name)
 {
-	int		i;
+	unsigned int hash;
 	model_t	*mod;
 	char	cut[sizeof(mod->publicname)];
 
@@ -1114,21 +1187,28 @@ model_t *Mod_FindName (const char *name)
 //
 // search the currently loaded models
 //
-	for (i=0 , mod=mod_known ; i<mod_numknown ; i++, mod++)
-		if (!strcmp (mod->publicname, name) )
-			break;
-			
-	if (i == mod_numknown)
+	hash = Mod_HashName(name);
+	mod = Mod_FindKnown(name, hash);
+	if (!mod)
 	{
 #ifdef LOADERTHREAD
 		Sys_LockMutex(com_resourcemutex);
-		for (i=0 , mod=mod_known ; i<mod_numknown ; i++, mod++)
-			if (!strcmp (mod->publicname, name) )
-				break;
-		if (i == mod_numknown)
+		mod = Mod_FindKnown(name, hash);
+		if (!mod)
 		{
 #endif
-			if (mod_numknown == MAX_MOD_KNOWN)
+			unsigned int slot = mod_numknown;
+			if (slot == MAX_MOD_KNOWN)
+			{
+				if (!mod_freeslots)
+					Mod_ReclaimSlots();
+				if (mod_freeslots)
+				{
+					slot = mod_freeslots - 1;
+					mod_freeslots = mod_hashnext[slot];
+				}
+			}
+			if (slot == MAX_MOD_KNOWN)
 			{
 #ifdef LOADERTHREAD
 				Sys_UnlockMutex(com_resourcemutex);
@@ -1136,13 +1216,21 @@ model_t *Mod_FindName (const char *name)
 				Sys_Error ("mod_numknown == MAX_MOD_KNOWN");
 				return NULL;
 			}
+			mod = &mod_known[slot];
 			memset(mod, 0, sizeof(model_t));	//clear the old model as the renderers use the same globals
 			Q_strncpyz (mod->publicname, name, sizeof(mod->publicname));
 			Q_strncpyz (mod->name, name, sizeof(mod->name));
 			mod->loadstate = MLS_NOTLOADED;
-			mod_numknown++;
 			mod->particleeffect = -1;
 			mod->particletrail = -1;
+			mod_hashnext[slot] = mod_hash[hash];
+			if (slot == mod_numknown)
+				mod_numknown++;
+#ifdef __GNUC__
+			__atomic_store_n(&mod_hash[hash], (unsigned short)(slot+1), __ATOMIC_RELEASE);
+#else
+			*(volatile unsigned short*)&mod_hash[hash] = slot+1;
+#endif
 #ifdef LOADERTHREAD
 		}
 		Sys_UnlockMutex(com_resourcemutex);
@@ -1368,7 +1456,7 @@ void Mod_ModelLoaded(void *ctx, void *data, size_t a, size_t b)
 		//into the image/lightmap code with a zeroed sh_config and died.  A headless client has no use
 		//for them either -- Mod_LightmapAllocSurf already bails on isDedicated and stamps
 		//lightmaptexturenums = -1, so the rest of the engine is already expecting none.
-		if (qrenderer != QR_NONE)
+		if (qrenderer != QR_NONE && !Surf_NewMapPaints())	//FTESurf Patch 2721
 			Surf_BuildModelLightmaps(mod);
 	}
 	if (mod->type == mod_sprite)
@@ -1528,6 +1616,19 @@ static qboolean Mod_LoadImageSprite (model_t *mod, void *buffer, size_t fsize)	/
 }
 #endif	//!SERVERONLY
 
+//FTESurf Patch 2778: the map file's hash, beside its load
+typedef struct
+{
+	unsigned char *digest;
+	const unsigned char *data;
+	size_t size;
+	qboolean ok;
+} modfilehash_t;
+static void QDECL Mod_FileHashJob(void *ctx)
+{
+	modfilehash_t *h = ctx;
+	h->ok = CalcHash(&hash_sha2_256, h->digest, 32, h->data, h->size) == 32;
+}
 static void Mod_LoadModelWorker (void *ctx, void *data, size_t a, size_t b)
 {
 	model_t *mod = ctx;
@@ -1767,6 +1868,9 @@ static void Mod_LoadModelWorker (void *ctx, void *data, size_t a, size_t b)
 		}
 		if (i < countof(modelloaders))
 		{
+			modfilehash_t hash;
+			void *hashing = NULL;
+			qboolean loaded;
 			loader = modelloaders[i].load;
 			if (modelloaders[i].module && modelloaders[i].artifact_epoch && !memcmp(buf,"VBSP",4))
 			{
@@ -1775,11 +1879,20 @@ static void Mod_LoadModelWorker (void *ctx, void *data, size_t a, size_t b)
 				{
 					source->model = mod; source->module = modelloaders[i].module;
 					source->code = (void*)loader; source->loader_epoch = modelloaders[i].artifact_epoch;
-					if (CalcHash(&hash_sha2_256,source->bsp,32,(unsigned char*)buf,filesize) != 32)
-						{Mod_SourceArtifactFree(source); source = NULL;}
+					hash.digest = source->bsp;
+					hash.data = (unsigned char*)buf;
+					hash.size = filesize;
+					hash.ok = false;
+					hashing = COM_AsyncStart(Mod_FileHashJob, &hash);
+					if (!hashing)
+						Mod_FileHashJob(&hash);
 				}
 			}
-			if (!loader(mod, buf, filesize))
+			loaded = loader(mod, buf, filesize);
+			COM_AsyncFinish(hashing);
+			if (source && !hash.ok)
+				{Mod_SourceArtifactFree(source); source = NULL;}
+			if (!loaded)
 			{
 				Mod_SourceArtifactFree(source); source = NULL;
 				BZ_Free(buf);
@@ -4421,6 +4534,10 @@ static int Mod_Batches_Generate(model_t *mod)
 	batch_t *batch, *lbatch = NULL;
 	vec4_t plane;
 	image_t *envmap;
+	//FTESurf Patch 2722: this call's batches by what they draw, newest first as the lists are, so the search below finds the batch
+	//that walking a whole list found (0.2 s on bhop_canals). A list that already had batches is walked as before.
+	unsigned int heads[1024], hash, chain, numhashed = 0;
+	struct {batch_t *batch; unsigned int next;} *hashed;
 
 	int merge = mod->lightmaps.mergew*mod->lightmaps.mergeh;
 	if (!merge)
@@ -4440,6 +4557,12 @@ static int Mod_Batches_Generate(model_t *mod)
 	mod->lightmaps.height *= mod->lightmaps.mergeh;
 
 	mod->numbatches = 0;
+
+	for (sortid = 0; sortid < SHADER_SORT_COUNT && !mod->batches[sortid]; sortid++)
+		;
+	hashed = (sortid == SHADER_SORT_COUNT && mod->nummodelsurfaces > 0) ? BZ_Malloc(sizeof(*hashed)*mod->nummodelsurfaces) : NULL;
+	if (hashed)
+		memset(heads, 0, sizeof(heads));
 
 	//for each surface, find a suitable batch to insert it into.
 	//we use 'firstmesh' to avoid chucking out too many verts in a single vbo (gl2 hardware tends to have a 16bit limit)
@@ -4512,6 +4635,11 @@ static int Mod_Batches_Generate(model_t *mod)
 			plane[3] = 0;
 		}
 
+		hash = (unsigned int)((size_t)surf->texinfo->texture>>4)*2654435761u ^ (unsigned int)((size_t)shader>>4)*2246822519u ^
+			(unsigned int)((size_t)envmap>>4)*3266489917u ^ (unsigned int)lmmerge(surf->lightmaptexturenums[0])*668265263u ^ (unsigned int)sortid;
+		hash = (hash * 2654435761u) >> 22;
+		chain = hashed ? heads[hash] : 0;
+
 #ifdef NOBATCH
 		batch = NULL;
 		(void)lbatch;
@@ -4533,7 +4661,8 @@ static int Mod_Batches_Generate(model_t *mod)
 			batch = lbatch;
 		else
 		{
-			for (batch = mod->batches[sortid]; batch; batch = batch->next)
+			for (batch = hashed ? (chain ? hashed[chain-1].batch : NULL) : mod->batches[sortid]; batch;
+				batch = hashed ? ((chain = hashed[chain-1].next) ? hashed[chain-1].batch : NULL) : batch->next)
 			{
 				if (
 							batch->texture == surf->texinfo->texture &&
@@ -4595,6 +4724,12 @@ static int Mod_Batches_Generate(model_t *mod)
 			Vector4Copy(plane, batch->user.bmodel.plane);
 
 			mod->batches[sortid] = batch;
+			if (hashed)
+			{
+				hashed[numhashed].batch = batch;
+				hashed[numhashed].next = heads[hash];
+				heads[hash] = ++numhashed;
+			}
 		}
 		batch->user.bmodel.ebobatch = -1;
 
@@ -4604,6 +4739,7 @@ static int Mod_Batches_Generate(model_t *mod)
 
 		lbatch = batch;
 	}
+	BZ_Free(hashed);
 	return merge;
 #undef lmmerge
 }
@@ -4659,6 +4795,8 @@ void Mod_LightmapAllocBlock(lmalloc_t *lmallocator, int w, int h, unsigned short
 				*x = i;
 				*y = best = best2;
 			}
+			else
+				i += j;	//FTESurf Patch 2722: every place up to column i+j covers that column, too high for `best`, which only falls
 		}
 
 		if (best + h > lmallocator->height)
@@ -8173,6 +8311,7 @@ void Mod_LoadSpriteShaders(model_t *spr)
 }
 
 #ifdef SPRMODELS
+unsigned int Mod_PlayerSkinFilter(const model_t *mod);	//com_mesh.c
 /*
 =================
 Mod_LoadSpriteFrame
@@ -8231,7 +8370,8 @@ static void * Mod_LoadSpriteFrame (model_t *mod, void *pin, void *pend, mspritef
 		Q_snprintfz(name, sizeof(name), "%s_%i.tga", mod->name, framenum);
 	else
 		Q_snprintfz(name, sizeof(name), "%s_%i_%i.tga", mod->name, framenum, subframe);
-	pspriteframe->image = Image_GetTexture(name, "sprites", IF_NOMIPMAP|IF_NOGAMMA|IF_CLAMP|IF_PREMULTIPLYALPHA, dataptr, palette, width, height, lowresfmt);
+	//FTESurf Patch 2698 (Lex): the rocket launcher's two Quake fireballs (fs_rocket_mount) are point sampled, as its models are.
+	pspriteframe->image = Image_GetTexture(name, "sprites", IF_NOMIPMAP|(!strncmp(mod->name, "progs/wos_rl/", 13)?Mod_PlayerSkinFilter(mod):0)|IF_NOGAMMA|IF_CLAMP|IF_PREMULTIPLYALPHA, dataptr, palette, width, height, lowresfmt);
 
 	return (void *)((qbyte *)(pinframe+1) + size);
 }
