@@ -123,6 +123,8 @@
 
 Part of it is Patches 2707 to 2747, which the lobbies did not have yet. About 100 ms of each map change is the file index, made anew.
 
+These players send 66 packets a second. A client sends 100 on bhop and trick maps, and at that rate a full server (31 players that never stand still) answers later: xmasjungle 11 ms, 99% within 33, one A76 core at its limit; benchpressed 5.6 and 49. Several full servers at once on the four A76 cores, each map at its own rate, 27 Dec: with four (kitsune, utopia, xmasjungle, benchpressed; 124 players) the usual reply takes 1.2, 1.6, 11.5 and 4.9 ms and 99% come within 14, 15, 23 and 36. With six (lux and ace too; 186 players) it takes 5 to 17 ms, but 1% take longer than 50 to 280: four full servers are what the NanoPi carries smoothly. A core of its own for each server was no better than all four sharing them.
+
 ## Patch 2747 — A player against triangles: planes made only when needed (engine common/com_bih.c)
 
 **Problem.** A sweep made all fourteen planes of each triangle near it, thirteen square roots, and only then tested the first. Pressed against a wall at bhop_canals' start the ramp fix's search runs, 27 sweeps a bump: 5 to 7 ms for each move, on the client and on the server. Frames of 40 to 69 ms for most of a second.
