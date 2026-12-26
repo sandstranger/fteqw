@@ -4699,8 +4699,8 @@ static struct
 	double bgwaitms;
 } vkwarm;
 
-// Job index + 1. An entry at or past the queue's count is stale and counts as free, so a new queue needs no
-// clearing: entries only ever join the queue, so no chain a lookup follows can open up behind a live key.
+// Job index + 1. Emptied for each queue: an earlier map's entry is stale only until the count has grown past its
+// index, so after 18 maps or so none of the slots was free and the search below never ended (P2782).
 static unsigned short vkwarm_hash[VK_WARM_HASH];
 static unsigned int VKBE_WarmHash(const program_t *p, unsigned int flags, unsigned int bits, unsigned int perm)
 {
@@ -6096,6 +6096,7 @@ void VKBE_SourceWorldMapActive(void)
 	Con_DPrintf("Vulkan world warm: target %x flip %x fog %i sun %i refract %i reflect %i (%x)\n", target, flip, fogged, sun, refracts, reflects, reflecttarget);
 	vkwarm.job = BZ_Malloc(sizeof(*vkwarm.job) * VK_WARM_JOBS);
 	vkwarm.count = 0;
+	memset(vkwarm_hash, 0, sizeof(vkwarm_hash));
 	// Brush entities faded or additive in their baselines or the packet just read.
 	bmode = BZ_Malloc(MAX_PRECACHE_MODELS);
 	if (bmode)

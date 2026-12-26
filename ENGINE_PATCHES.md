@@ -8,6 +8,14 @@
 
 **Verified.** ARM starts of the live server files with the new cfgs over them: courtyard in both modes, greatriver and a race map clean. Live since 26 Dec 12:03Z: only #11 and #12 restarted, both list three maps, the public download is the same file. The map has 16 spawns a side, so each side starts at its own. Its one weapon is an AWP: Battle Surf puts one stick there and no loose baseballs (P2537/P2538). Not checked: a round played on it, whether the sides are fair. The other ten lobbies read the new lobby_battle_maps at their next restart.
 
+## Patch 2782 — The Vulkan client froze after many maps (engine vk/vk_backend.c)
+
+**Problem.** Since Patch 2479 the client keeps a table of the pipelines queued at a map's start, so that none is queued twice. It was never cleared: an entry of an earlier map counted as free as long as the queue was shorter than its number, and as live again after that. Each map filled more of the 4,096 places. Once a queue was long enough and no place was free, the search for one never ended, and the client stood still for good while loading. 0.2.13 does it at the 19th map of a tour of 27.
+
+**Change.** The table is emptied when a map's queue begins (8 KB).
+
+**Verified.** The same 27 maps in one session: main and the released 0.2.13 both freeze at the 19th, surf_starlight; with it all 27 play. The stacks of the frozen clients: `VKBE_WarmSourcePipeline` under `VKBE_SourceWorldMapActive`. OpenGL has no such table.
+
 ## Patch 2781 — The lobby scripts stop reading the whole map for avatars (server QC)
 
 **Problem.** Three times a tick `Lobby_Frame` and `Pose_Frame` searched for `lobbyavatar` from the first entity: on surf_trick_xmasjungle_b16_v4, at 100 ticks a second, past 1,524 entities of 12 KB of fields each. `EndFrame` published two stats for all 32 player slots, empty or not.
