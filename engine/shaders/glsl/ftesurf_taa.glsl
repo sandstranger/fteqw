@@ -160,6 +160,12 @@ void main ()
 	res += (cur - fromycocg(m1)) * cvar_r_taa_sharpen;
 	res = max(res, vec3(0.0));
 	gl_FragColor = vec4(res, 1.0);
+#ifdef TAA_HDR
+// the target holds 6, 6 and 5 bits of a colour's fraction, and drivers may cut the rest off instead of rounding (they do):
+// the picture lost a little light to it. Rounded here, a stored value is what was meant on every driver
+	highp uvec3 bits = floatBitsToUint(res) + uvec3(0x10000u, 0x10000u, 0x20000u);
+	gl_FragColor.rgb = uintBitsToFloat(bits & uvec3(0xfffe0000u, 0xfffe0000u, 0xfffc0000u));
+#endif
 #ifdef TAA_SPLIT
 // rounded up or down by chance, another way each frame: rounded to the nearest, a small weight of the new frame never
 // moved the history the last few steps

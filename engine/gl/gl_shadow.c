@@ -56,7 +56,7 @@ extern qboolean r_pushdepth;
 
 shader_t *crepuscular_shader;
 //FTESurf: tile gpus: the rays worked out at the mask's size (Sh_DrawCrepuscularLight)
-static shader_t *crepuscular_rays_shader, *crepuscular_add_shader;
+static shader_t *crepuscular_rays_shader, *crepuscular_rays_packed_shader, *crepuscular_add_shader;
 #ifdef GLQUAKE
 /*FTESurf: TBDR: a view's sun rays (the r_sun_colour sun, the LFLAG_CREPUSCULAR lights) were made in the middle of its
 colour pass: the sky mask and the rays at the mask's size each a pass of their own, and the view's target loaded back
@@ -8004,6 +8004,15 @@ static void Sh_CrepShaders(void)
 			"}\n"
 		"}\n"
 		);
+	crepuscular_rays_packed_shader = R_RegisterShader("crepuscular_rays_pass_packed", SUF_NONE,
+		"{\n"
+			"program crepuscular_rays#PACKED\n"
+			"{\n"
+				"map $sourcecolour\n"
+				"nodepthtest\n"
+			"}\n"
+		"}\n"
+		);
 	crepuscular_add_shader = R_RegisterShader("crepuscular_rays_add", SUF_NONE,
 		"{\n"
 			"program crepuscular_rays#COMPOSITE\n"
@@ -8036,6 +8045,7 @@ static qboolean Sh_CrepMake(crepview_t *cv, dlight_t **dls, vec3_t *colours, int
 	vrect_t crep_orect;
 	pxrect_t crep_oprect;
 	uploadfmt_t raysfmt;
+	extern cvar_t r_hdr_framebuffer;
 	char name[64];
 	int lev = cv - crep_views;
 
@@ -8106,9 +8116,14 @@ static qboolean Sh_CrepMake(crepview_t *cv, dlight_t **dls, vec3_t *colours, int
 	//FTESurf: tile gpus: the rays are the mask smeared over a hundred taps towards the sun, as smooth as the mask: worked
 	//out at the mask's size (a sixteenth of the pixels at r_sun_crepuscular_scale 0.25) in a target of their own, while the
 	//mask's pass is still the one bound (no pass of the scene in between), and that target is added onto the scene with
-	//one tap a pixel. Floats where the gpu draws into them (gles: packed ones), so nothing above 1 is cut whatever the scene
-	//holds; else 10 or 8 bits, where the scene has no more than that to add the rays to (the sum is cut at 1 there anyway).
-	if (gl_config.gles)
+	//one tap a pixel. Floats where the gpu draws into them, so nothing above 1 is cut whatever the scene holds; else 10 or
+	//8 bits, where the scene has no more than that to add the rays to (the sum is cut at 1 there anyway).
+	//gles has packed floats alone, with 5 and 6 bits of a colour's fraction: up to 4 levels of 255 lost of the bright rays.
+	//So 10 bits for a scene that ends at 1, and the packed ones, rounded by the shader, for a float scene or linear light.
+	if (gl_config.gles && gl_config.glversion >= 3 && sh_config.texfmt[PTI_A2BGR10] &&
+		!r_hdr_framebuffer.ival && !(vid.flags & (VID_SRGBAWARE|VID_FP16)))
+		raysfmt = PTI_A2BGR10;
+	else if (gl_config.gles)
 		raysfmt = GLBE_RenderTargetFormat(PTI_RGBA16F);
 	else if (sh_config.texfmt[PTI_RGBA16F])
 		raysfmt = PTI_RGBA16F;
@@ -8136,7 +8151,7 @@ static qboolean Sh_CrepMake(crepview_t *cv, dlight_t **dls, vec3_t *colours, int
 			BE_SelectEntity(&r_worldentity);	//l_lightscreen: the light's world origin through the view's matrices, not the last entity's
 			BE_SelectDLight(dls[i], colours[i], dls[i]->axis, LSHADER_STANDARD);
 			crep_xyz[0][2] = crep_xyz[1][2] = crep_xyz[2][2] = crep_xyz[3][2] = 0;
-			BE_DrawMesh_Single(crepuscular_rays_shader, &crep_mesh, NULL, 0);
+			BE_DrawMesh_Single((raysfmt == PTI_B10G11R11F) ? crepuscular_rays_packed_shader : crepuscular_rays_shader, &crep_mesh, NULL, 0);
 		}
 	}
 	cv->nlights = n;

@@ -44,6 +44,15 @@ void main()
 		illuminationDecay *= crep_decay;
 	}
 	gl_FragColor *= vec4(l_lightcolour, 1.0);
+#ifdef PACKED
+	//FTESurf: into R11F_G11F_B10F, 6, 6 and 5 bits of a colour's fraction: the smooth rays would show its steps, and
+	//drivers cut the rest off instead of rounding, darker. Up or down a step by chance, then a quarter of a step on: cut or
+	//rounded, that value is stored
+	highp vec3 rayscolour = max(gl_FragColor.rgb, vec3(0.00001));
+	highp vec3 raysstep = exp2(floor(log2(rayscolour)) - vec3(6.0, 6.0, 5.0));
+	highp float raysdither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+	gl_FragColor.rgb = (floor(rayscolour / raysstep + raysdither) + 0.25) * raysstep;
+#endif
 #endif
 }
 #endif

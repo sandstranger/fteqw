@@ -3082,6 +3082,15 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "illuminationDecay *= crep_decay;\n"
 "}\n"
 "gl_FragColor *= vec4(l_lightcolour, 1.0);\n"
+"#ifdef PACKED\n"
+//FTESurf: into R11F_G11F_B10F, 6, 6 and 5 bits of a colour's fraction: the smooth rays would show its steps, and
+//drivers cut the rest off instead of rounding, darker. Up or down a step by chance, then a quarter of a step on: cut or
+//rounded, that value is stored
+"highp vec3 rayscolour = max(gl_FragColor.rgb, vec3(0.00001));\n"
+"highp vec3 raysstep = exp2(floor(log2(rayscolour)) - vec3(6.0, 6.0, 5.0));\n"
+"highp float raysdither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));\n"
+"gl_FragColor.rgb = (floor(rayscolour / raysstep + raysdither) + 0.25) * raysstep;\n"
+"#endif\n"
 "#endif\n"
 "}\n"
 "#endif\n"
@@ -13464,6 +13473,12 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "res += (cur - fromycocg(m1)) * cvar_r_taa_sharpen;\n"
 "res = max(res, vec3(0.0));\n"
 "gl_FragColor = vec4(res, 1.0);\n"
+"#ifdef TAA_HDR\n"
+// the target holds 6, 6 and 5 bits of a colour's fraction, and drivers may cut the rest off instead of rounding (they do):
+// the picture lost a little light to it. Rounded here, a stored value is what was meant on every driver
+"highp uvec3 bits = floatBitsToUint(res) + uvec3(0x10000u, 0x10000u, 0x20000u);\n"
+"gl_FragColor.rgb = uintBitsToFloat(bits & uvec3(0xfffe0000u, 0xfffe0000u, 0xfffc0000u));\n"
+"#endif\n"
 "#ifdef TAA_SPLIT\n"
 // rounded up or down by chance, another way each frame: rounded to the nearest, a small weight of the new frame never
 // moved the history the last few steps
