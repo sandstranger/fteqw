@@ -3920,6 +3920,12 @@ static GLint GLBE_TexInternalFormat(texid_t t)
 		f = GL_RGBA8;	//allocated outside Image_Upload without saying what: what an unsized RGBA upload gives
 	return f;
 }
+//the same for a depth texture: one allocated outside Image_Upload (a reflection's: GLBE_TexImageDepth) says no format on gles
+static GLint GLBE_DepthTexInternalFormat(texid_t t)
+{
+	GLint f = GLBE_TexInternalFormat(t);
+	return (gl_config_gles && f == GL_RGBA8) ? GL_DEPTH_COMPONENT24_ARB : f;
+}
 static void MSAA_Blit(bemsaa_t *t, int x, int y, int w, int h, unsigned int bits)
 {
 	qboolean check = (t->checked & bits) != bits;
@@ -4290,6 +4296,17 @@ static qboolean MSAA_RenewTexture(texid_t tex, GLenum attachment)
 		qglFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, attachment, GL_TEXTURE_2D, tex->num, 0);
 	return true;
 }
+/*
+Qualcomm's own gles driver (Adreno 830, V@0800.80.2; not ANGLE on the same phone) never stores the depth of a texture drawn
+with its samples on the tile (EXT_multisampled_render_to_texture2): whoever reads it next, a copy or a blit too, gets
+whatever the memory held, in nearly every frame, and UBWC does not compress it. Every texel was checked against what was
+drawn. The colour is right, and so is the same depth in a renderbuffer of the samples on the tile blitted into the texture,
+which is then compressed. So the depth is that renderbuffer there and MSAA_End blits it.
+*/
+static qboolean MSAA_DepthTextureLost(void)
+{
+	return gl_config.msrtt2_depthlost && qglBlitFramebufferEXT && !gl_config.blit_noscale;
+}
 static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth, int key, int w, int h, qboolean grow)
 {
 	int depnum = TEXVALID(depth) ? depth->num : 0;
@@ -4323,7 +4340,7 @@ static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth,
 	stencil = Sh_StencilShadowsActive();
 	if (backend == MSAAB_BLIT || backend == MSAAB_DESKTOP)
 	{	//real multisample storage: no more samples than both of its formats have
-		GLint dfmt = depnum ? GLBE_TexInternalFormat(depth) : GLBE_DepthRenderbufferFormat(stencil);
+		GLint dfmt = depnum ? GLBE_DepthTexInternalFormat(depth) : GLBE_DepthRenderbufferFormat(stencil);
 		int s = min(MSAA_FormatSamples(cfmt, samples), MSAA_FormatSamples(dfmt, samples));
 		if (s < 2)
 		{
@@ -4347,7 +4364,8 @@ static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth,
 			t->colnum != col->num || t->depnum != depnum || t->stencil != stencil || t->stale)
 		{
 			//no depth texture: GLBE_FBO_Update's depth renderbuffer
-			GLint dfmt = depnum ? GLBE_TexInternalFormat(depth) : GLBE_DepthRenderbufferFormat(stencil);
+			GLint dfmt = depnum ? GLBE_DepthTexInternalFormat(depth) : GLBE_DepthRenderbufferFormat(stencil);
+			qboolean tiledepth = depnum && !MSAA_DepthTextureLost();	//rtt: the depth texture itself is drawn with samples
 			GLenum db = GL_COLOR_ATTACHMENT0_EXT, status;
 			if (backend == MSAAB_RTT)
 			{	//never attached with a tile sample count other than the one it was drawn with (see msaa_tiletex)
@@ -4355,7 +4373,7 @@ static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth,
 				if ((!e || e->samples != samples) && MSAA_RenewTexture(col, GL_COLOR_ATTACHMENT0_EXT))
 					Con_DPrintf("%s: a new texture for %ix MSAA on the tile (it was drawn with %ix)\n", MSAA_WHAT(t), samples, e ? e->samples : 0);
 				e = MSAA_TileTexture(depnum);
-				if (depnum && (!e || e->samples != samples) && MSAA_RenewTexture(depth, GL_DEPTH_ATTACHMENT_EXT))
+				if (tiledepth && (!e || e->samples != samples) && MSAA_RenewTexture(depth, GL_DEPTH_ATTACHMENT_EXT))
 					depnum = depth->num;
 			}
 			MSAA_Free(t);
@@ -4367,7 +4385,7 @@ static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth,
 			if (backend == MSAAB_RTT)
 			{	//the colour texture is the resolve target; the samples never leave tile memory
 				qglFramebufferTexture2DMultisample(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, col->num, 0, samples);
-				if (depnum)	//msrtt2: a multisampled depth texture resolves into the depth texture the same way
+				if (tiledepth)	//msrtt2: a multisampled depth texture resolves into the depth texture the same way
 					qglFramebufferTexture2DMultisample(GL_FRAMEBUFFER_EXT, GL_DEPTH_ATTACHMENT_EXT, GL_TEXTURE_2D, depnum, 0, samples);
 				else
 				{
@@ -4411,7 +4429,7 @@ static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth,
 			if (backend == MSAAB_RTT)
 			{
 				MSAA_SetTileSamples(col->num, samples);
-				MSAA_SetTileSamples(depnum, samples);
+				MSAA_SetTileSamples(depnum, tiledepth ? samples : 0);
 			}
 			t->checked = 0;
 			t->backend = backend;
@@ -4442,6 +4460,18 @@ static void MSAA_End(bemsaa_t *t)
 	{	//the colour resolves as the pass ends (never invalidate it: that would discard the resolve). The
 		//multisample depth/stencil are never needed again: no store.
 		GLBE_FlushPendingClear();
+		if (t->depnum && t->rbdepth)
+		{	//MSAA_DepthTextureLost: the depth texture gets its depth here (the colour has resolved), then the samples go
+			t->active = false;	//first: a blit out of an active render-to-texture pass is a hazard (BE_Hook_BlitFramebuffer)
+			MSAA_Blit(t, 0, 0, t->uw, t->uh, GL_DEPTH_BUFFER_BIT);
+			if (GLBE_TileRenderer())
+				GLBE_DoInvalidate(GL_READ_FRAMEBUFFER, false, BEPASS_DEPTH|BEPASS_STENCIL);
+			qglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, t->ssfbo);
+			shaderstate.fbo_current = t->ssfbo;
+			be_fbodrawn = false;
+			be_pass.binds++;
+			return;
+		}
 		if (shaderstate.fbo_current == t->fbo)
 			GLBE_InvalidateAttachments(t->depnum ? 0 : (BEPASS_DEPTH|BEPASS_STENCIL));
 		t->active = false;

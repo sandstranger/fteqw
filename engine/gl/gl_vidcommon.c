@@ -1564,6 +1564,7 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 	qglRenderbufferStorageMultisampleMSRTT = NULL;
 	gl_config.msrtt = 0;
 	gl_config.msrtt2 = false;
+	gl_config.msrtt2_depthlost = gl_config.gles && !gl_config.angle && gl_renderer && strstr(gl_renderer, "Adreno");
 	gl_config.msrtt_maxsamples = 0;
 	if (gl_config.gles && gl_config.ext_framebuffer_objects)
 	{

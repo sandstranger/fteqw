@@ -253,6 +253,7 @@ typedef struct {
 	int fbo_invalidate;						//0 none, 1 glInvalidateFramebuffer (gles3/gl4.3), 2 glDiscardFramebufferEXT (gles2 ext)
 	int msrtt;								//0 none, 1 GL_EXT_multisampled_render_to_texture, 2 GL_IMG_multisampled_render_to_texture
 	qboolean msrtt2;						//GL_EXT_multisampled_render_to_texture2: depth/other attachments may be multisampled textures too
+	qboolean msrtt2_depthlost;				//...but this driver never stores such a depth texture (Qualcomm's own gles): MSAA_Begin
 	int msrtt_maxsamples;					//GL_MAX_SAMPLES_EXT / GL_MAX_SAMPLES_IMG
 	int es3_maxsamples;						//GL_MAX_SAMPLES for gles3 multisample renderbuffers (explicit-resolve fallback)
 	qboolean blit_noscale;					//glBlitFramebuffer is GL_ANGLE_framebuffer_blit's: same-size rectangles, GL_NEAREST, whole depth buffers only
