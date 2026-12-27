@@ -465,6 +465,7 @@ static struct
 	} *tex;
 	size_t numtex;
 	sfx_t *last;
+	unsigned int sfxgeneration;
 } q2steps;
 
 static int CLQ2_StepSet(const char *material)
@@ -499,6 +500,7 @@ static void CLQ2_StepsReset(void)
 	BZ_Free(q2steps.tex);
 	memset(&q2steps, 0, sizeof(q2steps));
 	q2steps.world = cl.worldmodel;
+	q2steps.sfxgeneration = snd_sfxgeneration;
 	CLQ2_StepSet(NULL);	//0: the original's, for everything else
 }
 static int CLQ2_TextureStepSet(const char *texture)
@@ -587,7 +589,7 @@ static qboolean CLQ2_StepEvent(entity_state_t *s1)
 	if (!CLQ2FX_FootstepsEnabled())
 		return true;
 
-	if (q2steps.world != cl.worldmodel)
+	if (q2steps.world != cl.worldmodel || q2steps.sfxgeneration != snd_sfxgeneration)	//(the same map after a vid_restart, all new sounds)
 		CLQ2_StepsReset();
 	n = (s1->u.q2.event == Q2EXEV_LADDER_STEP)?CLQ2_StepSet("ladder"):CLQ2_StepSurface(s1);	//(may grow q2steps.sets)
 	set = &q2steps.sets[n];

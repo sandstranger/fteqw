@@ -276,7 +276,7 @@ static void R_LoadSky(const char *sky)
 		tex.base = R_LoadHiResTexture(sky, "env:gfx/env", IF_LOADNOW|IF_NOMIPMAP);
 		if (tex.base && tex.base->status == TEX_LOADING)
 			COM_WorkerPartialSync(tex.base, &tex.base->status, TEX_LOADING);
-		if (tex.base->width && TEXLOADED(tex.base))
+		if (tex.base && tex.base->width && TEXLOADED(tex.base))
 		{
 			forcedsky = R_RegisterShader(shadername, 0,
 				"{\n"
@@ -307,7 +307,7 @@ static void R_LoadSky(const char *sky)
 			tex.reflectcube = R_LoadHiResTexture(sky, "env:gfx/env", IF_LOADNOW|IF_TEXTYPE_CUBE|IF_NOMIPMAP|IF_CLAMP);
 			if (tex.reflectcube && tex.reflectcube->status == TEX_LOADING)
 				COM_WorkerPartialSync(tex.reflectcube, &tex.reflectcube->status, TEX_LOADING);
-			if (tex.reflectcube->width && TEXLOADED(tex.reflectcube))
+			if (tex.reflectcube && tex.reflectcube->width && TEXLOADED(tex.reflectcube))
 			{
 				forcedsky = R_RegisterShader(shadername, 0,
 					"{\n"

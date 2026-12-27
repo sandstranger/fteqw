@@ -3486,7 +3486,7 @@ neterr_t SCTP_Transmit(sctp_t *sctp, const void *data, size_t length)
 					break;	//might need fragmentation... just stop here.
 			}
 		}
-		for (otsn = 0, rgap = (struct sctp_chunk_sack_gap_s*)&pkt[pktlen]; otsn < rsack->gaps; otsn++)
+		for (otsn = 0, rgap = (struct sctp_chunk_sack_gap_s*)(rsack+1); otsn < rsack->gaps; otsn++)	//(from the first one: pktlen is past them by now)
 		{
 			rgap[otsn].first = BigShort(rgap[otsn].first);
 			rgap[otsn].last = BigShort(rgap[otsn].last);

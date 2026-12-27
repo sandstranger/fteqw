@@ -3768,9 +3768,30 @@ void CLH2FX_ClearState(void)
 	h2_lasttime = 0;
 	h2fx_particletris = -1;
 }
+//the renderer is about to go, and the models with it: the effects' (a level's rain, a smoke) are found again by name after it
+static char h2fx_modelnames[MAX_EFFECT_ENTITIES][MAX_QPATH];
+void CLH2FX_RendererShutdown(void)
+{
+	int i;
+	for (i = 0; i < MAX_EFFECT_ENTITIES; i++)
+	{
+		if (EffectEntities[i].model)
+			Q_strncpyz(h2fx_modelnames[i], EffectEntities[i].model->name, sizeof(h2fx_modelnames[i]));
+		else
+			*h2fx_modelnames[i] = 0;
+		EffectEntities[i].model = NULL;
+	}
+}
 //the renderer restarted (vid_reload, a graphics preset): the old one's shaders and models are freed
 void CLH2FX_RendererRestarted(void)
 {
+	int i;
+	for (i = 0; i < MAX_EFFECT_ENTITIES; i++)
+	{
+		if (*h2fx_modelnames[i])
+			EffectEntities[i].model = H2FX_ModForName(h2fx_modelnames[i]);
+		*h2fx_modelnames[i] = 0;
+	}
 	h2fx_particleshader = NULL;
 	h2fx_glowshader = NULL;
 	h2fx_particletris = -1;

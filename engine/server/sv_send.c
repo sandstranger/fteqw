@@ -2538,7 +2538,7 @@ static unsigned int SV_CalcClientStats(client_t *client, int statsi[MAX_CL_STATS
 			statsfi[STAT_MOVEVARS_ACCELERATE]					= sv_accelerate.value;
 			statsfi[STAT_MOVEVARS_AIRACCELERATE]				= sv_airaccelerate.value;
 			statsfi[STAT_MOVEVARS_WATERACCELERATE]				= sv_wateraccelerate.value;
-			statsfi[STAT_MOVEVARS_ENTGRAVITY]					= client->entgravity/sv_gravity.value;
+			statsfi[STAT_MOVEVARS_ENTGRAVITY]					= sv_gravity.value?client->entgravity/sv_gravity.value:1;	//(0/0 without gravity: his prediction went off to nowhere)
 			statsfi[STAT_MOVEVARS_JUMPVELOCITY]					= 270;//sv_jumpvelocity.value;	//bah
 			statsfi[STAT_MOVEVARS_EDGEFRICTION]					= pm_edgefriction.value;
 			statsfi[STAT_MOVEVARS_MAXAIRSPEED]					= 30;	//max speed before airaccel cuts out. this is hardcoded in qw pmove
@@ -2712,7 +2712,7 @@ static void SV_WritePendingStats(client_t *client, int pnum, sizebuf_t *msg, cli
 			//we're going for it.
 			client->pendingstats[i>>5u] &= ~(1u<<(i&0x1f));	//doesn't need resending any more
 			frame->resendstats[frame->numresendstats++] = i | (pnum<<12);
-			if (fval && fval != (float)(int)fval && !dpcompat_stats.ival)
+			if (fval && !(fval > -2147483648.0f && fval < 2147483648.0f && fval == (float)(int)fval) && !dpcompat_stats.ival)
 			{
 				if (pnum)
 				{
@@ -2816,6 +2816,8 @@ void SV_UpdateClientStats (client_t *client, int pnum, sizebuf_t *msg, client_fr
 #ifdef PEXT_CSQC
 			if (client->fteprotocolextensions & PEXT_CSQC)
 			{
+				if (!statss[i])
+					statss[i] = "";	//(gone since: its length was taken all the same)
 				if (statss[i] || client->statss[i])
 				if (strcmp(statss[i]?statss[i]:"", client->statss[i]?client->statss[i]:""))
 				{
@@ -4274,6 +4276,8 @@ void SV_SendMVDMessage(void)
 		{
 			if (demo.recorder.fteprotocolextensions & PEXT_CSQC)
 			{
+				if (!statss[j])
+					statss[j] = "";	//(gone since: its length was taken all the same)
 				if (statss[j] || demo.statss[i][j])
 				if (strcmp(statss[j]?statss[j]:"", demo.statss[i][j]?demo.statss[i][j]:""))
 				{

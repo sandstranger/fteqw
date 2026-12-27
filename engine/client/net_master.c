@@ -885,7 +885,7 @@ typedef struct {
 	hostcachekey_t fieldindex;
 
 	float operandi;
-	const char *operands;
+	char operands[128];	//(a copy: it is a cvar's string at times, which goes when that changes)
 
 	qboolean or;
 	int compareop;
@@ -1328,7 +1328,7 @@ void Master_SetMaskString(qboolean or, hostcachekey_t field, const char *param, 
 
 	visrules[numvisrules].fieldindex = field;
 	visrules[numvisrules].compareop = testop;
-	visrules[numvisrules].operands = param;
+	Q_strncpyz(visrules[numvisrules].operands, param, sizeof(visrules[numvisrules].operands));
 	visrules[numvisrules].operandi = atof(param);
 	visrules[numvisrules].or = or;
 	numvisrules++;
@@ -1341,7 +1341,7 @@ void Master_SetMaskInteger(qboolean or, hostcachekey_t field, int param, slist_t
 	visrules[numvisrules].fieldindex = field;
 	visrules[numvisrules].compareop = testop;
 	visrules[numvisrules].operandi = param;
-	visrules[numvisrules].operands = "";	//don't crash if they used the wrong arg type.
+	*visrules[numvisrules].operands = 0;	//don't crash if they used the wrong arg type.
 	visrules[numvisrules].or = or;
 	numvisrules++;
 }

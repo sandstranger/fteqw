@@ -156,6 +156,11 @@ void Q2FX_RegisterMedia(void)
 	CL_RegisterTEntModels();
 }
 
+void Q2FX_SoundRestarted(void)
+{
+	CL_RegisterTEntSounds();
+}
+
 void Q2FX_RendererRestarted(int reregister)
 {
 	CL_ClearTEnts();	/* explosions and beams point at the freed models */

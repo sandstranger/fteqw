@@ -2173,7 +2173,7 @@ void SV_SendClientPrespawnInfo(client_t *client)
 					MSG_WriteByte (&client->netchan.message, 0);
 					started = 0;
 
-					if (sv.strings.sound_precache[client->prespawn_idx] && !(client->plimitwarned & PLIMIT_SOUNDS))
+					if (client->prespawn_idx < MAX_PRECACHE_SOUNDS && sv.strings.sound_precache[client->prespawn_idx] && !(client->plimitwarned & PLIMIT_SOUNDS))
 					{
 						client->plimitwarned |= PLIMIT_SOUNDS;
 						SV_ClientPrintf(client, PRINT_HIGH, "WARNING: Your client's network protocol only supports %i sounds. Please upgrade or enable extensions.\n", client->prespawn_idx);
@@ -2202,7 +2202,7 @@ void SV_SendClientPrespawnInfo(client_t *client)
 			{
 				if (client->prespawn_idx >= MAX_PRECACHE_SOUNDS || !sv.strings.sound_precache[client->prespawn_idx])
 				{
-					if (sv.strings.sound_precache[client->prespawn_idx] && !(client->plimitwarned & PLIMIT_SOUNDS))
+					if (client->prespawn_idx < MAX_PRECACHE_SOUNDS && sv.strings.sound_precache[client->prespawn_idx] && !(client->plimitwarned & PLIMIT_SOUNDS))
 					{
 						client->plimitwarned |= PLIMIT_SOUNDS;
 						SV_ClientPrintf(client, PRINT_HIGH, "WARNING: Your client's network protocol only supports %i sounds. Please upgrade or enable extensions.\n", client->prespawn_idx);
@@ -2305,7 +2305,7 @@ void SV_SendClientPrespawnInfo(client_t *client)
 					MSG_WriteByte (&client->netchan.message, 0);
 					started = 0;
 
-					if (sv.strings.model_precache[client->prespawn_idx] && !(client->plimitwarned & PLIMIT_MODELS))
+					if (client->prespawn_idx < MAX_PRECACHE_MODELS && sv.strings.model_precache[client->prespawn_idx] && !(client->plimitwarned & PLIMIT_MODELS))
 					{
 						client->plimitwarned |= PLIMIT_MODELS;
 						SV_ClientPrintf(client, PRINT_HIGH, "WARNING: Your client's network protocol only supports %i models. Please upgrade or enable extensions.\n", client->prespawn_idx);
@@ -2333,7 +2333,7 @@ void SV_SendClientPrespawnInfo(client_t *client)
 			{
 				if (client->prespawn_idx >= client->maxmodels || !sv.strings.model_precache[client->prespawn_idx])
 				{
-					if (sv.strings.model_precache[client->prespawn_idx] && !(client->plimitwarned & PLIMIT_MODELS))
+					if (client->prespawn_idx < MAX_PRECACHE_MODELS && sv.strings.model_precache[client->prespawn_idx] && !(client->plimitwarned & PLIMIT_MODELS))
 					{
 						client->plimitwarned |= PLIMIT_MODELS;
 						SV_ClientPrintf(client, PRINT_HIGH, "WARNING: Your client's network protocol only supports %i models. Please upgrade or enable extensions.\n", client->prespawn_idx);
@@ -11652,6 +11652,8 @@ void SV_HeldEffectAll(void)
 static void SVQ2_ClientThink(q2edict_t *ed, usercmd_t *cmd)
 {
 	q2usercmd_t q2;
+	if (sv.state == ss_cinematic)
+		return;	//no map to move in
 	q2.msec = cmd->msec;
 	q2.buttons = cmd->buttons;
 	VectorCopy(cmd->angles, q2.angles);

@@ -739,7 +739,7 @@ static dir_t *Sys_listdemos (char *path, int ispublic, qboolean usesorting)
 		COM_EnumerateFiles(searchterm, Sys_listdirFound, dir);
 	}
 
-	if (usesorting)
+	if (usesorting && dir->numfiles)
 		qsort(dir->files, dir->numfiles, sizeof(*dir->files), Sys_listdir_Sort);
 
 	return dir;
@@ -1109,7 +1109,7 @@ qboolean SV_MVDWritePackets (int num)
 			}
 
 			for (j=0; j < 3; j++)
-				if (origin[j] != demoinfo->origin[i])
+				if (origin[j] != demoinfo->origin[j])	//(it was [i], the player's number)
 					flags |= DF_ORIGINX << j;
 
 			if (cl->fixangle || demo.fixangletime[i] != cl->cmdtime)
@@ -1345,8 +1345,8 @@ mvddest_t *SV_MVD_InitRecordFile (char *name)
 	dst->droponmapchange = true;
 
 	s = name + strlen(name);
-	while (*s != '/') s--;
-	Q_strncpyz(dst->simplename, s+1, sizeof(dst->simplename));
+	while (s > name && s[-1] != '/') s--;	//(a name can have no folder)
+	Q_strncpyz(dst->simplename, s, sizeof(dst->simplename));
 
 	switch(dst->desttype)
 	{

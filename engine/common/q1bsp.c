@@ -1881,6 +1881,7 @@ struct q1bspprv_s
 	int visframecount;
 	int framecount;
 	int oldviewclusters[2];
+	qbyte *cvis;				//the visibility of those: with the map, which goes and takes it along
 	qboolean detachedscanned;	//have we looked for non-coplanar (misc_external_mesh) faces yet?
 	qboolean hasdetachedsurfs;	//...and did we find any? (gates the extra PrepareFrame work)
 };
@@ -2297,7 +2298,8 @@ static void Q1BSP_BuildFluidAdjacency(model_t *model)
 
 static qbyte *Q1BSP_MarkLeaves (model_t *model, int clusters[2])
 {
-	static qbyte	*cvis;
+	static struct q1bspprv_s *cvisowner;	//(they share pvsbuf: only the last map's is still there)
+	qbyte	*cvis;
 	qbyte *vis;
 	mnode_t	*node;
 	int		i;
@@ -2312,6 +2314,9 @@ static qbyte *Q1BSP_MarkLeaves (model_t *model, int clusters[2])
 	struct q1bspprv_s *prv = model->meshinfo;
 
 	q1_framecount = ++prv->framecount;
+	cvis = (cvisowner == prv)?prv->cvis:NULL;
+	cvisowner = prv;
+	prv->cvis = NULL;
 
 	//for portals to work, we need two sets of any pvs caches
 	//this means lights can still check pvs at the end of the frame despite recursing in the mean time
@@ -2333,6 +2338,7 @@ static qbyte *Q1BSP_MarkLeaves (model_t *model, int clusters[2])
 				if (cvis)
 				{
 					q1_visframecount = prv->visframecount;
+					prv->cvis = cvis;
 					return cvis;
 				}
 
@@ -2675,6 +2681,7 @@ fluidmergedone:
 			}
 		}
 	}
+	prv->cvis = cvis;
 	return vis;
 }
 

@@ -1569,9 +1569,16 @@ void SV_Map_f (void)
 	if (newunit || !startspot || cinematic || !SV_LoadLevelCache(NULL, level, startspot, false))
 #endif
 	{
+#ifdef Q2SERVER
+		extern qboolean svq2_newgame;
+		svq2_newgame = flushparms;
+#endif
 		if (waschangelevel && !startspot)
 			startspot = "";
 		SV_SpawnServer (level, startspot, mapeditor, cinematic, 0);
+#ifdef Q2SERVER
+		svq2_newgame = false;
+#endif
 	}
 	SCR_SetLoadingFile("server spawned");
 

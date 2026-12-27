@@ -876,11 +876,11 @@ void CLFTE_ReadDelta(unsigned int entnum, entity_state_t *news, entity_state_t *
 	if (!(predbits & UFP_VIEWANGLE) || !(cls.fteprotocolextensions2 & PEXT2_PREDINFO))
 	{
 		if (bits & UF_ANGLESXZ)
-			news->u.q1.vangle[0] = ANGLE2SHORT(news->angles[0] * ((bits & UF_PREDINFO)?-3:-1));
+			news->u.q1.vangle[0] = (int)(ANGLE2SHORT((news->angles[0] * ((bits & UF_PREDINFO)?-3:-1))));
 		if (bits & UF_ANGLESY)
-			news->u.q1.vangle[1] = ANGLE2SHORT(news->angles[1]);
+			news->u.q1.vangle[1] = (int)(ANGLE2SHORT((news->angles[1])));
 		if (bits & UF_ANGLESXZ)
-			news->u.q1.vangle[2] = ANGLE2SHORT(news->angles[2]);
+			news->u.q1.vangle[2] = (int)(ANGLE2SHORT((news->angles[2])));
 	}
 
 	if (bits & UF_MODEL)

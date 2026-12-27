@@ -719,9 +719,9 @@ void M_BuildTranslationTable(unsigned int pc, unsigned int top, unsigned int bot
 		unsigned char *colorA, *colorB, *sourceA, *sourceB;
 		colorA = h2playertranslations + 256 + color_offsets[pc-1];
 		colorB = colorA + 256;
-		sourceA = colorB + (top * 256);
-		sourceB = colorB + (bottom * 256);
-		for(i=0;i<255;i++)
+		sourceA = colorB + ((top>10)?0:(top * 256));	//hexen2 allows only colours 0..10 inclusive: there is no more in the table
+		sourceB = colorB + ((bottom>10)?0:(bottom * 256));
+		for(i=0;i<256;i++)
 		{
 			if (bottom > 0 && (colorB[i] != 255))
 			{
@@ -1274,7 +1274,8 @@ void M_Menu_Quit_f (void)
 {
 	int mode;
 	extern cvar_t cfg_save_auto;
-	char *arg = Cmd_Argv(1);
+	char arg[32];
+	Q_strncpyz(arg, Cmd_Argv(1), sizeof(arg));	//(cfg_save below is a command of its own: the arguments are gone after it)
 
 #ifdef CL_MASTER
 	MasterInfo_WriteServers();

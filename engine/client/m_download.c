@@ -3011,7 +3011,7 @@ static void PM_ListDownloaded(struct dl_download *dl)
 				BZ_Free(f);
 				f = NULL;
 			}
-			if (strlen(f) != sz)
+			if (f && strlen(f) != sz)
 			{	//don't allow mid-file nulls.
 				BZ_Free(f);
 				f = NULL;

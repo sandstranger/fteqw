@@ -623,9 +623,9 @@ static void Surf_AddDynamicLights_RGB (msurface_t *surf)
 						}
 						else
 						{
-							bl[0] += (rad - dist)*r;
-							bl[1] += (rad - dist)*g;
-							bl[2] += (rad - dist)*b;
+							bl[0] = max(0.0f, bl[0] + (rad - dist)*r);	//(a dark light can take more than there is)
+							bl[1] = max(0.0f, bl[1] + (rad - dist)*g);
+							bl[2] = max(0.0f, bl[2] + (rad - dist)*b);
 						}
 					}
 					bl += 3;
@@ -2374,8 +2374,11 @@ static void Surf_PushChains(batch_t **batches)
 
 	if (!r_refdef.recurse)
 		surf_chainfull = !Surf_ChainPrepare(m);
-	if (!surf_chainfull && m->chainoverflow)
+	if (!surf_chainfull && (m->chainoverflow || !m->chainnoted))
 		surf_chainfull = true;	//a nested view's push after an overflow: the rest of this view walks every batch
+			//(or of a map whose loader lists nothing, any but a Source one: a top-level view from the scene cache does not come
+			//by here to say so. A view in it, a water's reflection, left its meshes in the batches, more with every frame, until
+			//they went on past the end of the lists)
 	if (!surf_chainfull)
 	{
 		unsigned int j;
@@ -3624,6 +3627,7 @@ static void R_DestroyWorldEBO(struct webostate_s *es)
 			BZ_Free(es->batches[i].m.normals_array);
 			BZ_Free(es->batches[i].m.snormals_array);
 			BZ_Free(es->batches[i].m.tnormals_array);
+			BZ_Free(es->batches[i].m.colors4f_array[0]);
 		}
 		BZ_Free(es->batches[i].idxbuffer);
 	}
@@ -4138,23 +4142,24 @@ void R_GenWorldEBO(void *ctx, void *data, size_t a, size_t b)
 					inefficient = true;
 			}
 			if (es->batches[batch->user.bmodel.ebobatch].inefficient != inefficient)
-			{
-				es->batches[batch->user.bmodel.ebobatch].inefficient = inefficient;
-				if (!inefficient)
+			{	//an old cache used again, and this batch's shader is another kind by now: it starts from nothing
+				//(this cleared the element after the last, the pvs, and not the batch's own)
+				struct wesbatch_s *eb = &es->batches[batch->user.bmodel.ebobatch];
+				if (eb->inefficient)
 				{
-					if (es->batches[i].inefficient)
-					{
-						BZ_Free(es->batches[i].m.xyz_array);
-						BZ_Free(es->batches[i].m.st_array);
-						BZ_Free(es->batches[i].m.lmst_array[0]);
-						BZ_Free(es->batches[i].m.normals_array);
-						BZ_Free(es->batches[i].m.snormals_array);
-						BZ_Free(es->batches[i].m.tnormals_array);
-					}
-					BZ_Free(es->batches[i].idxbuffer);
-
-					memset(&es->batches[i], 0, sizeof(es->batches[i]));
+					BZ_Free(eb->m.xyz_array);
+					BZ_Free(eb->m.st_array);
+					BZ_Free(eb->m.lmst_array[0]);
+					BZ_Free(eb->m.normals_array);
+					BZ_Free(eb->m.snormals_array);
+					BZ_Free(eb->m.tnormals_array);
+					BZ_Free(eb->m.colors4f_array[0]);
 				}
+				BZ_Free(eb->idxbuffer);
+				BZ_Free(eb->spans);
+
+				memset(eb, 0, sizeof(*eb));
+				eb->inefficient = inefficient;
 			}
 		}
 
@@ -4869,6 +4874,9 @@ void Surf_DrawWorld (void)
 				else if (r_refdef.recurse && !(r_refdef.flags & (RDF_DISABLEPARTICLES|RDF_WORLDONLY)))
 					CL_PersistentDecals_PortalView (r_refdef.capturekind < 1 || r_refdef.capturekind > 3);	//FTESurf Patch 772
 
+				//(a static entity's model that was loaded just now - the first frame after a vid_reload - left itself here, and
+				//the walk went through an ammo box as if it was the map)
+				currentmodel = cl.worldmodel;
 				if (r_scenecache_cull.ival && qrenderer == QR_OPENGL && r_refdef.useperspective && currentmodel->funcs.PrepareFrame &&
 					(currentmodel->fromgame == fg_quake || currentmodel->fromgame == fg_halflife))
 				{	//FTESurf: the walk without batches: the view's leaves, faces and occlusion buffer (Surf_CullWorldEBO)
@@ -4887,7 +4895,7 @@ void Surf_DrawWorld (void)
 				Surf_UncullWorldEBO();	//FTESurf
 
 				/*FIXME: move this away*/
-				if (currentmodel->fromgame == fg_quake || currentmodel->fromgame == fg_halflife)
+				if (cl.worldmodel->fromgame == fg_quake || cl.worldmodel->fromgame == fg_halflife)
 					Surf_LessenStains();
 				return;
 			}
@@ -4997,7 +5005,7 @@ void Surf_DrawWorld (void)
 			Surf_VoidSceneInfo();
 		}
 		Surf_PopChains(cl.worldmodel->batches);
-		Surf_BlendPop(currentmodel);	//FTESurf Patch 2307
+		Surf_BlendPop(cl.worldmodel);	//FTESurf Patch 2307 (the one pushed: currentmodel can be another by now)
 
 		/*FIXME: move this away*/
 		if (cl.worldmodel->fromgame == fg_quake || cl.worldmodel->fromgame == fg_halflife)
@@ -6143,8 +6151,9 @@ TRACE(("dbg: Surf_NewMap: tp\n"));
 		}
 		else
 		{
-			VectorCopy(mins, cl_static_entities[i].ent.origin);
-			VectorCopy(maxs, cl_static_entities[i].ent.origin);
+			//(the bounds from its origin: it was the other way around, what lay in them went into the entity's origin)
+			VectorCopy(cl_static_entities[i].ent.origin, mins);
+			VectorCopy(cl_static_entities[i].ent.origin, maxs);
 		}
 		if (cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADED)
 			cl.worldmodel->funcs.FindTouchedLeafs(cl.worldmodel, &cl_static_entities[i].ent.pvscache, mins, maxs);

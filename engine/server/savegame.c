@@ -288,6 +288,13 @@ static qboolean SV_LegacySavegame (const char *savename, qboolean verbose)
 		return false;
 	}
 
+	if (!svprogfuncs)
+	{	//Quake II's gamecode is not QuakeC (sv_savefmt 1 crashed there; SV_Savegame goes on with the format it has)
+		if (verbose)
+			Con_Printf("Unable to use legacy savegame format with this game\n");
+		return false;
+	}
+
 	if (sv.allocated_client_slots != 1 || svs.clients->state != cs_spawned)
 	{
 		//we don't care about fte-format legacy.
@@ -761,6 +768,12 @@ qboolean SV_LoadLevelCache(const char *savename, const char *level, const char *
 		Con_Printf("Incorrect gamecode type. Cannot load game.\n");
 		return false;
 	}
+	if (svs.gametype == GT_PROGS && !svs.numprogs)
+	{	//(no progs.dat, as after a change of the game: its entities were read into nothing)
+		VFS_CLOSE (f);
+		Con_Printf("No gamecode. Cannot load game.\n");
+		return false;
+	}
 	if (sv.state != ss_active)
 	{
 		VFS_CLOSE (f);
@@ -922,7 +935,8 @@ qboolean SV_LoadLevelCache(const char *savename, const char *level, const char *
 		else
 			ent = NULL;
 		svs.clients[i].edict = ent;
-		ent->ereftype = ER_ENTITY;	//should have already been allocated.
+		if (ent)	//(NULL: more client slots than the save has)
+			ent->ereftype = ER_ENTITY;	//should have already been allocated.
 
 		svs.clients[i].name = PR_AddString(svprogfuncs, svs.clients[i].namebuf, sizeof(svs.clients[i].namebuf), false);
 		svs.clients[i].team = PR_AddString(svprogfuncs, svs.clients[i].teambuf, sizeof(svs.clients[i].teambuf), false);
@@ -1331,6 +1345,14 @@ void SV_Savegame (const char *savename, qboolean mapchange)
 		Con_Printf("Server is playing a cinematic - unable to save\n");
 		return;
 	}
+#ifdef Q2SERVER
+	if (svs.gametype == GT_QUAKE2 && deathmatch.value)
+	{	//(as Quake II: the games of its modes for deathmatch only, CTF among them, have no saves that can be read)
+		if (!mapchange)
+			Con_Printf("Can't savegame in a deathmatch\n");
+		return;
+	}
+#endif
 
 #ifndef QUAKETC
 	{
@@ -2458,7 +2480,16 @@ qboolean SV_Loadgame (const char *unsafe_savename)
 			Con_Printf("%s is inside a package and cannot be used by the quake2 gamecode.\n", name);
 		else
 		{
+			extern qboolean svq2_newgame;
+			extern int svq2_loadslots;
+			Cvar_ApplyLatches(CVAR_MAPLATCH, false);	//(the save's)
+			svq2_newgame = true;
+			svq2_loadslots = slots;
 			SVQ2_InitGameProgs();
+			svq2_newgame = false;
+			svq2_loadslots = 0;
+			for (clnum = 0; clnum < svs.allocated_client_slots; clnum++)
+				svs.clients[clnum].q2edict = NULL;	//(freed by the read. The level's come with it)
 			if (ge)
 				ge->ReadGame(loc.rawname);
 		}

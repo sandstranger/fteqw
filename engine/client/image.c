@@ -13238,40 +13238,48 @@ static qboolean Image_GenMip0(struct pendingtextureinfo *mips, unsigned int flag
 
 	case TF_MIP4_P8:
 		//8bit indexed data.
+		//(another size - gl_picmip, no npot textures - is by the nearest pixels, as indexes cannot be blended. It went on into the
+		//greys below, as 4 bytes a pixel, far past the end of the image)
 		Image_RoundDimensions(&mips->mip[0].width, &mips->mip[0].height, &mips->mip[0].depth, flags);
 		flags |= IF_NOPICMIP;
-		if (/*!r_dodgymiptex.ival &&*/ mips->mip[0].width == imgwidth && mips->mip[0].height == imgheight && mips->mip[0].depth == 1)
 		{
-			unsigned int pixels =
-				(imgwidth>>0) * (imgheight>>0) + 
-				(imgwidth>>1) * (imgheight>>1) +
-				(imgwidth>>2) * (imgheight>>2) +
-				(imgwidth>>3) * (imgheight>>3);
-
-			mips->encoding = PTI_P8;
-			rgbadata = BZ_Malloc(pixels);
-			memcpy(rgbadata, rawdata, pixels);
-
+			const qbyte *in = rawdata;
+			qbyte *out;
+			size_t pixels = 0;
+			int w = max(1, mips->mip[0].width), h = max(1, mips->mip[0].height), x, y;
 			for (i = 0; i < 4; i++)
 			{
-				mips->mip[i].width = imgwidth>>i;
-				mips->mip[i].height = imgheight>>i;
+				mips->mip[i].width = max(1, w>>i);
+				mips->mip[i].height = max(1, h>>i);
 				mips->mip[i].depth = 1;
 				mips->mip[i].datasize = mips->mip[i].width * mips->mip[i].height;
 				mips->mip[i].needfree = false;
+				pixels += mips->mip[i].datasize;
 			}
 			mips->mipcount = i;
-			mips->mip[0].data = rgbadata;
-			mips->mip[1].data = (qbyte*)mips->mip[0].data + mips->mip[0].datasize;
-			mips->mip[2].data = (qbyte*)mips->mip[1].data + mips->mip[1].datasize;
-			mips->mip[3].data = (qbyte*)mips->mip[2].data + mips->mip[2].datasize;
-
-			mips->extrafree = rgbadata;
+			mips->encoding = PTI_P8;
+			mips->extrafree = out = BZ_Malloc(pixels);
+			for (i = 0; i < 4; i++)
+			{
+				int iw = imgwidth>>i, ih = imgheight>>i;
+				mips->mip[i].data = out;
+				if (mips->mip[i].width == iw && mips->mip[i].height == ih)
+					memcpy(out, in, mips->mip[i].datasize);
+				else if (iw && ih)
+				{
+					for (y = 0; y < mips->mip[i].height; y++)
+						for (x = 0; x < mips->mip[i].width; x++)
+							out[y*mips->mip[i].width + x] = in[(y*ih/mips->mip[i].height)*iw + x*iw/mips->mip[i].width];
+				}
+				else
+					memset(out, *(const qbyte*)rawdata, mips->mip[i].datasize);
+				out += mips->mip[i].datasize;
+				in += iw*ih;
+			}
 			if (freedata)
 				BZ_Free(rawdata);
 			return true;
 		}
-		//fall through
 	case PTI_LLLX8:
 		if (sh_config.texfmt[((vid.flags & VID_SRGBAWARE) /*&& (flags & IF_SRGB)*/ && !(flags & IF_NOSRGB))?PTI_L8_SRGB:PTI_L8])
 		{	//if we can compact it, then do so!

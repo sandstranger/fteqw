@@ -886,7 +886,7 @@ static qboolean WPhys_PushAngles (world_t *w, wedict_t *pusher, vec3_t move, vec
 	pushed_t	*p;
 	vec3_t		org, org2, move2, forward, right, up;
 #ifdef HAVE_SERVER
-	short yawchange = (amove[PITCH]||amove[ROLL])?0:ANGLE2SHORT(amove[YAW]);
+	short yawchange = (amove[PITCH]||amove[ROLL])?0:(int)(ANGLE2SHORT(amove[YAW]));	//(by an int: 180 degrees are 32768)
 #endif
 
 	pushed_p = pushed;

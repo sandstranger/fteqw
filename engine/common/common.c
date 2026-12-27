@@ -1019,9 +1019,9 @@ void MSG_WriteBits(sizebuf_t *msg, int value, int bits)
 
 	if (bits < 0)
 	{	//negative means sign extension on reading
+		bits = -bits;	//(before the shifts, which cannot be by less than nothing)
 		if (value & (1u<<(bits-1)))
-			value |= ~1u<<bits;	//sign extend, just in case it matters (rawbytes with bits < n*8)...
-		bits = -bits;
+			value |= ~0u<<bits;	//sign extend, just in case it matters (rawbytes with bits < n*8)...
 	}
 
 	switch( msg->packing )
@@ -1224,9 +1224,9 @@ coorddata MSG_ToCoord(float f, int type)	//return value should be treated as (ch
 	case COORDTYPE_FIXED_13_3:
 		r.b4 = 0;
 		if (f >= 0)
-			r.b2 = LittleShort((short)(f*8+0.5f));
+			r.b2 = LittleShort((short)(int)(f*8+0.5f));
 		else
-			r.b2 = LittleShort((short)(f*8-0.5f));
+			r.b2 = LittleShort((short)(int)(f*8-0.5f));
 		break;
 	case COORDTYPE_FIXED_16_8:
 		r.b2 = LittleShort((short)f);
@@ -2575,7 +2575,7 @@ void MSG_ReadDir (float *dir)
 	int		b;
 
 	b = MSG_ReadByte ();
-	if (b >= Q2NUMVERTEXNORMALS)
+	if (b < 0 || b >= Q2NUMVERTEXNORMALS)	//(-1: the message ended)
 	{
 		CL_DumpPacket();
 		Host_EndGame ("MSG_ReadDir: out of range");
@@ -2871,8 +2871,8 @@ void *SZ_GetSpace (sizebuf_t *buf, int length)
 
 void SZ_Write (sizebuf_t *buf, const void *data, int length)
 {
-	if (!SZ_CanEverFit(buf, length))
-		return;
+	if (!length || !SZ_CanEverFit(buf, length))
+		return;	//(nothing to add to a buffer that may not be there yet)
 	Q_memcpy (SZ_GetSpace(buf,length),data,length);
 }
 

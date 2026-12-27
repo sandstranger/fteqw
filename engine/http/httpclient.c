@@ -1993,7 +1993,8 @@ static int QDECL VFSPIPE_ReadBytes(vfsfile_t *f, void *buffer, int len)
 			return -1;
 		}
 	}
-	memcpy(buffer, p->data+p->readpos, len);
+	if (len > 0)	//nothing written yet: no buffer either
+		memcpy(buffer, p->data+p->readpos, len);
 	p->readpos += len;
 	Sys_UnlockMutex(p->mutex);
 	return len;

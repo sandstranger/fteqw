@@ -8323,12 +8323,12 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 			{
 				r = 1;
 				g = 1;
-				while (r < vid.pixelwidth)
-					param4[0] *= 2;
+				while (r < vid.pixelwidth)	//(it doubled param4, which had no value, and never ended)
+					r *= 2;
 				while (g < vid.pixelheight)
-					param4[1] *= 2;
-				param4[0] = vid.pixelwidth/param4[0];
-				param4[1] = vid.pixelheight/param4[1];
+					g *= 2;
+				param4[0] = vid.pixelwidth/(float)r;
+				param4[1] = vid.pixelheight/(float)g;
 			}
 			param4[2] = 0;
 			param4[3] = 0;

@@ -699,11 +699,12 @@ static void SND_PaintChannel16_O2I1 (channel_t *ch, sfxcache_t *sc, int starttim
 	if (rate != (1<<PITCHSHIFT))
 	{
 		signed int data;
+		const unsigned int last = sc->length?sc->length-1:0;	//(there is no sample after it to go towards)
 		sfx = (signed short *fte_restrict)sc->data;
 		for (i=0 ; i<count ; i++)
 		{
 			int frac = pos&((1<<PITCHSHIFT)-1);
-			data = sfx[pos>>PITCHSHIFT] * ((1<<PITCHSHIFT)-frac) + sfx[(pos>>PITCHSHIFT)+1] * frac;
+			data = sfx[pos>>PITCHSHIFT] * ((1<<PITCHSHIFT)-frac) + sfx[min((pos>>PITCHSHIFT)+1, last)] * frac;
 			pos += rate;
 			paintbuffer[starttime+i].s[0] += MIX_16_8((leftvol * data)>>PITCHSHIFT);
 			paintbuffer[starttime+i].s[1] += MIX_16_8((rightvol * data)>>PITCHSHIFT);
@@ -905,11 +906,12 @@ static void SND_PaintChannel32F_O2I1 (channel_t *ch, sfxcache_t *sc, int startti
 
 	if (rate != (1<<PITCHSHIFT))
 	{
+		const unsigned int last = sc->length?sc->length-1:0;
 		sfx = (float *fte_restrict)sc->data;
 		for (i=0 ; i<count ; i++)
 		{
-			float frac = pos&((1<<PITCHSHIFT)-1);
-			data = sfx[pos>>PITCHSHIFT] * (1-frac) + sfx[(pos>>PITCHSHIFT)+1] * frac;
+			float frac = (pos&((1<<PITCHSHIFT)-1)) / (float)(1<<PITCHSHIFT);	//(0..1: it was 0..255, a loud noise)
+			data = sfx[pos>>PITCHSHIFT] * (1-frac) + sfx[min((pos>>PITCHSHIFT)+1, last)] * frac;
 			pos += rate;
 			paintbuffer[starttime+i].s[0] += (leftvol * data);
 			paintbuffer[starttime+i].s[1] += (rightvol * data);

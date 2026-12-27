@@ -259,6 +259,7 @@ void S_Voip_Ignore(unsigned int plno, qboolean ignore);
 #endif
 
 qboolean S_IsPlayingSomewhere(sfx_t *s);
+extern unsigned int snd_sfxgeneration;
 qboolean ResampleSfx (sfx_t *sfx, int inrate, int inchannels, qaudiofmt_t informat, int insamps, int inloopstart, qbyte *data);	//snd_mem.c
 
 //A long sound decoded as it plays instead of whole at load (snd_mem.c): the mixer gets the source's 16 bit frames

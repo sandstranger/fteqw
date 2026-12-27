@@ -906,6 +906,8 @@ static void MenuDraw(emenu_t *menu)
 	}
 	if (menu->predraw)
 		menu->predraw(menu);
+	if (topmenu != &menu->menu)
+		return;	//(it closed itself: the speakers' menu, when the sound card it is of is gone)
 	if (menu->selecteditem && menu->selecteditem->common.type == mt_text)
 		menu->menu.showosk = true;
 	else
@@ -1486,7 +1488,7 @@ menucombo_t *MC_AddCombo(emenu_t *menu, int tx, int cx, int y, const char *capti
 		Con_Printf("WARNING: Fixed initialvalue for %s\n", caption);
 		initialvalue = n->numoptions-1;
 	}
-	n->selectedoption = initialvalue;
+	n->selectedoption = max(0, initialvalue);	//(a negative cvar, or no options at all: read from before the list)
 
 	return n;
 }

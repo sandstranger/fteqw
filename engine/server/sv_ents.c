@@ -3863,9 +3863,9 @@ void SV_Snapshot_BuildStateQ1(entity_state_t *state, edict_t *ent, client_t *cli
 	state->tagentity = ent->xv->tag_entity;
 	state->tagindex = ent->xv->tag_index;
 
-	state->light[0] = ent->xv->color[0]*1024;
-	state->light[1] = ent->xv->color[1]*1024;
-	state->light[2] = ent->xv->color[2]*1024;
+	state->light[0] = bound(0, ent->xv->color[0]*1024, 65535);	//(a colour of 0..255 instead of 0..1 has no place in 16 bits)
+	state->light[1] = bound(0, ent->xv->color[1]*1024, 65535);
+	state->light[2] = bound(0, ent->xv->color[2]*1024, 65535);
 	state->light[3] = ent->xv->light_lev;
 	state->lightstyle = ent->xv->style;
 	state->lightpflags = ent->xv->pflags;

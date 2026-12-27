@@ -1213,8 +1213,8 @@ void Cam_FinishMove(playerview_t *pv, usercmd_t *cmd)
 	} while (i != end);
 	// stay on same guy?
 	i = pv->cam_spec_track;
-	s = &cl.players[i];
-	if (s->name[0] && !s->spectator && s->userid) 
+	s = (i >= 0)?&cl.players[i]:NULL;	//(-1: nobody yet)
+	if (s && s->name[0] && !s->spectator && s->userid) 
 	{
 		Cam_Lock(pv, i);
 		return;

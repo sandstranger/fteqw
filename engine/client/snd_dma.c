@@ -78,6 +78,7 @@ cvar_t snd_nominaldistance		= CVARAFD("s_nominaldistance", "1000", "snd_soundrad
 
 #define	MAX_SFX		8192
 sfx_t		*known_sfx;		// hunk allocated [MAX_SFX]
+unsigned int	snd_sfxgeneration;	//goes up when they are all freed (vid_restart, snd_restart): who keeps some looks for them again
 int			num_sfx;
 
 sfx_t		*ambient_sfx[NUM_AMBIENTS];
@@ -2195,9 +2196,16 @@ void S_DoRestart (qboolean onlyifneeded)
 
 	S_StopAllSounds (true);
 	S_Shutdown(false);
+	for (i = 0; i < MAX_PRECACHE_SOUNDS; i++)
+		cl.sound_precache[i] = NULL;	//(all freed. There can be gaps between the names, and nosound: the rest were left, and played)
 
 	if (nosound.ival)
+	{
+#ifdef Q2CLIENT
+		CLQ2FX_SoundRestarted();	//(they are NULL then)
+#endif
 		return;
+	}
 
 	S_Startup();
 
@@ -2207,9 +2215,12 @@ void S_DoRestart (qboolean onlyifneeded)
 	for (i=1 ; i<MAX_PRECACHE_SOUNDS ; i++)
 	{
 		if (!cl.sound_name[i])
-			break;
+			continue;
 		cl.sound_precache[i] = S_FindName (cl.sound_name[i], true, false);
 	}
+#ifdef Q2CLIENT
+	CLQ2FX_SoundRestarted();
+#endif
 }
 
 void S_Restart_f (void)
@@ -2471,6 +2482,7 @@ void S_Shutdown(qboolean final)
 
 	Z_Free(known_sfx);
 	known_sfx = NULL;
+	snd_sfxgeneration++;
 	num_sfx = 0;
 
 	if (final)
@@ -4523,6 +4535,8 @@ void S_RawAudio(int sourceid, const qbyte *data, int speed, int samples, int cha
 		S_UnlockMixer();
 		return;
 	}
+	if (speed <= 0 || channels <= 0)
+		return;	//(a stream whose start was damaged)
 	if (i == MAX_RAW_SOURCES || !s->inuse)	//whoops.
 	{
 		if (i == MAX_RAW_SOURCES)
@@ -4608,7 +4622,8 @@ void S_RawAudio(int sourceid, const qbyte *data, int speed, int samples, int cha
 	}
 
 	newcache = BZ_Malloc((spare+outsamples) * (s->numchannels) * QAF_BYTES(s->format));
-	memcpy(newcache, (qbyte*)s->data + prepadl * (s->numchannels) * QAF_BYTES(s->format), spare * (s->numchannels) * QAF_BYTES(s->format));
+	if (spare)
+		memcpy(newcache, (qbyte*)s->data + prepadl * (s->numchannels) * QAF_BYTES(s->format), spare * (s->numchannels) * QAF_BYTES(s->format));
 
 	BZ_Free(s->data);
 	s->data = newcache;

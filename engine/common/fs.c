@@ -10518,7 +10518,11 @@ static void FS_ChangeGame_f(void)
 				FS_ChangeGame(man, true, true);
 			}
 			else
-				COM_Gamedir(mod->gamedir, NULL);
+			{
+				char gamedir[MAX_QPATH];	//(the list of the mods is freed on the way)
+				Q_strncpyz(gamedir, mod->gamedir, sizeof(gamedir));
+				COM_Gamedir(gamedir, NULL);
+			}
 #ifdef HAVE_CLIENT
 //			Cbuf_AddText("menu_restart\n", RESTRICT_LOCAL);
 #endif

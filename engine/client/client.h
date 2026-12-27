@@ -1959,6 +1959,8 @@ void CLQ2CG_Stop(void);
 void CLQ2CG_LibraryUnloading(void);
 qboolean CLQ2CG_Active(void);
 void CLQ2CG_ConfigString(int q2exindex, const char *s);
+const char *CLQ2CG_GetConfigString(int q2exindex);						//as it came, "" for none
+int CLQ2_ConfigStringToEX(int i);
 qboolean CLQ2CG_CenterPrint(int seat, const char *str, qboolean instant);
 qboolean CLQ2CG_DrawHUD(int seat, const vrect_t *area);
 qboolean CLQ2CG_HideCrosshair(int seat);
@@ -2000,6 +2002,7 @@ void CLH2FX_SunStaffTrail(vec3_t source, vec3_t dest);
 void CLH2FX_DarkField(vec3_t org);
 void CLH2FX_ParseStream(int type);
 void CLH2FX_EntityLights(int key, unsigned int effects, qboolean muzzleflash, int flicker, const vec3_t origin, const vec3_t angles);
+void CLH2FX_RendererShutdown(void);
 void CLH2FX_RendererRestarted(void);
 qboolean CLH2FX_ModelTrail(int entnum, unsigned int modelflags, vec3_t oldorg, vec3_t origin);
 void CLH2FX_AddEntities(void);
@@ -2028,6 +2031,7 @@ void CLQ2FX_AddEntities(void);
 void CLQ2FX_ClearState(void);
 void CLQ2FX_RegisterMedia(void);
 void CLQ2FX_RendererRestarted(void);
+void CLQ2FX_SoundRestarted(void);
 void CLQ2_RendererRestarted(void);	//vid_reload: Quake 2's cached models and shaders are the old renderer's
 #endif
 

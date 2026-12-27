@@ -5331,7 +5331,7 @@ static void *Q1MDL_LoadFrameGroup (galiasinfo_t *galias, dmdl_t *pq1inmodel, mod
 			else
 			{
 				sinter = LittleFloat(intervals->interval);
-				if (sinter <= 0)
+				if (!(sinter > 0))	//(a NaN too)
 					sinter = 0.1;
 				frame->rate = 1/sinter;
 			}
@@ -7782,7 +7782,7 @@ qboolean Mod_FrameInfoForNum(model_t *model, int surfaceidx, int num, char **nam
 		*name = group->name;
 		*numframes = group->numposes;
 		*loop = group->loop;
-		*duration = group->numposes/group->rate;
+		*duration = group->rate?group->numposes/group->rate:0;	//(a single pose has no rate, and no infinite length)
 		*act = group->action;
 		return true;
 	}
@@ -7957,7 +7957,7 @@ float Mod_GetFrameDuration(model_t *model, int surfaceidx, int frameno)
 		if (frameno >= 0 && frameno < inf->numanimations)
 		{
 			group += frameno;
-			return group->numposes/group->rate;
+			return group->rate?group->numposes/group->rate:0;	//(as above: its entities started an infinity ago)
 		}
 	}
 	return 0;

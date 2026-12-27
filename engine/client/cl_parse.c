@@ -2398,6 +2398,8 @@ static int CL_LoadModels(int stage, qboolean dontactuallyload)
 		//the worldmodel can take a while to load, so be sure to wait.
 		if (cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADING)
 			return -1;
+		if (cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADED && (cl.worldmodel->type == mod_alias || cl.worldmodel->type == mod_sprite || cl.worldmodel->type == mod_halflife))
+			Host_EndGame("%s is not a map\n", cl.worldmodel->name);	//(a demo from before its strings were numbered right: it crashed)
 
 		FS_LoadMapPackFile(cl.worldmodel->name, cl.worldmodel->archive);
 
@@ -5916,20 +5918,9 @@ static void CLQ2_ParseClientinfo(int i, char *s)
 }
 
 void CLQ2EX_ParseLightConfigString(int i, const char *s);
-static void CLQ2_UpdateConfigString (unsigned int i, char *s)
+//Quake II's number of a configstring -> the rerelease's, -1 for none
+int CLQ2_ConfigStringToEX(int i)
 {
-	if (i >= 0x8000 && i < 0x8000+MAX_PRECACHE_MODELS)
-	{
-		i -= 0x8000;
-		goto parsemodelindex;
-	}
-	else if (i >= 0xc000 && i < 0xc000+MAX_PRECACHE_SOUNDS)
-	{
-		i -= 0xc000;
-		goto parsesoundindex;
-	}
-	if (cls.protocol_q2 != PROTOCOL_VERSION_Q2EX)
-	{	//remap from vanilla to q2e
 #define PASTE(a,b) (a##b)
 #define REMAPR(n,l) 		if (i >= Q2CS_##n && i < Q2CS_##n+Q2MAX_##l) i = i-Q2CS_##n+Q2EXCS_##n; else
 #define REMAPS(n)			if (i == PASTE(Q2CS_,n)) i = i-PASTE(Q2CS_,n)+PASTE(Q2EXCS_,n); else
@@ -5950,7 +5941,28 @@ static void CLQ2_UpdateConfigString (unsigned int i, char *s)
 		REMAPR(ITEMS, ITEMS)
 		REMAPR(PLAYERSKINS, CLIENTS)
 		REMAPR(GENERAL, GENERAL)
-		Host_EndGame ("configstring %i > Q2MAX_CONFIGSTRINGS", i);
+		return -1;
+	return i;
+}
+static void CLQ2_UpdateConfigString (unsigned int i, char *s)
+{
+	int w;
+	if (i >= 0x8000 && i < 0x8000+MAX_PRECACHE_MODELS)
+	{
+		i -= 0x8000;
+		goto parsemodelindex;
+	}
+	else if (i >= 0xc000 && i < 0xc000+MAX_PRECACHE_SOUNDS)
+	{
+		i -= 0xc000;
+		goto parsesoundindex;
+	}
+	if (cls.protocol_q2 != PROTOCOL_VERSION_Q2EX)
+	{	//remap from vanilla to q2e
+		int ex = CLQ2_ConfigStringToEX(i);
+		if (ex < 0)
+			Host_EndGame ("configstring %i > Q2MAX_CONFIGSTRINGS", i);
+		i = ex;
 	}
 
 	if ((unsigned int)i >= Q2EXMAX_CONFIGSTRINGS)
@@ -6045,18 +6057,28 @@ parsemodelindex:
 			s++;	//*sigh*
 		if (i == 255)
 			s = "*playermodel";	//something special.
+		//a weapon sent again (3zb2 does) keeps its number, and the list must not go on reading the name freed here
+		for (w = 0; w < cl.numq2visibleweapons; w++)
+			if (cl.model_name[i] && cl.q2visibleweapons[w] == cl.model_name[i]+1)
+				break;
 		Z_StrDupPtr(&cl.model_name[i], s);
 		if (cl.model_name[i][0] == '#')
 		{
-			if (cl.numq2visibleweapons < Q2MAX_VISIBLE_WEAPONS)
+			if (w < Q2MAX_VISIBLE_WEAPONS)
 			{
-				cl.q2visibleweapons[cl.numq2visibleweapons] = cl.model_name[i]+1;
-				cl.numq2visibleweapons++;
+				cl.q2visibleweapons[w] = cl.model_name[i]+1;
+				if (w == cl.numq2visibleweapons)
+					cl.numq2visibleweapons++;
 			}
 			cl.model_precache[i] = NULL;
 		}
-		else if (cl.contentstage)
-			cl.model_precache[i] = Mod_ForName (cl.model_name[i], MLV_WARN);
+		else
+		{
+			if (w < cl.numq2visibleweapons)
+				cl.q2visibleweapons[w] = "weapon.md2";	//another kind of model in its place
+			if (cl.contentstage)
+				cl.model_precache[i] = Mod_ForName (cl.model_name[i], MLV_WARN);
+		}
 	}
 	else if (i >= Q2EXCS_SOUNDS && i < Q2EXCS_SOUNDS+Q2EXMAX_SOUNDS)
 	{
@@ -6607,7 +6629,7 @@ static void CLQ2_ParseStartSoundPacket(void)
 		}
 		//fall back to male if it failed to load.
 		//note: threaded loading can still make it silent the first time we hear it.
-		if (sfx->loadstate == SLS_FAILED)
+		if (!sfx || sfx->loadstate == SLS_FAILED)	//(NULL: no sound, or no place for another one)
 			sfx = S_PrecacheSound(va("players/male/%s", cl.sound_precache[sound_num]->name+1));
 	}
 #ifdef DAIKATANA
@@ -9355,7 +9377,7 @@ void CLQW_ParseServerMessage (void)
 		case svcfte_updatestatfloat:
 			i = MSG_ReadByte();
 			f = MSG_ReadFloat();
-			CL_SetStatNumeric (destsplit, i, f, f);
+			CL_SetStatNumeric (destsplit, i, (f > -2147483648.0f && f < 2147483648.0f)?(int)f:0, f);	//(or not a number)
 			break;
 /*		case svcfte_updatebigstat:
 			CL_ParseExtendedStat();
@@ -10924,7 +10946,8 @@ void CLNQ_ParseServerMessage (void)
 					cl.inframes[n].packet_entities.max_entities = cl.inframes[o].packet_entities.max_entities;
 					cl.inframes[n].packet_entities.entities = BZ_Realloc(cl.inframes[n].packet_entities.entities, sizeof(entity_state_t) *  cl.inframes[n].packet_entities.max_entities);
 				}
-				memcpy(cl.inframes[n].packet_entities.entities, cl.inframes[o].packet_entities.entities, sizeof(entity_state_t) * cl.inframes[o].packet_entities.num_entities);
+				if (cl.inframes[o].packet_entities.num_entities)
+					memcpy(cl.inframes[n].packet_entities.entities, cl.inframes[o].packet_entities.entities, sizeof(entity_state_t) * cl.inframes[o].packet_entities.num_entities);
 				cl.inframes[n].packet_entities.servertime = cl.inframes[o].packet_entities.servertime;
 			}
 			else

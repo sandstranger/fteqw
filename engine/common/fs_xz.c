@@ -3150,7 +3150,8 @@ vfsfile_t *FS_XZ_DecompressReadFilter(vfsfile_t *srcfile)
 
 		if (xzpipe)
 			xzpipe = FS_XZ_Finish(xzpipe);
-		VFS_SEEK(xzpipe, 0);
+		if (xzpipe)	//(NULL: a damaged file)
+			VFS_SEEK(xzpipe, 0);
 		return xzpipe;
 	}
 	VFS_SEEK(srcfile, 0);

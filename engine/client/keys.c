@@ -3667,7 +3667,7 @@ static qboolean Key_ConsoleKey (console_t *con, int key, unsigned int unicode)
 			history_line = (history_line + 1) & CON_EDIT_LINES_MASK;
 		}
 		while (history_line != edit_line
-			&& !key_lines[history_line][1]);
+			&& !key_lines[history_line][0]);	//(the lines have no ']' before them any more: [1] was past the end of an empty one)
 		if (history_line == edit_line)
 		{
 			key_lines[edit_line][0] = '\0';

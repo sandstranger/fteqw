@@ -1116,7 +1116,7 @@ static void IntermissionOverlay(void)
 	{
 		size = EndC[i] - StartC[i];
 		if (size > elapsed)
-			size = elapsed;
+			size = max(0, elapsed);
 		TextLine(h2im.message, i, temp, sizeof(temp));
 		if (size < (int)strlen(temp))
 			temp[size] = 0;

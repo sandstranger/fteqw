@@ -4322,7 +4322,7 @@ void CL_NextDemo (void)
 	}
 	else
 	{
-		if (!cls.demos[cls.demonum][0] || cls.demonum >= MAX_DEMOS)
+		if (cls.demonum >= MAX_DEMOS || !cls.demos[cls.demonum][0])	//(the number first: past the last one there is no name to read)
 		{
 			cls.demonum = 0;
 			if (!cls.demos[cls.demonum][0])

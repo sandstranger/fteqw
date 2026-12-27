@@ -497,6 +497,10 @@ void Font_Init(void)
 	font_foremesh.st_array = font_texcoord;
 	font_foremesh.colors4b_array = &font_forecoloura->rgba;
 
+	//what was not drawn yet is of the textures before a reload, freed by now: it was drawn with them
+	font_foremesh.numindexes = font_foremesh.numvertexes = 0;
+	font_backmesh.numindexes = font_backmesh.numvertexes = 0;
+	font_texture = r_nulltex;
 	font_backmesh.indexes = font_indicies;
 	font_backmesh.xyz_array = font_backcoord;
 	font_backmesh.st_array = font_texcoord;
@@ -3703,7 +3707,11 @@ void Font_InvalidateColour(vec4_t newcolour)
 
 	VectorScale(newcolour, newcolour[3], font_foretint);
 	font_foretint[3] = newcolour[3];
-	Vector4Scale(font_foretint, 255, font_forecolour.rgba);
+	{	//(a cvar can ask for more than 1, which has no place in a byte)
+		int i;
+		for (i = 0; i < 4; i++)
+			font_forecolour.rgba[i] = bound(0, font_foretint[i], 1) * 255;
+	}
 
 	font_backcolour.rgba[3] = 0;
 

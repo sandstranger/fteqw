@@ -317,7 +317,7 @@ void Stats_FragMessage(int p1, int wid, int p2, qboolean teamkill)
 	{//team kills/suicides are always considered bad.
 		if (p1 == localplayer)
 			p1c = YOU_BAD;
-		else if (cl.teamplay && !strcmp(cl.players[p1].team, cl.players[localplayer].team))
+		else if (cl.teamplay && p1 >= 0 && localplayer >= 0 && !strcmp(cl.players[p1].team, cl.players[localplayer].team))
 			p1c = TEAM_VBAD;
 		else
 			p1c = TEAM_NEUTRAL;
@@ -334,7 +334,7 @@ void Stats_FragMessage(int p1, int wid, int p2, qboolean teamkill)
 			//us/teammate killing is good - unless it was a teammate.
 			if (p2 == localplayer)
 				p2c = YOU_GOOD;
-			else if (cl.teamplay && !strcmp(cl.players[p2].team, cl.players[localplayer].team))
+			else if (cl.teamplay && p2 >= 0 && localplayer >= 0 && !strcmp(cl.players[p2].team, cl.players[localplayer].team))
 				p2c = TEAM_GOOD;
 			else
 				p2c = ENEMY_GOOD;
@@ -344,7 +344,7 @@ void Stats_FragMessage(int p1, int wid, int p2, qboolean teamkill)
 			//us/teammate dying is bad.
 			if (p1 == localplayer)
 				p1c = YOU_BAD;
-			else if (cl.teamplay && !strcmp(cl.players[p1].team, cl.players[localplayer].team))
+			else if (cl.teamplay && p1 >= 0 && localplayer >= 0 && !strcmp(cl.players[p1].team, cl.players[localplayer].team))
 				p1c = TEAM_BAD;
 			else
 				p1c = p2c;

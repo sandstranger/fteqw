@@ -1361,6 +1361,11 @@ static void V_CalcAFov(float afov, float *x, float *y, float w, float h)
 		w *= 0.5;
 
 	afov = bound(0.001, afov, 170);
+	if (!(w > 0) || !(h > 0))
+	{	//(no view yet, as at the start of a demo: 0/0 went on as a NaN through all of the culling)
+		*x = *y = afov;
+		return;
+	}
 
 restart:
 	switch(mode)

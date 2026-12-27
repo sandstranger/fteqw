@@ -1075,7 +1075,8 @@ static void SL_SliderDraw (int x, int y, menucustom_t *ths, emenu_t *menu)
 		R2D_ImageColours(SRGBA(0.1, 0.1, 0.2, 1.0));
 		R2D_FillBlock(x, y, ths->common.width, ths->common.height);
 
-		y += ((info->scrollpos) / ((float)info->numslots - info->visibleslots)) * (ths->common.height-8);
+		if (info->numslots > info->visibleslots)	//(as many as there are places: 0/0)
+			y += ((info->scrollpos) / ((float)info->numslots - info->visibleslots)) * (ths->common.height-8);
 
 		R2D_ImageColours(SRGBA(0.35, 0.35, 0.55, 1.0));
 		R2D_FillBlock(x, y, 8, 8);

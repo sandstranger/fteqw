@@ -626,7 +626,7 @@ void SV_DropClient (client_t *drop)
 		break;
 	case GT_QUAKE2:
 #ifdef Q2SERVER
-		if (ge)
+		if (ge && drop->q2edict)	//(none while a save is read, whose players take the place of these)
 			ge->ClientDisconnect(drop->q2edict);
 #endif
 		break;

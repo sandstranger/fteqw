@@ -3451,8 +3451,8 @@ qboolean R_RenderScene_Cubemap(void)
 
 	vrect = r_refdef.vrect;	//save off the old vrect
 
-	r_refdef.vrect.width = (cmapsize * vid.fbvwidth) / vid.fbpwidth;
-	r_refdef.vrect.height = (cmapsize * vid.fbvheight) / vid.fbpheight;
+	r_refdef.vrect.width = (cmapsize * vid.fbvwidth) / max(1, vid.fbpwidth);	//(0 on the first frame after a restart)
+	r_refdef.vrect.height = (cmapsize * vid.fbvheight) / max(1, vid.fbpheight);
 	r_refdef.vrect.x = 0;
 	r_refdef.vrect.y = prect.y;
 

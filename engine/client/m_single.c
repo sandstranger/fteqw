@@ -150,6 +150,13 @@ static void M_Menu_LoadSave_UnloadShaders(emenu_t *menu)
 	}
 }
 
+//the video was restarted, or its shaders reloaded: the picture's went with all of the others
+static void M_Menu_LoadSave_VideoReset(menu_t *m)
+{
+	loadsavemenuinfo_t *info = ((emenu_t*)m)->data;
+	info->picshader = NULL;
+}
+
 static void M_Menu_LoadSave_Preview_Draw(int x, int y, menucustom_t *item, emenu_t *menu)
 {
 	loadsavemenuinfo_t *info = menu->data;
@@ -238,6 +245,7 @@ void M_Menu_Save_f (void)
 	menu->data = menu+1;
 	menu->remove = M_Menu_LoadSave_UnloadShaders;
 	menu->reset	 = M_Menu_LoadSave_UnloadShaders;
+	menu->menu.videoreset = M_Menu_LoadSave_VideoReset;
 	
 	switch(M_GameType())
 	{
@@ -278,6 +286,7 @@ void M_Menu_Load_f (void)
 	menu->data = menu+1;
 	menu->remove = M_Menu_LoadSave_UnloadShaders;
 	menu->reset	 = M_Menu_LoadSave_UnloadShaders;
+	menu->menu.videoreset = M_Menu_LoadSave_VideoReset;
 
 	switch(M_GameType())
 	{
@@ -749,7 +758,7 @@ static void M_DemoDraw(int x, int y, menucustom_t *control, emenu_t *menu)
 				info->mousedownpos += 8;
 				if (info->firstitem->prev)
 				{
-					if (ty <= 24)
+					if (ty <= 24 && info->selected && info->selected->prev)
 						info->selected = info->selected->prev;
 					info->firstitem = info->firstitem->prev;
 				}

@@ -2677,6 +2677,8 @@ qboolean PR_UserCmd(const char *s)
 #ifdef Q2SERVER
 	if (ge)
 	{
+		if (sv.state == ss_cinematic)
+			return true;	//as Quake II: there is no map under a film (a weapon dropped in the intro crashed)
 		SV_BeginRedirect (RD_CLIENT, host_client->language);
 		ge->ClientCommand(host_client->q2edict);
 		SV_EndRedirect ();
@@ -5156,7 +5158,7 @@ static void QCBUILTIN PF_lightstylestatic (pubprogfuncs_t *prinst, struct global
 	vec3_t rgb = {1,1,1};
 
 	style = G_FLOAT(OFS_PARM0);
-	num = G_FLOAT(OFS_PARM1);
+	num = (G_FLOAT(OFS_PARM1) > 0)?min(G_FLOAT(OFS_PARM1), 'z'-'a'):0;	//(a NaN too: hexen2's fades over no time)
 #ifdef PEXT_LIGHTSTYLECOL
 	if (svprogfuncs->callargc >= 3)
 		VectorCopy(G_VECTOR(OFS_PARM2), rgb);
@@ -10613,7 +10615,7 @@ static void QCBUILTIN PF_runclientphys(pubprogfuncs_t *prinst, struct globalvars
 	VectorCopy(ent->xv->gravitydir, pmove.gravitydir);
 
 	//update entity-specific stuff
-	movevars.entgravity = sv_gravity.value/movevars.gravity;
+	movevars.entgravity = movevars.gravity?sv_gravity.value/movevars.gravity:1;
 	if (ent->xv->gravity)
 		movevars.entgravity *= ent->xv->gravity;
 	movevars.maxspeed = ent->xv->maxspeed?ent->xv->maxspeed:sv_maxspeed.value;

@@ -2138,7 +2138,7 @@ void CL_CalcClientTime(void)
 			f = cl.gametime - cl.oldgametime;
 			if (f > 0.1)
 				f = 0.1;
-			f = (realtime - cl.gametimemark) / (f);
+			f = (f > 0)?(realtime - cl.gametimemark) / (f):1;	//(no time between the two: 0/0 is no number)
 			if (cls.demoplayback && cl_demospeed.value > 0 && cls.state == ca_active)
 				f *= cl_demospeed.value;
 			f = bound(0, f, 1);
@@ -3649,9 +3649,9 @@ void CL_PredictMovePNum (int seat)
 	le = &cl.lerpplayers[pv->playernum];
 
 	if (!from.cmd)
-		from.cmd = &cl.outframes[from.frame & UPDATE_MASK].cmd[pv->playernum];
+		from.cmd = &cl.outframes[from.frame & UPDATE_MASK].cmd[seat];	//(by the seat, of which there are 4: not by the player's number on the server)
 	if (!to.cmd)
-		to.cmd = &cl.outframes[to.frame & UPDATE_MASK].cmd[pv->playernum];
+		to.cmd = &cl.outframes[to.frame & UPDATE_MASK].cmd[seat];
 
 	//if our network protocol doesn't have a concept of separate players, make sure our player states are updated from those entities
 	//fixme: use entity states instead of player states to avoid the extra work here

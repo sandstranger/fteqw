@@ -1545,7 +1545,7 @@ int Sbar_TranslateHudClick(void)
 	float vy = mousecursor_y - (sbar_rect.y + (sbar_rect.height-SBAR_HEIGHT));
 
 	qboolean headsup = !(cl_sbar.value || (scr_viewsize.value<100));
-	qboolean hudswap = cl_hudswap.value; // Get that nasty float out :)
+	qboolean hudswap = !!cl_hudswap.value; // Get that nasty float out :)
 
 	//inventory. clicks do specific-weapon impulses.
 	if (sb_lines > 24)

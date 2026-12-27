@@ -2616,6 +2616,13 @@ qbyte default_quakepal[768] =
 43,175,47,47,159,47,47,143,47,47,127,47,47,111,47,47,95,43,43,79,35,35,63,27,27,47,19,19,31,11,11,15,43,0,0,59,0,0,75,7,0,95,7,0,111,15,0,127,23,7,147,31,7,163,39,11,183,51,15,195,75,27,207,99,43,219,127,59,227,151,79,231,171,95,239,191,119,247,211,139,167,123,59,183,155,55,199,195,55,231,227,87,127,191,255,171,231,255,215,255,255,103,0,0,139,0,0,179,0,0,215,0,0,255,0,0,255,243,147,255,247,199,255,255,255,159,91,83
 };
 
+//(names shorter than ".bsp", as "*1", were read from before their start)
+static qboolean R_IsBSPName(const char *name)
+{
+	size_t len = strlen(name);
+	return len >= 4 && !strcmp(name + len - 4, ".bsp");
+}
+
 qboolean R_ApplyRenderer_Load (rendererstate_t *newr);
 void D3DSucks(void)
 {
@@ -2647,6 +2654,9 @@ void R_ShutdownRenderer(qboolean devicetoo)
 
 	P_Shutdown();
 	V_WorldFreed(true);	//FTESurf Patch 883: cl.worldmodel dangles from here to the reload
+#ifdef HEXEN2
+	CLH2FX_RendererShutdown();
+#endif
 	Mod_Shutdown(false);
 
 	IN_Shutdown();
@@ -2993,7 +3003,7 @@ TRACE(("dbg: R_ApplyRenderer: clearing world\n"));
 		{
 			for (i = 0; i < MAX_PRECACHE_MODELS; i++)
 			{
-				if (sv.strings.model_precache[i] && *sv.strings.model_precache[i] && (!strcmp(sv.strings.model_precache[i] + strlen(sv.strings.model_precache[i]) - 4, ".bsp") || i-1 < sv.world.worldmodel->numsubmodels))
+				if (sv.strings.model_precache[i] && *sv.strings.model_precache[i] && (R_IsBSPName(sv.strings.model_precache[i]) || i-1 < sv.world.worldmodel->numsubmodels))
 					sv.models[i] = Mod_FindName(Mod_FixName(sv.strings.model_precache[i], sv.strings.model_precache[1]));
 				else
 					sv.models[i] = NULL;
@@ -3009,7 +3019,7 @@ TRACE(("dbg: R_ApplyRenderer: clearing world\n"));
 			q2edict_t *q2ent;
 			for (i = 0; i < Q2MAX_MODELS; i++)
 			{
-				if (sv.strings.configstring[Q2CS_MODELS+i] && *sv.strings.configstring[Q2CS_MODELS+i] && (!strcmp(sv.strings.configstring[Q2CS_MODELS+i] + strlen(sv.strings.configstring[Q2CS_MODELS+i]) - 4, ".bsp") || i-1 < sv.world.worldmodel->numsubmodels))
+				if (sv.strings.configstring[Q2CS_MODELS+i] && *sv.strings.configstring[Q2CS_MODELS+i] && (R_IsBSPName(sv.strings.configstring[Q2CS_MODELS+i]) || i-1 < sv.world.worldmodel->numsubmodels))
 					sv.models[i] = Mod_FindName(Mod_FixName(sv.strings.configstring[Q2CS_MODELS+i], sv.modelname));
 				else
 					sv.models[i] = NULL;

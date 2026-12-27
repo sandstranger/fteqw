@@ -3834,6 +3834,14 @@ trace_t WorldQ2_Move (world_t *w, vec3_t start, vec3_t mins, vec3_t maxs, vec3_t
 
 	memset ( &clip, 0, sizeof ( moveclip_t ) );
 
+	if (!w->worldmodel || w->worldmodel->loadstate != MLS_LOADED || !w->worldmodel->funcs.NativeTrace)
+	{	//no map: nothing in the way
+		clip.trace.fraction = 1;
+		VectorCopy (end, clip.trace.endpos);
+		clip.trace.ent = ge->edicts;
+		return clip.trace;
+	}
+
 // clip to world
 	w->worldmodel->funcs.NativeTrace(w->worldmodel, 0, NULLFRAMESTATE, NULL, start, end, mins, maxs, false, hitcontentsmask, &clip.trace);
 	clip.trace.ent = ge->edicts;

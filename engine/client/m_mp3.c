@@ -1449,9 +1449,10 @@ void Media_LoadTrackNames (char *listname)
 				return;
 			}
 			len = data+8;
-			trackname = strchr(data, ',')+1;
-			if (!trackname)
+			trackname = strchr(data, ',');
+			if (!trackname || !lineend)	//(NULL+1 was never NULL)
 				return;
+			trackname++;
 
 			if (lineend > data && lineend[-1] == '\r')
 				lineend[-1]='\0';
@@ -1492,8 +1493,14 @@ void Media_LoadTrackNames (char *listname)
 
 			if (!lineend && !*data)
 				break;
-			lineend[-1]='\0';
-			data = lineend+1;
+			if (lineend)	//(the last line can have no newline, any can have no \r)
+			{
+				if (lineend > data && lineend[-1] == '\r')
+					lineend[-1]='\0';
+				else
+					lineend[0]='\0';
+				data = lineend+1;
+			}
 
 			newtrack = Z_Malloc(sizeof(mediatrack_t));
 			Q_strncpyz(newtrack->filename, filename, sizeof(newtrack->filename));
@@ -2461,8 +2468,27 @@ static struct pendingfilms_s
 	char name[1];
 } *pendingfilms;
 
+static char videoname[1024];	//the film that is on
+static qboolean videolost;		//a new renderer has yet to open it again
+
 static void MediaView_DrawFilm(menu_t *m)
 {
+	if (videolost)
+	{	//from its start: the decoder went too
+		cin_t *cin;
+		videolost = false;
+		videoshader = R_RegisterCustom(NULL, va("cinematic/%s", videoname), SUF_NONE, Shader_DefaultCinematic, videoname);
+		cin = R_ShaderGetCinematic(videoshader);
+		if (!cin)
+		{
+			Media_StopFilm(false);
+			return;
+		}
+		Media_SetState(cin, CINSTATE_PLAY);
+		Media_Send_Reset(cin);
+		if (cin->changestream)
+			cin->changestream(cin, "cmd:focus");
+	}
 	if (videoshader)
 	{
 		cin_t *cin = R_ShaderGetCinematic(videoshader);
@@ -2518,6 +2544,13 @@ static qboolean MediaView_MouseMove(menu_t *m, qboolean isabs, unsigned int devi
 		cin->cursormove(cin, x, y);
 	return true;
 }
+//the video restarts under it: its shader is gone with the old renderer (and was still drawn, then freed once more)
+static void MediaView_VideoReset(menu_t *m)
+{
+	if (videoshader)
+		videolost = true;
+	videoshader = NULL;
+}
 static void MediaView_StopFilm(menu_t *m, qboolean forced)
 {	//display is going away for some reason. might as well kill them all
 	Media_StopFilm(true);
@@ -2541,6 +2574,7 @@ static qboolean Media_BeginNextFilm(void)
 		return false;
 	}
 
+	Q_strncpyz(videoname, p->name, sizeof(videoname));
 	videoshader = R_RegisterCustom(NULL, sname, SUF_NONE, Shader_DefaultCinematic, p->name);
 
 	cin = R_ShaderGetCinematic(videoshader);
@@ -2566,6 +2600,7 @@ static qboolean Media_BeginNextFilm(void)
 		videomenu.drawmenu = MediaView_DrawFilm;
 		videomenu.mousemove = MediaView_MouseMove;
 		videomenu.keyevent = MediaView_KeyEvent;
+		videomenu.videoreset = MediaView_VideoReset;
 		videomenu.isopaque = true;
 		Menu_Push(&videomenu, false);
 	}
@@ -2575,8 +2610,9 @@ static qboolean Media_BeginNextFilm(void)
 }
 qboolean Media_StopFilm(qboolean all)
 {
-	if (!pendingfilms && !videoshader)
+	if (!pendingfilms && !videoshader && !videolost)
 		return false;	//nothing to do
+	videolost = false;
 
 	if (all)
 	{

@@ -3856,7 +3856,7 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 					player_state_t *from, *to;
 					from = &cl.inframes[cl.ackedmovesequence & UPDATE_MASK].playerstate[pv->playernum];
 					to = &cl.inframes[cl.movesequence & UPDATE_MASK].playerstate[pv->playernum];
-					CL_PredictUsercmd(pv->playernum, pv->viewentity, from, to, &cl.outframes[cl.ackedmovesequence & UPDATE_MASK].cmd[plnum]);
+					CL_PredictUsercmd(plnum, pv->viewentity, from, to, &cl.outframes[cl.ackedmovesequence & UPDATE_MASK].cmd[plnum]);
 				}
 			}
 

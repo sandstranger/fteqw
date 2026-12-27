@@ -522,6 +522,10 @@ void Mod_ResortShaders(void)
 	batch_t *oldlists[SHADER_SORT_COUNT], **tails[SHADER_SORT_COUNT], *b;
 	int i, j, bs;
 	model_t	*mod;
+
+	//their caches go first: a worker making one reads the lists and the count that are taken apart below
+	Surf_ClearSceneCache();
+
 	r_batchgeneration++;
 	for (i=0, mod=mod_known ; i<mod_numknown ; i++, mod++)
 	{
@@ -555,8 +559,6 @@ void Mod_ResortShaders(void)
 				if (!b) mod->batches[j] = Mod_SortBatchSequence(mod->batches[j]);
 			}
 	}
-
-	Surf_ClearSceneCache();	//make sure their caches are updated.
 }
 #endif
 

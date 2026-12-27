@@ -1796,8 +1796,6 @@ static int CL_RecordInitialStats(sizebuf_t *buf, int seq, qboolean isnq)
 	return seq;
 }
 
-const char *Get_Q2ConfigString(int i);
-
 /*
 ====================
 CL_Record_f
@@ -2144,9 +2142,13 @@ void CL_Record_f (void)
 			MSG_WriteShort (&buf, cl.playerview[0].playernum);
 		MSG_WriteString (&buf, cl.levelname);
 
-		for (i = 0; i < Q2MAX_CONFIGSTRINGS; i++)
+		//all of them as they came, by the numbers this protocol has: those of the original in the rerelease's (every local game)
+		//put another model in the map's place, and the sky, the lights and the track were not there at all
+		for (i = 0; i < ((cls.protocol_q2 == PROTOCOL_VERSION_Q2EX)?Q2EXMAX_CONFIGSTRINGS:Q2MAX_CONFIGSTRINGS); i++)
 		{
-			const char *cs = Get_Q2ConfigString(i);
+			const char *cs = CLQ2CG_GetConfigString((cls.protocol_q2 == PROTOCOL_VERSION_Q2EX)?i:CLQ2_ConfigStringToEX(i));
+			if (!*cs)
+				continue;	//(not sent by the server yet, or none)
 			if (buf.cursize + 4 + strlen(cs) > buf.maxsize)
 			{
 				CL_WriteRecordQ2DemoMessage (&buf);

@@ -1,4 +1,7 @@
 #include "quakedef.h"
+#if !defined(_WIN32)
+#include <unistd.h>	//chdir, access
+#endif
 
 #define Q2NUM_FOR_EDICT(ent) (((char *)ent - (char *)ge->edicts) / ge->edict_size)
 
@@ -24,6 +27,9 @@ void setQuake2LibraryName (const char *targetLibraryName){
 
 game_export_t	*ge;
 int svq2_maxclients;
+static float svq2_deathmatch, svq2_coop;	//the running game's, which reads them (and maxclients) at its start only
+qboolean svq2_newgame;	//what comes is a new game (the map command, a save), not the next level of this one
+int svq2_loadslots;	//the players of the save that comes: the game reads as many from its file as it was started for
 
 dllhandle_t *q2gamedll;
 static int (*q2autoaimisenemy)(q2edict_t *ent, q2edict_t *player);	//the app's libraries have it, others needn't
@@ -676,6 +682,8 @@ static qboolean VARGS PFQ2_inPVS (vec3_t p1, vec3_t p2)
 	mask = sv.world.worldmodel->funcs.ClusterPVS (sv.world.worldmodel, cluster, NULL, PVM_FAST);
 
 	cluster = sv.world.worldmodel->funcs.ClusterForPoint(sv.world.worldmodel, p2, &area2);
+	if (cluster < 0)
+		return false;	//in a wall or outside of the map (it looked at the byte before the mask)
 	if ( mask && (!(mask[cluster>>3] & (1<<(cluster&7)) ) ) )
 		return false;
 	if (!sv.world.worldmodel->funcs.AreasConnected (sv.world.worldmodel, area1, area2))
@@ -701,6 +709,8 @@ static qboolean VARGS PFQ2_inPHS (vec3_t p1, vec3_t p2)
 	mask = sv.world.worldmodel->funcs.ClusterPHS (sv.world.worldmodel, cluster, NULL);
 
 	cluster = sv.world.worldmodel->funcs.ClusterForPoint(sv.world.worldmodel, p2, &area2);
+	if (cluster < 0)
+		return false;	//in a wall or outside of the map (it looked at the byte before the mask)
 	if ( mask && (!(mask[cluster>>3] & (1<<(cluster&7)) ) ) )
 		return false;		// more than one bounce away
 	if (!sv.world.worldmodel->funcs.AreasConnected (sv.world.worldmodel, area1, area2))
@@ -957,6 +967,12 @@ static cvar_t *VARGS Q2Cvar_Get (const char *var_name, const char *value, int fl
 	//q2 gamecode knows about these flags. anything else is probably a bug, or 3rd-party extension.
 	flags &= (CVAR_NOSET|CVAR_SERVERINFO|CVAR_USERINFO|CVAR_ARCHIVE|CVAR_MAPLATCH);
 
+#if !defined(_WIN32) && !defined(FTE_TARGET_WEB)
+	if (!strcmp(var_name, "basedir"))
+		return Cvar_FindVar("sv_q2basedir");	//(SVQ2_GameDirectory)
+	if (!strcmp(var_name, "gamedir") || !strcmp(var_name, "game"))
+		return Cvar_FindVar("sv_q2gamedir");
+#endif
 	if (!strcmp(var_name, "gamedir"))
 		var_name = "fs_gamedir";
 
@@ -1050,11 +1066,35 @@ it is changing to a different game directory.
 */
 void VARGS SVQ2_ShutdownGameProgs (void)
 {
+	int i;
 	if (!ge)
 		return;
 	ge->Shutdown ();
 	SVQ2_UnloadGame ();
 	ge = NULL;
+
+	//gone with it. The next game can have less players, and those dropped for that were still told to it by these
+	for (i = 0; i < svs.allocated_client_slots; i++)
+		svs.clients[i].q2edict = NULL;
+}
+
+/*
+The gamecode opens some files itself, as from quake2's own folder, with the mod's name before them: 3zb2 its bots and
+their routes ("<game>/chdtm/q2dm1.chn"), SMD its texts and what goes along from level to level ("<basedir>/<gamedir>/..."),
+all of them listip.cfg. Here they got our own directory's name (fteq2), and a phone's process runs in the root folder.
+*/
+static void SVQ2_GameDirectory(void)
+{
+#if !defined(_WIN32) && !defined(FTE_TARGET_WEB)
+	const char *mod = FS_GetGamedir(true);
+	const char *base = com_gamepath;
+	if (*com_homepath && access(va("%s%s", com_gamepath, mod), F_OK) && !access(va("%s%s", com_homepath, mod), F_OK))
+		base = com_homepath;	//a mod whose data came with the app
+	if (*base == '/' && chdir(base))
+		Con_Printf(CON_WARNING "Unable to enter %s, the gamecode will not find its files\n", base);
+	Cvar_ForceSet(Cvar_Get("sv_q2basedir", ".", CVAR_NOSET|CVAR_NOSAVE, "Quake2 game variables"), ".");
+	Cvar_ForceSet(Cvar_Get("sv_q2gamedir", mod, CVAR_NOSET|CVAR_NOSAVE, "Quake2 game variables"), mod);
+#endif
 }
 
 static void VARGS AddCommandString(const char *command)
@@ -1120,11 +1160,22 @@ qboolean SVQ2_InitGameProgs(void)
 		return false;
 	}
 
+	if (ge && svq2_newgame && ((svq2_loadslots?svq2_loadslots:maxclients.value) != svq2_maxclients || deathmatch.value != svq2_deathmatch || coop.value != svq2_coop))
+		SVQ2_ShutdownGameProgs();	//started again with the new ones, as Quake II does for a new game
 	if (ge)
 	{
+		//(latched ones came through with the change of the map. The game's arrays are as long as they were: it wrote past them)
+		if (maxclients.value != svq2_maxclients)
+			Cvar_ForceSet(&maxclients, va("%i", svq2_maxclients));
+		if (deathmatch.value != svq2_deathmatch)
+			Cvar_ForceSet(&deathmatch, va("%g", svq2_deathmatch));
+		if (coop.value != svq2_coop)
+			Cvar_ForceSet(&coop, va("%g", svq2_coop));
 		SVQ2_InitWorld();
 		return true;
 	}
+
+	SVQ2_GameDirectory();
 
 	// calc the imports. 
 	import.multicast			= SV_Multicast;
@@ -1192,23 +1243,34 @@ qboolean SVQ2_InitGameProgs(void)
 		return false;
 	}
 
+	//(still latched by the game before, on a change of the map: neither would be set below, and the new game made fewer
+	//players than the server lets in. The first of the others was written past its array)
+	maxclients.flags &= ~CVAR_MAPLATCH;
+	deathmatch.flags &= ~CVAR_MAPLATCH;
+	coop.flags &= ~CVAR_MAPLATCH;
+
 	//Q2 gamecode depends upon maxclients being set+locked in order to know how many player slots there actually are. It crashes when its wrong.
 	if (!deathmatch.value && !coop.value)
 		svq2_maxclients = 1;
 	else
 		svq2_maxclients = maxclients.ival;
 #ifdef HAVE_CLIENT
-	if (cl_splitscreen.ival)
+	if (cl_splitscreen.ival && !svq2_loadslots)
 	{
 		if (!deathmatch.value && !coop.value)
 			Cvar_Set(&coop, "1");	//force coop, for coop rules. we get spawn spot problems otherwise.
 		svq2_maxclients = max(svq2_maxclients, MAX_SPLITS);
 	}
 #endif
+	if (svq2_loadslots)
+		svq2_maxclients = svq2_loadslots;
 	if (svq2_maxclients > MAX_CLIENTS)
 		svq2_maxclients = MAX_CLIENTS;
-	if (svq2_maxclients != maxclients.value)
-		Cvar_SetValue(&maxclients, svq2_maxclients);
+	if (svq2_maxclients < 1)
+		svq2_maxclients = 1;	//maxclients 0: a game without a single player's entity crashes as it starts
+	Cvar_ForceSet(&maxclients, va("%i", svq2_maxclients));	//(and nothing latched that would come with the next level)
+	svq2_deathmatch = deathmatch.value;
+	svq2_coop = coop.value;
 
 	maxclients.flags |= CVAR_MAPLATCH;
 	deathmatch.flags |= CVAR_MAPLATCH;

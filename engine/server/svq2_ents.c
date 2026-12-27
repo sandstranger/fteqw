@@ -427,7 +427,7 @@ void SVQ2_EmitPacketEntities (q2client_frame_t *from, q2client_frame_t *to, size
 	int		oldindex, newindex;
 	int		oldnum, newnum;
 	int		from_num_entities;
-	int		bits;
+	int		bits, i;
 
 	MSG_WriteByte (msg, svcq2_packetentities);
 
@@ -491,8 +491,12 @@ void SVQ2_EmitPacketEntities (q2client_frame_t *from, q2client_frame_t *to, size
 			{	//might cause the packet to overflow
 				//so strip out this ent, we can add it next frame if it's still relevent
 				to->num_entities--;
-				memmove(newent, newent+1, sizeof(*newent) * (to->num_entities-newindex));
-				memmove(newx, newx+1, sizeof(*newx) * (to->num_entities-newindex));
+				//(one by one: the frame can lie across the end of the ring, and a move in one piece went on past it)
+				for (i = newindex; i < to->num_entities; i++)
+				{
+					svs_client_entities[(to->first_entity+i)%svs_num_client_entities] = svs_client_entities[(to->first_entity+i+1)%svs_num_client_entities];
+					svs_client_entities_ex[(to->first_entity+i)%svs_num_client_entities] = svs_client_entities_ex[(to->first_entity+i+1)%svs_num_client_entities];
+				}
 			}
 			else
 			{
@@ -1273,10 +1277,13 @@ void SVQ2_BuildBaselines(void)
 	if (!ge)
 		return;
 
+	memset(sv_baselines, 0, sizeof(sv_baselines));	//(those of the last map went out for what this one does not have)
+	memset(sv_baselines_ex, 0, sizeof(sv_baselines_ex));
 	for (e=1 ; e<ge->num_edicts ; e++)
 	{
 		ent = Q2EDICT_NUM(e);
 		base = &ent->s;
+		base->number = e;	//as Quake II: one that came from the level before (SMD) can have none, a fatal error when it is sent
 
 		SVQ2RR_EntityExtras(ent, &sv_baselines_ex[e]);
 		if (base->modelindex || base->sound || base->effects || sv_baselines_ex[e].effects_hi)

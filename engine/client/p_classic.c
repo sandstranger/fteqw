@@ -806,7 +806,7 @@ static void Classic_TeleportSplash (vec3_t org)
 	float vel;
 	vec3_t dir;
 
-	int st = 4 / r_part_density.value;
+	int st = 4 / max(0.1f, r_part_density.value);	//(0 has no place in an int)
 	if (st == 0)
 		st = 1;
 

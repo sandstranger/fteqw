@@ -417,6 +417,12 @@ void CLQ2FX_RegisterMedia(void)
 	CLQ2FX_ParticleShader();	//now, not at the first spark: its texture takes a frame
 	Q2FX_RegisterMedia();
 }
+/* the sound restarted (with the video too): the effects' sounds are freed with all the others, and were still played */
+void CLQ2FX_SoundRestarted(void)
+{
+	if (cls.protocol == CP_QUAKE2 && cl.worldmodel)
+		Q2FX_SoundRestarted();	/* else when a Quake 2 map loads */
+}
 /* the renderer restarted (vid_reload, a graphics preset): the old one's models and shaders are freed */
 void CLQ2FX_RendererRestarted(void)
 {

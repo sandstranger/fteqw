@@ -2559,12 +2559,29 @@ static qboolean CModQ2_LoadVisibility (model_t *mod, qbyte *mod_base, lump_t *l)
 //		return false;
 //	}
 
+	prv->q2vis = NULL;
+	mod->vis = NULL;
+	if (l->filelen < sizeof(prv->q2vis->numclusters))
+	{	//a map without it (Oblivion has some): everything is seen from everywhere, and the leafs tell how many clusters there
+		//are. The count was read from past the end of an empty buffer
+		prv->numvisibility = 0;
+		return true;
+	}
+
 	prv->q2vis = ZG_Malloc(&mod->memgroup, l->filelen);
 	memcpy (prv->q2vis, mod_base + l->fileofs, l->filelen);
+	i = LittleLong (prv->q2vis->numclusters);
+	if (i < 0 || i > (l->filelen - sizeof(prv->q2vis->numclusters)) / sizeof(prv->q2vis->bitofs[0]))
+	{
+		Con_Printf (CON_ERROR "Map's visibility is too short for its %i clusters, ignored\n", i);
+		prv->q2vis = NULL;
+		prv->numvisibility = 0;
+		return true;
+	}
 
 	mod->vis = prv->q2vis;
 
-	prv->q2vis->numclusters = LittleLong (prv->q2vis->numclusters);
+	prv->q2vis->numclusters = i;
 	for (i=0 ; i<prv->q2vis->numclusters ; i++)
 	{
 		prv->q2vis->bitofs[i][0] = LittleLong (prv->q2vis->bitofs[i][0]);
@@ -7379,6 +7396,14 @@ static pvsbuffer_t	phsrow;
 
 
 
+//NULL (all is seen) without visibility, or for a cluster it does not have
+static qbyte	*CM_Q2VisRow (cminfo_t *prv, int cluster, int set)
+{
+	if (!prv->q2vis || cluster < 0 || cluster >= prv->q2vis->numclusters)
+		return NULL;
+	return ((qbyte*)prv->q2vis) + prv->q2vis->bitofs[cluster][set];
+}
+
 static qbyte	*CM_ClusterPVS (model_t *mod, int cluster, pvsbuffer_t *buffer, pvsmerge_t merge)
 {
 	cminfo_t	*prv = (cminfo_t*)mod->meshinfo;
@@ -7392,7 +7417,7 @@ static qbyte	*CM_ClusterPVS (model_t *mod, int cluster, pvsbuffer_t *buffer, pvs
 		if (cluster == -1)
 			memset (buffer->buffer, 0, (mod->numclusters+7)>>3);
 		else
-			CM_DecompressVis (mod, ((qbyte*)prv->q2vis) + prv->q2vis->bitofs[cluster][DVIS_PVS], buffer->buffer, merge==PVM_MERGE);
+			CM_DecompressVis (mod, CM_Q2VisRow(prv, cluster, DVIS_PVS), buffer->buffer, merge==PVM_MERGE);
 		return buffer->buffer;
 	}
 	else
@@ -7449,7 +7474,7 @@ static qbyte	*CM_ClusterPHS (model_t *mod, int cluster, pvsbuffer_t *buffer)
 	if (cluster == -1)
 		memset (buffer->buffer, 0, (mod->numclusters+7)>>3);
 	else
-		CM_DecompressVis (mod, ((qbyte*)prv->q2vis) + prv->q2vis->bitofs[cluster][DVIS_PHS], buffer->buffer, false);
+		CM_DecompressVis (mod, CM_Q2VisRow(prv, cluster, DVIS_PHS), buffer->buffer, false);
 	return buffer->buffer;
 }
 

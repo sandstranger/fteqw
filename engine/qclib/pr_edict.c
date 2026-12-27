@@ -928,7 +928,7 @@ char *PDECL PR_UglyValueString (pubprogfuncs_t *ppf, etype_t type, eval_t *val)
 		sprintf (line, "void");
 		break;
 	case ev_float:
-		if (val->_float == (int)val->_float)
+		if (val->_float > -2147483648.0f && val->_float < 2147483648.0f && val->_float == (int)val->_float)
 			sprintf (line, "%i", (int)val->_float);	//an attempt to cut down on the number of .000000 vars..
 		else
 			sprintf (line, "%f", val->_float);
@@ -1009,7 +1009,7 @@ char *PR_UglyOldValueString (progfuncs_t *progfuncs, etype_t type, eval_t *val)
 		QC_snprintfz (line, sizeof(line), "void");
 		break;
 	case ev_float:
-		if (val->_float == (int)val->_float)
+		if (val->_float > -2147483648.0f && val->_float < 2147483648.0f && val->_float == (int)val->_float)
 			QC_snprintfz (line, sizeof(line), "%i", (int)val->_float);	//an attempt to cut down on the number of .000000 vars..
 		else
 			QC_snprintfz (line, sizeof(line), "%f", val->_float);

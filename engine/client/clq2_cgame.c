@@ -45,6 +45,10 @@ static const char *CGI_get_configstring(int i)
 		return "";
 	return cgcs[i];
 }
+const char *CLQ2CG_GetConfigString(int i)
+{
+	return CGI_get_configstring(i);
+}
 #define CGTAGS 0x4000	//apart from the server game's
 static void *CGI_TagMalloc(size_t size, int tag)	{return Z_TagMalloc(size, tag+CGTAGS);}
 static void CGI_TagFree(void *block)				{Z_TagFree(block);}
