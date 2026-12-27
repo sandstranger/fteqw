@@ -502,7 +502,7 @@ static qboolean rag_dollline(dollcreatectx_t *ctx, int linenum)
 			if (i >= 0)
 				ctx->body = &d->body[i];
 			else if (!ctx->errors++)
-				Con_Printf("^[Cannot update body \"%s\"\\edit\\%s:%i^]\n", ctx->body->name, d->name, linenum);
+				Con_Printf("^[Cannot update body \"%s\"\\edit\\%s:%i^]\n", val, d->name, linenum);
 		}
 	}
 	else if (argc == 2 && !stricmp(cmd, "updatejoint"))
@@ -517,7 +517,7 @@ static qboolean rag_dollline(dollcreatectx_t *ctx, int linenum)
 			if (i >= 0)
 				ctx->joint = &d->joint[i];
 			else if (!ctx->errors++)
-				Con_Printf("^[Cannot update joint \"%s\"\\edit\\%s:%i^]\n", ctx->joint->name, d->name, linenum);
+				Con_Printf("^[Cannot update joint \"%s\"\\edit\\%s:%i^]\n", val, d->name, linenum);
 		}
 	}
 
@@ -2008,7 +2008,7 @@ void rag_lerpdeltaent(lerpents_t *le, unsigned int bonecount, short *newstate, f
 	if (le->skeletalobject)
 	{
 		sko = skel_get(&csqc_world, le->skeletalobject);
-		if (sko->numbones != bonecount)
+		if (sko && sko->numbones != bonecount)
 		{	//unusable, discard it and create a new one.
 			sko->inuse = 2;	//2 means don't reuse yet.
 			sko->modelindex = 0;

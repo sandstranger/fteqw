@@ -707,8 +707,9 @@ static void SL_PostDraw	(emenu_t *menu)
 			Draw_FunStringWidth(lx, y + (bh-8)/2, localtext("Observe"), bw, 2, active);y+=8;
 		}
 
-		qtv = Info_ValueForKey(server->moreinfo->info, "qtvstream");
-		if (server && *qtv)
+		//(a server that hasn't answered yet has no info: opening it crashed)
+		qtv = (server && server->moreinfo)?Info_ValueForKey(server->moreinfo->info, "qtvstream"):"";
+		if (*qtv)
 		{
 			int lx = vid.width/2 - w/2;
 			int y = vid.height/2 - h/2 - 4 + h;
@@ -878,6 +879,8 @@ static qboolean SL_Key	(emenu_t *menu, int key, unsigned int unicode)
 		else if (key == 't')
 		{
 dostream:
+			if (!server || !server->moreinfo)
+				return true;	//not answered yet, or gone from the list
 			if (!Cbuf_AddOutsideArg("qtvplay", Info_ValueForKey(server->moreinfo->info, "qtvstream"), false, RESTRICT_LOCAL))	//FTESurf P1971: the server's text
 				return true;
 			M_RemoveAllMenus(true);
@@ -899,6 +902,8 @@ dojoin:
 			{	//FTESurf P1971: the address, as one argument. Its broker id comes from a master server's list.
 				const char *command = "connect";
 				char address[2048];
+				if (!server)
+					return true;	//the list was refreshed without it
 #ifdef NQPROT
 				if ((server->special & SS_PROTOCOLMASK) == SS_QEPROT)
 					command = "connectqe";

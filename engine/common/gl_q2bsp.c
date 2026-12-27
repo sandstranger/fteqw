@@ -5033,12 +5033,13 @@ static cmodel_t *CM_LoadMap (model_t *mod, qbyte *filein, size_t filelen, qboole
 				header.lumps[i].filelen = LittleLong (header.lumps[i].filelen);
 				header.lumps[i].fileofs = LittleLong (header.lumps[i].fileofs);
 
-				if (header.lumps[i].filelen && header.lumps[i].fileofs + header.lumps[i].filelen > filelen)
+				if (header.lumps[i].filelen && (size_t)header.lumps[i].fileofs + (size_t)header.lumps[i].filelen > filelen)
 				{
 					Con_Printf (CON_ERROR "WARNING: q3bsp %s truncated (lump %i, %i+%i > %u)\n", mod->name, i, header.lumps[i].fileofs, header.lumps[i].filelen, (unsigned int)filelen);
-					header.lumps[i].filelen = filelen - header.lumps[i].fileofs;
-					if (header.lumps[i].filelen < 0)
-						header.lumps[i].filelen = 0;
+					if (header.lumps[i].fileofs >= filelen)	//(unsigned: what's left of it can't be tested for being negative)
+						header.lumps[i].fileofs = header.lumps[i].filelen = 0;
+					else
+						header.lumps[i].filelen = filelen - header.lumps[i].fileofs;
 				}
 			}
 		}
@@ -7603,6 +7604,7 @@ static void Q23BSP_FindTouchedLeafs(model_t *model, struct pvscache_s *ent, cons
 	//get all leafs, including solids
 	num_leafs = CM_BoxLeafnums (model, mins, maxs,
 		leafs, MAX_TOTAL_ENT_LEAFS, &topnode);
+	ent->headnode = topnode;	//Quake II's own list is shorter: WorldQ2_LinkEdict may need it when we don't
 
 	// set areas
 	for (i=0 ; i<num_leafs ; i++)

@@ -238,6 +238,8 @@ void R_AnimateLight (void)
 			d_lightstylevalue[j] = v1*22*r_lightstylescale.value;
 		else
 			d_lightstylevalue[j] = (v1*(1-frac) + v2*(frac))*22*r_lightstylescale.value;
+		if (d_lightstylevalue[j] < 0)	//a letter before 'a' (a light ramp set off twice): the lightmaps' scale is unsigned
+			d_lightstylevalue[j] = 0;
 	}
 
 	if (r_fullbright.modified != fbmodcount)

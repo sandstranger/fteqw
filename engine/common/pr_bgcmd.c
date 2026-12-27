@@ -1891,7 +1891,7 @@ void QCBUILTIN PF_FindList (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 	if (type <= ev_double)
 	{
 		extern const unsigned int type_size[];
-		if (f < 0 || f+type_size[type] > prinst->activefieldslots)
+		if (f >= prinst->activefieldslots || type_size[type] > prinst->activefieldslots-f)
 		{	//invalid field.
 			G_INT(OFS_PARM3) = G_INT(OFS_RETURN) = 0;
 			return;

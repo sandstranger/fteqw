@@ -7497,7 +7497,7 @@ void QCBUILTIN PF_patch_create(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	brush.contents = info->contents;
 	brush.numplanes = 0;
 	brush.planes = NULL;
-	if (info->cp_width > 1 && info->cp_width > 1)
+	if (info->cp_width > 1 && info->cp_height > 1)
 	{
 		nb = Terr_Brush_Insert(mod, hm, &brush);
 		if (nb)

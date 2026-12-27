@@ -723,6 +723,7 @@ void Cvar_Reset_f (void)
 					break;
 				case 'u':
 					exclflags |= CVAR_USERCREATED;
+					break;
 				case 'h':
 					Con_Printf("cvarreset resets all cvars to default values matching given parameters\n"
 						"Syntax: cvarreset [-ahu] (-g group)/cvar\n"

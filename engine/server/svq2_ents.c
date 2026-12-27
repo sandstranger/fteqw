@@ -1201,9 +1201,20 @@ void SVQ2_BuildClientFrame (client_t *client)
 				// beams just check one point for PHS (as do shadow lights: their light reaches past the PVS)
 				if ((ent->s.renderfx & Q2RF_BEAM) || ex.castshadow)
 				{
-					l = ent->clusternums[0];
-					if ( !(clientphs[l >> 3] & (1 << (l&7) )) )
-						continue;
+					if (ent->num_clusters == -1)
+					{	// in too many leafs for a list of them: there's no first one either, it was a random number
+						pvscache_t cache;
+						cache.num_leafs = -1;
+						cache.headnode = ent->headnode;
+						if (!sv.world.worldmodel->funcs.EdictInFatPVS(sv.world.worldmodel, &cache, clientphs, NULL))
+							continue;
+					}
+					else if (ent->num_clusters > 0)
+					{
+						l = ent->clusternums[0];
+						if ( !(clientphs[l >> 3] & (1 << (l&7) )) )
+							continue;
+					}
 				}
 				else
 				{

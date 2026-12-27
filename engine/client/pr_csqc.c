@@ -818,7 +818,7 @@ static model_t *CSQC_GetModelForIndex(int index)
 static model_t *CSQC_GetModelForName(const char *modelname)
 {
 	int modelindex, freei;
-	if (!modelname && *modelname)
+	if (!modelname || !*modelname)
 		return NULL;	//zomg, no name
 	modelindex = CS_FindModel(modelname, &freei);
 

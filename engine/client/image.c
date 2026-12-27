@@ -1602,9 +1602,10 @@ static void VARGS png_onwarning(png_structp png_ptr, png_const_charp warning_msg
 
 qbyte *ReadPNGFile(const char *fname, qbyte *buf, int length, int *width, int *height, uploadfmt_t *format, qboolean force_rgb32)
 {
-	qbyte header[8], **rowpointers = NULL, *data = NULL;
-	png_structp png;
-	png_infop pnginfo;
+	qbyte header[8];
+	qbyte **volatile rowpointers = NULL, *volatile data = NULL;	//(set after the setjmp: a damaged file's longjmp found any value in them)
+	png_structp png = NULL;
+	png_infop pnginfo = NULL;
 	int y, bitdepth, colortype, interlace, compression, filter, channels;
 	unsigned long rowbytes;
 	pngreadinfo_t ri;

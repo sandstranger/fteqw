@@ -2728,7 +2728,7 @@ int SCR_DrawCenterString (vrect_t *playerrect, cprint_t *p, struct font_s *font)
 		{
 			int w, h;
 			R_GetShaderSizes(pic, &w, &h, false);
-			w *= 24.0/h;
+			w = (h > 0)?w*24.0/h:0;	//(0 while it loads, or when there's none)
 			h = 24;
 			y+= 16;
 			R2D_ScalePic (rect.x + (rect.width-w)/2, y, w, h, pic);
@@ -5440,6 +5440,8 @@ static void SCR_ScreenShot_VR_f(void)
 		r_refdef.eyeoffset[1] = cos(ang) * r_stereo_separation.value * 0.5;
 		r_refdef.eyeoffset[2] = 0;
 		buf = SCR_ScreenShot_Capture(width, height, &stride, &fmt, true, false);
+		if (!buf)
+			fmt = TF_INVALID;	//it says nothing about the format then
 		switch(fmt)
 		{
 		case TF_BGRA32:
@@ -5474,6 +5476,8 @@ static void SCR_ScreenShot_VR_f(void)
 		r_refdef.eyeoffset[1] *= -1;
 		r_refdef.eyeoffset[2] = 0;
 		buf = SCR_ScreenShot_Capture(width, height, &stride, &fmt, true, false);
+		if (!buf)
+			fmt = TF_INVALID;	//it says nothing about the format then
 		switch(fmt)
 		{
 		case TF_BGRA32:

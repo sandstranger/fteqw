@@ -860,12 +860,13 @@ static struct waypointnetwork_s *WayNet_Begin(void **ctxptr, model_t *worldmodel
 			int numwaypoints, maxlinks, numlinks;
 			struct wpneighbour_s *nextlink;
 			WayNet_TokenizeLine(&l);
-			numwaypoints = atoi(Cmd_Argv(0));
+			numwaypoints = max(0, atoi(Cmd_Argv(0)));
 			//count lines and guess the link count.
 			for (e = l, maxlinks=0; *e; e++)
 				if (*e == '\n')
 					maxlinks++;
-			maxlinks -= numwaypoints;
+			numwaypoints = min(numwaypoints, maxlinks+1);	//(a broken file can name more of them than it has lines)
+			maxlinks = max(0, maxlinks - numwaypoints);
 
 			net = Z_Malloc(sizeof(*net)-sizeof(net->waypoints) + (numwaypoints*sizeof(struct waypoint_s)) + (maxlinks*sizeof(struct wpneighbour_s)));
 			net->worldmodel = worldmodel;
@@ -894,6 +895,16 @@ static struct waypointnetwork_s *WayNet_Begin(void **ctxptr, model_t *worldmodel
 				}
 				maxlinks -= net->waypoints[net->numwaypoints].neighbours;
 				nextlink += net->waypoints[net->numwaypoints++].neighbours;
+			}
+			//links to points that aren't there would index past the arrays when a route is looked for
+			for (numlinks = 0; numlinks < net->numwaypoints; numlinks++)
+			{
+				struct waypoint_s *wp = &net->waypoints[numlinks];
+				size_t from, to;
+				for (from = to = 0; from < wp->neighbours; from++)
+					if (wp->neighbour[from].node >= 0 && wp->neighbour[from].node < net->numwaypoints)
+						wp->neighbour[to++] = wp->neighbour[from];
+				wp->neighbours = to;
 			}
 		}
 		BZ_Free(wf);

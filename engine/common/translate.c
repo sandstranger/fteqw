@@ -382,6 +382,7 @@ void PO_Merge(struct po_s *po, vfsfile_t *file)
 	} *moheader;
 
 	qboolean allowblanks = !!COM_CheckParm("-translatetoblank");
+	*msgid = 0;	//a file can begin with a msgstr
 	if (!file)
 		return;
 
@@ -402,8 +403,12 @@ void PO_Merge(struct po_s *po, vfsfile_t *file)
 			quint32_t offset;
 		} *src = (void*)(in+moheader->offset_orig), *dst = (void*)(in+moheader->offset_trans);
 		quint32_t i;
-		for (i = moheader->numstrings; i-- > 0; src++, dst++)
-			PO_AddText(po, in+src->offset, in+dst->offset);
+		size_t strings = moheader->numstrings, limit = inlen;
+		//(the text ends with a null of its own at inlen)
+		if (moheader->offset_orig <= limit && moheader->offset_trans <= limit && strings <= (limit-moheader->offset_orig)/sizeof(*src) && strings <= (limit-moheader->offset_trans)/sizeof(*dst))
+			for (i = strings; i-- > 0; src++, dst++)
+				if (src->offset <= limit && dst->offset <= limit)
+					PO_AddText(po, in+src->offset, in+dst->offset);
 	}
     else
 	{

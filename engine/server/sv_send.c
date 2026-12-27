@@ -105,17 +105,14 @@ void SV_FlushRedirect (void)
 			spare = s[chop];
 			s[chop] = '\0';
 
-			ClientReliableWrite_Begin (host_client, host_client->protocol==SCP_QUAKE2?svcq2_print:svc_print, chop+3);
-			ClientReliableWrite_Byte (host_client, PRINT_HIGH);
-			ClientReliableWrite_String (host_client, s);
+			//each protocol its own way: Quake's svc_print is a reconnect to the rerelease's Quake II, which local games use
+			SV_PrintToClient (host_client, PRINT_HIGH, s);
 
 			s += chop;
 			totallen -= chop;
 			s[0] = spare;
 		}
-		ClientReliableWrite_Begin (host_client, host_client->protocol==SCP_QUAKE2?svcq2_print:svc_print, strlen(s)+3);
-		ClientReliableWrite_Byte (host_client, PRINT_HIGH);
-		ClientReliableWrite_String (host_client, s);
+		SV_PrintToClient (host_client, PRINT_HIGH, s);
 	}
 
 	// clear it
