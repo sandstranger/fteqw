@@ -1020,8 +1020,8 @@ static const char *replacementq1binds =
 	"bind		Q			+moveup\n"
 	"bind		Z			+movedown\n"
 
-	"bind		MWHEELUP	impulse 12\n"
-	"bind		MWHEELDOWN	impulse 10\n"
+	"bind		MWHEELUP	impulse 10\n"
+	"bind		MWHEELDOWN	impulse 12\n"
 
 	"bind		UPARROW		+forward\n"
 	"bind		DOWNARROW	+back\n"
@@ -1163,6 +1163,8 @@ static const char *replacementdkbinds =
 static const char *replacementq3binds =
         "%s\n"
         "seta sensitivity \"12.0\"\n"
+        "bind       MWHEELUP    weapnext\n"	//the on-screen next weapon button is the wheel up in every game
+        "bind       MWHEELDOWN  weapprev\n"
         "bind       e           +button2\n"
         "bind		F11	        \"zoom_in\"\n"
         "alias zoom_in \"fov 90;wait;fov 70;wait;fov 50;wait;fov 30;wait;fov 10;wait;fov 5;bind F11 zoom_out\"\n"
