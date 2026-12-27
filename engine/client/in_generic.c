@@ -525,7 +525,7 @@ static cvar_t	joy_movethreshold[3] =
 
 static cvar_t joy_exponent = CVARD("joyexponent", "1", "Scales joystick/controller sensitivity non-linearly to increase precision in the center.\nA value of 1 is linear.");
 
-#if defined(__linux__) && defined(FTE_SDL)
+#if defined(__linux__) && defined(FTE_SDL) && !defined(__ANDROID__)	//android is linux too, but sdl has no dead zones there: a stick at rest turned and walked
 #ifdef FTE_SDL3
 #include <SDL3/SDL.h>
 #else
@@ -4414,7 +4414,7 @@ void IN_MoveJoystick(struct joy_s *joy, float *movements, int pnum, float framet
 		else
 			jlook[0] = jlook[1] = 0;
 		mag = joydeadzone(fabs(jlook[2]), joy_anglethreshold[2].value);
-		jlook[2] = mag;
+		jlook[2] = ((jlook[2]<0)?-1:1)*mag;
 
 		basemag = sqrt(jstrafe[0]*jstrafe[0] + jstrafe[1]*jstrafe[1]);
 		if (basemag)
@@ -4426,7 +4426,7 @@ void IN_MoveJoystick(struct joy_s *joy, float *movements, int pnum, float framet
 		else
 			jstrafe[0] = jstrafe[1] = 0;
 		mag = joydeadzone(fabs(jstrafe[2]), joy_movethreshold[2].value);
-		jstrafe[2] = mag;
+		jstrafe[2] = ((jstrafe[2]<0)?-1:1)*mag;
 	}
 	else
 	{
@@ -4457,11 +4457,7 @@ void IN_MoveJoystick(struct joy_s *joy, float *movements, int pnum, float framet
 	if (r_xflip.ival)	//Patch 982: [1] is yaw and side; [0] is pitch and forward
 		jlook[1] *= -1, jstrafe[1] *= -1;
 
-	if (in_speed.state[pnum] & 1)
-	{
-		VectorScale(jlook, 360*cl_movespeedkey.value, jlook);
-		VectorScale(jstrafe, 360*cl_movespeedkey.value, jstrafe);
-	}
+	//+speed is for walking, below. here it multiplied both by 720: holding run, the slightest push spun the view
 	VectorScale(jlook, 360*frametime*in_sensitivityscale, jlook);
 
 	if (!movements)	//if this is null, gamecode should still get inputs, just no camera looking or anything.

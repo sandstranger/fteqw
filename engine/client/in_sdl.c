@@ -340,7 +340,9 @@ static void J_ControllerAxis(SDL_JoystickID jid, int axis, int value)
 
 	if (joy && axis < countof(gpaxismap) && joy->qdevid != DEVID_UNSET)
 	{
-		if (value > 0x4000 && gpaxismap[axis].pos)
+		//let go lower than pressed: resting on a single border, a trigger fired and a stick ran through the menu by themselves
+		const int press = 0x4000, release = 0x3000;
+		if (value > ((joy->axistobuttonp & (1u<<axis))?release:press) && gpaxismap[axis].pos)
 		{
 			if (!(joy->axistobuttonp & (1u<<axis)))
 			{
@@ -355,7 +357,7 @@ static void J_ControllerAxis(SDL_JoystickID jid, int axis, int value)
 			joy->axistobuttonp &= ~(1u<<axis);
 		}
 
-		if (value < -0x4000 && gpaxismap[axis].neg)
+		if (value < -((joy->axistobuttonn & (1u<<axis))?release:press) && gpaxismap[axis].neg)
 		{
 			if (!(joy->axistobuttonn & (1u<<axis)))
 			{
@@ -723,6 +725,13 @@ static void J_Kill(SDL_JoystickID jid, qboolean verbose)
 		{
 			for (i = 0; i < 32; i++)
 				J_ControllerButton(jid, i, false);
+			for (i = 0; i < countof(gpaxismap); i++)
+			{	//the triggers and the sticks are keys too
+				if (joy->axistobuttonp & (1u<<i))
+					IN_KeyEvent(joy->qdevid, false, gpaxismap[i].pos, 0);
+				if (joy->axistobuttonn & (1u<<i))
+					IN_KeyEvent(joy->qdevid, false, gpaxismap[i].neg, 0);
+			}
 		}
 		else
 		{
@@ -754,6 +763,8 @@ static void J_Kill(SDL_JoystickID jid, qboolean verbose)
 	Z_Free(joy->devname);
 	joy->devname = NULL;
 	joy->qdevid = DEVID_UNSET;
+	joy->axistobuttonp = joy->axistobuttonn = 0;
+	joy->buttonheld = 0;
 }
 static void J_KillAll(void)
 {
@@ -1859,39 +1870,27 @@ static int INS_MouseID(Uint32 mid)
 }
 #endif
 
-static void rescanGameControllers() {
-    SDL_GameControllerUpdate();
+//opens the devices that are new and closes those that are gone. the others stay as they are, with what is held on them: every
+//device was reopened whenever one came or went, so its keys stayed down and its sticks at rest until they moved again.
+//all of them play, the launcher's on-screen sticks (a virtual gamepad) next to a real one: it was turned off by touching them.
+static void rescanGameControllers(void)
+{
+	int i, count;
 
-    J_KillAll();
+	SDL_GameControllerUpdate();
 
-    const int numJoysticks = SDL_NumJoysticks();
-    int virtualControllerIndex = -1;
-#if ANDROID
-    for (int i = 0;i<numJoysticks;i++) {
-        if(SDL_JoystickIsVirtual(i)){
-            virtualControllerIndex = i;
-            break;
-        }
-}
-#endif
-    const bool hasVirtualController = virtualControllerIndex!=-1;
+	for (i = 0; i < MAX_JOYSTICKS; i++)
+		if (sdljoy[i].joystick && !SDL_JoystickGetAttached(sdljoy[i].joystick))
+			J_Kill(sdljoy[i].id, true);
 
-    for (int joyIdx = 0; joyIdx<numJoysticks; ++joyIdx) {
-        if (hasVirtualController && joyIdx!=virtualControllerIndex){
-            continue;
-        }
-        if (SDL_IsGameController(joyIdx) && J_ControllerAdded(joyIdx)) {
-            if (hasVirtualController) {
-                break;
-            } else{
-                continue;
-            }
-        }
-
-        if (J_JoystickAdded(joyIdx) && hasVirtualController){
-            break;
-        }
-    }
+	count = SDL_NumJoysticks();
+	for (i = 0; i < count; i++)
+	{
+		if (J_DevId(SDL_JoystickGetDeviceInstanceID(i)))
+			continue;
+		if (!J_ControllerAdded(i))
+			J_JoystickAdded(i);
+	}
 }
 
 void Sys_SendKeyEvents(void)
