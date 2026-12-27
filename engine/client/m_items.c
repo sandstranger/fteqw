@@ -1803,7 +1803,7 @@ void MC_EditBox_Key(menuedit_t *edit, int key, unsigned int unicode)
 	{
 		if (unicode < 128)
 		{
-			if (len < sizeof(edit->text))
+			if (len+1 < sizeof(edit->text))	//(and the terminator)
 			{
 				edit->text[len] = unicode;
 				edit->text[len+1] = '\0';
@@ -2503,6 +2503,9 @@ void M_Menu_Main_f (void)
 	}
 */
 	SCR_EndLoadingPlaque();	//just in case...
+#ifdef HAVE_LEGACY
+	CLEW_MenuMusic();
+#endif
 
 	if (!FS_GameIsInitialised())
 	{	//if you canceled the mods menu, quit instead.

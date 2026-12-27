@@ -558,6 +558,7 @@ typedef struct {
 	menucombo_t *fraglimit;
 	menucombo_t *mapname;
 	menucheck_t *rundedicated;
+	menucombo_t *bots;	//Eternal War's
 
 	int topcolour;
 	int lowercolour;
@@ -600,6 +601,8 @@ qboolean MultiBeginGame (union menuoption_s *option,struct emenu_s *menu, int ke
 	Cbuf_AddText(va("skill %i\n", info->skill->selectedoption), RESTRICT_LOCAL);
 	Cbuf_AddText(va("timelimit %i\n", info->timelimit->selectedoption*5), RESTRICT_LOCAL);
 	Cbuf_AddText(va("fraglimit %i\n", info->fraglimit->selectedoption*10), RESTRICT_LOCAL);
+	if (info->bots)
+		Cbuf_AddText(va("numbots %i\n", info->bots->selectedoption), RESTRICT_LOCAL);
 
 	if (info->publicgame->selectedoption-1 == 2)
 	{
@@ -654,7 +657,7 @@ static int QDECL M_Menu_GameOptions_AddMap(const char *fname, qofs_t fsize, time
 	if (fname[0] == 'b' && fname[1] == '_')
 		return true;	//stoopid ammo boxes.
 	ext = (char*)strrchr(fname, '.');
-	if (ext && !strcmp(ext, ".bsp") && ext-fname<sizeof(trimmedfname))
+	if (ext && !Q_strcasecmp(ext, ".bsp") && ext-fname<sizeof(trimmedfname))
 	{
 		memcpy(trimmedfname, fname, ext-fname);
 		trimmedfname[ext-fname] = 0;
@@ -682,6 +685,16 @@ void M_Menu_GameOptions_f (void)
 		"Deathmatch 5",
 		NULL
 	};
+#ifdef HAVE_LEGACY
+	static const char *deathmatchoptions_ew[] = {
+		"Cooperative",
+		"Flood",
+		"Deathmatch 2",
+		"Deathmatch 3",
+		NULL
+	};
+	static const char *botoptions[] = {"0", "1", "2", "3", "4", "5", "6", "7", "8", NULL};
+#endif
 	static const char *teamplayoptions[] = {
 		"off",				//no teams at all
 		"no self+team fire",	//don't hurt same-team (with bugs in coop)
@@ -801,7 +814,18 @@ void M_Menu_GameOptions_f (void)
 
 	info->numplayers	= MC_AddCombo	(menu, 64, 160, y,			localtext("Max players"), (const char **)numplayeroptions,	players);y+=8;
 
-	info->deathmatch	= MC_AddCombo	(menu, 64, 160, y,			localtext("Deathmatch"), (const char **)deathmatchoptions,	deathmatch.value);y+=8;
+#ifdef HAVE_LEGACY
+	if (CLEW_Active())
+	{
+		cvar_t *numbots = Cvar_FindVar("numbots");
+		info->deathmatch = MC_AddCombo	(menu, 64, 160, y,			localtext("Game Type"), (const char **)deathmatchoptions_ew,	bound(0, deathmatch.ival, 3));y+=8;
+		info->bots		= MC_AddCombo	(menu, 64, 160, y,			localtext("Bots"), (const char **)botoptions,	numbots?bound(0, numbots->ival, 8):0);y+=8;
+	}
+	else
+#endif
+	{
+		info->deathmatch	= MC_AddCombo	(menu, 64, 160, y,		localtext("Deathmatch"), (const char **)deathmatchoptions,	deathmatch.value);y+=8;
+	}
 	info->teamplay		= MC_AddCombo	(menu, 64, 160, y,			localtext("Teamplay"), (!Q_strcasecmp(FS_GetGamedir(true), "rogue")?(const char **)teamplayoptions_rogue:(const char **)teamplayoptions),		teamplay.value);y+=8;
 	info->skill			= MC_AddCombo	(menu, 64, 160, y,			localtext("Skill"), (const char **)skilloptions,			skill.value);y+=8;
 	info->rundedicated	= MC_AddCheckBox(menu, 64, 160, y,			localtext("dedicated"), NULL, 0);y+=8;

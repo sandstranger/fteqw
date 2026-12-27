@@ -1972,6 +1972,14 @@ qboolean CLQ2CG_WheelMouse(float x, float y);
 int CLQ2CG_WheelButtons(int buttons);
 void CLQ2CG_WheelDraw(int seat, const vrect_t *area);
 void CLQ2CG_Pmove(void *rrpmove);
+#ifdef HAVE_LEGACY	//Eternal War: Shadows of Light (cl_ew.c)
+qboolean CLEW_Active(void);
+void CLEW_Startup(void);
+void CLEW_DefaultsDone(void);
+void CLEW_MenuMusic(void);
+void CLEW_MapLoading(void);
+void CLEW_MapActive(void);
+#endif
 #ifdef HEXEN2
 void CLH2_InitHUD(void);									//uHexen2's status bar and its commands (clh2_hud.c)
 void CLH2_ResetHUD(void);									//a new map: no inventory yet

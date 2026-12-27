@@ -236,6 +236,7 @@ struct world_s
 	model_t			*worldmodel;
 	unsigned int	spawncount;	//number of times it got restarted, so we can stop events from happening after vm restarts
 	qboolean		remasterlogic;	//workarounds needed
+	qboolean		eternalwar;		//running Eternal War's progs: its engine's own builtins, message and glows
 
 #ifdef USEAREAGRID
 	vec2_t			gridbias;

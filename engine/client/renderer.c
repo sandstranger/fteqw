@@ -995,6 +995,7 @@ cvar_t	r_stereo_method						= CVARFD("r_stereo_method", "0", CVAR_ARCHIVE, "Valu
 cvar_t	r_xflip = CVARAF("leftisright", "0", "r_mirrorworld", 0);	//Patch 982: Source's name too
 
 extern cvar_t r_dodgytgafiles;
+extern cvar_t tex_qual;
 extern cvar_t r_dodgypcxfiles;
 extern cvar_t r_keepimages;
 extern cvar_t r_ignoremapprefixes;
@@ -1907,6 +1908,9 @@ void Renderer_Init(void)
 	Cvar_ForceCallback(&r_ignoremapprefixes);
 #ifdef IMAGEFMT_TGA
 	Cvar_Register(&r_dodgytgafiles, "Hacky bug workarounds");
+#endif
+#ifdef HAVE_LEGACY
+	Cvar_Register(&tex_qual, GRAPHICALNICETIES);
 #endif
 #ifdef IMAGEFMT_PCX
 	Cvar_Register(&r_dodgypcxfiles, "Hacky bug workarounds");

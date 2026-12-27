@@ -1123,7 +1123,10 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 		Q_snprintfz (sv.modelname, sizeof(sv.modelname), exts[1], server);	// `map foo.map` can bypass earlier checks, so don't get too screwed up by that.
 		if (bestdepth == FDEPTH_MISSING)
 		{	//not an exact name, scan the maps subdir.
-			for (i = 0; exts[i]; i++)
+			//(a name without an extension is a map's, not a file's: Eternal War has its bots' paths in maps/floodmp1,
+			//next to maps/floodmp1.bsp. Such a file's only for want of anything else)
+			const int exact = *COM_GetFileExtension(server, NULL)?0:2;
+			for (i = exact; exts[i]; i++)
 			{
 				depth = COM_FDepthFile(va(exts[i], server), false);
 				if (depth < bestdepth)
@@ -1131,6 +1134,12 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 					bestdepth = depth;
 					Q_snprintfz (sv.modelname, sizeof(sv.modelname), exts[i], server);
 				}
+			}
+			for (i = 0; i < exact && bestdepth == FDEPTH_MISSING; i++)
+			{
+				bestdepth = COM_FDepthFile(va(exts[i], server), false);
+				if (bestdepth != FDEPTH_MISSING)
+					Q_snprintfz (sv.modelname, sizeof(sv.modelname), exts[i], server);
 			}
 		}
 		if (bestdepth == FDEPTH_MISSING)

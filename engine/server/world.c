@@ -442,6 +442,15 @@ static void World_ClearWorld_AreaGrid (world_t *w, qboolean relink)
 				continue;
 			World_LinkEdict (w, ent, false);	// relink ents so touch functions continue to work.
 		}
+		//a saved game can have fewer ents than its map had just spawned: those past them aren't in use any more, but the
+		//next of them to be spawned was still linked to where it had been, and took some other cell's ents with it
+		for (; w->progs && i < w->progs->edicttable_length; i++)
+		{
+			ent = (wedict_t*)w->progs->edicttable[i];
+			if (ent)
+				for (j = 0; j < countof(ent->gridareas); j++)
+					ent->gridareas[j].l.prev = ent->gridareas[j].l.next = NULL;
+		}
 	}
 }
 #endif

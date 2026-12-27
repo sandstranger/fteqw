@@ -2410,7 +2410,11 @@ static void Mod_FinishTexture(model_t *mod, texture_t *tx, const char *loadname,
 		unsigned int maps = 0;
 		maps |= SHADER_HASPALETTED;
 		maps |= SHADER_HASDIFFUSE;
-		if (r_fb_bmodels.ival)
+		if (r_fb_bmodels.ival
+#ifdef HAVE_LEGACY
+			&& !Image_TextureSetHas(tx->name)
+#endif
+			)
 			maps |= SHADER_HASFULLBRIGHT;
 		if (r_loadbumpmapping || ((r_waterstyle.ival > 1 || r_telestyle.ival > 1) && *tx->name == '*') || tx->shader->defaulttextures->reflectcube)
 			maps |= SHADER_HASNORMALMAP;

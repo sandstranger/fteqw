@@ -3554,7 +3554,7 @@ static unsigned int tobit(unsigned int bitmask)
 	unsigned int b;
 	for (b = 0; b < 32; b++)
 	{
-		if (bitmask & (1<<b))
+		if (bitmask & (1u<<b))
 			return b;
 	}
 	return 0;

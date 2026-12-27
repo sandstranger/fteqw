@@ -667,6 +667,9 @@ void CL_MakeActive(char *gamename)
 	SCR_LoadTimesEnd();
 
 	SCR_EndLoadingPlaque();
+#ifdef HAVE_LEGACY
+	CLEW_MapActive();
+#endif
 	CL_UpdateWindowTitle();
 
 	maxvel = Cvar_ServerValue(Cvar_FindVar("sv_maxvelocity"));
@@ -8869,6 +8872,9 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 	Cbuf_AddText("register_bestweapon reset\n", RESTRICT_LOCAL);
 #endif
 
+#ifdef HAVE_LEGACY
+	CLEW_Startup();
+#endif
 	//who should we imitate? (FTESurf: through exec's own lookup, scripts on addon mounts not taken)
 	def = CL_StartupConfigDepth("default.cfg");	//q2/q3/tc
 	qrc = CL_StartupConfigDepth("quake.rc");	//q1
@@ -8896,6 +8902,9 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 			Cbuf_AddText ("exec cfg/default.cfg\n", RESTRICT_LOCAL);
 		else
 			Cbuf_AddText ("exec default.cfg\n", RESTRICT_LOCAL);
+#ifdef HAVE_LEGACY
+		CLEW_DefaultsDone();
+#endif
 		if (q3cfg <= def && q3cfg!=FDEPTH_MISSING)
 			Cbuf_AddText ("exec q3config.cfg\n", RESTRICT_LOCAL);
 		else if (!FS_FileIsAddonOnly("config.cfg"))	//nettest: skip a foreign config.cfg from a fs_load addon (mounted game)

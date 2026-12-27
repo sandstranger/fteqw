@@ -1289,6 +1289,13 @@ void PR_LoadGlabalStruct(qboolean muted)
 			buttonfields[i].offset = -1;
 	}
 
+	//Eternal War: Shadows of Light (its engine was TomazQuake's, with a few of its own things)
+	sv.world.eternalwar = progstype == PROG_NQ && PR_FindFunction(svprogfuncs, "set_wmode", PR_ANY) && PR_FindFunction(svprogfuncs, "HUD_draw_coord", PR_ANY);
+#ifdef QUAKESTATS
+	if (sv.world.eternalwar)
+		SV_QCStatName(ev_float, "wmode", STAT_EW_WMODE);	//(so that it's right in a loaded game too, which its svc_wmtoggle wasn't)
+#endif
+
 #if defined(HEXEN2) && defined(QUAKESTATS)
 	/*Hexen2 has lots of extra stats, which I don't want special support for, so list them here and send them as for csqc*/
 	if (progstype == PROG_H2)
@@ -13217,6 +13224,49 @@ static int PDECL PR_SSQC_MapNamedBuiltin(pubprogfuncs_t *progfuncs, int headercr
 	return 0;
 }
 
+//Eternal War's bots: how many its multiplayer menu asked for, which its progs add as the map starts (and count on)
+static void QCBUILTIN PF_ew_get_numbots(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	cvar_t *var = Cvar_Get("numbots", "0", 0, "Eternal War");
+	G_FLOAT(OFS_RETURN) = var?bound(0, var->ival, 8):0;	//(8: its MAX_BOTS)
+}
+static void QCBUILTIN PF_ew_set_numbots(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	cvar_t *var = Cvar_Get("numbots", "0", 0, "Eternal War");
+	if (var)
+		Cvar_SetValue(var, G_FLOAT(OFS_PARM0));
+}
+//its pictures on the screen: only functions which nothing in its progs calls use them ("pretty much untested. We were going
+//to use it in EW but never got around to it", ew-defs.qc). The icon of the attack is the status bar's (STAT_EW_WMODE).
+static void QCBUILTIN PF_ew_draw(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+}
+static void QCBUILTIN PF_ew_get_vid_width(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = 640;
+}
+static void QCBUILTIN PF_ew_get_vid_height(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = 480;
+}
+static void QCBUILTIN PF_ew_get_engine_version(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = 2.02;
+}
+static const struct
+{
+	int num;
+	builtin_t func;
+} ewbuiltins[] =
+{	//79-89 are TomazQuake's, where QuakeWorld and FTE have others
+	{79, PF_strzone},	{80, PF_strunzone},	{81, PF_strlen},	{82, PF_strcat},	{83, PF_substring},	{84, PF_stof},	{85, PF_stov},
+	{86, PF_fopen},		{87, PF_fclose},	{88, PF_fgets},		{89, PF_fputs},
+	{179, PF_ew_draw},	{180, PF_ew_draw},	{181, PF_ew_draw},	{182, PF_ew_draw},	{183, PF_ew_draw},
+	{185, PF_ew_get_numbots},	{186, PF_ew_set_numbots},
+	{187, PF_ew_draw},	{188, PF_ew_draw},	{189, PF_ew_draw},	{190, PF_ew_draw},	{191, PF_ew_draw},
+	{192, PF_ew_get_vid_width},	{193, PF_ew_get_vid_height},	{194, PF_ew_get_engine_version},
+};
+
 void PR_ResetBuiltins(progstype_t type)	//fix all nulls to PF_FIXME and add any extras that have a big number.
 {
 	int i;
@@ -13342,6 +13392,10 @@ void PR_ResetBuiltins(progstype_t type)	//fix all nulls to PF_FIXME and add any 
 		PR_EnableEBFSBuiltin("checkextension",		99);
 	}
 #endif
+
+	if (sv.world.eternalwar)
+		for (i = 0; i < countof(ewbuiltins); i++)
+			pr_builtin[ewbuiltins[i].num] = ewbuiltins[i].func;
 
 	memset(builtincount, 0, sizeof(builtincount));
 	for (i = 0; i < pr_numbuiltins; i++)	//clean up nulls

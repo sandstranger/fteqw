@@ -82,6 +82,7 @@ evalc_t	evalc_pmepoch, evalc_physcrc, evalc_portalx, evalc_portalorg, evalc_port
 static evalc_t evalc_gunportalx;
 evalc_t	evalc_pmhold;		//FTESurf Patch 380
 evalc_t	evalc_momlimit, evalc_momcool, evalc_momslide;	//FTESurf Patch 882
+evalc_t	evalc_ewglow[3];			//Eternal War's glow_red, glow_green, glow_blue (sv_ents.c)
 evalc_t	evalc_lpdob, evalc_lpdfb;	//FTESurf Patch 802: sv_ents.c's portal cameras
 evalc_t evalc_sl_pvs_eye;		//FTESurf Patch 2331: selected save camera
 static evalc_t evalc_pmportal[8];	//FTESurf Patch 1911: AddEntityToPmove's portal fields (lpd_hw, lpd_hh, lpd_ob/fb/rb/ub)
@@ -256,6 +257,7 @@ void SV_FS_ResetFieldCaches(void)
 	SV_BankGravityClear();
 	SV_TASRewindClear();
 	memset(evalc_tas, 0, sizeof(evalc_tas));
+	memset(evalc_ewglow,     0, sizeof(evalc_ewglow));
 	memset(&evalc_lpdob,     0, sizeof(evalc_lpdob));		//FTESurf Patch 802
 	memset(&evalc_lpdfb,     0, sizeof(evalc_lpdfb));
 	memset(&evalc_sl_pvs_eye, 0, sizeof(evalc_sl_pvs_eye));

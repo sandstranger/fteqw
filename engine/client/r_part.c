@@ -238,7 +238,7 @@ static void R_Clutter_Insert(void *vctx, vec3_t *fte_restrict points, size_t num
 		return;	//nothing to do.
 
 	//avoid returning on error, so the randomization is dependable when content is still loading.
-	for (clut = surface->clutter, obj = 0; clut && obj <= DESCSPERSHADER; clut = clut->next, obj++)
+	for (clut = surface->clutter, obj = 0; clut && obj < DESCSPERSHADER; clut = clut->next, obj++)
 	{
 		mod[obj] = Mod_ForName(clut->modelname, MLV_WARN);
 		if (mod[obj]->loadstate == MLS_LOADING)
@@ -278,7 +278,7 @@ static void R_Clutter_Insert(void *vctx, vec3_t *fte_restrict points, size_t num
 			s = (xm+ym+zm)/2;
 			triarea = sqrt(s*(s-xm)*(s-ym)*(s-zm));
 
-			for (clut = surface->clutter, obj = 0; clut && obj <= DESCSPERSHADER; clut = clut->next, obj++)
+			for (clut = surface->clutter, obj = 0; clut && obj < DESCSPERSHADER; clut = clut->next, obj++)
 			{
 				float spacing = clut->spacing / r_clutter_density.value;
 				if (spacing < 1)

@@ -623,9 +623,12 @@ static void Surf_AddDynamicLights_RGB (msurface_t *surf)
 						}
 						else
 						{
-							bl[0] = max(0.0f, bl[0] + (rad - dist)*r);	//(a dark light can take more than there is)
-							bl[1] = max(0.0f, bl[1] + (rad - dist)*g);
-							bl[2] = max(0.0f, bl[2] + (rad - dist)*b);
+							//(a dark light can take more than there is, and a mod's huge one add more than fits)
+							const float most = 4294967040.0f;
+							const float l0 = bl[0] + (rad - dist)*r, l1 = bl[1] + (rad - dist)*g, l2 = bl[2] + (rad - dist)*b;
+							bl[0] = bound(0.0f, l0, most);
+							bl[1] = bound(0.0f, l1, most);
+							bl[2] = bound(0.0f, l2, most);
 						}
 					}
 					bl += 3;

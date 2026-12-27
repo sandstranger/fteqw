@@ -1085,7 +1085,12 @@ void NPP_NQWriteByte(int dest, qbyte data)	//replacement write func (nq to qw)
 	if (!bufferlen)	//new message section
 	{
 		majortype = data;
-		switch(data)
+		if (sv.world.eternalwar && data == 46)
+		{	//its svc_wmtoggle (which attack): STAT_EW_WMODE tells it instead
+			protocollen = 2;
+			ignoreprotocol = true;
+		}
+		else switch(data)
 		{
 		case svcdp_showlmp:
 		case svcdp_hidelmp:
@@ -1321,6 +1326,14 @@ void NPP_NQWriteByte(int dest, qbyte data)	//replacement write func (nq to qw)
 				ignoreprotocol = true;
 				break;
 			case TENQ_EXPLOSION2:
+				if (sv.world.eternalwar)
+				{	//TomazQuake's has a colour (three bytes), not a range of the palette
+					data = TEDP_EXPLOSIONRGB;
+					protocollen = sizeof(qbyte)*5 + (destprim->coordtype&0xf)*3;
+					multicastpos=2;
+					multicasttype=MULTICAST_PHS;
+					break;
+				}
 				protocollen = sizeof(qbyte)*4 + (destprim->coordtype&0xf)*3;
 				multicastpos=2;
 				multicasttype=MULTICAST_PHS;

@@ -2440,6 +2440,9 @@ static int CL_LoadModels(int stage, qboolean dontactuallyload)
 		if (cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADING)
 			COM_WorkerPartialSync(cl.worldmodel, &cl.worldmodel->loadstate, MLS_LOADING);
 		Mod_ParseInfoFromEntityLump(cl.worldmodel);
+#ifdef HAVE_LEGACY
+		CLEW_MapLoading();
+#endif
 
 		Wad_NextDownload();
 

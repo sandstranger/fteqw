@@ -837,6 +837,38 @@ bindnames_t qwbindnames[] =
 {NULL}
 };
 
+#ifdef HAVE_LEGACY
+bindnames_t ewbindnames[] =	//Eternal War's (its engine's menu)
+{
+{"+attack", 		"attack        "},
+{"impulse 30", 		"sec attack    "},
+{"impulse 60", 		"prayer        "},
+{"impulse 10", 		"change weapon "},
+{"impulse 42", 		"add bot       "},
+{"impulse 48", 		"remove bot    "},
+{"+jump", 			"jump / swim up"},
+{"+forward", 		"walk forward  "},
+{"+back", 			"backpedal     "},
+{"+left", 			"turn left     "},
+{"+right", 			"turn right    "},
+{"+speed", 			"run           "},
+{"+moveleft", 		"step left     "},
+{"+moveright", 		"step right    "},
+{"+strafe", 		"sidestep      "},
+{"+lookup", 		"look up       "},
+{"+lookdown", 		"look down     "},
+{"centerview", 		"center view   "},
+{"+mlook", 			"mouse look    "},
+{"+klook", 			"keyboard look "},
+{"+moveup",			"swim up       "},
+{"+movedown",		"swim down     "},
+#ifdef VOICECHAT
+{"+voip",			"voice chat    "},
+#endif
+{NULL}
+};
+#endif
+
 #ifdef Q2CLIENT
 bindnames_t q2bindnames[] =
 {
@@ -955,6 +987,10 @@ void M_Menu_Keys_f (void)
 		MC_AddCenterPicture(menu, 4, 24, "gfx/ttl_cstm.lmp");
 		y = 48;
 		bindnames = qwbindnames;
+#ifdef HAVE_LEGACY
+		if (CLEW_Active())
+			bindnames = ewbindnames;
+#endif
 		break;
 	}
 

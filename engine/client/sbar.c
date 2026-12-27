@@ -129,6 +129,8 @@ static int         hipweapons[4] = {HIT_LASER_CANNON_BIT,HIT_MJOLNIR_BIT,4,HIT_P
 static apic_t      *hsb_items[2];
 //end hipnotic
 
+static mpic_t      *ewsb_wmode[2];	//Eternal War's: the attack's icon (its Sbar_Draw)
+
 static qboolean	sbarfailed;
 #ifdef HEXEN2
 qboolean	sbar_hexen2;
@@ -550,6 +552,13 @@ void Sbar_Start (void)	//if one of these fails, skip the entire status bar.
 	sb_ammo[1] = Sbar_PicFromWad ("sb_nails");
 	sb_ammo[2] = Sbar_PicFromWad ("sb_rocket");
 	sb_ammo[3] = Sbar_PicFromWad ("sb_cells");
+
+	ewsb_wmode[0] = ewsb_wmode[1] = NULL;
+	if (COM_FCheckExists("gfx/wprimary.lmp") && COM_FCheckExists("gfx/wsecondary.lmp"))
+	{
+		ewsb_wmode[0] = R2D_SafeCachePic ("gfx/wprimary.lmp");
+		ewsb_wmode[1] = R2D_SafeCachePic ("gfx/wsecondary.lmp");
+	}
 
 	sb_armor[0] = Sbar_PicFromWad ("sb_armor1");
 	sb_armor[1] = Sbar_PicFromWad ("sb_armor2");
@@ -1793,6 +1802,14 @@ void Sbar_DrawNormal (playerview_t *pv)
 
 	Sbar_DrawNum (248, 0, pv->stats[STAT_AMMO], 3
 	, pv->stats[STAT_AMMO] <= 10);
+
+	if ((pv->stats[STAT_EW_WMODE] == 1 || pv->stats[STAT_EW_WMODE] == 2) && ewsb_wmode[0])
+	{	//right of the bar, where its engine had it, or over the ammo's icon if there's no room
+		if (sbar_rect.width >= 334+24)
+			Sbar_DrawMPic (334, 0, 24, 24, ewsb_wmode[pv->stats[STAT_EW_WMODE]-1]);
+		else
+			Sbar_DrawMPic (224, -24, 24, 24, ewsb_wmode[pv->stats[STAT_EW_WMODE]-1]);
+	}
 }
 
 qboolean Sbar_ShouldDraw (playerview_t *pv)
@@ -2166,6 +2183,8 @@ void Sbar_Draw (playerview_t *pv)
 	{
 		if (cl_sbar.value == 1 || scr_viewsize.value<100)
 		{
+			if (ewsb_wmode[0])	//its bar has holes (its engine drew it over the view)
+				R2D_TileClear (r_refdef.grect.x, r_refdef.grect.y+sbar_rect.height - sb_lines, r_refdef.grect.width, sb_lines);
 			if (sbar_rect.x>r_refdef.grect.x)
 			{	// left
 				R2D_TileClear (r_refdef.grect.x, r_refdef.grect.y+sbar_rect.height - sb_lines, sbar_rect.x - r_refdef.grect.x, sb_lines);

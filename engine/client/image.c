@@ -36,6 +36,9 @@ float	FloatSwap (float l)
 #ifdef IMAGEFMT_TGA
 cvar_t r_dodgytgafiles = CVARD("r_dodgytgafiles", "0", "Many old glquake engines had a buggy tga loader that ignored bottom-up flags. Naturally people worked around this and the world was plagued with buggy images. Most engines have now fixed the bug, but you can reenable it if you have bugged tga files.");
 #endif
+#ifdef HAVE_LEGACY
+cvar_t tex_qual = CVARFD("tex_qual", "0", CVAR_ARCHIVE|CVAR_RENDERERLATCH, "Which of its sets of wall textures Eternal War has: 1 low, 2 medium, 3 high. 0 for the games without them.");
+#endif
 #ifdef IMAGEFMT_PCX
 cvar_t r_dodgypcxfiles = CVARD("r_dodgypcxfiles", "0", "When enabled, this will ignore the palette stored within pcx files, for compatibility with quake2.");
 #endif
@@ -14777,6 +14780,11 @@ static struct
 	/*if three args, first is the subpath*/
 	/*the last two args are texturename then extension*/
 	{"%s%s",			2, 1},	/*directly named texture*/
+#ifdef HAVE_LEGACY
+#define TEXPATH_EW 1	/*and the next: Eternal War's, by tex_qual*/
+	{"textures/low/%s%s",2, 0},	/*its walls*/
+	{"gfx/%s/%s%s",		3, 0},	/*its replacements for gfx.wad's: gfx/wad/num_0.tga*/
+#endif
 	{"textures/%s/%s%s",3, 1},	/*fuhquake compatibility*/
 	{"%s/%s%s",			3, 1},	/*fuhquake compatibility*/
 	{"textures/%s%s",	2, 1},	/*directly named texture with textures/ prefix*/
@@ -14784,6 +14792,33 @@ static struct
 	{"override/%s%s",	2, 1}	/*tenebrae compatibility*/
 #endif
 };
+#ifdef HAVE_LEGACY
+static char *ewsets[] = {"textures/low/%s%s", "textures/medium/%s%s", "textures/high/%s%s"};
+//whether one of tex_qual's sets has a picture for a map's texture. Its own glow isn't drawn over that, as Eternal War's
+//engine didn't: whole walls of some of its maps are in the palette's fullbright colours (ending.bsp was all white)
+qboolean Image_TextureSetHas(const char *name)
+{
+	static const char *exts[] = {".tga", ".pcx"};
+	char base[MAX_QPATH], path[MAX_QPATH], *h;
+	int i, ewset = tex_qual.ival;
+	flocation_t loc;
+	if (ewset < 1 || ewset > countof(ewsets))
+		return false;
+	Q_strncpyz(base, name, sizeof(base));
+	while ((h = strchr(base, '*')))
+		*h = '#';
+	for (i = 0; i < countof(exts); i++)
+	{
+		Q_snprintfz(path, sizeof(path), ewsets[ewset-1], base, exts[i]);
+		if (FS_FLocateFile(path, FSLF_IFFOUND, &loc))
+			return true;
+		Q_snprintfz(path, sizeof(path), "textures/%s%s", base, exts[i]);
+		if (FS_FLocateFile(path, FSLF_IFFOUND, &loc))
+			return true;
+	}
+	return false;
+}
+#endif
 qboolean Image_LocateHighResTexture(image_t *tex, flocation_t *bestloc, char *bestname, size_t bestnamesize, unsigned int *bestflags)
 {
 	char fname[MAX_QPATH], nicename[MAX_QPATH];
@@ -14796,6 +14831,9 @@ qboolean Image_LocateHighResTexture(image_t *tex, flocation_t *bestloc, char *be
 	int locflags = FSLF_DEPTH_INEXPLICIT|FSLF_DEEPONFAILURE;
 	int bestdepth = 0x7fffffff, depth;
 	int firstex = (tex->flags & IF_EXACTEXTENSION)?tex_extensions_count-1:0;
+#ifdef HAVE_LEGACY
+	const int ewset = tex_qual.ival;
+#endif
 
 	flocation_t loc;
 	
@@ -14867,6 +14905,18 @@ qboolean Image_LocateHighResTexture(image_t *tex, flocation_t *bestloc, char *be
 
 			for (; i < sizeof(tex_path)/sizeof(tex_path[0]); i++)
 			{
+				const char *path;
+				path = tex_path[i].path;
+#ifdef HAVE_LEGACY
+				if (i == TEXPATH_EW || i == TEXPATH_EW+1)
+				{
+					if (ewset < 1 || ewset > countof(ewsets))
+						continue;
+					if (i == TEXPATH_EW)
+						path = ewsets[ewset-1];
+				}
+				else
+#endif
 				if (!tex_path[i].enabled)
 					continue;
 				if (exactpath && i)
@@ -14915,7 +14965,7 @@ qboolean Image_LocateHighResTexture(image_t *tex, flocation_t *bestloc, char *be
 							if (tex->flags & IF_NOPCX)
 								if (!Q_strcasecmp(tex_extensions[e].name, ".pcx"))
 									continue;
-							Q_snprintfz(fname, sizeof(fname), tex_path[i].path, subpath, basename, tex_extensions[e].name);
+							Q_snprintfz(fname, sizeof(fname), path, subpath, basename, tex_extensions[e].name);
 							depth = FS_FLocateFile(fname, locflags, &loc);
 							if (depth < bestdepth)
 							{
@@ -14934,7 +14984,7 @@ qboolean Image_LocateHighResTexture(image_t *tex, flocation_t *bestloc, char *be
 						if (tex->flags & IF_NOPCX)
 							if (!Q_strcasecmp(tex_extensions[e].name, ".pcx"))
 								continue;
-						Q_snprintfz(fname, sizeof(fname), tex_path[i].path, nicename, tex_extensions[e].name);
+						Q_snprintfz(fname, sizeof(fname), path, nicename, tex_extensions[e].name);
 						depth = FS_FLocateFile(fname, locflags, &loc);
 						if (depth < bestdepth)
 						{

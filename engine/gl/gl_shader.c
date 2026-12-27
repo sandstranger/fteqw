@@ -2930,7 +2930,7 @@ static qboolean Shader_LoadPermutations(char *name, program_t *prog, char *scrip
 						script++;
 
 					out = valuebuf;
-					while (out < com_token+countof(valuebuf)-1 && *script != '\n' && !(script[0] == '/' && script[1] == '/'))
+					while (out < valuebuf+countof(valuebuf)-1 && *script && *script != '\n' && !(script[0] == '/' && script[1] == '/'))
 						*out++ = *script++;
 					*out++ = 0;
 					if (!strcmp(valuebuf, "true"))
@@ -2938,7 +2938,9 @@ static qboolean Shader_LoadPermutations(char *name, program_t *prog, char *scrip
 					else
 						def = atof(valuebuf);
 				}
-				Com_FloatArgument(name, valuebuf, sizeof(valuebuf), def);
+				//the name's #args win over the shader's own defaults
+				if (Com_FloatArgument(name, namebuf, strlen(namebuf), def) != def)
+					Q_snprintfz(valuebuf, sizeof(valuebuf), "%f", Com_FloatArgument(name, namebuf, strlen(namebuf), def));
 				Q_strlcatfz(prescript, &offset, sizeof(prescript), "const %s arg_%s = %s(%s);\n", atype, namebuf, atype, valuebuf);
 			}
 		}
@@ -9851,12 +9853,14 @@ static qboolean Shader_ReadShaderTerms(parsestate_t *ps, struct scondinfo_s *con
 					{
 						break;
 					}
-					if (argn <= SHADER_MACRO_ARGS)
+					if (argn < SHADER_MACRO_ARGS)
 					{
 						Q_strncpyz(arg[argn], token, sizeof(arg[argn]));
 						argn++;
 					}
 				}
+				while (argn < SHADER_MACRO_ARGS)
+					arg[argn++][0] = 0;	//the ones the script left out are empty
 				for(out = tmp, in = shadermacros[i].body; *in; )
 				{
 					if (out == tmp+countof(tmp)-1)

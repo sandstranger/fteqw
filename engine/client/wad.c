@@ -1301,6 +1301,10 @@ void Mod_ParseInfoFromEntityLump(model_t *wmodel)	//actually, this should be in 
 			}
 		}
 #endif
+#ifdef HAVE_LEGACY
+		if (CLEW_Active())
+			Q_strncpyz(skyname, "gfx/sky/night", sizeof(skyname));	//its engine's one and only: some of its maps name another, which it hasn't
+#endif
 	}
 
 	R_SetSky(skyname);

@@ -29,6 +29,7 @@ extern cvar_t sv_cullplayers_trace;
 extern cvar_t sv_nopvs;
 extern cvar_t sv_portalpvs;		//FTESurf Patch 802
 extern evalc_t evalc_lpdob, evalc_lpdfb, evalc_sl_pvs_eye;
+extern evalc_t evalc_ewglow[3];
 
 #define SV_PVS_CAMERAS 16
 typedef struct
@@ -3869,6 +3870,23 @@ void SV_Snapshot_BuildStateQ1(entity_state_t *state, edict_t *ent, client_t *cli
 	state->light[3] = ent->xv->light_lev;
 	state->lightstyle = ent->xv->style;
 	state->lightpflags = ent->xv->pflags;
+	if (sv.world.eternalwar)
+	{	//TomazQuake's glows: a light of this size and colour around the entity
+		if (ent->xv->glow_size > 0)
+		{
+			eval_t *r = svprogfuncs->GetEdictFieldValue(svprogfuncs, ent, "glow_red", ev_float, &evalc_ewglow[0]);
+			eval_t *g = svprogfuncs->GetEdictFieldValue(svprogfuncs, ent, "glow_green", ev_float, &evalc_ewglow[1]);
+			eval_t *b = svprogfuncs->GetEdictFieldValue(svprogfuncs, ent, "glow_blue", ev_float, &evalc_ewglow[2]);
+			if (r && g && b && (r->_float > 0 || g->_float > 0 || b->_float > 0))
+			{
+				state->light[0] = bound(0, r->_float*1024, 65535);
+				state->light[1] = bound(0, g->_float*1024, 65535);
+				state->light[2] = bound(0, b->_float*1024, 65535);
+				state->light[3] = min(ent->xv->glow_size, 1024);
+				state->lightpflags |= PFLAGS_FULLDYNAMIC;
+			}
+		}
+	}
 	state->u.q1.traileffectnum = ent->xv->traileffectnum;
 	state->u.q1.emiteffectnum = ent->xv->emiteffectnum;
 
@@ -4069,7 +4087,7 @@ void SV_Snapshot_BuildStateQ1(entity_state_t *state, edict_t *ent, client_t *cli
 		state->glowmod[1] = ent->xv->glowmod[1]*(256/8);
 		state->glowmod[2] = ent->xv->glowmod[2]*(256/8);
 	}
-	state->glowsize = ent->xv->glow_size*0.25;
+	state->glowsize = sv.world.eternalwar?0:ent->xv->glow_size*0.25;	//(a light there, above)
 	state->glowcolour = ent->xv->glow_color;
 	if (ent->xv->glow_trail)
 		state->dpflags |= RENDER_GLOWTRAIL;

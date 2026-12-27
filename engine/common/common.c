@@ -1144,7 +1144,7 @@ void MSG_WriteUInt64 (sizebuf_t *sb, quint64_t c)
 		l <<= 7;	//each byte we add gains 8 bits, but we spend one on length.
 	}
 	buf = (qbyte*)SZ_GetSpace (sb, 1+b);
-	*buf++ = 0xffu<<(8-b) | (c >> (b*8));
+	*buf++ = 0xffu<<(8-b) | (b < 8 ? c >> (b*8) : 0);	//(8 more bytes: nothing of it is in the first)
 	while(b --> 0)
 		*buf++ = (c >> (b*8))&0xff;
 }
