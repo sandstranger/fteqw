@@ -2672,8 +2672,9 @@ static void SV_DiffReplacementStats(client_t *client, unsigned int m, int *stats
 				o = "";
 			if (!n)
 				n = "";
-			if (strcmp(o, n))
-				client->pendingstats[(i+MAX_CL_STATS)>>5u] |= 1u<<((i+MAX_CL_STATS)&0x1f);
+			if (!strcmp(o, n))
+				continue;	//FTESurf Patch 2836: ours is a copy of it already (it was freed and copied again for each reply)
+			client->pendingstats[(i+MAX_CL_STATS)>>5u] |= 1u<<((i+MAX_CL_STATS)&0x1f);
 			//FIXME: we could always just run the QCGC on the player's string stats too. wouldn't need string compares that way
 			if (client->statss[i])
 				Z_Free((void*)client->statss[i]);
@@ -3944,7 +3945,7 @@ void SV_SendClientMessages (void)
 
 		if (c->state == cs_loadzombie)
 		{	//not yet present.
-			c->netchan.message.cursize = 0;
+			c->netchan.message.cursize = c->netchan.message_cuts = 0;
 			c->datagram.cursize = 0;
 			continue;
 		}
@@ -4015,6 +4016,8 @@ void SV_SendClientMessages (void)
 					c->name, c->backbuf_size[0]);
 
 				// it'll fit
+				if (c->signonmsgsize)
+					Netchan_MessageCut(&c->netchan, c->backbuf_size[0]);
 				SZ_Write(&c->netchan.message, c->backbuf_data[0],
 					c->backbuf_size[0]);
 
@@ -4042,6 +4045,7 @@ void SV_SendClientMessages (void)
 		if (c->protocol == SCP_BAD)
 		{
 			SZ_Clear (&c->netchan.message);
+			c->netchan.message_cuts = 0;
 			SZ_Clear (&c->datagram);
 			c->num_backbuf = 0;
 			if (c->edict)
@@ -4054,6 +4058,7 @@ void SV_SendClientMessages (void)
 		if (c->netchan.message.overflowed)
 		{
 			SZ_Clear (&c->netchan.message);
+			c->netchan.message_cuts = 0;
 			SZ_Clear (&c->datagram);
 			SV_BroadcastPrintf (PRINT_HIGH, "%s overflowed\n", c->name);
 			Con_Printf ("WARNING: reliable overflow for %s\n",c->name);

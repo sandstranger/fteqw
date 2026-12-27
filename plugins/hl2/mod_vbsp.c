@@ -100,6 +100,7 @@ static cvar_t *hl2_unvisedcull;	//FTESurf Patch 2172
 static cvar_t *hl2_visdebug;	//Opt-in area/leaf-walk statistics, not visibility behavior.
 static cvar_t *hl2_pvscache;	//FTESurf Patch 273: memoise the headnode descent
 static cvar_t *hl2_pvsmemo;		//FTESurf Patch 1261: keep each level's prop and displacement PVS verdicts
+static cvar_t *hl2_occlusion;	//FTESurf Patch 2819: func_occluder
 static cvar_t *hl2_propcand;	//FTESurf Patch 1889: the eye's slack for a view's static-prop candidate list (0 = walk all)
 static cvar_t *hl2_displacement_scale;
 static cvar_t *hl2_favour_ldr;
@@ -107,6 +108,7 @@ static cvar_t *hl2_lumpretire;	//FTESurf Patch 298
 static cvar_t *hl2_lightmap_repack;	//FTESurf Patch 281: see VBSP_RepackLighting
 static cvar_t *hl2_bumpstride;	//FTESurf Patch 268 D1: tag surfaces with their per-style luxel-set stride, see VBSP_ProbeLightmapStride
 static cvar_t *hl2_rnm;	//FTESurf Patch 1264: bumped faces lit by their basis maps, see VBSP_BuildRNM
+static cvar_t *hl2_ldrlight;	//P2883: maps with no HDR light lit as Source's LDR path does (#LDRLIGHT, VBSP_RNMJob)
 static cvar_t *hl2_sunpage;	//FTESurf Patch 1781: Strata's baked direct-sun page, see VBSP_BuildSunPage
 static cvar_t *hl2_dispnormals;	//FTESurf Patch 1781: displacement normals/tangents from the displaced grid, see VBSP_BuildSurfMesh
 static cvar_t *map_noareas;
@@ -142,6 +144,7 @@ extern char vmt_stat_unparsed_include[VMT_MISSING_LIST][MAX_QPATH];
 void Mat_VMT_ResetStats (void);
 extern qboolean vmt_hdrmap;	//FTESurf Patch 2308, mat_vmt.c
 extern qboolean vmt_ldrprobes;	//P2402: baked probes with LDR lighting (not unlit or cubemapdefault)
+extern qboolean vmt_ldrlight;	//P2883
 int Mat_VMT_ReportUnsupported(void);
 extern cvar_t *hl2_water, *hl2_waterlod, *hl2_refract, *hl2_translucent;
 cvar_t *vk_source_effects_active;
@@ -355,7 +358,7 @@ enum hllumps_e
 	VLUMP_TEXINFO		= LUMP_TEXINFO,
 	VLUMP_FACES_LDR		= LUMP_FACES,
 	VLUMP_LIGHTING_LDR	= LUMP_LIGHTING,
-//	VLUMP_FOO			= 9,//LUMP_CLIPNODES
+	VLUMP_OCCLUSION		= 9,	//FTESurf Patch 2819: func_occluder (vbsp_occluders.h)
 	VLUMP_LEAFS			= LUMP_LEAFS,
 //	VLUMP_FOO			= 11,//LUMP_MARKSURFACES
 	VLUMP_EDGES			= LUMP_EDGES,
@@ -833,6 +836,8 @@ typedef struct vbspinfo_s
 		unsigned int	memogen;
 		qboolean		cascademap, valid;
 	} propcand[R_MAX_RECURSE];
+	struct vbsp_occluders_s *occluders;	//FTESurf Patch 2819: vbsp_occluders.h; NULL without any
+	vec3_t			(*propbox)[2];	//...and each prop's bounds in the world, once its model is there ([0][0] > [1][0]: not yet)
 	qbyte			*propverdict;	//FTESurf Patch 1889: each prop's PROPV_* on the last frame that drew props (was staticprop_s.lastverdict)
 } vbspinfo_t;
 
@@ -857,11 +862,12 @@ the one that matters is index 170.
 #define PROPV_PVS			4	//its leaves are not in the view PVS
 #define PROPV_FRUSTUM		5	//off-screen
 #define PROPV_UNVISITED		6	//the loop never reached it this frame
-#define PROPV_MAX			7
+#define PROPV_OCCLUDED		7	//behind a func_occluder (Patch 2819)
+#define PROPV_MAX			8
 static const char *vbsp_propverdict[PROPV_MAX] =
 {
 	"drawn", "model not loaded", "faded out", "beyond hl2_propdist",
-	"PVS culled", "frustum culled", "not visited"
+	"PVS culled", "frustum culled", "not visited", "behind an occluder"
 };
 static struct
 {
@@ -5739,6 +5745,21 @@ static void VBSP_SunPageToIndirect(model_t *mod, const vbsp_luxeltable_t *table)
 	Con_DPrintf("VBSP: %s: style 0 is the indirect light on %u faces (Strata sun page)\n", mod->name, (unsigned)faces);
 }
 
+/*P2883: a luxel's three basis maps as Source keeps them without HDR (LinearToBumpedLightmap): half the light's 1/2.2 power
+  in a byte, scaled a channel at a time so that they average to the FLAT map's byte, then read back through the sRGB curve.
+  On surf_anubis the flat map is about a fifth over the basis maps' mean, and that is the light Momentum shows.*/
+static void VBSP_LDRBasis(const qbyte *flat, float col[3][3])
+{
+	float sc = ldexp(1.0f, (signed char)flat[3]) / 255.0f, sum, k;
+	int b, c;
+	for (c = 0; c < 3; c++)
+	{
+		sum = col[0][c] + col[1][c] + col[2][c];
+		k = sum > 0 ? 3 * 0.5f * powf(flat[c] * sc, 1/2.2f) / sum : 0;
+		for (b = 0; b < 3; b++)
+			col[b][c] = M_SRGBToLinear(min(1, k * col[b][c]), 1.0);
+	}
+}
 static void QDECL VBSP_RNMJob(void *ctx, int worker, int idx)
 {
 	const vbsp_luxfaces_t *p = ctx;
@@ -5772,12 +5793,21 @@ static void QDECL VBSP_RNMJob(void *ctx, int worker, int idx)
 					col[b][0] = r[0]*sc;
 					col[b][1] = r[1]*sc;
 					col[b][2] = r[2]*sc;
+				}
+				if (vmt_ldrlight)
+					VBSP_LDRBasis(prv->lightraw + blk + 4*i, col);
+				for (b = 0; b < 3; b++)
+				{
 					l = 0.2126f*col[b][0] + 0.7152f*col[b][1] + 0.0722f*col[b][2];
 					for (c = 0; c < 3; c++)
 						d[c] += l * vbsp_bumpbasis[b][c];
 				}
 				for (c = 0; c < 3; c++)
+				{
 					mean[c] = (col[0][c] + col[1][c] + col[2][c]) * (1.0f/3);
+					if (vmt_ldrlight)	//back to the light whose #LDRLIGHT curve is this mean
+						mean[c] = 255 * powf(2 * M_LinearToSRGB(mean[c], 1.0), 2.2f);
+				}
 				VBSP_EncodeRGBE(mean, rgbe);
 				((unsigned int*)(mod->lightdata + blk))[i] = VBSP_ConvertLuxel(rgbe, p->table);
 				len = sqrt(d[0]*d[0] + d[1]*d[1] + d[2]*d[2]);
@@ -9790,7 +9820,7 @@ static void VBSP_BuildLightBIH(model_t *mod)
  * props outside the collision tree (non-solid, or no hull) and NOHULL displacements, opaque ones
  * only, so a translucent prop such as a vol_light cone cannot hide its own lamp's glow.
  * surf_jumble's ramps are non-solid props over player clips, and its wall-light glows drew
- * through them.  Built on the first trace that asks, so a server never pays.
+ * through them.  Built after the props' light warm (Patch 2812), without one on the first trace that asks: a server never pays.
  */
 //0 opaque, else why not: 1 not loaded, 2 not a mesh, 3 no skin, 4 no shader, 5 see-through
 static int VBSP_PropModelOpaque(const entity_t *ent)
@@ -9847,6 +9877,7 @@ static void VBSP_BuildVisualBIH(model_t *mod)
 	size_t i, j, count = prv->numstaticprops, props = 0;
 	unsigned int why[6] = {0};
 	int w;
+	double t0 = plugfuncs->GetSeconds();
 
 	prv->vis_built = true;
 	for (i = 0; i < prv->numdisplacements; i++)
@@ -9926,8 +9957,8 @@ static void VBSP_BuildVisualBIH(model_t *mod)
 		mod->cnodes = collisionnodes;
 		mod->funcs = funcs;
 	}
-	Con_DPrintf("%s: glare occluders %u draw-only props (declined %u see-through, %u no shader, %u unloaded, %u other), %u displacement triangles\n",
-		mod->name, (unsigned)props, why[5], why[4], why[1], why[2]+why[3], (unsigned)((l-leafs) - props));
+	Con_DPrintf("%s: glare occluders %u draw-only props (declined %u see-through, %u no shader, %u unloaded, %u other), %u displacement triangles, %.1f ms\n",
+		mod->name, (unsigned)props, why[5], why[4], why[1], why[2]+why[3], (unsigned)((l-leafs) - props), (plugfuncs->GetSeconds() - t0) * 1000);
 	plugfuncs->Free(leafs);
 }
 
@@ -11215,6 +11246,39 @@ static qboolean VBSP_CullBox (vec3_t mins, vec3_t maxs)
 		if (BOX_ON_PLANE_SIDE (mins, maxs, &refdef->frustum[i]) == 2)
 			return true;
 	return false;
+}
+
+#include "vbsp_occluders.h"
+
+//FTESurf Patch 2819: prop i's own box, its model's bounds turned and scaled into the world. NULL until the model is there.
+static vec3_t *VBSP_PropBox(model_t *mod, vbspinfo_t *prv, size_t i, const entity_t *src)
+{
+	vec3_t *box;
+	int a, b;
+	const float scale = src->scale > 0 ? src->scale : 1;
+	if (!prv->propbox)
+	{
+		size_t n;
+		prv->propbox = plugfuncs->GMalloc(&mod->memgroup, sizeof(*prv->propbox) * prv->numstaticprops);
+		for (n = 0; n < prv->numstaticprops; n++)
+			prv->propbox[n][0][0] = 1;
+	}
+	box = prv->propbox[i];
+	if (box[0][0] > box[1][0])
+	{
+		if (!src->model || src->model->loadstate != MLS_LOADED || src->model->mins[0] > src->model->maxs[0])
+			return NULL;
+		VectorCopy(src->origin, box[0]);
+		VectorCopy(src->origin, box[1]);
+		for (a = 0; a < 3; a++)
+			for (b = 0; b < 3; b++)
+			{
+				float v0 = src->axis[a][b] * src->model->mins[a] * scale, v1 = src->axis[a][b] * src->model->maxs[a] * scale;
+				box[0][b] += min(v0, v1);
+				box[1][b] += max(v0, v1);
+			}
+	}
+	return box;
 }
 
 //FTESurf Patch 1760: an off-screen static caster within r_shadows 2's reach still throws its shadow on screen,
@@ -12772,12 +12836,13 @@ static void VBSP_PropPredict(vbspinfo_t *prv)
 			entity_t *c = &prv->staticprops[order[k]].ent;
 			for (f = k + 1; f < j && !!prv->staticprops[order[f]].ent.vertlightbytes == !!c->vertlightbytes; f++)
 				;
-			mapreadyfuncs->PredictEntity(c, c->vertlightbytes ? PLUGMAPREADY_VC : 0);
+			mapreadyfuncs->PredictEntity(c, PLUGMAPREADY_MORE | (c->vertlightbytes ? PLUGMAPREADY_VC : 0));
 			if (instancing && f - k > 1)
-				mapreadyfuncs->PredictEntity(c, PLUGMAPREADY_INSTANCED | (c->vertlightbytes ? PLUGMAPREADY_VC : 0));
+				mapreadyfuncs->PredictEntity(c, PLUGMAPREADY_MORE | PLUGMAPREADY_INSTANCED | (c->vertlightbytes ? PLUGMAPREADY_VC : 0));
 			sent++;
 		}
 	}
+	mapreadyfuncs->PredictEntity(NULL, 0);	//Patch 2821: that was the last one
 	plugfuncs->Free(order);
 	Con_DPrintf("hl2_lt_prewarm: %i prop forms named for shader warm-up\n", sent);
 }
@@ -13446,7 +13511,11 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 		}
 		//Patch 1364: before the prop loop, so no prop is first solved in the frame that sees it
 		if (!prv->lightwarm_done && hl2_lt_prewarm && hl2_lt_prewarm->value > 0)
+		{
 			VBSP_PropLightWarm(mod, prv, r_refdef);
+			if (!prv->vis_built)	//FTESurf Patch 2812: the first glow in view built it, 4 to 14 ms into the first steps
+				VBSP_BuildVisualBIH(mod);
+		}
 
 		/*
 		FTESurf Patch 1889: walk this level's candidate list instead of every prop while the list stands -- the
@@ -13523,6 +13592,7 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 				memset(prv->propverdict, PROPV_UNVISITED, prv->numstaticprops);
 			}
 		}
+		VBSP_OccludersView(prv, r_refdef);	//FTESurf Patch 2819
 #define PROP_VERDICT(v) do { \
 			vbsp_propstat.n[PROPV_UNVISITED]--; \
 			vbsp_propstat.n[v]++; \
@@ -13653,6 +13723,19 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 						continue;
 					}
 					shadowonly = true;	//Patch 1766: off screen, in reach -- the shadow passes only
+				}
+				else if (vbsp_occview.num)
+				{	//FTESurf Patch 2819
+					vec3_t *box = VBSP_PropBox(mod, prv, i, src);
+					if (box && VBSP_Occluded(r_refdef->vieworg, box[0], box[1]))
+					{
+						if (!VBSP_ShadowCasterInReach(src, r))
+						{
+							PROP_VERDICT(PROPV_OCCLUDED);
+							continue;
+						}
+						shadowonly = true;
+					}
 				}
 			}
 
@@ -14979,8 +15062,8 @@ static void VBSP_AddLightToCube(vec3_t cube[6], const struct vworldlight_s *wl, 
 #define VLVC_FIRST	128			//a first sample's budget
 #define VLVC_BURST	64			//a call whose untraced lights carry over VLVC_BURSTSHARE of the light
 #define VLVC_BURSTSHARE	0.1f
-#define VLVC_FRAMEMS	1.0		//light traces a view may spend before later samples in it are held to VLVC_LATE
-#define VLVC_CALLMS		0.5		//and one sample: a burst where traces are long stops here, the rest estimated
+#define VLVC_FRAMEMS	0.4		//(P2817; was 1.0) light traces a view may spend before later samples in it are held to VLVC_LATE
+#define VLVC_CALLMS		0.25	//(P2817; was 0.5) and one sample: a burst where traces are long stops here, the rest estimated
 #define VLVC_LATE		4
 struct vlvcslot_s
 {
@@ -16957,6 +17040,7 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 			mod->engineflags |= MDLF_SOURCEHASHDR;	// Patch 2403: bloom checks the map, not the user's lighting preference
 		usehdr = lit_hdr && !(hl2_favour_ldr->ival && lit_ldr);
 		vmt_hdrmap = usehdr;	//FTESurf Patch 2308: the materials' hdr?/ldr? keys and _hdr_dx9 blocks follow it
+		vmt_ldrlight = !usehdr && lit_ldr && hl2_ldrlight && hl2_ldrlight->ival;
 		vmt_ldrprobes = !usehdr && lit_ldr && VBSP_LumpRealLen(mod_base, filelen, &header.lumps[VLUMP_CUBEMAPS]);
 		if (usehdr)
 			mod->engineflags |= MDLF_SOURCEHDR;	//FTESurf Patch 1764: Source runs its auto-exposure on this lighting
@@ -17119,6 +17203,7 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 		//after LoadFaces (needs surfaces + surfedges) and LoadDisplacements
 		//(needs surfdisp), before the batch builder reads surf->envmap.
 		VBSP_LoadCubemaps							(mod, mod_base, &header.lumps[VLUMP_CUBEMAPS]);
+		VBSP_LoadOccluders							(mod, mod_base, basesize, header.lumps);	//FTESurf Patch 2819
 	}
 	free(luxtable);
 #endif
@@ -17863,6 +17948,7 @@ qboolean VBSP_Init(void)
 		hl2_novis = cvarfuncs->GetNVFDG("r_novis", "0", 0, "Draw every leaf, ignoring the PVS. Diagnostic: makes a vis problem visible by removing vis.", MAPOPTIONS);
 		hl2_clipflags = cvarfuncs->GetNVFDG("hl2_clipflags", "1", 0, "Debug: faster culling of off-screen map parts. 0 turns the shortcut off to compare.", MAPOPTIONS);
 		hl2_unvisedcull = cvarfuncs->GetNVFDG("hl2_unvisedcull", "1", 0, "Hides off-screen parts of maps that have no visibility data. 0 draws them all, which is slower.", MAPOPTIONS);
+		hl2_occlusion = cvarfuncs->GetNVFDG("hl2_occlusion", "1", 0, "Props wholly behind a map's own occluders (func_occluder) are not drawn, as in Source. 0 draws them.", MAPOPTIONS);
 		hl2_propcand = cvarfuncs->GetNVFDG("hl2_propcand", "256", 0, "Debug: how far you can move in units before the map's prop list is rebuilt. 0 rebuilds every frame.", MAPOPTIONS);
 		hl2_pvsmemo = cvarfuncs->GetNVFDG("hl2_pvsmemo", "1", 0, "Debug: reuses visibility results between frames to save frames. 0 recomputes every frame.", MAPOPTIONS);
 		hl2_pvscache = cvarfuncs->GetNVFDG("hl2_pvscache", "1", 0, "Debug: reuses visibility results to speed up the server. 0 turns it off to check for culling bugs.", MAPOPTIONS);
@@ -17905,6 +17991,7 @@ qboolean VBSP_Init(void)
 		hl2_sunpage = cvarfuncs->GetNVFDG("hl2_sunpage", "1", CVAR_MAPLATCH, "Sharper live sun shadows on newer maps. 0 off, 1 on. Needs a map reload.", MAPOPTIONS);
 		cvarfuncs->GetNVFDG("hl2_sungate", "8", 0, "Stops stray sun light strips on newer maps with live sun shadows. Higher keeps more soft edges; 0 off.", MAPOPTIONS);
 		hl2_rnm = cvarfuncs->GetNVFDG("hl2_rnm", "1", CVAR_MAPLATCH, "Light bumped Source brush faces as Source does (radiosity normal mapping): the three basis lightmaps VRAD stores for a $bumpmap face, weighted by the normal map or $ssbump; needs r_deluxemapping. 0 shows the flat lightmap and no bump lighting (an $ssbump material still reflects off its own normal). Takes effect on a map reload.", MAPOPTIONS);
+		hl2_ldrlight = cvarfuncs->GetNVFDG("hl2_ldrlight", "1", CVAR_MAPLATCH, "Light maps that have no HDR lighting the way Source games do: dark places come out brighter. 0 is the old, darker look. A change shows once another map has been loaded in between.", MAPOPTIONS);
 		hl2_bumpstride = cvarfuncs->GetNVFDG("hl2_bumpstride", "1", CVAR_MAPLATCH, "Walk a Source map's lightstyles at the stride VRAD wrote them: a $bumpmap face stores four luxel sets per style (flat plus three radiosity-normal-map basis maps), and 150 library maps add a non-lightmap record after every style's sets.\n0: the old walk, which summed a basis map in as the next lightstyle at full brightness and never read the real one, on ~67,000 faces across 153 library maps.\n1: probe the layout per map and skip the extra sets (default). Faces then show their real second style -- brighter where it is a bright switchable light, darker where it is dim. Maps whose layout cannot be proven from the lighting lump size fall back to 0 and say so in the console.", MAPOPTIONS);
 		/*
 		FTESurf: hide the brushes Source hides.
@@ -18000,7 +18087,7 @@ qboolean VBSP_Init(void)
 		cmdfuncs->AddCommand("hl2_spranim", Mat_VMT_SprAnim_f, "Lists the env_sprite flipbooks drawn at their own framerate (hl2_sprite_framerate) since the plugin loaded.");
 
 		hl2_detail = cvarfuncs->GetNVFDG("hl2_detail", "1", CVAR_ARCHIVE, "Draws the grass and small plants some maps scatter on the ground. 0 off, 1 on.", MAPOPTIONS);
-		hl2_detail_dist = cvarfuncs->GetNVFDG("hl2_detail_dist", "1", CVAR_ARCHIVE, "How far the grass and small plants draw, as a multiple of the map's own distance (1 = as in Source, usually 1200 units; up to 8). Higher costs frame rate on grassy maps. Live; OpenGL.", MAPOPTIONS);
+		hl2_detail_dist = cvarfuncs->GetNVFDG("hl2_detail_dist", "1", CVAR_ARCHIVE, "How far the grass and small plants draw, as a multiple of the map's own distance (1 = as in Source, usually 1200 units; up to 8). Higher costs frame rate on grassy maps. Live.", MAPOPTIONS);
 
 		hl2_propdist = cvarfuncs->GetNVFDG("hl2_propdist", "0", CVAR_ARCHIVE, "Maximum draw distance, in units, for static props that declare NO fade distance of their own -- which on some maps is all of them (surf_demise: 2350 of 2350, median distance from the start 24,185 units, and drawing them costs 4.11M of the frame's 5.2M draw indices).\n0: no limit -- draw every prop at any distance (default, and what shipped before).\n>0: skip props further away than this. Source applies its own r_propsmaxdist in the same situation, so a limit here is closer to the map author's intent than none; the trade is that distant scenery disappears, which on a wide-open map is part of the view. Props that set their own fade distance are unaffected either way.", MAPOPTIONS);
 

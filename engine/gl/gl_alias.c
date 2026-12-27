@@ -18,6 +18,7 @@
 #ifndef SERVERONLY
 
 #include "com_mesh.h"
+#include <float.h>
 
 #if defined(RTLIGHTS)
 static int numProjectedShadowVerts;
@@ -36,6 +37,94 @@ typedef struct
 } dmd2aliasframe_t;
 
 
+
+/*FTESurf Patch 2765: where on the screen an unposed alias surface can put pixels, for a Refract pane's screen copy. From
+  the vertices its indices use: a .mdl header's own bounds can leave geometry out.*/
+#define ALIASBOXES 256u
+static struct
+{
+	const vecV_t *xyz;
+	const index_t *indexes;
+	int numverts, numindexes;
+	vec3_t mins, maxs;
+} r_aliasboxes[ALIASBOXES];
+void R_AliasBoxesForget(void)
+{	//a mesh goes away: its arrays' addresses can come back with another's vertices
+	memset(r_aliasboxes, 0, sizeof(r_aliasboxes));
+}
+//rect: left, top, right, bottom in the view's framebuffer pixels, inside r_refdef.pxrect. False when it can't be told.
+qboolean R_AliasScreenRect(const batch_t *batch, const float *mvp, int *rect)
+{
+#ifdef SKELETALMODELS
+	const entity_t *e = batch->ent;
+	const galiasinfo_t *inf;
+	unsigned int n = batch->user.alias.surfrefs[0], i, j, slot;
+	float lo[2] = {FLT_MAX, FLT_MAX}, hi[2] = {-FLT_MAX, -FLT_MAX};
+	vec3_t mins, maxs;
+
+	if (batch->buildmeshes != R_GAlias_DrawBatch || !e || !e->model || e->model->type != mod_alias ||
+		(e->flags & (RF_PORTALSLICE | RF_DEPTHHACK | RF_WEAPONMODEL | RF_VIEWFOV)) || e->fatness)
+		return false;
+	for (inf = Mod_Extradata(e->model); inf && n--; )
+		inf = inf->nextsurf;
+	if (!inf || !inf->ofs_skel_xyz || inf->ofs_skel_weight || inf->nummorphs || inf->numverts <= 0 || inf->numindexes <= 0)
+		return false;	//only what Alias_GAliasBuildMesh hands on as it is
+	slot = (unsigned int)((quintptr_t)inf->ofs_indexes >> 4) * 2654435761u >> 24;	//0 to 255
+	if (r_aliasboxes[slot].xyz != inf->ofs_skel_xyz || r_aliasboxes[slot].indexes != inf->ofs_indexes ||
+		r_aliasboxes[slot].numverts != inf->numverts || r_aliasboxes[slot].numindexes != inf->numindexes)
+	{
+		r_aliasboxes[slot].xyz = NULL;
+		ClearBounds(mins, maxs);
+		for (i = 0; i < inf->numindexes; i++)
+		{
+			const float *v = inf->ofs_skel_xyz[inf->ofs_indexes[i]];
+			for (j = 0; j < 3; j++)
+			{
+				if (!(v[j] > -1e6f && v[j] < 1e6f))
+					return false;
+				mins[j] = min(mins[j], v[j]);
+				maxs[j] = max(maxs[j], v[j]);
+			}
+		}
+		VectorCopy(mins, r_aliasboxes[slot].mins);
+		VectorCopy(maxs, r_aliasboxes[slot].maxs);
+		r_aliasboxes[slot].xyz = inf->ofs_skel_xyz;
+		r_aliasboxes[slot].indexes = inf->ofs_indexes;
+		r_aliasboxes[slot].numverts = inf->numverts;
+		r_aliasboxes[slot].numindexes = inf->numindexes;
+	}
+	for (i = 0; i < 8; i++)
+	{
+		vec4_t v, c;
+		v[0] = (i&1) ? r_aliasboxes[slot].maxs[0] : r_aliasboxes[slot].mins[0];
+		v[1] = (i&2) ? r_aliasboxes[slot].maxs[1] : r_aliasboxes[slot].mins[1];
+		v[2] = (i&4) ? r_aliasboxes[slot].maxs[2] : r_aliasboxes[slot].mins[2];
+		v[3] = 1;
+		Matrix4x4_CM_Transform4(mvp, v, c);
+		if (!(c[3] >= 1))
+			return false;	//at or behind the eye
+		for (j = 0; j < 2; j++)
+		{
+			float f = c[j] / c[3];
+			f = bound(-2, f, 2);
+			lo[j] = min(lo[j], f);
+			hi[j] = max(hi[j], f);
+		}
+	}
+	//3 pixels to spare: rounding, a multisampled edge, a camera shifted within its pixel
+	rect[0] = r_refdef.pxrect.x + (int)floor((lo[0] + 1) * 0.5f * r_refdef.pxrect.width) - 3;
+	rect[1] = r_refdef.pxrect.y + (int)floor((1 - hi[1]) * 0.5f * r_refdef.pxrect.height) - 3;
+	rect[2] = r_refdef.pxrect.x + (int)ceil((hi[0] + 1) * 0.5f * r_refdef.pxrect.width) + 3;
+	rect[3] = r_refdef.pxrect.y + (int)ceil((1 - lo[1]) * 0.5f * r_refdef.pxrect.height) + 3;
+	rect[0] = bound(r_refdef.pxrect.x, rect[0], r_refdef.pxrect.x + r_refdef.pxrect.width);
+	rect[1] = bound(r_refdef.pxrect.y, rect[1], r_refdef.pxrect.y + r_refdef.pxrect.height);
+	rect[2] = bound(rect[0], rect[2], r_refdef.pxrect.x + r_refdef.pxrect.width);
+	rect[3] = bound(rect[1], rect[3], r_refdef.pxrect.y + r_refdef.pxrect.height);
+	return true;
+#else
+	return false;
+#endif
+}
 
 extern cvar_t gl_part_flame, r_fullbrightSkins, r_fb_models, ruleset_allow_fbmodels, gl_overbright_models, r_viewmodel_maxlight, r_modellight_fallback, r_modellight_cache;
 extern cvar_t r_viewmodel_lightrate, r_modellight_moverate, r_srclight;
@@ -1488,6 +1577,25 @@ static qboolean R_ModelLightSettles(void)
 	return vc && vc->ival;
 }
 
+//FTESurf Patch 2817: the time this frame's model light samples took so far. A room of props coming back into view asks
+//for all their once-a-second re-samples in one frame (37 props, 344 rays, 2.5 ms on bhop_canals): past
+//MODELLIGHT_FRAMETIME the ones that still have a usable sample keep it, and are asked in one of the next frames.
+#define MODELLIGHT_FRAMETIME 0.0002
+static double modellightframe, modellightspent;	//realtime (one value a frame), seconds
+static qboolean R_ModelLightFrameSpent(void)
+{
+	return modellightframe == realtime && modellightspent >= MODELLIGHT_FRAMETIME;
+}
+static void R_ModelLightFrameSpend(double start)
+{
+	if (modellightframe != realtime)
+	{
+		modellightframe = realtime;
+		modellightspent = 0;
+	}
+	modellightspent += Sys_DoubleTime() - start;
+}
+
 //FTESurf Patch 1280: every RF_WEAPONMODEL entity (knife, CS:GO arms, sleeve) samples r_refdef.vieworg, and on a
 //Source map each sample traces to every world light in range. One sample serves them all, kept while the eye is
 //still (re-sampled 4 times a second: the plugin's remembered light, Patch 1283, settles) and for up to
@@ -1607,8 +1715,8 @@ void R_WarmSourceModelLights(void)
 	cvar_t *memo, *walls, *occlusion, *lights, *blend;
 	entity_t hint;
 	qboolean nosun;
-	int i, attempts = 0, solved = 0;
-	double begin;
+	int i, attempts = 0, solved = 0, folds = 0;
+	double begin, foldtime = 0;
 	if (r_srclight_warm.value != 1 || !r_srclight.ival || !cl_baselines || !cl.worldmodel ||
 		cl.worldmodel->loadstate != MLS_LOADED || !(cl.worldmodel->engineflags & MDLF_SOURCEBSP) ||
 		!(cl.worldmodel->engineflags & MDLF_SOURCEWIDEMEMO) || !cl.worldmodel->LightPointSource || !cl.worldmodel->LightPointFold ||
@@ -1629,6 +1737,7 @@ void R_WarmSourceModelLights(void)
 	// build the sun mesh here. A different decision at draw is a cache miss.
 	nosun = r_shadows.value == 2 || (r_shadows.value == -1 && qrenderer == QR_OPENGL);
 	memset(&hint, 0, sizeof(hint));
+	R_AnimateLight();	//FTESurf Patch 2817: r_modellight_seq as the first frame will have it
 	for (i = 1; i < cl_baselines_count && attempts < 1536; ++i)
 	{
 		const entity_state_t *state = &cl_baselines[i];
@@ -1645,7 +1754,7 @@ void R_WarmSourceModelLights(void)
 				break;
 		if (a != 3)
 			continue;
-		if (Sys_DoubleTime() - begin >= .150)
+		if (Sys_DoubleTime() - begin - foldtime >= .150)
 			break;
 		VectorCopy(state->origin, hint.origin);
 		hint.scale = state->scale / 16.0f;
@@ -1654,8 +1763,34 @@ void R_WarmSourceModelLights(void)
 		attempts++;
 		if (R_SampleModelSrcLight(&hint, model, NULL, nosun, hint.srclight))
 			solved++;
+		if (r_modellight_cache.ival && foldtime < .100)
+		{	//FTESurf Patch 2817: and the model light beside it, which the first sight of a room of props sampled in one
+			//frame. Kept as the entity's own cache entry, whose checks (place, sun, light state) decide if it is used.
+			modellightcache_t *cache = &modellightcache[i & (MODELLIGHTCACHE_BUCKETS-1)];
+			double start = Sys_DoubleTime();
+			if (cache->seq != r_modellight_seq)
+			{
+				R_SampleModelLightEx(&hint, model, NULL, cache->shadelight, cache->ambientlight, cache->lightdir, nosun);
+				VectorCopy(cache->shadelight, cache->shade0);
+				VectorCopy(cache->ambientlight, cache->ambient0);
+				VectorCopy(cache->lightdir, cache->dir0);
+				cache->blend = 0;
+				cache->alternate = false;
+				VectorCopy(hint.origin, cache->origin);
+				cache->keynum = i;
+				cache->model = model;
+				cache->fold = true;
+				cache->nosun = nosun;
+				cache->src = 0;	//R_ModelSrcLight finds the sample above in the plugin's cache
+				cache->time = realtime;
+				cache->seq = r_modellight_seq;
+				folds++;
+			}
+			foldtime += Sys_DoubleTime() - start;
+		}
 	}
-	Con_Printf("r_srclight_warm: %d of %d samples, %.2f ms\n", solved, attempts, (Sys_DoubleTime()-begin)*1000);
+	Con_Printf("r_srclight_warm: %d of %d samples, %.2f ms; %d model lights, %.2f ms\n", solved, attempts,
+		(Sys_DoubleTime()-begin-foldtime)*1000, folds, foldtime*1000);
 }
 
 //the sample is taken when the fold's is (cache, its bucket: the fold resampled unless cachehit) and kept beside it
@@ -1678,8 +1813,12 @@ static void R_ModelSrcLight(entity_t *e, model_t *clmodel, const float *samplepo
 			return;
 		}
 	}
-	if (!R_SampleModelSrcLight(e, clmodel, samplepoint, nosun, e->srclight))
-		e->srclight[0][3] = 0;
+	{
+		double start = Sys_DoubleTime();
+		if (!R_SampleModelSrcLight(e, clmodel, samplepoint, nosun, e->srclight))
+			e->srclight[0][3] = 0;
+		R_ModelLightFrameSpend(start);	//FTESurf Patch 2817
+	}
 	if (slot && cache->seq == r_modellight_seq)
 	{
 		memcpy(slot, e->srclight, sizeof(e->srclight));
@@ -2019,15 +2158,18 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 			if (r_modellight_cache.ival)
 			{
 				qboolean exact;
+				qboolean spent = R_ModelLightFrameSpent();	//FTESurf Patch 2817
+				double age;
 				cache = &modellightcache[(unsigned int)e->keynum & (MODELLIGHTCACHE_BUCKETS-1)];
 				VectorSubtract(e->origin, cache->origin, moved);
+				age = realtime - cache->time;
 				//Identity fallback also depends on physical placement (fractional +24/-24 rounding).
 				exact = cache->alternate == (samplepoint != NULL) &&
 					VectorEquals(cache->origin, e->origin) &&
 					(!samplepoint || VectorEquals(cache->samplepoint, samplepoint)) && cache->fold == R_ModelLightFold(clmodel) &&
 					cache->nosun == nosun &&	//FTESurf Patch 1917
-					(!R_ModelLightSettles() || (realtime >= cache->time &&
-					 realtime - cache->time < 1 + (e->keynum & 63) * (1/64.0)));	//Patch 1283; spread, not all in one frame
+					(!R_ModelLightSettles() || (age >= 0 &&
+					 (spent || age < 1 + (e->keynum & 63) * (1/64.0))));	//Patch 1283; spread, not all in one frame
 				//FTESurf Patch 1398: on a Source map (where a sample traces world lights) a model that moved keeps the
 				//sample it wrote up to 1/rate s while within 64 units of where it was taken (P1280's rule for the view
 				//model), the interval spread by keynum so a swarm does not re-sample in one frame: surf_centipedes'
@@ -2038,7 +2180,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 					cache->model == clmodel && cache->nosun == nosun && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) && realtime >= cache->time;
 				if (cache->seq == r_modellight_seq && (exact ||
 					(own && DotProduct(moved, moved) < 64*64 &&
-					 realtime - cache->time < (0.75 + (e->keynum & 15) * (1/32.0)) / rate)))
+					 age < (0.75 + (e->keynum & 15) * (1/32.0)) * (spent ? 2 : 1) / rate)))
 				{
 					R_ModelLightShown(cache, shadelight, ambientlight, lightdir);
 					cachehit = true;	//fall through to the per-frame dlight/clamp tail
@@ -2060,7 +2202,9 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 
 			if (!cachehit)
 			{
+				double start = Sys_DoubleTime();
 				R_SampleModelLightEx(e, clmodel, samplepoint, shadelight, ambientlight, lightdir, nosun);
+				R_ModelLightFrameSpend(start);
 				/*r_speeds "ModelLight Samples": props that actually re-walked the world
 				  lightmap this frame. ~0 in the good steady state; ~= visible-prop count
 				  with the cache off or when a flickering style defeats it globally; ticks
@@ -2842,6 +2986,11 @@ static qboolean R_GAlias_ShaderSkeletal(const shader_t *s)
 			return false;
 	return true;
 }
+static qboolean R_GAlias_ShaderDetail(const shader_t *s)	//FTESurf Patch 2849
+{
+	const program_t *p = s->prog ? s->prog : s->numpasses ? s->passes[0].prog : NULL;
+	return p && p->name && !strncmp(p->name, "vmt/detail", 10);
+}
 
 // P2439: clip the animated skin, not the bind pose or the bounding box.
 // A triangle cut by one plane becomes at most a quad. Reuse its original
@@ -3005,6 +3154,11 @@ void R_GAlias_DrawBatch(batch_t *batch)
 					// from this surface, never a previous mesh's scratch slice.
 					if ((e->flags & RF_FPFADE) && inf->ofs_rgbaf && mesh.numvertexes == inf->numverts)
 						batch->vbo->colours[0] = inf->vborgba;
+					else if (inf->ofs_rgbaub && !e->vertlightverts && mesh.numvertexes == inf->numverts && R_GAlias_ShaderDetail(batch->shader))
+					{	//FTESurf Patch 2849: grass has the map's light in its own colours: it was drawn unlit
+						batch->vbo->colours[0] = inf->vborgba;
+						batch->vbo->colours_bytes = true;
+					}
 					else if (inf->firstvert >= 0 && inf->firstvert + inf->numverts <= e->vertlightverts)
 					{
 						if (e->vertlightbytes)
@@ -3084,6 +3238,34 @@ void R_GAlias_EntityShaders(entity_t *e, void (*cb)(void *ctx, shader_t *s, texn
 			s = e->forcedshader;
 		if (s && !(s->flags & SHADER_NODRAW))
 			cb(ctx, s, skin);
+	}
+}
+
+//FTESurf Patch 2821: every skin's shader of each surface of a loaded model, and whether it will be drawn with its bones on
+//the graphics card, as Alias_GAliasBuildMesh decides (MapReady_PredictModels)
+void R_GAlias_ModelShaders(model_t *mod, void (*cb)(void *ctx, shader_t *s, qboolean skeletal), void *ctx)
+{
+	galiasinfo_t *inf;
+	shader_t *s;
+	int i, j;
+	if (!mod || mod->type != mod_alias || mod->loadstate != MLS_LOADED)
+		return;
+	for (inf = Mod_Extradata(mod); inf; inf = inf->nextsurf)
+	{
+		qboolean bones = false;
+		if (!inf->numindexes)
+			continue;
+#ifdef SKELETALMODELS
+		bones = inf->numbones && inf->ofs_skel_idx && (!inf->ofs_skel_xyz || inf->ofs_skel_weight) && !inf->nummorphs &&
+			(inf->mappedbones || inf->numbones <= sh_config.max_gpu_bones);
+#endif
+		for (i = 0; i < inf->numskins; i++)
+			for (j = 0; j < inf->ofsskins[i].numframes; j++)
+			{
+				s = inf->ofsskins[i].frame[j].shader;
+				if (s && !(s->flags & SHADER_NODRAW))
+					cb(ctx, s, bones && R_GAlias_ShaderSkeletal(s));
+			}
 	}
 }
 

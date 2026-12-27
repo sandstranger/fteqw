@@ -1371,6 +1371,7 @@ typedef struct
 	//same claim as silence, which the shader's own #ifndef default answers.
 	float envmapcontrast;
 	qboolean envmapcontrast_set;
+	float addself, overbright;	//FTESurf Patch 2912: SpriteCard's $addself and $overbrightfactor
 	float alphatestref;
 	float alphaval;		//FTESurf build 12: $alpha, 0 = not specified. The dither pass IS a pass, so a fractional one finally has somewhere to live.
 	float fogend;		//FTESurf build 12: $fogend, 0 = not specified. How far you can see INTO the water, which is the closest thing a Water VMT has to an opacity.
@@ -1780,6 +1781,7 @@ Returns 0..2 (lower wins) or -1.
 */
 qboolean vmt_hdrmap = true;	//Source enables HDR only on a map with HDR lighting; mod_vbsp.c sets it from usehdr
 qboolean vmt_ldrprobes;	//P2402: set alongside vmt_hdrmap before resolving named cubemaps
+qboolean vmt_ldrlight;	//P2883: set there too: this map has no HDR light, so its surfaces light as Source's LDR path does (#LDRLIGHT)
 static int VMT_FallbackRank(const char *type, const char *key)
 {
 	static const char *suffix[3] = {"hdr_dx9", "hdr", "dx9"};
@@ -2809,6 +2811,10 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 			*/
 			st->translucent = st->translucent_vmt = atoi(value) ? 1 : 0;
 		}
+		else if (!Q_strcasecmp(key, "$addself"))
+			st->addself = atof(value);		//FTESurf Patch 2912
+		else if (!Q_strcasecmp(key, "$overbrightfactor"))
+			st->overbright = atof(value);
 		else if (!Q_strcasecmp(key, "$additive"))
 		{
 			if (atoi(value))
@@ -3325,8 +3331,10 @@ static const char *VMT_BaseImage(const vmtstate_t *st)
 
 //FTESurf Patch 2287: r_snowcover's floor snow stays off decals and see-through surfaces (smoke sheets, glass); a
 //fractional $alpha is checked here because it turns into `translucent` only after the type dispatch.
-static void VMT_NoSnow(const vmtstate_t *st, char *progargs, size_t size)
+static void VMT_WorldArgs(const vmtstate_t *st, char *progargs, size_t size)
 {
+	if (vmt_ldrlight)	//P2883
+		Q_strlcat(progargs, "#LDRLIGHT", size);
 	if (st->decal || st->decalsrc || st->translucent || st->vertexalpha_on || (st->alphaval > 0 && st->alphaval < 1))
 		Q_strlcat(progargs, "#NOSNOW", size);
 }
@@ -4030,6 +4038,8 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 			Q_strlcat(progargs, animmodel ? "#UNLIT=1#MODELLIT" : "#UNLIT=1", sizeof(progargs));
 			vmt_stat_animunlit++;
 		}
+		else if (vmt_ldrlight)
+			Q_strlcat(progargs, "#LDRLIGHT", sizeof(progargs));
 		Q_strlcpy(st->type, "vmt/animated", sizeof(st->type));
 		Q_strlcatfz(script, &offset, sizeof(script),	"\t{\n");
 		Q_strlcatfz(script, &offset, sizeof(script),	"\t\tprogram \"%s%s\"\n", st->type, progargs);
@@ -4312,7 +4322,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		Guarding the emit rather than binding a placeholder is the same rule
 		Build 13 set for $envmap/$normalmap above: never write "materials/.vtf".
 		*/
-		VMT_NoSnow(st, progargs, sizeof(progargs));
+		VMT_WorldArgs(st, progargs, sizeof(progargs));
 		if (!*st->tex[1].name)
 			Q_strlcat(progargs, "#NOBLEND", sizeof(progargs));
 		else if (*st->blendmod)	//shapes a crossover; with nothing to cross over TO it has no meaning, and binding it would load a texture the shader cannot reach
@@ -4755,6 +4765,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 	}
 	else if (!Q_strcasecmp(st->type, "SpriteCard"))
 	{
+		qboolean addself;
 		/*
 		FTESurf: SpriteCard -- Source's PARTICLE shader, and the reason
 		surf_tensor2's portal particles were white.
@@ -4792,16 +4803,24 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		(p_script.c:777) and a particle that writes depth punches a hole in
 		everything drawn after it.
 		*/
+		//FTESurf Patch 2912: with $addself Source multiplies by $overbrightfactor and adds the picture to itself,
+		//premultiplied (vmt/spritecard); a plain blend drew every Source flame as thin smoke. No $mod2x: another blend.
+		addself = st->addself > 0 && !st->additive && !st->mod2x;
+		if (addself)
+			Q_strlcatfz(script, &offset, sizeof(script), "\tprogram \"vmt/spritecard#OB=%g#ADDSELF=%g\"\n",
+						st->overbright > 0 ? st->overbright : 1, st->addself);
 		Q_strlcatfz(script, &offset, sizeof(script), "{\n");
 		Q_strlcatfz(script, &offset, sizeof(script),	"\tmap \"%s\"\n", VMT_BaseImage(st));
-		if (st->vertexcolor || !*st->color)
+		if (st->vertexcolor || addself || !*st->color)
 			Q_strlcatfz(script, &offset, sizeof(script),	"\trgbGen vertex\n");
-		if (st->vertexalpha || st->translucent || st->additive)
+		if (st->vertexalpha || addself || st->translucent || st->additive)
 			Q_strlcatfz(script, &offset, sizeof(script),	"\talphaGen vertex\n");
 		//Source's own order: additive wins, then translucency.  A SpriteCard
 		//with neither is still a particle, so it keeps an alpha blend rather
 		//than becoming an opaque quad.
-		if (st->additive)
+		if (addself)
+			Q_strlcatfz(script, &offset, sizeof(script),	"\tblendFunc gl_one gl_one_minus_src_alpha\n");
+		else if (st->additive)
 			Q_strlcatfz(script, &offset, sizeof(script),	"\tblendFunc add\n");
 		else
 			Q_strlcatfz(script, &offset, sizeof(script),	"\tblendFunc blend\n");
@@ -5703,7 +5722,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 				Q_strlcpy(st->type, "vmt/lightmapped", sizeof(st->type));
 			if (st->ssbump && *st->normalmap)	//FTESurf Patch 1264
 				Q_strlcat(progargs, "#SSBUMP", sizeof(progargs));
-			VMT_NoSnow(st, progargs, sizeof(progargs));
+			VMT_WorldArgs(st, progargs, sizeof(progargs));
 
 			//FTESurf Patch 268 B: + envmapcontrast, empty unless bit 2 is on.
 			Q_strlcatfz(script, &offset, sizeof(script),	"\tprogram \"%s%s%s%s%s\"\n", st->type, progargs, envmaptint, envmapsat, envmapcontrast);

@@ -54,6 +54,16 @@ def main():
     for name in ('vmt/lightmapped', 'vmt/transition'):
         programs[f'{name}_propsun'] = programs[name].replace('!!samps ', '!!samps 1 ', 1).replace(
             '#include "sys/defs.h"', '#define SOURCE_PROP_SUN\n#define SOURCE_SUN_DEBUG\n#include "sys/defs.h"\n#include "sys/source_propsun.h"', 1)
+    # P2845: props under the live sun, as GL's FAKESHADOWS_CASCADE in vmt/vertexlit.
+    source = programs['vmt/vertexlit']
+    if source.count('!!samps ') != 1 or source.count('#include "sys/defs.h"') != 1:
+        raise ValueError('Expected one !!samps line and defs.h in vmt/vertexlit')
+    programs['vmt/vertexlit_propsun'] = source.replace('!!samps ', '!!samps 1 ', 1).replace(
+        '#include "sys/defs.h"', '#define SOURCE_PROP_SUN\n#define SOURCE_SUN_MODEL\n#define SOURCE_SUN_DEBUG\n#include "sys/defs.h"\n#include "sys/source_propsun.h"', 1)
+    # P2847: GoldSrc, Quake and Quake 3 walls under the shadow maps.
+    programs['defaultwall_propsun'] = (sources / 'defaultwall.glsl').read_text().replace('!!samps ', '!!samps 1 ', 1).replace(
+        '#include "sys/defs.h"', '#define SOURCE_PROP_SUN\n#define SOURCE_SUN_LOCATION 7\n#define SOURCE_SUN_LOCATION_T 8\n'
+        '#include "sys/defs.h"\n#include "sys/source_propsun.h"', 1)
     # P2487: the rigid variant draws unposed props only, and its bake buffer takes the binding the bone block would.
     vertexlit = programs['vmt/vertexlit']
     if vertexlit.count('!!permu SKELETAL\n') != 1:
@@ -72,6 +82,7 @@ def main():
                        ('rtlight_group_source', (sources / 'rtlight_group.glsl').read_text())):
         programs[name] = text.replace('#include "sys/defs.h"',
                                       '#define SOURCE_RT_WORLD_BASIS\n#include "sys/defs.h"', 1)
+    programs['rtlight_lamps'] = (sources / 'rtlight_lamps.glsl').read_text()  # P2762: vk/vk_rt_lamps.h
     # refractanim = refract's animated branch over a 2D-array normal map, as GL's vmt/refractanim.
     refract = programs['vmt/refract']
     if refract.count(' bump=1 ') != 1 or 'VMT_REFRACT_ANIMATED' not in refract:
@@ -105,6 +116,7 @@ def main():
     # milk_* read VF_USERDATA (w_user), which Vulkan does not supply yet: see sys/milk_common.h.
     # ftesurf_aura_* stand in for cl_inventory.qc's inline glslprogram blocks, which only OpenGL compiles.
     # ftesurf_motes/flame/smoke/psnow: cl_emit.qc's inline blocks; ftesurf_raceghost: cl_raceghost.qc's (FTESURF_VK_GAMEFX).
+    # ftesurf_playerfade: cl_playerfade.qc's, ftesurf_trail: cl_ptrail.qc's (FTESURF_VK_GAMEFX2).
     # ftesurf_depthms: r_scenedepth's copy under vid_multisample (P2489).
     for name in ('ftesurf_snow', 'ftesurf_snowpatch2', 'sourcealphadepth', 'ftesurf_paint', 'ftesurf_rampwear_v2', 'ftesurf_scenegamma', 'source_sun_debug',
                  'ftesurf_portal', 'ftesurf_portalgun', 'ftesurf_pg_particle', 'ftesurf_ditherfill', 'ftesurf_ice_v1',
@@ -114,6 +126,7 @@ def main():
                  'milk_present', 'milk_resolve', 'milk_scene', 'milk_shafts', 'milk_sky', 'milk_skygen', 'milk_specview',
                  'milk_vessel', 'milk_warp', 'milk_wave', 'ftesurf_aura_mask', 'ftesurf_aura_comp', 'ftesurf_aura_shell', 'ftesurf_taa',
                  'ftesurf_fsr', 'ftesurf_xmasgrade', 'ftesurf_motes', 'ftesurf_flame', 'ftesurf_smoke', 'ftesurf_psnow', 'ftesurf_raceghost',
+                 'ftesurf_playerfade', 'ftesurf_trail',
                  'ftesurf_depthms', 'ftesurf_speedblur'):
         programs[name] = (sources / f'{name}.glsl').read_text()
     # P2203/P2575: with vid_multisample the same passes read sample 0 of the scene depth directly.

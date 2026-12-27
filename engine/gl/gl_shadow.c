@@ -3926,6 +3926,15 @@ static qboolean Sh_ShadowMapsAsked(float value)
 qboolean Sh_LiveSunCascades(void)
 {
 	extern cvar_t r_shadows, r_shadows_sunlm, r_shadows_sunfloor, r_shadows_propselfshadow;
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)	//FTESurf Patch 2845
+	{
+		extern qboolean VKBE_LiveSunNow(void);
+		return VKBE_LiveSunNow() && r_shadows_propselfshadow.ival &&
+			r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0 &&
+			r_shadows_sunlm.vec4[0] + r_shadows_sunlm.vec4[1] + r_shadows_sunlm.vec4[2] > 0;
+	}
+#endif
 	return Sh_ShadowMapsAsked(r_shadows.value) && r_shadows_cascades.ival > 1 && r_shadows_slots.ival <= 1 &&
 		r_shadows_propselfshadow.ival && Sh_SunWorldMesh() &&	//Patch 2230: the world the shaders' live sun needs (info.x 1)
 		r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0 &&
@@ -8473,8 +8482,8 @@ qboolean Sh_CanFakeShadows(void)
 void Sh_ShadowModeChanged(cvar_t *var)
 {
 	r_fakeshadows = Sh_CanFakeShadows() && Sh_ShadowMapsAsked(var->value);
-	// Vulkan owns its Source atlas and has no blob-shadow renderer.
-	r_blobshadows = (qrenderer != QR_VULKAN && !r_fakeshadows && var->value > 0) ? min(1.0f, var->value) : 0;
+	// Vulkan draws its own shadow maps (VKBE_RecordSourceSun), under the same values of r_shadows.
+	r_blobshadows = (!r_fakeshadows && var->value > 0 && !(qrenderer == QR_VULKAN && Sh_ShadowMapsAsked(var->value))) ? min(1.0f, var->value) : 0;	//FTESurf Patch 2847: blobs on Vulkan
 }
 
 void Sh_CheckSettings(void)
@@ -8830,6 +8839,10 @@ void Sh_DrawLights(qbyte *vis)
 	if (!ignoreflags)
 		return;
 
+#if defined(VKQUAKE) && defined(GLQUAKE)
+	if (qrenderer == QR_VULKAN)
+		VKBE_LampPass(vis, ignoreflags);	//FTESurf Patch 2762
+#endif
 //	if (r_refdef.recurse)
 	for (dl = cl_dlights+rtlights_first, i=rtlights_first; i<rtlights_max; i++, dl++)
 	{
@@ -8841,6 +8854,10 @@ void Sh_DrawLights(qbyte *vis)
 #ifdef GLQUAKE
 		if (qrenderer == QR_OPENGL && GLBE_FillLightSkip(dl))
 			continue;	//FTESurf Patch 2171: every lit draw of this view summed it (before any per-light work)
+#ifdef VKQUAKE
+		if (qrenderer == QR_VULKAN && VKBE_LampWhole(dl))
+			continue;	//FTESurf Patch 2762
+#endif
 #endif
 
 		Sh_LightMeshAge(dl);
@@ -8913,6 +8930,10 @@ void Sh_DrawLights(qbyte *vis)
 	}
 
 #ifdef GLQUAKE
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+		VKBE_LampEnd();
+#endif
 	if (qrenderer == QR_OPENGL)
 	{
 		Sh_MultiLightFlush();	//FTESurf: the world faces of the lights that wait to share draws

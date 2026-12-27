@@ -493,6 +493,7 @@ typedef struct client_s
 	double			qcacct_steps;		//...and the join steps let through while it owed too much (SV_QCAcctJoinStep)
 	qboolean		resendall_done;		//FTESurf P2036: SV_ResendAllDue (sv_user.c): a -1 ack was handled since the netchan
 	int				resendall_seq, resendall_unrel;	//...was at these outgoing sequences
+	int				signonmsgsize;	//FTESurf Patch 2786: netchan.message.maxsize outside the sign-on; 0 while it is that
 	qboolean		cmdecho_open;		//FTESurf P1998: developer echo of its commands (sv_user.c SV_CommandEcho)
 	double			cmdecho_tokens, cmdecho_time;
 	unsigned int	cmdecho_held;
@@ -1216,6 +1217,11 @@ elsewhere); asking for the next ones early lets them overlap. t: the edict 8 ahe
 #define ED_PREFETCH_FIELD(p) do { } while(0)
 #endif
 extern double net_waketime;	//when the last wait for packets ended (net_wins.c)
+#ifdef SERVERONLY
+extern	cvar_t	sv_showwakes;
+typedef struct {double secs; char name[24];} sv_slowcmd_t;	//FTESurf Patch 2783: the packet's slowest command, while sv_showwakes is on
+extern	sv_slowcmd_t sv_slowcmd;
+#endif
 #define SV_PERF(acc, call) do { double t_ = Sys_DoubleTime(); call; (acc) += Sys_DoubleTime() - t_; } while(0)
 
 extern	cvar_t	sv_mintic, sv_maxtic, sv_limittics;
@@ -1429,6 +1435,7 @@ void MSV_OpenUserDatabase(void);
 // sv_init.c
 //
 void SV_SpawnServer (const char *server, const char *startspot, qboolean noents, qboolean usecinematic, int playerslots);
+vfsfile_t *SV_CSQCPack_Open(void);	//FTESurf Patch 2787
 void SV_UnspawnServer (void);
 void SV_FlushSignon (qboolean force);
 void SV_UpdateMaxPlayers(int newmax);
