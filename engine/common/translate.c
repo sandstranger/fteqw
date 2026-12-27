@@ -426,6 +426,7 @@ void PO_Merge(struct po_s *po, vfsfile_t *file)
 			{
 				size_t start = 0;
 				size_t ofs = 0;
+				*msgid = 0;
 				in += 5;
 				while(1)
 				{
@@ -444,6 +445,7 @@ void PO_Merge(struct po_s *po, vfsfile_t *file)
 			{
 				size_t start = 0;
 				size_t ofs = 0;
+				*msgstr = 0;	//(-translatetoblank takes one without a string too)
 				in += 6;
 				while(1)
 				{
