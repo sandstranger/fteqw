@@ -1302,7 +1302,7 @@ void Sbar_DrawInventory (playerview_t *pv)
 	float	wleft, wtop;
 	apic_t *ibar;
 
-	headsup = !(cl_sbar.value || (scr_viewsize.value<100));
+	headsup = !(cl_sbar.value || (scr_viewsize.value<100)) && !ewsb_wmode[0];	//(Eternal War's bar is Quake's, seen through)
 	hudswap = cl_hudswap.value; // Get that nasty float out :)
 
 	//coord for the left of the weapons, with hud
@@ -1445,7 +1445,7 @@ void Sbar_DrawInventory (playerview_t *pv)
 
 	flashon = 0;
 // items
-	for (i=(sbar_hipnotic?2:0) ; i<6 ; i++)
+	for (i=((sbar_hipnotic || ewsb_wmode[0])?2:0) ; i<6 ; i++)	//(Eternal War's showed no keys)
 	{
 		if (pv->stats[STAT_ITEMS] & (1<<(17+i)))
 		{
@@ -1553,7 +1553,7 @@ int Sbar_TranslateHudClick(void)
 	float vx = mousecursor_x - sbar_rect.x;
 	float vy = mousecursor_y - (sbar_rect.y + (sbar_rect.height-SBAR_HEIGHT));
 
-	qboolean headsup = !(cl_sbar.value || (scr_viewsize.value<100));
+	qboolean headsup = !(cl_sbar.value || (scr_viewsize.value<100)) && !ewsb_wmode[0];
 	qboolean hudswap = !!cl_hudswap.value; // Get that nasty float out :)
 
 	//inventory. clicks do specific-weapon impulses.
@@ -1714,7 +1714,7 @@ Sbar_DrawNormal
 */
 void Sbar_DrawNormal (playerview_t *pv)
 {
-	if (cl_sbar.value || (scr_viewsize.value<100))
+	if (cl_sbar.value || (scr_viewsize.value<100) || ewsb_wmode[0])
 	{
 		if (cl_sbar.ival != 1 && scr_viewsize.value >= 100)
 			R2D_ImageColours (cl_sbaralpha.value, cl_sbaralpha.value, cl_sbaralpha.value, cl_sbaralpha.value);
@@ -1734,7 +1734,7 @@ void Sbar_DrawNormal (playerview_t *pv)
 // armor
 	if (pv->stats[STAT_ITEMS] & IT_INVULNERABILITY)
 	{
-		Sbar_DrawNum (24, 0, 666, 3, 1);
+		Sbar_DrawNum (24, 0, ewsb_wmode[0]?777:666, 3, 1);
 		Sbar_DrawMPic (0, 0, 24, 24, draw_disc);
 	}
 	else

@@ -533,6 +533,9 @@ extern particleengine_t pe_null;
 #ifdef PSET_CLASSIC
 extern particleengine_t pe_classic;
 #endif
+#ifdef HAVE_LEGACY
+extern particleengine_t pe_eternalwar;
+#endif
 particleengine_t pe_darkplaces;
 particleengine_t pe_qmb;
 #ifdef PSET_SCRIPT
@@ -587,6 +590,10 @@ static void QDECL R_ParticleSystem_Callback(struct cvar_s *var, char *oldvalue)
 					pe = particlesystem[i];
 		}
 	}
+#ifdef HAVE_LEGACY
+	if (qrenderer && pe != &pe_null && CLEW_Active())
+		pe = &pe_eternalwar;	//its own, there's nothing to choose
+#endif
 	if (!pe)
 		Sys_Error("No particle system available. Please recompile.");
 

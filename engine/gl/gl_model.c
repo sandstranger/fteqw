@@ -1738,6 +1738,10 @@ static void Mod_LoadModelWorker (void *ctx, void *data, size_t a, size_t b)
 		doomsprite = true;
 	}
 #endif
+#if defined(HAVE_LEGACY) && defined(HAVE_CLIENT)
+	else if (CLEW_Active())
+		replstr = "";	//Eternal War has drafts beside its models (its first boss is an .md2, with an .md3 that has no skins)
+#endif
 	else // assume models
 		replstr = r_replacemodels.string;
 
@@ -7674,7 +7678,12 @@ static qboolean QDECL Mod_LoadBrushModel (model_t *mod, void *buffer, size_t fsi
 
 	mod->fromgame = fg_quake;
 	if (!memcmp(&header.version,  BSPVERSION))
+	{
+#if defined(HAVE_LEGACY) && defined(HAVE_CLIENT)
+		if (!CLEW_Active())	//Eternal War's walls get no brighter than their textures
+#endif
 		mod->engineflags |= MDLF_NEEDOVERBRIGHT;
+	}
 	else if (!memcmp(&header.version,  BSPVERSIONQ64))
 		mod->engineflags |= MDLF_NEEDOVERBRIGHT, subbsp = sb_quake64;
 	else if (!memcmp(&header.version,  BSPVERSIONPREREL))

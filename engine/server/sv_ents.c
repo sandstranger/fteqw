@@ -3846,7 +3846,7 @@ void SV_Snapshot_BuildStateQ1(entity_state_t *state, edict_t *ent, client_t *cli
 		}
 	}
 
-	if (!ent->v->movetype || ent->v->movetype == MOVETYPE_STEP)
+	if ((!ent->v->movetype && !sv.world.eternalwar) || ent->v->movetype == MOVETYPE_STEP)
 		state->dpflags |= RENDER_STEP;
 
 	state->modelindex = ent->v->modelindex;
@@ -4097,10 +4097,12 @@ void SV_Snapshot_BuildStateQ1(entity_state_t *state, edict_t *ent, client_t *cli
 		state->scale = 1*16;
 	else
 		state->scale = bound(1, ent->xv->scale*16, 255);
+	if (sv.world.eternalwar)	//none below 0, up to 4
+		state->scale = (ent->xv->scale > 0)?bound(1, ent->xv->scale*16, 64):16;
 
 #endif
 #ifdef PEXT_TRANS
-	if (!ent->xv->alpha)
+	if (!ent->xv->alpha || (sv.world.eternalwar && ent->xv->alpha < 0))
 		state->trans = 255;
 	else
 		state->trans = bound(1, ent->xv->alpha*254, 254);

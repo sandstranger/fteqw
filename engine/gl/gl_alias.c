@@ -1826,7 +1826,7 @@ static void R_ModelSrcLight(entity_t *e, model_t *clmodel, const float *samplepo
 	}
 }
 
-#if defined(Q2CLIENT) || defined(HEXEN2)
+#if defined(Q2CLIENT) || defined(HEXEN2) || defined(HAVE_LEGACY)
 //a dynamic light that is only on the lightmaps under the current settings: its light on models is R_Q2ModelLighting's or
 //R_H2ModelLighting's, and its pass draws the world alone
 static qboolean R_LightOnModels(const dlight_t *dl)
@@ -1953,6 +1953,52 @@ static void R_H2ModelLighting(entity_t *e, model_t *clmodel, const vec3_t sample
 }
 #endif
 
+#ifdef HAVE_LEGACY
+/*Eternal War's models as its engine lights them: GLQuake's way (the light under the model plus the dynamic lights in reach, over
+200, shaded by yaw, up to the skin as it is), with nothing added for the weapon. What burns has its skin as it is.
+It takes the middle of that and the last frame's, which in a game of one's own it forgets for all that the server sends but what
+walks (so not for the weapon and the torches either): the items and projectiles are half as bright.*/
+static qboolean R_EWForgets(const entity_t *e)
+{
+	const lerpents_t *le;
+	if (!e->keynum || (e->flags & RF_WEAPONMODEL))
+		return false;
+	if (e->keynum < 0 || e->keynum >= cl.maxlerpents)
+		return true;	//players
+	le = &cl.lerpents[e->keynum];
+	return !le->entstate || le->entstate->number != e->keynum || !(le->entstate->dpflags & RENDER_STEP);
+}
+static qboolean R_EWModelLights(void)
+{
+	return cl_eternalwar && cl.worldmodel && cl.worldmodel->funcs.LightPointValues && !(r_refdef.flags & RDF_NOWORLDMODEL) && !r_softwarebanding && !r_fullbright.ival;
+}
+static qboolean R_EWFullbright(const model_t *mod)
+{
+	return !strncmp(mod->name, "progs/bolt", 10) || !strncmp(mod->name, "progs/flame", 11) || !strcmp(mod->name, "progs/lavaball.mdl");
+}
+static void R_EWModelLighting(entity_t *e)
+{
+	vec3_t light, dist, ambient, dir;
+	const float *org = (e->flags & RF_WEAPONMODEL) ? r_refdef.vieworg : e->origin;
+	float add;
+	int i;
+	//of the first floor below, though that's black
+	cl.worldmodel->funcs.LightPointValues(cl.worldmodel, org, light, ambient, dir);
+	for (i = rtlights_first; r_dynamic.ival && i < RTL_FIRST; i++)
+	{
+		const dlight_t *dl = &cl_dlights[i];
+		if (!dl->radius || !R_LightOnModels(dl))
+			continue;
+		VectorSubtract(org, dl->origin, dist);
+		add = dl->radius - Length(dist);
+		if (add > 0)
+			VectorMA(light, add, dl->color, light);
+	}
+	VectorScale(light, R_EWForgets(e)?0.5/200.0:1/200.0, light);
+	R_YawShade(e, light);
+}
+#endif
+
 //how bright a model's light gets at most: where the original renderers' colours stop
 float R_ModelLightMax(void)
 {
@@ -1964,10 +2010,14 @@ float R_ModelLightMax(void)
 	if (R_H2ModelLights())
 		return 1;	//OpenGL's vertex colours
 #endif
+#ifdef HAVE_LEGACY
+	if (R_EWModelLights())
+		return 1;
+#endif
 	return 1000;
 }
 //l_lightlinear, how the light passes make a light fall off (rtlight.glsl): 0 FTE's way, 64 the Quake II rerelease's shadow lights,
-//-52 Quake II's dynamic lights, -1 Hexen II's (R_LightHeadroom)
+//-52 Quake II's dynamic lights, -1 Hexen II's and Eternal War's (R_LightHeadroom)
 float R_LightFalloff(const dlight_t *dl)
 {
 	if (!dl)
@@ -1978,6 +2028,10 @@ float R_LightFalloff(const dlight_t *dl)
 		return -52;	//what yquake2's shader takes off a light's reach
 #ifdef HEXEN2
 	if (R_LightOnModels(dl) && R_H2ModelLights())
+		return -1;
+#endif
+#ifdef HAVE_LEGACY
+	if (R_LightOnModels(dl) && R_EWModelLights())
 		return -1;
 #endif
 	return 0;
@@ -2015,6 +2069,9 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 	const qboolean h2lit = R_H2ModelLights();
 #else
 	const qboolean h2lit = false;
+#endif
+#ifdef HAVE_LEGACY
+	const qboolean ewlit = R_EWModelLights();
 #endif
 
 	//The alternate sampling API is for world models, not eye-sampled weapons.
@@ -2059,6 +2116,20 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 		VectorScale(cl_lightstyle[i].colours, d_lightstylevalue[i]/255.f, e->light_range);
 		VectorScale(cl_lightstyle[i].colours, d_lightstylevalue[i]/255.f, e->light_avg);
 		e->light_known = 2;
+		return e->light_known-1;
+	}
+#endif
+#ifdef HAVE_LEGACY
+	if (ewlit && R_EWFullbright(clmodel))
+	{
+		e->light_avg[0] = e->light_avg[1] = e->light_avg[2] = 1;
+		e->light_range[0] = e->light_range[1] = e->light_range[2] = 0;
+		e->light_known = 2;
+		return e->light_known-1;
+	}
+	if (ewlit)
+	{
+		R_EWModelLighting(e);
 		return e->light_known-1;
 	}
 #endif

@@ -963,6 +963,13 @@ void R_PushDlights (void)
 			continue;	//don't draw both. its redundant and a waste of cpu.
 		if ((l->flags & LFLAG_REALTIMEMODE) && r_shadow_realtime_world.ival)
 			continue;	//also don't draw both.
+#ifdef HAVE_LEGACY
+		if (cl_eternalwar && currentmodel->fromgame == fg_quake)
+		{
+			CLEW_MarkLights(l, (dlightbitmask_t)1u<<i, currentmodel);
+			continue;
+		}
+#endif
 		currentmodel->funcs.MarkLights( l, (dlightbitmask_t)1u<<i, currentmodel->nodes );
 	}
 }

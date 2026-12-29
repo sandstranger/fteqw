@@ -7642,6 +7642,13 @@ static void CL_MuzzleFlash (int entnum)
 		return;
 	}
 #endif
+#ifdef HAVE_LEGACY
+	if (cl_eternalwar)
+	{
+		CLEW_MuzzleLight(dlightkey, (dlightkey > 0)?s1->origin:pl->origin, (dlightkey > 0)?s1->angles:pl->viewangles);
+		return;
+	}
+#endif
 
 	if (P_RunParticleEffectType(org, axis[0], 1, pt_muzzleflash))
 	{

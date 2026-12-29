@@ -697,6 +697,7 @@ typedef struct {
 	int newsequence;
 	float orglerpdeltatime;
 	float orglerpstarttime;
+	float	ewturnstart;	//when it last turned (Eternal War's monsters: moves and turns are shown apart, a tenth of a second each)
 	vec3_t neworigin; /*origin that we're lerping towards*/
 	vec3_t oldorigin; /*origin that we're lerping away from*/
 	vec3_t newangle;
@@ -1974,11 +1975,21 @@ void CLQ2CG_WheelDraw(int seat, const vrect_t *area);
 void CLQ2CG_Pmove(void *rrpmove);
 #ifdef HAVE_LEGACY	//Eternal War: Shadows of Light (cl_ew.c)
 qboolean CLEW_Active(void);
+extern qboolean cl_eternalwar;	//its map's being played
+extern cvar_t *ew_brightness, *ew_bobbing, *ew_glows;	//its engine's brightness, r_bobbing, gl_glows
 void CLEW_Startup(void);
 void CLEW_DefaultsDone(void);
 void CLEW_MenuMusic(void);
 void CLEW_MapLoading(void);
 void CLEW_MapActive(void);
+void CLEW_MarkLights(struct dlight_s *light, dlightbitmask_t bit, struct model_s *model);	//q1bsp.c
+//its effects (p_eternalwar.c)
+qboolean CLEW_ModelFire(const struct model_s *mod, int frame, const vec3_t org, trailkey_t *tk);	//true: there's no more to it
+void CLEW_ColouredExplosion(const vec3_t org, const vec3_t colour);
+void CLEW_LightningTrail(const vec3_t start, const vec3_t end);
+void CLEW_EntityLights(int key, unsigned int effects, unsigned int modelflags, const vec3_t origin);
+void CLEW_MuzzleLight(int key, const vec3_t origin, const vec3_t angles);
+void CLEW_ExplosionLight(const vec3_t org, float radius, float decay, float r, float g, float b);
 #endif
 #ifdef HEXEN2
 void CLH2_InitHUD(void);									//uHexen2's status bar and its commands (clh2_hud.c)

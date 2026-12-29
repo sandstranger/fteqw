@@ -1828,6 +1828,70 @@ void Q1BSP_MarkLights (dlight_t *light, dlightbitmask_t bit, mnode_t *node)
 	Q1BSP_MarkLights (light, bit, node->children[1]);
 }
 
+#ifdef HAVE_LEGACY
+//Eternal War's (TomazQuake's, of LordHavoc's): only what faces the light, in the leafs that can be seen from it, so that it isn't
+//on the ceiling of the room below. The world's alone.
+void CLEW_MarkLights (dlight_t *light, dlightbitmask_t bit, model_t *model)
+{
+	static pvsbuffer_t pvsbuf;
+	const int cluster = model->funcs.ClusterForPoint(model, light->origin, NULL);
+	const float radius = light->radius, maxdist = radius*radius;
+	const qbyte *pvs;
+	mleaf_t *leaf;
+	msurface_t *surf, **mark;
+	float dist, l, s, t;
+	vec3_t impact;
+	int i, j, k;
+
+	pvs = (cluster < 0)?NULL:model->funcs.ClusterPVS(model, cluster, &pvsbuf, PVM_FAST);
+	if (!pvs || model->facelmvecs)
+	{	//in the void
+		model->funcs.MarkLights(light, bit, model->nodes);
+		return;
+	}
+	for (i = 0; i < model->numclusters; i++)
+	{
+		if (!(i&7) && !pvs[i>>3])
+		{
+			i += 7;
+			continue;
+		}
+		if (!(pvs[i>>3] & (1<<(i&7))))
+			continue;
+		leaf = &model->leafs[i+1];
+		for (j = 0; j < 3; j++)
+			if (leaf->minmaxs[j] > light->origin[j]+radius || leaf->minmaxs[3+j] < light->origin[j]-radius)
+				break;
+		if (j < 3)
+			continue;
+		for (k = leaf->nummarksurfaces, mark = leaf->firstmarksurface; k > 0; k--)
+		{
+			surf = *mark++;
+			if (surf->dlightframe == r_dlightframecount && (surf->dlightbits & bit))
+				continue;
+			dist = DotProduct(light->origin, surf->plane->normal) - surf->plane->dist;
+			if (((surf->flags & SURF_PLANEBACK)?-dist:dist) < -0.25 || fabs(dist) >= radius)
+				continue;
+			VectorMA(light->origin, -dist, surf->plane->normal, impact);
+			l = DotProduct(impact, surf->texinfo->vecs[0]) + surf->texinfo->vecs[0][3] - surf->texturemins[0];
+			s = l - bound(0, l, surf->extents[0]);
+			l = DotProduct(impact, surf->texinfo->vecs[1]) + surf->texinfo->vecs[1][3] - surf->texturemins[1];
+			t = l - bound(0, l, surf->extents[1]);
+			s *= surf->texinfo->vecscale[0];
+			t *= surf->texinfo->vecscale[1];
+			if (s*s + t*t + dist*dist >= maxdist)
+				continue;
+			if (surf->dlightframe != r_dlightframecount)
+			{
+				surf->dlightbits = 0;
+				surf->dlightframe = r_dlightframecount;
+			}
+			surf->dlightbits |= bit;
+		}
+	}
+}
+#endif
+
 //combination of R_AddDynamicLights and R_MarkLights
 static void Q1BSP_StainNode_r (model_t *model, mnode_t *node, float *parms)
 {

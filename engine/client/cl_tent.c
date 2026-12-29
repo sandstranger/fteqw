@@ -964,6 +964,10 @@ beam_t *CL_ParseBeam (enum beamtype_e tent)
 	end[1] = MSG_ReadCoord ();
 	end[2] = MSG_ReadCoord ();
 
+#ifdef HAVE_LEGACY
+	if (cl_eternalwar && tent == BT_Q1LIGHTNING2)
+		CLEW_LightningTrail(start, end);
+#endif
 	return CL_AddBeam(tent, ent, start, end);
 }
 
@@ -1534,6 +1538,11 @@ void CL_ParseTEnt (void)
 		if (cl_legacystains.ival) Surf_AddStain(pos, -1, -1, -1, 100);
 
 	// light
+#ifdef HAVE_LEGACY
+		if (cl_eternalwar)
+			CLEW_ExplosionLight(pos, 200, 300, 1, 0.5, 0.25);
+		else
+#endif
 		if (r_explosionlight.value)
 		{
 			dl = CL_AllocDlight (0);
@@ -1592,6 +1601,11 @@ void CL_ParseTEnt (void)
 		pos[0] = MSG_ReadCoord ();
 		pos[1] = MSG_ReadCoord ();
 		pos[2] = MSG_ReadCoord ();
+#ifdef HAVE_LEGACY
+		if (cl_eternalwar)
+			;	//once its colour's known
+		else
+#endif
 		if (P_RunParticleEffectType(pos, NULL, 1, pt_explosion))
 			P_RunParticleEffect(pos, NULL, 107, 1024); // should be 97-111
 
@@ -1611,6 +1625,14 @@ void CL_ParseTEnt (void)
 		}
 
 	// light
+#ifdef HAVE_LEGACY
+		if (cl_eternalwar)
+		{
+			CLEW_ColouredExplosion(pos, pos2);
+			CLEW_ExplosionLight(pos, 500, 200, pos2[0], pos2[1], pos2[2]);
+		}
+		else
+#endif
 		if (r_explosionlight.value)
 		{
 			dl = CL_AllocDlight (0);
@@ -1666,6 +1688,10 @@ void CL_ParseTEnt (void)
 		pos[1] = MSG_ReadCoord ();
 		pos[2] = MSG_ReadCoord ();
 		P_RunParticleEffectType(pos, NULL, 1, pt_tarexplosion);
+#ifdef HAVE_LEGACY
+		if (cl_eternalwar)
+			CLEW_ExplosionLight(pos, 200, 300, 1, 0, 1);
+#endif
 
 		S_StartSound (0, 0, cl_sfx_r_exp3, pos, NULL, 1, 1, 0, 0, 0);
 		break;

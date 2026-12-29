@@ -6606,6 +6606,10 @@ void CL_LinkStaticEntities(void *pvs, int *areas)
 		{
 			if (stat->state.u.q1.emiteffectnum)
 				P_EmitEffect (stat->ent.origin, stat->ent.axis, MDLF_EMITFORWARDS, CL_TranslateParticleFromServer(stat->state.u.q1.emiteffectnum), &(stat->emit));
+#ifdef HAVE_LEGACY
+			else if (cl_eternalwar && CLEW_ModelFire(clmodel, stat->state.frame, stat->ent.origin, &stat->emit))
+				continue;
+#endif
 			else if (clmodel)
 			{
 				if (clmodel->particleeffect >= 0 && gl_part_flame.ival)
@@ -6863,6 +6867,43 @@ static void CL_TransitionPacketEntities(int newsequence, packet_entities_t *newp
 			if ((sold->effects ^ snew->effects) & EF_RESTARTANIM_BIT)
 				isnew = true;
 
+#ifdef HAVE_LEGACY
+			if ((snew->dpflags & RENDER_STEP) && cl_eternalwar && !r_nolerp.ival)
+			{	//Its monsters walk a step and are pushed on in the next frame. Timed by the server's frames the step was gone in
+				//one of them and the monster stood still until its next think: fast forward to look at. Its own engine showed
+				//every move in a tenth of a second from when it came, and turns on their own.
+				float lfrac;
+				if (!VectorEquals(le->neworigin, snew__origin))
+				{
+					VectorCopy(le->neworigin, le->oldorigin);
+					VectorCopy(snew__origin, le->neworigin);
+					le->orglerpstarttime = servertime;
+				}
+				if (!VectorEquals(le->newangle, snew->angles))
+				{
+					VectorCopy(le->newangle, le->oldangle);
+					VectorCopy(snew->angles, le->newangle);
+					le->ewturnstart = servertime;
+				}
+				le->newsequence = snew->sequence;
+				le->orglerpdeltatime = 0.1;
+				lfrac = bound(0, (servertime - le->orglerpstarttime)*10, 1);
+				for (i = 0; i < 3; i++)
+					le->origin[i] = le->oldorigin[i] + lfrac*(le->neworigin[i] - le->oldorigin[i]);
+				lfrac = bound(0, (servertime - le->ewturnstart)*10, 1);
+				for (i = 0; i < 3; i++)
+				{
+					a1 = le->oldangle[i];
+					a2 = le->newangle[i];
+					if (a1 - a2 > 180)
+						a1 -= 360;
+					if (a1 - a2 < -180)
+						a1 += 360;
+					le->angles[i] = a1 + lfrac * (a2 - a1);
+				}
+			}
+			else
+#endif
 			if (snew->dpflags & RENDER_STEP)
 			{
 				float lfrac;
@@ -7224,6 +7265,9 @@ void CL_LinkPacketEntities (void)
 	extern cvar_t r_ignoreentpvs;
 	extern qboolean R_EntPVSSource(void);
 	vec3_t absmin, absmax;
+#ifdef HAVE_LEGACY
+	float ewlift = 0;	//Eternal War's: how high an item's bobbing
+#endif
 	cl.lastlinktime = cl.time;
 	timestep = bound(0, timestep, 0.1);
 
@@ -7322,6 +7366,22 @@ void CL_LinkPacketEntities (void)
 		}
 		else
 #endif
+#ifdef HAVE_LEGACY
+		if (cl_eternalwar)
+		{
+			if (!(r_refdef.flags & RDF_WORLDONLY))
+			{
+				vec3_t org;
+				model = (state->modelindex > 0 && !(state->effects & EF_NOMODELFLAGS))?cl.model_precache[state->modelindex]:NULL;
+				modelflags = (state->effects>>24) | ((model && model->loadstate == MLS_LOADED)?model->flags:0);
+				VectorCopy(ent->origin, org);
+				ewlift = ((modelflags & MF_ROTATE) && ew_bobbing->ival)?5+sin(autorotate/90*M_PI)*5:0;	//items bob, all together, and their lights with them
+				org[2] += ewlift;
+				CLEW_EntityLights(state->number, state->effects, modelflags, org);
+			}
+		}
+		else
+#endif
 		if (!(r_refdef.flags & RDF_WORLDONLY) && (state->modelindex != cl_playerindex || r_powerupglow.ival))
 		if (state->effects & (EF_GREEN | EF_BLUE | EF_RED | EF_BRIGHTLIGHT | EF_DIMLIGHT))
 		{
@@ -7401,6 +7461,10 @@ void CL_LinkPacketEntities (void)
 				colour[2] = state->light[2]/1024.0f;
 			}
 			dl = CL_NewDlight(state->number, ent->origin, state->light[3]?state->light[3]:350, 0.1, colour[0], colour[1], colour[2]);
+#ifdef HAVE_LEGACY
+			if (cl_eternalwar)
+				dl->origin[2] += ewlift;
+#endif
 			if (!(state->lightpflags & PFLAGS_FULLDYNAMIC))	//corona-only lights shouldn't do much else.
 			{
 				dl->flags &= ~(LFLAG_LIGHTMAP|LFLAG_FLASHBLEND);
@@ -7490,6 +7554,10 @@ void CL_LinkPacketEntities (void)
 			modelflags = state->effects>>24;
 			if (!(state->effects & EF_NOMODELFLAGS))
 				modelflags |= model->flags;
+#ifdef HAVE_LEGACY
+			if (cl_eternalwar && !(r_refdef.flags & RDF_WORLDONLY) && CLEW_ModelFire(model, state->frame, ent->origin, &le->emitstate))
+				continue;
+#endif
 		}
 
 #ifdef HAVE_LEGACY
@@ -7710,6 +7778,11 @@ void CL_LinkPacketEntities (void)
 			angles[1] = autorotate;
 			angles[2] = 0;
 
+#ifdef HAVE_LEGACY
+			if (cl_eternalwar)
+				ent->origin[2] += ewlift;
+			else
+#endif
 			if (cl_item_bobbing.value)
 				ent->origin[2] += 5+sin(cl.time*3+(state->origin[0]+state->origin[1])/8)*5.5;	//don't let it into the ground
 		}
@@ -7857,6 +7930,10 @@ void CL_LinkPacketEntities (void)
 		VectorCopy(le->lastorigin, old_origin);
 		for (i=0 ; i<3 ; i++)
 		{
+#ifdef HAVE_LEGACY
+			if (cl_eternalwar)
+				break;	//(its projectiles are faster than that)
+#endif
 			if ( fabs(old_origin[i] - ent->origin[i]) > 128)
 			{	// no trail if too far
 				VectorCopy (ent->origin, old_origin);
@@ -7877,7 +7954,11 @@ void CL_LinkPacketEntities (void)
 					pe->ParticleTrailIndex(old_origin, ent->origin, P_INVALID, timestep, trailidx, 0, &(le->trailstate));
 
 			//dlights are not so customisable.
-			if (r_rocketlight.value && (modelflags & MF_ROCKET) && !(state->lightpflags & (PFLAGS_FULLDYNAMIC|PFLAGS_CORONA)))
+			if (
+#ifdef HAVE_LEGACY
+				!cl_eternalwar &&	//(CLEW_EntityLights)
+#endif
+				r_rocketlight.value && (modelflags & MF_ROCKET) && !(state->lightpflags & (PFLAGS_FULLDYNAMIC|PFLAGS_CORONA)))
 			{
 				float rad = 0;
 				extern cvar_t r_rocketlight_colour;
@@ -8724,6 +8805,18 @@ void CL_LinkPlayers (void)
 				if (cl.playerview[pnum].playernum == j)
 					VectorCopy(cl.playerview[pnum].simorg, org);
 			CLH2FX_EntityLights(j+1, state->effects, false, rand(), org, state->viewangles);
+		}
+		else
+#endif
+#ifdef HAVE_LEGACY
+		if (cl_eternalwar)
+		{
+			vec3_t org;
+			VectorCopy(state->origin, org);
+			for (pnum = 0; pnum < cl.splitclients; pnum++)
+				if (cl.playerview[pnum].playernum == j)
+					VectorCopy(cl.playerview[pnum].simorg, org);
+			CLEW_EntityLights(j+1, state->effects, 0, org);
 		}
 		else
 #endif

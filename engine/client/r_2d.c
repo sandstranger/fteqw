@@ -1650,6 +1650,20 @@ void R2D_PolyBlend (void)
 		R2D_ScalePic(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, shader_polyblend);
 		R2D_ImageColours (1, 1, 1, 1);
 	}
+#ifdef HAVE_LEGACY
+	if (cl_eternalwar)
+	{	//its brightness: the view, without what's drawn over it, times 1 and this much, twice
+		float f = bound(0, ew_brightness->value, 0.8);
+		int i;
+		if (f > 0)
+		{
+			R2D_ImageColours (f, f, f, 1);
+			for (i = 0; i < 2; i++)
+				R2D_ScalePic(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, shader_contrastup);
+			R2D_ImageColours (1, 1, 1, 1);
+		}
+	}
+#endif
 }
 
 //for lack of hardware gamma
@@ -2057,6 +2071,24 @@ void R2D_DrawCrosshair(void)
 
 	if (crosshair_value == 0)
 		return;
+
+#ifdef HAVE_LEGACY
+	if (cl_eternalwar && crosshair_value >= 1 && crosshair_value <= 10)
+	{	//its pictures
+		mpic_t *pic = R2D_SafeCachePic(va("gfx/crosshairs/crosshair%i.tga", crosshair_value));
+		if (pic && R_GetShaderSizes(pic, NULL, NULL, false) > 0)
+		{
+			R2D_ImageColours(ch_color[0], ch_color[1], ch_color[2], crosshairalpha.value);
+			for (sc = 0; sc < cl.splitclients; sc++)
+			{
+				SCR_CrosshairPosition(&cl.playerview[sc], &sx, &sy);
+				R2D_ScalePic(sx-16, sy-16, 32, 32, pic);
+			}
+			R2D_ImageColours(1, 1, 1, 1);
+			return;
+		}
+	}
+#endif
 
 	// old style
 	if (crosshair_value == 1 || crosshair_value < 0 && !crosshairimage.string[0])

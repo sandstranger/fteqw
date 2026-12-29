@@ -798,6 +798,7 @@ SET(FTE_CLIENT_FILES
 	engine/client/cl_demo.c
 	engine/client/cl_ents.c
 	engine/client/cl_ew.c
+	engine/client/p_eternalwar.c
 	engine/client/cl_ignore.c
 	engine/client/cl_input.c
 	engine/client/cl_main.c

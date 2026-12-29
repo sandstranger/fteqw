@@ -454,6 +454,30 @@ void M_Menu_Options_f (void)
 	menubutton_t *o;
 
 	MC_AddFrameStart(menu, framey);
+#ifdef HAVE_LEGACY
+	if (CLEW_Active() && ew_brightness)
+	{	//what its own options had
+		static const char *bloodopts[] = {"None", "Low", "Medium", "High", NULL};
+		static const char *bloodvals[] = {"0", "1", "2", "3", NULL};
+		static const char *qualityopts[] = {"Low", "Medium", "High", NULL};
+		static const char *qualityvals[] = {"1", "2", "3", NULL};
+		static const char *skillopts[] = {"Easy", "Normal", "Hard", "Nightmare", NULL};
+		extern cvar_t tex_qual;
+		cvar_t *var;
+		MC_AddRedText(menu, 16, 216, y, "Eternal War", false);														y += 8;
+		MC_AddSlider(menu, 16, 216, y, localtext("View Brightness"), ew_brightness, 0, 0.5, 0.05);				y += 8;
+		MC_AddCvarCombo(menu, 16, 216, y, localtext("Texture Quality"), &tex_qual, qualityopts, qualityvals);	y += 8;
+		if ((var = Cvar_FindVar("skill")))
+			MC_AddCvarCombo(menu, 16, 216, y, localtext("Difficulty"), var, skillopts, bloodvals),				y += 8;
+		if ((var = Cvar_FindVar("blood_level")))
+			MC_AddCvarCombo(menu, 16, 216, y, localtext("Blood"), var, bloodopts, bloodvals),					y += 8;
+		MC_AddCheckBox(menu, 16, 216, y, localtext("Bobbing Items"), ew_bobbing, 0);							y += 8;
+		MC_AddCheckBox(menu, 16, 216, y, localtext("Glows"), ew_glows, 0);										y += 8;
+		if ((var = Cvar_FindVar("menu_music")))
+			MC_AddCheckBox(menu, 16, 216, y, localtext("Menu Music"), var, 0),									y += 8;
+		y += 4;
+	}
+#endif
 	y = MC_AddBulk(menu, &resel, bulk, 16, 216, y);
 
 #ifdef PLUGINS

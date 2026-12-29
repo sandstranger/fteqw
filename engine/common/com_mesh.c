@@ -5545,6 +5545,19 @@ static void *Q1MDL_LoadSkins_GL (galiasinfo_t *galias, dmdl_t *pq1inmodel, model
 				Mod_FloodFillSkin(saved, outskin->skinwidth, outskin->skinheight);
 
 			Q_snprintfz(frames[0].shadername, sizeof(frames[0].shadername), "%s_%i.lmp", loadmodel->name, i);
+#ifdef HAVE_LEGACY
+			if (CLEW_Active())
+			{	//Eternal War's are named after its models without their extension. What's inside the models is often no more than a draft.
+				char base[MAX_QPATH], tga[MAX_QPATH];
+				COM_StripExtension(loadmodel->name, base, sizeof(base));
+				Q_snprintfz(tga, sizeof(tga), "%s_%i.tga", base, i);
+				if (COM_FCheckExists(tga))
+				{
+					Q_snprintfz(frames[0].shadername, sizeof(frames[0].shadername), "%s_%i.lmp", base, i);
+					memset(saved, 0, s);	//(nor does the draft glow through)
+				}
+			}
+#endif
 			frames[0].shader = NULL;
 			frames[0].defaultshader = NULL;
 			outskin->frame = frames;

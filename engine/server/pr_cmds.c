@@ -3376,13 +3376,25 @@ void PF_setmodel_Internal (pubprogfuncs_t *prinst, edict_t *e, const char *m)
 	}
 }
 
+//Eternal War's torches: its engine had fires of particles for Quake's flames (cl_ew.c's CLEW_ModelFire)
+static const char *PF_EternalWarFlame (const char *m)
+{
+	if (sv.world.eternalwar)
+	{
+		if (!strcmp(m, "progs/flame.mdl"))
+			return "progs/fire.mdl";
+		if (!strcmp(m, "progs/flame2.mdl") || !strcmp(m, "progs/flame3.mdl"))
+			return "progs/fire2.mdl";
+	}
+	return m;
+}
 static void QCBUILTIN PF_setmodel (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	edict_t	*e;
 	const char	*m;
 
 	e = G_EDICT(prinst, OFS_PARM0);
-	m = PR_GetStringOfs(prinst, OFS_PARM1);
+	m = PF_EternalWarFlame(PR_GetStringOfs(prinst, OFS_PARM1));
 
 	PF_setmodel_Internal(prinst, e, m);
 }
@@ -4834,7 +4846,7 @@ static void QCBUILTIN PF_precache_model (pubprogfuncs_t *prinst, struct globalva
 {
 	const char	*s;
 
-	s = PR_GetStringOfs(prinst, OFS_PARM0);
+	s = PF_EternalWarFlame(PR_GetStringOfs(prinst, OFS_PARM0));
 
 	G_INT(OFS_RETURN) = G_INT(OFS_PARM0);
 

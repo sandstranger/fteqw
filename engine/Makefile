@@ -792,6 +792,7 @@ CLIENT_OBJS = \
 	cl_demo.o	\
 	cl_ents.o	\
 	cl_ew.o	\
+	p_eternalwar.o	\
 	clq2_ents.o	\
 	clq2_hud.o	\
 	clh2_hud.o	\

@@ -1,11 +1,16 @@
 /*
 Eternal War: Shadows of Light (Two-Teeth Productions, 2003), a game of its own on a Quake engine (TomazQuake's).
 What that engine did around its data, which isn't in its progs: the story's pictures before a map, a map's fog, its night
-sky, its menu's music. (Its builtins, message and glows are the server's: sv.world.eternalwar. Its texture sets are
-image.c's tex_qual, its attack's icon sbar.c's.)
+sky, its menu's music. (Its particles, fires and lights are p_eternalwar.c's. Its builtins, message and glows are the
+server's: sv.world.eternalwar. Its texture sets are image.c's tex_qual, its attack's icon sbar.c's, its brightness and
+crosshairs r_2d.c's, how its models are lit gl_alias.c's.)
 */
 #include "quakedef.h"
 #include "shader.h"
+
+#ifdef HAVE_LEGACY
+extern particleengine_t pe_eternalwar, pe_null;
+#endif
 
 #ifdef HAVE_LEGACY
 void CL_ResetFog(int ftype);
@@ -95,6 +100,9 @@ void CLEW_MapActive(void)
 //maps/<map>/fog.txt: start, end, red, green, blue. Linear, and the sky (a box 3072 out) in it as well
 #define EWSKY_DIST 3072
 static qboolean ewmenumusic;	//CLEW_MenuMusic's playing
+qboolean cl_eternalwar;
+cvar_t *ew_brightness, *ew_bobbing, *ew_glows;
+static void CLEW_Vars(void);
 void CLEW_MapLoading(void)
 {
 	extern cvar_t r_skyfog;
@@ -103,8 +111,12 @@ void CLEW_MapLoading(void)
 	int i;
 	fogstate_t *f = &cl.fog[FOGTYPE_AIR];
 
-	if (!cl.worldmodel || !CLEW_IsEternalWar())
+	cl_eternalwar = cl.worldmodel && CLEW_IsEternalWar();
+	if (cl_eternalwar != (pe == &pe_eternalwar) && pe != &pe_null)
+		Cvar_ForceCallback(&r_particlesystem);	//(it came or went without a video restart)
+	if (!cl_eternalwar)
 		return;
+	CLEW_Vars();
 	if (ewmenumusic)
 		Media_NamedTrack(NULL, NULL);
 	ewmenumusic = false;
@@ -156,24 +168,35 @@ static void CLEW_StartMenu_f(void)
 		Cbuf_AddText("menu_main\n", RESTRICT_LOCAL);
 	CLEW_MenuMusic();
 }
+static void CLEW_Vars(void)
+{
+	ew_brightness = Cvar_Get2("ew_brightness", "0.5", CVAR_ARCHIVE, "Eternal War's own brightness, of the view alone: 0 for none, 0.5 (as its brightness of 0.5) more than doubles it.", "Eternal War");
+	ew_bobbing = Cvar_Get2("r_bobbing", "1", CVAR_ARCHIVE, "Items that turn bob, too.", "Eternal War");
+	ew_glows = Cvar_Get2("gl_glows", "1", CVAR_ARCHIVE, "Halos around projectiles and bolts.", "Eternal War");
+}
 //before its configs: what they set and FTE hasn't
 void CLEW_Startup(void)
 {
+	cvar_t *skill;
 	if (!CLEW_IsEternalWar())
 		return;
 	if (!Cmd_Exists("startmenu"))
 		Cmd_AddCommandD("startmenu", CLEW_StartMenu_f, "Eternal War's: shows the menu, unless there's a game.");
+	CLEW_Vars();
 	Cvar_Get2("blood_level", "0", CVAR_ARCHIVE, "How much blood and gibs there are: 0 to 3.", "Eternal War");
 	Cvar_Get2("menu_music", "1", CVAR_ARCHIVE, "Music in the menu.", "Eternal War");
 	Cvar_Get2("numbots", "0", 0, "How many bots join a new multiplayer game: 0 to 8.", "Eternal War");
 	Cbuf_AddText("set r_fog_linear 1\n", RESTRICT_LOCAL);
+	skill = Cvar_FindVar("skill");
+	if (skill)
+		skill->flags |= CVAR_ARCHIVE;	//it was in its options
 }
-//after its default.cfg: its best textures (as its own had), and keys for what Quake hasn't: its weapons' second attack and
-//prayer (the on-screen buttons send these). Its brightness of 0.5 did nothing in its engine, here it's that much white.
+//after its default.cfg: its best textures and easy (as its own had), and keys for what Quake hasn't: its weapons' second attack and
+//prayer (the on-screen buttons send these). Its brightness of 0.5 isn't FTE's, which is that much white: ew_brightness.
 void CLEW_DefaultsDone(void)
 {
 	if (CLEW_IsEternalWar())
-		Cbuf_AddText("tex_qual 3\nv_brightness 0\nbind r \"impulse 30\"\nbind e \"impulse 60\"\n", RESTRICT_LOCAL);
+		Cbuf_AddText("tex_qual 3\nskill 0\nv_brightness 0\nbind r \"impulse 30\"\nbind e \"impulse 60\"\n", RESTRICT_LOCAL);
 }
 //its menus' choices
 qboolean CLEW_Active(void)
