@@ -418,6 +418,7 @@ struct soundcardinfo_s { //windows has one defined AFTER directsound
 	int	paintedtime;	//used in the mixer as last-written pos (in frames)
 	int	oldsamplepos;	//this is used to track buffer wraps
 	int	buffers;	//used to keep track of how many buffer wraps for consistant sound
+	float	limitergain;	//S_PaintLimiter's
 	int	samplequeue;	//this is the number of samples the device can enqueue. if set, DMAPos returns the write point (rather than hardware read point) (in samplepairs).
 
 //callbacks

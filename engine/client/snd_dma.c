@@ -2954,6 +2954,78 @@ static void SND_Spatialize(soundcardinfo_t *sc, channel_t *ch)
 	}
 }
 
+#ifdef HAVE_LEGACY
+/*
+Eternal War's engine had Quake's 8 channels for what isn't an ambient sound, and its game counts on them: each shard, disc and
+bolt of its magic has a sound for its shot, its hit and its ricochet, each monster its steps. All of them at once are far over
+the loudest there is, a mere crackle. So as there: the one that would be over first makes room, though not the player's own.
+Unlike there one that can't be heard takes nobody's place.
+*/
+#define EW_CHANNELS 8
+static float S_EW_TimeLeft(soundcardinfo_t *sc, channel_t *ch)
+{
+	sfxcache_t buf, *cache = NULL;
+	if (ch->sfx->loadstate != SLS_LOADED)
+		return 1000;
+	if (ch->sfx->decoder.querydata)
+	{
+		memset(&buf, 0, sizeof(buf));
+		if (ch->sfx->decoder.querydata(ch->sfx, &buf, NULL, 0) >= 0)
+			cache = &buf;
+	}
+	else
+		cache = ch->sfx->decoder.buf;
+	if (!cache || !cache->speed)
+		return 1000;
+	return ((float)cache->length - (float)ch->pos/(1<<PITCHSHIFT)) / cache->speed;
+}
+static channel_t *S_EW_PickChannel(soundcardinfo_t *sc, int entnum, int entchannel, vec3_t origin, float fvol, float attenuation)
+{
+	int viewent = listener[max(0, sc->seat)].entnum;
+	int i, playing = 0;
+	float left, soonest = 0;
+	channel_t *ch, *first = NULL, heard;
+
+	for (i = DYNAMIC_FIRST; i < sc->total_chans; i++)
+	{
+		ch = &sc->channel[i];
+		if (!ch->sfx || (ch->flags & (CF_CLI_STATIC|CF_CLI_AUTOSOUND)))
+			continue;
+		if (entchannel && ch->entnum == entnum && ch->entchannel == entchannel)
+			return SND_PickChannel(sc, entnum, entchannel);	//its own last one
+		playing++;
+		if (ch->entnum == viewent && entnum != viewent)
+			continue;
+		left = S_EW_TimeLeft(sc, ch);
+		if (!first || left < soonest)
+		{
+			first = ch;
+			soonest = left;
+		}
+	}
+	if (playing < EW_CHANNELS)
+		return SND_PickChannel(sc, entnum, entchannel);
+
+	if (origin)
+	{
+		memset(&heard, 0, sizeof(heard));
+		VectorCopy(origin, heard.origin);
+		heard.dist_mult = attenuation / snd_nominaldistance.value;
+		heard.master_vol = fvol*255;
+		heard.entnum = entnum;
+		SND_Spatialize(sc, &heard);
+		for (i = 0; i < sc->sn.numchannels; i++)
+			if (heard.vol[i] > 0)
+				break;
+		if (i == sc->sn.numchannels)
+			return NULL;
+	}
+	if (first)
+		first->sfx = NULL;
+	return first;
+}
+#endif
+
 // =======================================================================
 // Start a sound effect
 // =======================================================================
@@ -3172,6 +3244,11 @@ void S_StartSound(int entnum, int entchannel, sfx_t *sfx, vec3_t origin, vec3_t 
 		}
 #endif
 		// pick a channel to play on
+#ifdef HAVE_LEGACY
+		if (cl_eternalwar && cls.state == ca_active && !sc->ChannelUpdate)
+			target_chan = S_EW_PickChannel(sc, entnum, entchannel, origin, fvol, attenuation);
+		else
+#endif
 		target_chan = SND_PickChannel(sc, entnum, entchannel);
 		if (!target_chan)
 			break;
@@ -4009,6 +4086,17 @@ static void S_UpdateCard(soundcardinfo_t *sc)
 		}
 	}
 
+#ifdef HAVE_LEGACY
+	if (cl_eternalwar)
+	{	//a wall of torches was no louder than one at full volume
+		int loudest = 255 * volume.value * voicevolumemod;
+		for (i=DYNAMIC_FIRST, ch = sc->channel+DYNAMIC_FIRST ; i<sc->total_chans; i++, ch++)
+			if (ch->sfx && (ch->flags & CF_CLI_STATIC))
+				for (j = 0; j < sc->sn.numchannels; j++)
+					ch->vol[j] = min(ch->vol[j], loudest);
+	}
+#endif
+
 	S_Q2_AddEntitySounds(sc);
 
 //
@@ -4127,6 +4215,13 @@ static void S_LatchUnderwater(void)
 			intensity = 0;
 			return;
 		}
+	}
+#endif
+#ifdef HAVE_LEGACY
+	if (cl_eternalwar)
+	{	//nor Eternal War's
+		intensity = 0;
+		return;
 	}
 #endif
 	if (cls.state == ca_active && cl.worldmodel && cl.worldmodel->fromgame == fg_quake &&

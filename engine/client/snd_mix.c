@@ -297,6 +297,40 @@ static void S_PaintUnderwater(soundcardinfo_t *sc, int frames)
 	}
 }
 
+#if defined(HAVE_LEGACY) && !defined(MIXER_PAINT_F32)
+/*
+Eternal War's magic is several loud sounds at a time (a shot, five hits, their ricochets), more than there's room for even in its
+own engine's 8 channels: up to a sixth of the samples were cut off at the limit there, which is a crackle. What would be over
+it turns all the sound down at once instead, and back up within a fifth of a second.
+*/
+static void S_PaintLimiter(soundcardinfo_t *sc, int frames)
+{
+	const float limit = 32000;
+	const float release = 1 - exp(-1/(0.2*sc->sn.speed));
+	int i, c, numc = bound(1, sc->sn.numchannels, MAXSOUNDCHANNELS);
+	float gain = sc->limitergain, peak, v;
+	if (gain <= 0 || gain > 1)
+		gain = 1;
+	for (i = 0; i < frames; i++)
+	{
+		peak = 0;
+		for (c = 0; c < numc; c++)
+		{
+			v = fabs((float)paintbuffer[i].s[c]);
+			if (peak < v)
+				peak = v;
+		}
+		gain += (1 - gain) * release;
+		if (peak * gain > limit)
+			gain = limit / peak;
+		if (gain < 0.9999f)
+			for (c = 0; c < numc; c++)
+				paintbuffer[i].s[c] = paintbuffer[i].s[c] * gain;
+	}
+	sc->limitergain = gain;
+}
+#endif
+
 //paints one channel into paintbuffer from sc->paintedtime to end (or moves it along if it cannot be heard)
 static void S_PaintChannel(soundcardinfo_t *sc, channel_t *ch, int end, unsigned int maxlen)
 {
@@ -504,6 +538,10 @@ void S_PaintChannels(soundcardinfo_t *sc, int endtime)
 		S_PaintUnderwater(sc, end - sc->paintedtime);
 		for (i=MUSIC_FIRST; i<MUSIC_STOP && i<sc->total_chans ; i++)
 			S_PaintChannel(sc, &sc->channel[i], end, maxlen);
+#if defined(HAVE_LEGACY) && !defined(MIXER_PAINT_F32)
+		if (cl_eternalwar)
+			S_PaintLimiter(sc, end - sc->paintedtime);
+#endif
 
 	// transfer out according to DMA format
 #ifndef MIXER_PAINT_F32

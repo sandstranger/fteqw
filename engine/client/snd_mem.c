@@ -574,6 +574,10 @@ qboolean ResampleSfx (sfx_t *sfx, int inrate, int inchannels, qaudiofmt_t inform
 		outformat = QAF_S16;
 	else if (snd_loadas8bit.ival)
 		outformat = QAF_S8;
+#ifdef HAVE_LEGACY
+	else if (informat == QAF_S8 && inrate != snd_speed && CLEW_Active())
+		outformat = QAF_S16;	//rounded to 8 bits again what's quiet turns grainy, and most of its sounds have quiet ends
+#endif
 	else
 		outformat = informat;
 	len = outsamps * QAF_BYTES(outformat) * inchannels;
