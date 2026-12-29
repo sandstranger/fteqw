@@ -6428,6 +6428,10 @@ static void CL_UpdateNetFrameLerpState(qboolean force, int curframe, int curbase
 		{
 			if (lerpend)
 				le->framelerpdeltatime[fst] = bound(0, lerpend - cl.servertime, cl_lerp_maxinterval.value);	//clamp to 10 tics per second
+#ifdef HAVE_LEGACY
+			else if (cl_eternalwar)
+				le->framelerpdeltatime[fst] = 0.1;	//its own engine's. The time the last frame took is another's: a pose that froze or was never reached
+#endif
 			else
 				le->framelerpdeltatime[fst] = bound(0, cl.servertime - le->newframestarttime[fst], cl_lerp_maxinterval.value);	//clamp to 10 tics per second
 
@@ -6825,6 +6829,10 @@ static void CL_TransitionPacketEntities(int newsequence, packet_entities_t *newp
 			snew__origin = snew->origin;
 			sold__origin = sold->origin;
 			cos_theta = CompareAngles(sold->angles, snew->angles);
+#ifdef HAVE_LEGACY
+			if (cl_eternalwar && (snew->dpflags & RENDER_STEP))
+				cos_theta = 1;	//its monsters turn a lot at once, in the middle of a move
+#endif
 		}
 
 		VectorSubtract(snew__origin, sold__origin, move);
@@ -6869,38 +6877,66 @@ static void CL_TransitionPacketEntities(int newsequence, packet_entities_t *newp
 
 #ifdef HAVE_LEGACY
 			if ((snew->dpflags & RENDER_STEP) && cl_eternalwar && !r_nolerp.ival)
-			{	//Its monsters walk a step and are pushed on in the next frame. Timed by the server's frames the step was gone in
-				//one of them and the monster stood still until its next think: fast forward to look at. Its own engine showed
-				//every move in a tenth of a second from when it came, and turns on their own.
-				float lfrac;
+			{	//Its monsters think ten times a second: they walk a step at once, are pushed on in the frames that follow, and turn.
+				//Shown as it comes (or as its own engine did, which started over with each of these moves) that's a jump of
+				//the whole step, then next to nothing until the following one: ten jumps a second, sped up and jerky to look
+				//at. So what's shown goes from where it is to where the monster is now, evenly, in the time from one think to
+				//the next (and a bit: they're never late then).
+				const float thinktime = 0.12;
+				float dt = servertime - le->ewshown, left, lfrac;
+				vec3_t d;
 				if (!VectorEquals(le->neworigin, snew__origin))
 				{
-					VectorCopy(le->neworigin, le->oldorigin);
+					VectorSubtract(snew__origin, le->neworigin, d);
+					if (DotProduct(d, d) > 100*100)
+						dt = -1;	//it's been moved elsewhere
+					if (d[2])
+					{
+						if (servertime - le->ewrisetime < 0.045 && servertime >= le->ewrisetime)
+							le->ewrises++;
+						else
+							le->ewrises = 0;
+						le->ewrisetime = servertime;
+					}
 					VectorCopy(snew__origin, le->neworigin);
-					le->orglerpstarttime = servertime;
+					if (servertime - le->orglerpstarttime > 0.05 || servertime < le->orglerpstarttime)
+						le->orglerpstarttime = servertime;	//(or a push that belongs to the step before)
 				}
 				if (!VectorEquals(le->newangle, snew->angles))
 				{
-					VectorCopy(le->newangle, le->oldangle);
 					VectorCopy(snew->angles, le->newangle);
-					le->ewturnstart = servertime;
+					if (servertime - le->ewturnstart > 0.05 || servertime < le->ewturnstart)
+						le->ewturnstart = servertime;
 				}
+				le->ewshown = servertime;
 				le->newsequence = snew->sequence;
 				le->orglerpdeltatime = 0.1;
-				lfrac = bound(0, (servertime - le->orglerpstarttime)*10, 1);
-				for (i = 0; i < 3; i++)
-					le->origin[i] = le->oldorigin[i] + lfrac*(le->neworigin[i] - le->oldorigin[i]);
-				lfrac = bound(0, (servertime - le->ewturnstart)*10, 1);
-				for (i = 0; i < 3; i++)
-				{
-					a1 = le->oldangle[i];
-					a2 = le->newangle[i];
-					if (a1 - a2 > 180)
-						a1 -= 360;
-					if (a1 - a2 < -180)
-						a1 += 360;
-					le->angles[i] = a1 + lfrac * (a2 - a1);
+				if (dt < 0 || dt > 0.25)
+				{	//(it wasn't shown until now)
+					VectorCopy(le->neworigin, le->origin);
+					VectorCopy(le->newangle, le->angles);
 				}
+				else
+				{
+					left = le->orglerpstarttime + thinktime - servertime;
+					lfrac = (left > 0)?dt/(dt+left):1;
+					for (i = 0; i < 3; i++)
+					{
+						if (i == 2 && le->ewrises >= 4 && servertime - le->ewrisetime < 0.045)
+							lfrac = max(lfrac, 0.5);	//riding a lift or falling: not left behind, that's in the lift
+						le->origin[i] += lfrac*(le->neworigin[i] - le->origin[i]);
+					}
+					left = le->ewturnstart + thinktime - servertime;
+					lfrac = (left > 0)?dt/(dt+left):1;
+					for (i = 0; i < 3; i++)
+					{	//the short way round
+						a1 = le->newangle[i] - le->angles[i];
+						a1 -= 360*floor((a1+180)/360);
+						le->angles[i] += lfrac*a1;
+					}
+				}
+				VectorCopy(le->origin, le->oldorigin);
+				VectorCopy(le->angles, le->oldangle);
 			}
 			else
 #endif
@@ -9226,6 +9262,10 @@ void CL_LinkViewModel(void)
 				pv->vm.frameduration = 0.01;
 			if (pv->vm.frameduration > 0.2)	//no slower than 5 times a second
 				pv->vm.frameduration = 0.2;
+#ifdef HAVE_LEGACY
+			if (cl_eternalwar)
+				pv->vm.frameduration = 0.1;	//(as its monsters')
+#endif
 			pv->vm.lerptime = cl.time;
 		}
 		//work out the blend fraction

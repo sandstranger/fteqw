@@ -448,7 +448,10 @@ qboolean World_StepDirection (world_t *world, wedict_t *ent, float yaw, float di
 	VectorCopy (ent->v->origin, oldorigin);
 	if (World_movestep (world, ent, move, axis, false, false, NULL))
 	{
-		delta = anglemod(delta);
+		if (world->eternalwar)
+			delta = ent->v->angles[1] - ent->v->ideal_yaw;	//as Quake had it: they wait only while they turn one way, and walk on turning the other
+		else
+			delta = anglemod(delta);
 		if (delta > 45 && delta < 315)
 		{	// not turned far enough, so don't take the step
 			//FIXME: surely this is noticably inefficient?

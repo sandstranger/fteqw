@@ -697,7 +697,10 @@ typedef struct {
 	int newsequence;
 	float orglerpdeltatime;
 	float orglerpstarttime;
-	float	ewturnstart;	//when it last turned (Eternal War's monsters: moves and turns are shown apart, a tenth of a second each)
+	float	ewturnstart;	//when it last turned (Eternal War's monsters: moves and turns are shown apart, a think's time each)
+	float	ewshown;		//the time le->origin and angles are for
+	float	ewrisetime;		//when its height last changed
+	int		ewrises;		//how many frames in a row it did (on a lift, falling)
 	vec3_t neworigin; /*origin that we're lerping towards*/
 	vec3_t oldorigin; /*origin that we're lerping away from*/
 	vec3_t newangle;

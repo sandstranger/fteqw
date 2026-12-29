@@ -1524,6 +1524,25 @@ static void WPhys_CheckWaterTransition (world_t *w, wedict_t *ent)
 	}
 }
 
+//whether there's something of the map right by an entity without a size
+static qboolean WPhys_TouchesWall (world_t *w, wedict_t *ent)
+{
+	vec3_t start, end;
+	trace_t trace;
+	int i;
+	for (i = 0; i < 3; i++)
+	{
+		VectorCopy(ent->v->origin, start);
+		VectorCopy(ent->v->origin, end);
+		start[i] -= 2;
+		end[i] += 2;
+		trace = World_Move(w, start, vec3_origin, vec3_origin, end, MOVE_NOMONSTERS, ent);
+		if (trace.startsolid || trace.fraction < 1)
+			return true;
+	}
+	return false;
+}
+
 /*
 =============
 SV_Physics_Toss
@@ -1588,6 +1607,13 @@ static void WPhys_Physics_Toss (world_t *w, wedict_t *ent)
 	VectorScale (ent->v->velocity, host_frametime, move);
 	if (!DotProduct(move, move))
 	{
+		if (w->eternalwar && movetype == MOVETYPE_FLYMISSILE && ent->v->nextthink > w->physicstime+0.1 &&
+			!strcmp(PR_GetString(w->progs, ent->v->model), "models/items/v_bolt.md2") && !WPhys_TouchesWall(w, ent))
+		{	//Its arrows stop where they hit and are removed seconds later. What they hit may be gone long before (a door that
+			//opens, a monster that falls dead), and they hung in the air.
+			ent->v->nextthink = w->physicstime + 0.001;
+			return;
+		}
 		//rogue buzzsaws are vile and jerkily move via setorigin, and need to be relinked so that they can touch path corners.
 		if (ent->v->solid && ent->v->nextthink)
 			World_LinkEdict (w, ent, true);
@@ -1689,6 +1715,7 @@ will fall if the floor is pulled out from under them.
 FIXME: is this true?
 =============
 */
+#define EW_FRAMETIME (1/80.0)	//Eternal War's max_fps
 static void WPhys_Physics_Step (world_t *w, wedict_t *ent)
 {
 	qboolean	hitsound;
@@ -1720,9 +1747,31 @@ static void WPhys_Physics_Step (world_t *w, wedict_t *ent)
 	{
 		hitsound = -DotProduct(gravitydir, ent->v->velocity) < movevars.gravity*-0.1;
 
-		WPhys_AddGravity (w, ent, gravitydir);
-		WPhys_CheckVelocity (w, ent);
-		WPhys_FlyMove (w, ent, gravitydir, host_frametime, NULL);
+		if (w->eternalwar && host_frametime > EW_FRAMETIME)
+		{	//Its monsters throw themselves forwards off the ground with every step and fly until the next frame has them back on
+			//it: the longer the frame, the farther. Its engine had 80 of them a second, and so do they, whatever ours are.
+			const double frametime = host_frametime;
+			double left;
+			for (left = frametime; left > 0.0005 && !((int)ent->v->flags & FL_ONGROUND); left -= EW_FRAMETIME)
+			{
+				host_frametime = min(left, EW_FRAMETIME);
+				hitsound = -DotProduct(gravitydir, ent->v->velocity) < movevars.gravity*-0.1;
+				WPhys_AddGravity (w, ent, gravitydir);
+				WPhys_CheckVelocity (w, ent);
+				WPhys_FlyMove (w, ent, gravitydir, host_frametime, NULL);
+				if (ED_ISFREE(ent))
+					break;
+			}
+			host_frametime = frametime;
+			if (ED_ISFREE(ent))
+				return;
+		}
+		else
+		{
+			WPhys_AddGravity (w, ent, gravitydir);
+			WPhys_CheckVelocity (w, ent);
+			WPhys_FlyMove (w, ent, gravitydir, host_frametime, NULL);
+		}
 		World_LinkEdict (w, ent, true);
 
 		if ( (int)ent->v->flags & FL_ONGROUND )	// just hit ground
