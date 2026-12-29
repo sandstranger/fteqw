@@ -2796,6 +2796,27 @@ static void SND_AccumulateSpacialization(soundcardinfo_t *sc, channel_t *ch, vec
 		ch->vol[i] += bound(0, v, 255);
 	}
 }
+#ifdef HAVE_LEGACY
+/*
+Under water in Eternal War. Its engine had nothing for it, and most of its maps no sound of water: what one heard in there was the
+torches above, as clear as beside them. The low-pass (S_LatchUnderwater) muffles everything; here the torches, lamps, wind and
+drips that aren't in the water themselves fall silent, and the others above it are half as loud. The water is always heard
+(S_UpdateAmbientSounds).
+*/
+static float snd_ewunderwater;	//0 to 1, how far the view is into it (S_LatchUnderwater)
+static qboolean S_EW_InLiquid(const vec3_t point)
+{
+	return cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADED && cl.worldmodel->funcs.PointContents &&
+		(cl.worldmodel->funcs.PointContents(cl.worldmodel, NULL, point) & (FTECONTENTS_WATER|FTECONTENTS_SLIME|FTECONTENTS_LAVA));
+}
+static float S_EW_UnderwaterVolume(const channel_t *ch)
+{
+	if (S_EW_InLiquid(ch->origin))
+		return 1;
+	return 1 - snd_ewunderwater*((ch->flags & CF_CLI_STATIC)?1:0.5);
+}
+#endif
+
 /*
 =================
 SND_Spatialize
@@ -2811,6 +2832,9 @@ static void SND_Spatialize(soundcardinfo_t *sc, channel_t *ch)
 	float volscale;
 	int seat;
 	float pan = (sc->sn.numchannels > 1 && S_Q2Spatialization())?0.5:1;
+#ifdef HAVE_LEGACY
+	float underwater = 1;
+#endif
 
 	if (ch->flags & CF_FOLLOW)
 	{
@@ -2944,12 +2968,20 @@ static void SND_Spatialize(soundcardinfo_t *sc, channel_t *ch)
 	if (snd_leftisright.ival^r_xflip.ival)
 		listener_vec[1] = -listener_vec[1];
 
+#ifdef HAVE_LEGACY
+	if (snd_ewunderwater > 0)
+		underwater = S_EW_UnderwaterVolume(ch);
+#endif
 	for (i = 0; i < sc->sn.numchannels; i++)
 	{
 		scale = 1 + DotProduct(listener_vec, sc->speakerdir[i]);
 		scale = (1.0 - dist) * scale * sc->dist[i] * pan;
 		v = ch->master_vol * scale * volscale;
 		v = bound(0, v, 255);
+#ifdef HAVE_LEGACY
+		if (snd_ewunderwater > 0)
+			v *= underwater;
+#endif
 		ch->vol[i] = v;
 	}
 }
@@ -3761,6 +3793,14 @@ void S_UpdateAmbientSounds (soundcardinfo_t *sc)
 		}
 	}
 
+#ifdef HAVE_LEGACY
+	if (snd_ewunderwater > 0)
+	{
+		ambientlevel[AMBIENT_WATER] = 255;
+		ambientlevel[AMBIENT_SKY] = 0;
+	}
+#endif
+
 	for (i = 0 ; i< NUM_AMBIENTS ; i++)
 	{
 		chan = &sc->channel[AMBIENT_FIRST+i];
@@ -4198,6 +4238,9 @@ static void S_LatchUnderwater(void)
 
 	snd_underwater_mode = 0;
 	snd_underwater_gain = snd_underwater_gain_hf.value;
+#ifdef HAVE_LEGACY
+	snd_ewunderwater = 0;
+#endif
 #ifdef Q2CLIENT
 	if (cls.protocol == CP_QUAKE2)
 	{
@@ -4217,13 +4260,6 @@ static void S_LatchUnderwater(void)
 		}
 	}
 #endif
-#ifdef HAVE_LEGACY
-	if (cl_eternalwar)
-	{	//nor Eternal War's
-		intensity = 0;
-		return;
-	}
-#endif
 	if (cls.state == ca_active && cl.worldmodel && cl.worldmodel->fromgame == fg_quake &&
 		(r_viewcontents & (FTECONTENTS_WATER|FTECONTENTS_SLIME|FTECONTENTS_LAVA)))
 		target = bound(0, snd_waterfx.value, 2);
@@ -4236,6 +4272,9 @@ static void S_LatchUnderwater(void)
 		snd_underwater_mode = 1;
 		snd_underwater_alpha = exp(-intensity * log(12));
 	}
+#ifdef HAVE_LEGACY
+	snd_ewunderwater = cl_eternalwar?min(1, intensity):0;
+#endif
 }
 #endif
 
