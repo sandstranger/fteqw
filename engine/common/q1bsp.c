@@ -1828,6 +1828,107 @@ void Q1BSP_MarkLights (dlight_t *light, dlightbitmask_t bit, mnode_t *node)
 	Q1BSP_MarkLights (light, bit, node->children[1]);
 }
 
+/*
+The light the player carries, as it falls on the map. A face is lit by it or it isn't: from the moment the light's in front of it
+and has it in its PVS. So when one walks past a corner or up a step whole walls and floors went from dark to bright between two
+frames, twice in a second (in its own engine too). They take a third of a second for that instead, where there's something to see.
+*/
+#define EWFADE_TIME 0.33
+static struct
+{
+	model_t *model;
+	msurface_t *surfaces;
+	int numsurfaces;
+	float *weight;		//of each face, 0 to 1
+	int *seen;			//the last mark that found it in the light, 0 while it isn't listed
+	int *list;			//the faces with a weight
+	int count;
+	int mark;
+	double time;
+	vec3_t origin;
+} ewfade;
+static qboolean CLEW_IsPlayersLight(const dlight_t *light)
+{
+	return light->key > 0 && light->key == cl.playerview[0].viewentity;
+}
+//how much of the light falls on the face
+float CLEW_LightFade(const dlight_t *light, const model_t *model, const msurface_t *surf)
+{
+	size_t i;
+	if (model->surfaces != ewfade.surfaces || !ewfade.count || !CLEW_IsPlayersLight(light))
+		return 1;
+	i = surf - model->surfaces;
+	if (i >= ewfade.numsurfaces || !ewfade.seen[i])
+		return 1;
+	return ewfade.weight[i];
+}
+//true: it's all at once this time (a new map, a teleport)
+static qboolean CLEW_BeginFade(const dlight_t *light, model_t *model, float *step)
+{
+	double dt = cl.time - ewfade.time;
+	vec3_t d;
+	VectorSubtract(light->origin, ewfade.origin, d);
+	VectorCopy(light->origin, ewfade.origin);
+	ewfade.time = cl.time;
+	ewfade.mark++;
+	*step = bound(0, dt, 1) / EWFADE_TIME;
+	if (ewfade.model != model || ewfade.surfaces != model->surfaces || ewfade.numsurfaces != model->numsurfaces)
+	{
+		BZ_Free(ewfade.weight);
+		BZ_Free(ewfade.seen);
+		BZ_Free(ewfade.list);
+		ewfade.model = model;
+		ewfade.surfaces = model->surfaces;
+		ewfade.numsurfaces = model->numsurfaces;
+		ewfade.weight = BZ_Malloc(sizeof(*ewfade.weight) * model->numsurfaces);
+		ewfade.seen = BZ_Malloc(sizeof(*ewfade.seen) * model->numsurfaces);
+		ewfade.list = BZ_Malloc(sizeof(*ewfade.list) * model->numsurfaces);
+		memset(ewfade.seen, 0, sizeof(*ewfade.seen) * model->numsurfaces);
+		ewfade.count = 0;
+		ewfade.mark = 1;
+		return true;
+	}
+	return dt < 0 || dt > 0.5 || DotProduct(d, d) > 100*100;
+}
+static void CLEW_FadeIn(int i, float reach, qboolean atonce)
+{
+	if (!ewfade.seen[i])
+	{	//(what the light only just reaches has nothing to jump by)
+		ewfade.weight[i] = (atonce || reach < 6)?1:0;
+		ewfade.list[ewfade.count++] = i;
+	}
+	ewfade.seen[i] = ewfade.mark;
+}
+static void CLEW_EndFade(dlightbitmask_t bit, model_t *model, float step, qboolean atonce)
+{
+	msurface_t *surf;
+	int n, i;
+	for (n = 0; n < ewfade.count; )
+	{
+		i = ewfade.list[n];
+		if (ewfade.seen[i] == ewfade.mark)
+			ewfade.weight[i] = atonce?1:min(1, ewfade.weight[i] + step);
+		else
+		{	//it left the light
+			ewfade.weight[i] = atonce?0:ewfade.weight[i] - step;
+			if (ewfade.weight[i] <= 0)
+			{
+				ewfade.seen[i] = 0;
+				ewfade.list[n] = ewfade.list[--ewfade.count];
+				continue;
+			}
+			surf = &model->surfaces[i];
+			if (surf->dlightframe != r_dlightframecount)
+			{
+				surf->dlightbits = 0;
+				surf->dlightframe = r_dlightframecount;
+			}
+			surf->dlightbits |= bit;
+		}
+		n++;
+	}
+}
+
 #ifdef HAVE_LEGACY
 //Eternal War's (TomazQuake's, of LordHavoc's): only what faces the light, in the leafs that can be seen from it, so that it isn't
 //on the ceiling of the room below. The world's alone.
@@ -1842,6 +1943,9 @@ void CLEW_MarkLights (dlight_t *light, dlightbitmask_t bit, model_t *model)
 	float dist, l, s, t;
 	vec3_t impact;
 	int i, j, k;
+	const qboolean fade = CLEW_IsPlayersLight(light);
+	qboolean atonce = false;
+	float step = 0;
 
 	pvs = (cluster < 0)?NULL:model->funcs.ClusterPVS(model, cluster, &pvsbuf, PVM_FAST);
 	if (!pvs || model->facelmvecs)
@@ -1849,6 +1953,8 @@ void CLEW_MarkLights (dlight_t *light, dlightbitmask_t bit, model_t *model)
 		model->funcs.MarkLights(light, bit, model->nodes);
 		return;
 	}
+	if (fade)
+		atonce = CLEW_BeginFade(light, model, &step);
 	for (i = 0; i < model->numclusters; i++)
 	{
 		if (!(i&7) && !pvs[i>>3])
@@ -1887,8 +1993,12 @@ void CLEW_MarkLights (dlight_t *light, dlightbitmask_t bit, model_t *model)
 				surf->dlightframe = r_dlightframecount;
 			}
 			surf->dlightbits |= bit;
+			if (fade)
+				CLEW_FadeIn(surf - model->surfaces, radius - sqrt(s*s + t*t + dist*dist), atonce);
 		}
 	}
+	if (fade)
+		CLEW_EndFade(bit, model, step, atonce);
 }
 #endif
 

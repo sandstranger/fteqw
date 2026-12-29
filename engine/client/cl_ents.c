@@ -7499,7 +7499,11 @@ void CL_LinkPacketEntities (void)
 			dl = CL_NewDlight(state->number, ent->origin, state->light[3]?state->light[3]:350, 0.1, colour[0], colour[1], colour[2]);
 #ifdef HAVE_LEGACY
 			if (cl_eternalwar)
+			{
 				dl->origin[2] += ewlift;
+				if (state->number == cl.playerview[0].viewentity)
+					CLEW_PlayersLight(dl->origin);
+			}
 #endif
 			if (!(state->lightpflags & PFLAGS_FULLDYNAMIC))	//corona-only lights shouldn't do much else.
 			{

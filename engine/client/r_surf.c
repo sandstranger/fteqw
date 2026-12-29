@@ -394,6 +394,10 @@ static void Surf_AddDynamicLights_Lum (msurface_t *surf)
 		local[1] -= surf->texturemins[1];
 
 		l = 256*(cl_dlights[lnum].color[0]*NTSC_RED + cl_dlights[lnum].color[1]*NTSC_GREEN + cl_dlights[lnum].color[2]*NTSC_BLUE);
+#ifdef HAVE_LEGACY
+		if (cl_eternalwar)
+			l *= CLEW_LightFade(&cl_dlights[lnum], currentmodel, surf);
+#endif
 
 		bl = lm_lights;
 		for (t = 0 ; t<tmax ; t++)
@@ -562,6 +566,15 @@ static void Surf_AddDynamicLights_RGB (msurface_t *surf)
 			g *= 2;
 			b *= 2;
 		}
+#ifdef HAVE_LEGACY
+		if (cl_eternalwar)
+		{
+			const float fade = CLEW_LightFade(&cl_dlights[lnum], currentmodel, surf);
+			r *= fade;
+			g *= fade;
+			b *= fade;
+		}
+#endif
 
 		bl = lm_lights;
 		if (r < 0 || g < 0 || b < 0)

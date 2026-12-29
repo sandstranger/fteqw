@@ -198,6 +198,19 @@ void CLEW_DefaultsDone(void)
 	if (CLEW_IsEternalWar())
 		Cbuf_AddText("tex_qual 3\nskill 0\nv_brightness 0\nbind r \"impulse 30\"\nbind e \"impulse 60\"\n", RESTRICT_LOCAL);
 }
+//the light the player carries goes up and down steps as smoothly as the view does
+void CLEW_PlayersLight(vec3_t org)
+{
+	static float z;
+	static double last;
+	double dt = cl.time - last;
+	last = cl.time;
+	if (dt < 0 || dt > 0.25 || fabs(org[2] - z) > 40)
+		z = org[2];
+	else
+		z += (org[2] - z) * (1 - exp(-15*dt));
+	org[2] = z;
+}
 //its menus' choices
 qboolean CLEW_Active(void)
 {

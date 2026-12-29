@@ -5064,6 +5064,15 @@ notq2:
 	if (CSQC_Inited())
 		return NULL;	//a mod's: Key_Event's generic +buttonN are for it
 #endif
+#ifdef HAVE_LEGACY
+	if (cl_eternalwar)
+	{	//Eternal War's two of its own; the others are quake's
+		if (key == K_GP_LEFT_TRIGGER)
+			return "impulse 30";	//the weapon's other attack (jump's on A as well)
+		if (key == K_GP_X)
+			return "impulse 60";	//prayer
+	}
+#endif
 	switch (key)
 	{	//quake's own progs know nothing of +button3 etc: quakespasm's arrangement, mostly, and the weapon wheel
 	case K_GP_RIGHT_TRIGGER:	return "+attack";

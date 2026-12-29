@@ -1985,7 +1985,9 @@ void CLEW_DefaultsDone(void);
 void CLEW_MenuMusic(void);
 void CLEW_MapLoading(void);
 void CLEW_MapActive(void);
+void CLEW_PlayersLight(vec3_t org);
 void CLEW_MarkLights(struct dlight_s *light, dlightbitmask_t bit, struct model_s *model);	//q1bsp.c
+float CLEW_LightFade(const struct dlight_s *light, const struct model_s *model, const struct msurface_s *surf);
 //its effects (p_eternalwar.c)
 qboolean CLEW_ModelFire(const struct model_s *mod, int frame, const vec3_t org, trailkey_t *tk);	//true: there's no more to it
 void CLEW_ColouredExplosion(const vec3_t org, const vec3_t colour);

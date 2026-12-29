@@ -351,6 +351,13 @@ void V_DriftPitch (playerview_t *pv)
 // don't count small mouse motion
 	if (pv->nodrift)
 	{
+		extern kbutton_t in_mlook;
+		if (in_mlook.state[pv - cl.playerview] & 1)
+		{	//Free look is on: nothing levels the view by itself. The mouse says so in every frame, but a gamepad only while a stick
+			//is pushed: with both let go on the run the view went back to the horizon.
+			pv->driftmove = 0;
+			return;
+		}
 		if (Length(pv->simvel) < 200)
 			pv->driftmove = 0;
 		else
