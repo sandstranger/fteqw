@@ -2937,6 +2937,8 @@ static void Q1BSP_PrepareFrame(model_t *model, refdef_t *refdef, int area, int c
 		if (q1occwalk)
 			R_Occlusion_Begin(model);
 		Q1BSP_RecursiveWorldNode (model->nodes, 0x1f);
+		if (q1occwalk)
+			R_Occlusion_End();
 		q1occwalk = false;
 	}
 	else

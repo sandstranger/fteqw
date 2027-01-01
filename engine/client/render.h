@@ -30,6 +30,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 struct msurface_s;
 //FTESurf: occlusion culling and the view's own faces (client/renderer.c)
 void R_Occlusion_Begin(struct model_s *world);
+void R_Occlusion_End(void);
 void R_Occlusion_Surface(struct msurface_s *surf);
 qboolean R_Occlusion_WalkBoxVisible(const vec3_t mins, const vec3_t maxs);
 qboolean R_Occlusion_BoxVisible(const vec3_t mins, const vec3_t maxs);

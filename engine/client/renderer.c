@@ -4265,27 +4265,35 @@ faces drawn so far hide whole is not walked (R_Occlusion_WalkBoxVisible) - its l
 drawn, the lights whose leaves are all hidden are not lit. After the walk, entities (R_CullEntityBox) and lights
 (gl_shadow.c) are tested against it. Conservative both ways: a cell holds a face's depth only where the face covers the whole
 cell (alone or with the faces it shares its edges with, R_Occlusion_Face), at the cell's farthest point; a box is hidden only
-where every cell under its screen rectangle is nearer than its nearest corner. OCC_W by OCC_H cells over the view, OCC_TS square tiles keep their farthest cell for whole tiles.
+where every cell under its screen rectangle is nearer than its nearest corner. OCC_W by OCC_H cells over the view, in square
+tiles of OCC_TS: a tile covered whole knows its farthest cell.
+Everything is in 1/w: linear over the screen, so a cell costs no division.
 Also the view's own faces (a bit a world face, set as the walk draws one: R_Occlusion_SurfaceVisible) - the realtime lights
-draw only those - and the view's frustum for the shadow casters' test (R_ShadowRegionVisible).*/
-#define OCC_W 256
-#define OCC_H 144
+draw only those - and the view's frustum for the shadow casters' test (R_ShadowRegionVisible).
+
+It is not free: in the open, or in a room of one's own, it hides nothing and the walk takes several times as long. So with
+r_occlusion 1 it is made only while it pays (occ_pay, R_Occlusion_Wanted).*/
+#define OCC_W 128	//(256 by 144 took nearly three times as long and hid no more)
+#define OCC_H 72
 #define OCC_TS 8
 #define OCC_TW (OCC_W/OCC_TS)
 #define OCC_TH (OCC_H/OCC_TS)
 #define OCC_NEAR 1.0f
 #define OCC_MAXV 64
-cvar_t r_occlusion = CVARD("r_occlusion", "1", "Occlusion culling: what the world's nearer faces hide whole (its BSP nodes and their faces, entities, realtime lights and their shadows) is not drawn. A coarse depth buffer made on the CPU as the world is walked front to back.");
-static float occ_z[OCC_W*OCC_H];		//the view depth (clip w) of what covers the cell whole, FLT_MAX where nothing does
-static float occ_tmax[OCC_TW*OCC_TH];	//a tile's farthest cell (once not dirty)
-static qbyte occ_tdirty[OCC_TW*OCC_TH];	//a face drew into it since
-static float occ_acc[OCC_W*OCC_H];			//the farthest depth of the faces that touched the cell so far
-static unsigned short occ_cnt[OCC_W*OCC_H];	//open edges crossing it
-static qbyte occ_claim[OCC_W*OCC_H];			//a face holds its centre
-static int *occ_edgestamp;					//per BSP edge: the walk that last saw it (occ_stamp)...
-static qbyte *occ_edgestate;					//...and how: 1 open (one face in), 2 closed, 3 a third face (open for good)
+#define OCC_MINAREA 16	//a face of fewer cells hides too little for the time it takes: left out (its neighbours' edges stay open)
+cvar_t r_occlusion = CVARD("r_occlusion", "1", "Occlusion culling: what the world's nearer faces hide whole (its BSP nodes and their faces, entities, realtime lights and their shadows) is not drawn. A coarse depth buffer made on the CPU as the world is walked front to back.\n0: never.\n1: only where it saves more time than it takes, found out as you play.\n2: always.");
+#define OCC_COVERED 0x8000u	//a cell's state: covered whole, its occ_inv final
+#define OCC_CLAIM 0x4000u	//a face holds its centre
+#define OCC_TOUCHED 0x2000u	//its occ_inv is set
+#define OCC_OPEN 0x1fffu	//how many open edges cross it
+static unsigned short occ_cell[OCC_W*OCC_H];
+static float occ_inv[OCC_W*OCC_H];			//the least 1/w (the farthest depth) of the faces that touched it
+static qbyte occ_tcovered[OCC_TW*OCC_TH];	//a tile's covered cells, OCC_TS*OCC_TS at the most...
+static float occ_tinv[OCC_TW*OCC_TH];		//...and the least 1/w of them
+static int occ_covered;						//covered cells in all
+static unsigned int *occ_edge;				//per BSP edge: the walk that last saw it (occ_stamp) << 2, and how: 1 open (one face in), 2 closed, 3 a third face (open for good)
 static size_t occ_numedges;
-static int occ_stamp;
+static unsigned int occ_stamp;
 static float occ_vp[16], occ_view[16], occ_proj[16];
 static qboolean occ_on;				//the buffer is being made (or was made) for the view occ_view/occ_proj
 static qboolean occ_known;			//occ_planes and occ_surfvis are that view's
@@ -4297,11 +4305,53 @@ static size_t occ_surfvisbytes;
 static const struct model_s *occ_world;
 extern int host_framecount;
 
+/*Whether it pays. Every OCC_PROBE frames one frame goes the other way (with the buffer while it is off, without it while it is on),
+and is set against the frame before it: the draws that the buffer saved, at OCC_DRAWUS microseconds of the processor's time
+each, against the longer walk. The walk's time is this device's own, so a slow processor is stricter.*/
+#define OCC_PROBE 32
+#define OCC_DRAWUS 20
+static struct
+{
+	qboolean on;		//it pays
+	qboolean thisframe;	//with the buffer
+	qboolean probe;		//this frame goes the other way
+	int frames;			//since the last that did
+	int firstdraw;
+	int draws[2];		//the last frame's without it, and with it
+	double walkstart, walk[2];
+} occ_pay;
+static qboolean R_Occlusion_Wanted(const struct model_s *world, qboolean newframe)
+{
+	int draws = rquant[RQUANT_DRAWS] - occ_pay.firstdraw;
+	if (r_occlusion.ival != 1)
+		return r_occlusion.ival != 0;
+	if (!newframe)
+		return occ_pay.thisframe;	//another player's view: as the first
+	if (occ_world != world || occ_frame != host_framecount-1 || draws < 0)
+	{	//nothing to go by: a new map, back from a menu, the counters began anew
+		if (occ_world != world)
+			occ_pay.on = false;
+		occ_pay.probe = false;
+	}
+	else
+	{
+		occ_pay.draws[occ_pay.thisframe] = draws;
+		if (occ_pay.probe)
+			occ_pay.on = (occ_pay.draws[0] - occ_pay.draws[1]) * OCC_DRAWUS > (occ_pay.walk[1] - occ_pay.walk[0]) * 1000000;
+		occ_pay.probe = !occ_pay.probe && ++occ_pay.frames >= OCC_PROBE;
+		if (occ_pay.probe)
+			occ_pay.frames = 0;
+	}
+	occ_pay.firstdraw = rquant[RQUANT_DRAWS];
+	return occ_pay.thisframe = (occ_pay.probe ? !occ_pay.on : occ_pay.on);
+}
+
 //the primary view's world walk begins (Q1BSP_PrepareFrame)
 void R_Occlusion_Begin(struct model_s *world)
 {
 	size_t bytes = (world->numsurfaces+7)/8;
 	int i;
+	qboolean wanted;
 	occ_on = false;
 	occ_known = qrenderer == QR_OPENGL;	//the GL renderer's (Vulkan's culling stays as it was)
 	if (!occ_known)
@@ -4309,6 +4359,8 @@ void R_Occlusion_Begin(struct model_s *world)
 		occ_world = NULL;
 		return;
 	}
+	wanted = R_Occlusion_Wanted(world, occ_frame != host_framecount);
+	occ_pay.walkstart = Sys_DoubleTime();
 	occ_frame = host_framecount;
 	occ_world = world;
 	memcpy(occ_view, r_refdef.m_view, sizeof(occ_view));
@@ -4321,30 +4373,32 @@ void R_Occlusion_Begin(struct model_s *world)
 		occ_surfvis = BZ_Realloc(occ_surfvis, occ_surfvisbytes);
 	}
 	memset(occ_surfvis, 0, bytes);
-	if (!r_occlusion.ival)
+	if (!wanted)
 		return;
 	Matrix4_Multiply(r_refdef.m_projection_std, r_refdef.m_view, occ_vp);
-	for (i = 0; i < OCC_W*OCC_H; i++)
-		occ_z[i] = FLT_MAX;
-	memset(occ_acc, 0, sizeof(occ_acc));
-	memset(occ_cnt, 0, sizeof(occ_cnt));
-	memset(occ_claim, 0, sizeof(occ_claim));
+	memset(occ_cell, 0, sizeof(occ_cell));
+	memset(occ_tcovered, 0, sizeof(occ_tcovered));
 	for (i = 0; i < OCC_TW*OCC_TH; i++)
-		occ_tmax[i] = FLT_MAX;
-	memset(occ_tdirty, 0, sizeof(occ_tdirty));
+		occ_tinv[i] = FLT_MAX;
+	occ_covered = 0;
 	if ((size_t)world->numedges > occ_numedges)
 	{	//the BSP edges' states (R_Occlusion_Face)
-		occ_edgestamp = BZ_Realloc(occ_edgestamp, sizeof(*occ_edgestamp)*world->numedges);
-		occ_edgestate = BZ_Realloc(occ_edgestate, world->numedges);
-		memset(occ_edgestamp+occ_numedges, 0, sizeof(*occ_edgestamp)*(world->numedges-occ_numedges));
+		occ_edge = BZ_Realloc(occ_edge, sizeof(*occ_edge)*world->numedges);
+		memset(occ_edge+occ_numedges, 0, sizeof(*occ_edge)*(world->numedges-occ_numedges));
 		occ_numedges = world->numedges;
 	}
-	if (++occ_stamp >= 0x7fffffff)
+	if (++occ_stamp >= 0x3fffffff)
 	{
-		memset(occ_edgestamp, 0, sizeof(*occ_edgestamp)*occ_numedges);
+		memset(occ_edge, 0, sizeof(*occ_edge)*occ_numedges);
 		occ_stamp = 1;
 	}
 	occ_on = true;
+}
+//...and has ended
+void R_Occlusion_End(void)
+{
+	if (occ_known)
+		occ_pay.walk[occ_on] = Sys_DoubleTime() - occ_pay.walkstart;
 }
 //this is the view the buffer was made for (not a light's, not a nested view's, not an older frame's)
 static qboolean R_Occlusion_SameView(void)
@@ -4359,88 +4413,87 @@ touched it till then (the later ones are behind it). An edge is open while only 
 faces that share a BSP edge lie on its two sides on the screen, so the cells along a seam close once both faces are in, and the
 union of the faces has no gaps there. A face's own outline, a T-junction, the near plane's cut and an edge whose other face is
 not an occluder stay open: nothing past them is trusted.*/
-static float occ_pa, occ_pb, occ_pc, occ_pk;	//the face's 1/w over the screen, and how much less it gets at a cell's far point
+static float occ_pa, occ_pb, occ_pc;	//the face's 1/w over the screen, at a cell's far point
 
-static void R_Occlusion_Freeze(int i)
+static void R_Occlusion_Cover(int x, int y)
 {
-	occ_z[i] = occ_acc[i];
-	occ_tdirty[(i/OCC_W/OCC_TS)*OCC_TW + (i%OCC_W)/OCC_TS] = 1;
-}
-static void R_Occlusion_Touch(int x, int y, int op)
-{	//a cell the face touches: its depth, and op the open edges crossing it
-	int i = y*OCC_W+x;
-	float d;
-	if (occ_z[i] != FLT_MAX)
-		return;	//covered by what came before
-	d = occ_pa*(x+0.5f) + occ_pb*(y+0.5f) + occ_pc - occ_pk;
-	d = (d > 0) ? 1.0f/d : FLT_MAX;
-	if (d > occ_acc[i])
-		occ_acc[i] = d;
-	occ_cnt[i] += op;
-	if (op < 0 && occ_claim[i] && !occ_cnt[i])
-		R_Occlusion_Freeze(i);
+	int i = y*OCC_W+x, t = (y/OCC_TS)*OCC_TW + x/OCC_TS;
+	occ_cell[i] = OCC_COVERED;
+	occ_tcovered[t]++;
+	occ_tinv[t] = min(occ_tinv[t], occ_inv[i]);
+	occ_covered++;
 }
 static void R_Occlusion_Edge(float x0, float y0, float x1, float y1, int op)
-{	//every cell the segment might cross (with a margin: an open edge's cells must be the same for its +1 and its -1)
+{	//every cell the segment might cross (with a margin), and op the open edges there. An open edge's cells must be the same for its +1 and its -1: the same numbers come in
 	const float e = 0.01f;
-	float dy = y1 - y0, lo = min(y0, y1), hi = max(y0, y1);
-	int y, ya = (int)floor(lo - e), yb = (int)floor(hi + e), x, xa, xb;
-	ya = max(ya, 0);
-	yb = min(yb, OCC_H-1);
-	for (y = ya; y <= yb; y++)
+	float dy = y1 - y0, xlo = min(x0, x1) - e, xhi = max(x0, x1) + e, ylo = min(y0, y1) - e, yhi = max(y0, y1) + e, k, span, at;
+	int y, ya, yb;
+	if (xhi < 0 || xlo >= OCC_W || yhi < 0 || ylo >= OCC_H)
+		return;
+	ya = (ylo > 0) ? (int)ylo : 0;
+	yb = (yhi < OCC_H) ? (int)yhi : OCC_H-1;
+	k = (fabs(dy) < 1e-4f) ? 0 : (x1 - x0) / dy;
+	span = k * (1 + 2*e);
+	at = x0 + k * (ya - e - y0);
+	for (y = ya; y <= yb; y++, at += k)
 	{
-		float ta, tb, xs, xe;
-		if (fabs(dy) < 1e-6f)
-			ta = 0, tb = 1;
-		else
+		float l = xlo, r = xhi, q;
+		int x, xb, i;
+		if (k > 0)
 		{
-			ta = (y - e - y0) / dy;
-			tb = (y + 1 + e - y0) / dy;
-			if (ta > tb)
-			{
-				float t = ta;
-				ta = tb;
-				tb = t;
-			}
-			ta = max(ta, 0);
-			tb = min(tb, 1);
-			if (ta > tb)
-				continue;
+			l = max(l, at - e);
+			r = min(r, at + span + e);
 		}
-		xs = x0 + (x1-x0)*ta;
-		xe = x0 + (x1-x0)*tb;
-		if (xs > xe)
+		else if (k < 0)
 		{
-			float t = xs;
-			xs = xe;
-			xe = t;
+			l = max(l, at + span - e);
+			r = min(r, at + e);
 		}
-		if (xe < -1 || xs > OCC_W+1)
+		else if (fabs(dy) >= 1e-4f)
+		{	//upright
+			l = x0 - e;
+			r = x0 + e;
+		}
+		if (r < 0 || l >= OCC_W)
 			continue;
-		xa = max(0, (int)floor(xs - e));
-		xb = min(OCC_W-1, (int)floor(xe + e));
-		for (x = xa; x <= xb; x++)
-			R_Occlusion_Touch(x, y, op);
+		x = (l > 0) ? (int)l : 0;
+		xb = (r < OCC_W) ? (int)r : OCC_W-1;
+		q = occ_pb*y + occ_pc;
+		for (i = y*OCC_W+x; x <= xb; x++, i++)
+		{
+			unsigned int c = occ_cell[i];
+			float d;
+			if (c & OCC_COVERED)
+				continue;	//by what came before
+			d = max(0, occ_pa*x + q);
+			occ_inv[i] = (c & OCC_TOUCHED) ? min(occ_inv[i], d) : d;
+			c = (c | OCC_TOUCHED) + op;
+			occ_cell[i] = c;
+			if (op < 0 && (c & (OCC_CLAIM|OCC_OPEN)) == OCC_CLAIM)
+				R_Occlusion_Cover(x, y);
+		}
 	}
 }
 static void R_Occlusion_ClipToScreen(const float *c, float *sx, float *sy)
 {
-	*sx = (c[0]/c[3]*0.5f + 0.5f) * OCC_W;
-	*sy = (c[1]/c[3]*0.5f + 0.5f) * OCC_H;
+	float iw = 0.5f / c[3];
+	*sx = (c[0]*iw + 0.5f) * OCC_W;
+	*sy = (c[1]*iw + 0.5f) * OCC_H;
 }
 
 static void R_Occlusion_Face(struct msurface_s *surf, const mesh_t *mesh)
 {
 	float in[OCC_MAXV][4], out[OCC_MAXV][4];
 	float sx[OCC_MAXV], sy[OCC_MAXV], iw[OCC_MAXV];
-	float ea[OCC_MAXV], eb[OCC_MAXV], ec[OCC_MAXV];
+	float ls[OCC_MAXV], li[OCC_MAXV], rs[OCC_MAXV], ri[OCC_MAXV];
 	int eop[OCC_MAXV];
 	float area, best, minx, maxx, miny, maxy;
-	int i, j, k, cn, x, y, x0, x1, y0, y1, bi, n = mesh->numvertexes, pass;
+	int i, j, k, cn, x, y, x0, x1, y0, y1, bi, n = mesh->numvertexes, pass, nl, nr;
 	const int *surfedges = NULL;
+	qboolean cut = false;
 	if (n < 3 || n > OCC_MAXV/2)
 		return;
-	if (surf->numedges == n && occ_world->surfedges && occ_edgestamp && (size_t)occ_world->numedges <= occ_numedges)
+	if (surf->numedges == n && occ_world->surfedges && occ_edge && (size_t)occ_world->numedges <= occ_numedges)
 		surfedges = occ_world->surfedges + surf->firstedge;	//the mesh's corner i is the start of the face's edge i
 	for (i = 0; i < n; i++)
 	{
@@ -4449,11 +4502,16 @@ static void R_Occlusion_Face(struct msurface_s *surf, const mesh_t *mesh)
 		in[i][1] = occ_vp[1]*p[0] + occ_vp[5]*p[1] + occ_vp[9]*p[2] + occ_vp[13];
 		in[i][2] = 0;
 		in[i][3] = occ_vp[3]*p[0] + occ_vp[7]*p[1] + occ_vp[11]*p[2] + occ_vp[15];
+		cut |= in[i][3] < OCC_NEAR;
 	}
-	//the part in front of the near plane, on the screen
-	for (cn = 0, i = 0; i < n; i++)
+	if (!cut)
 	{
-		const float *a = in[i], *b = in[(i+1)%n];
+		cn = n;
+		memcpy(out, in, sizeof(in[0])*n);
+	}
+	else for (cn = 0, i = 0; i < n; i++)
+	{	//the part in front of the near plane, on the screen
+		const float *a = in[i], *b = in[(i+1 == n) ? 0 : i+1];
 		qboolean ain = a[3] >= OCC_NEAR, bin = b[3] >= OCC_NEAR;
 		if (ain)
 			memcpy(out[cn++], a, sizeof(float)*4);
@@ -4481,11 +4539,24 @@ static void R_Occlusion_Face(struct msurface_s *surf, const mesh_t *mesh)
 		return;	//off the screen (its edges stay open: they cross nothing of it)
 	for (area = 0, i = 0; i < cn; i++)
 	{
-		j = (i+1)%cn;
+		j = (i+1 == cn) ? 0 : i+1;
 		area += sx[i]*sy[j] - sx[j]*sy[i];
 	}
-	if (fabs(area) < 1e-3f)
-		return;	//edge on
+	if (fabs(area) < 2*OCC_MINAREA)
+		return;	//small, or edge on
+	x0 = (minx > 1) ? (int)minx - 1 : 0;
+	y0 = (miny > 1) ? (int)miny - 1 : 0;
+	x1 = (maxx < OCC_W-1) ? (int)maxx + 1 : OCC_W-1;
+	y1 = (maxy < OCC_H-1) ? (int)maxy + 1 : OCC_H-1;
+	for (y = y0/OCC_TS; y <= y1/OCC_TS; y++)
+	{
+		for (x = x0/OCC_TS; x <= x1/OCC_TS && occ_tcovered[y*OCC_TW+x] == OCC_TS*OCC_TS; x++)
+			;
+		if (x <= x1/OCC_TS)
+			break;
+	}
+	if (y > y1/OCC_TS)
+		return;	//behind what came before: it would change nothing
 	//1/w is linear on the screen: its plane through the largest of the fan's triangles
 	for (bi = 1, best = -1, i = 1; i+1 < cn; i++)
 	{
@@ -4502,10 +4573,10 @@ static void R_Occlusion_Face(struct msurface_s *surf, const mesh_t *mesh)
 		float d = x1_*y2_ - x2_*y1_;
 		if (fabs(d) < 1e-6f)
 			return;
-		occ_pa = (z1*y2_ - z2*y1_) / d;
-		occ_pb = (x1_*z2 - x2_*z1) / d;
-		occ_pc = iw[0] - occ_pa*sx[0] - occ_pb*sy[0];
-		occ_pk = 0.5f * (fabs(occ_pa) + fabs(occ_pb));
+		d = 1 / d;
+		occ_pa = (z1*y2_ - z2*y1_) * d;
+		occ_pb = (x1_*z2 - x2_*z1) * d;
+		occ_pc = iw[0] - occ_pa*(sx[0]-0.5f) - occ_pb*(sy[0]-0.5f) - 0.5f*(fabs(occ_pa) + fabs(occ_pb));	//(x and y are a cell's, its centre half a cell on)
 	}
 
 	//the edges: which open, which close, which stay open
@@ -4514,20 +4585,19 @@ static void R_Occlusion_Face(struct msurface_s *surf, const mesh_t *mesh)
 		int ed = surfedges ? abs(surfedges[i]) : 0;
 		if (!surfedges || ed <= 0 || ed >= occ_world->numedges)
 			eop[i] = 1;	//not a BSP edge we know: its outline
-		else if (occ_edgestamp[ed] != occ_stamp)
+		else if (occ_edge[ed]>>2 != occ_stamp)
 		{
-			occ_edgestamp[ed] = occ_stamp;
-			occ_edgestate[ed] = 1;
+			occ_edge[ed] = occ_stamp<<2 | 1;
 			eop[i] = 1;
 		}
-		else if (occ_edgestate[ed] == 1)
+		else if ((occ_edge[ed] & 3) == 1)
 		{
-			occ_edgestate[ed] = 2;
+			occ_edge[ed] = occ_stamp<<2 | 2;
 			eop[i] = -1;
 		}
 		else
 		{
-			occ_edgestate[ed] = 3;
+			occ_edge[ed] = occ_stamp<<2 | 3;
 			eop[i] = 1;
 		}
 	}
@@ -4535,57 +4605,58 @@ static void R_Occlusion_Face(struct msurface_s *surf, const mesh_t *mesh)
 	for (pass = 0; pass < 3; pass++)
 	{
 		if (pass == 1)
-		{	//the face's cells by their centres (the screen polygon's own edges, no inset: the outline is open)
-			for (i = 0; i < cn; i++)
+		{	//the face's cells by their centres (the screen polygon's own edges, no inset: the outline is open). Each edge is a line x = slope*y + at, on the left or on the right
+			float ylo = miny - 0.5f, yhi = maxy - 0.5f;
+			for (nl = nr = 0, i = 0; i < cn; i++)
 			{
-				j = (i+1)%cn;
-				ea[i] = sy[i] - sy[j];
-				eb[i] = sx[j] - sx[i];
-				ec[i] = sx[i]*sy[j] - sx[j]*sy[i];
+				float ey, m;
+				j = (i+1 == cn) ? 0 : i+1;
+				ey = sy[i] - sy[j];
 				if (area < 0)
+					ey = -ey;
+				if (fabs(ey) < 1e-6f)
+					continue;	//(level: the rows end there)
+				m = (sx[j] - sx[i]) / (sy[j] - sy[i]);
+				if (ey > 0)
 				{
-					ea[i] = -ea[i];
-					eb[i] = -eb[i];
-					ec[i] = -ec[i];
+					ls[nl] = m;
+					li[nl++] = sx[i] - m*(sy[i] - 0.5f) - 0.5f;
+				}
+				else
+				{
+					rs[nr] = m;
+					ri[nr++] = sx[i] - m*(sy[i] - 0.5f) - 0.5f;
 				}
 			}
-			y0 = max(0, (int)floor(miny));
-			y1 = min(OCC_H-1, (int)ceil(maxy));
-			x0 = max(0, (int)floor(minx));
-			x1 = min(OCC_W-1, (int)ceil(maxx));
+			if (!nl || !nr)
+				continue;
+			y0 = (ylo > 0) ? (int)ylo + (ylo > (int)ylo) : 0;
+			y1 = (yhi < OCC_H-1) ? ((yhi < 0) ? -1 : (int)yhi) : OCC_H-1;
 			for (y = y0; y <= y1; y++)
 			{
-				float cy = y + 0.5f, L = -FLT_MAX, R = FLT_MAX;
-				int xs, xe;
-				for (i = 0; i < cn; i++)
-				{
-					float rhs = -eb[i]*cy - ec[i];	//ea*cx >= rhs
-					if (ea[i] > 1e-6f)
-						L = max(L, rhs/ea[i]);
-					else if (ea[i] < -1e-6f)
-						R = min(R, rhs/ea[i]);
-					else if (rhs > 0)
-						break;
-				}
-				if (i < cn || L > R)
+				float L = 0, R = OCC_W-1, q;
+				unsigned int c;
+				for (i = 0; i < nl; i++)
+					L = max(L, ls[i]*y + li[i]);
+				for (i = 0; i < nr; i++)
+					R = min(R, rs[i]*y + ri[i]);
+				if (L > R)
 					continue;
-				xs = (L <= -FLT_MAX) ? x0 : (int)ceil(L - 0.5f);
-				xe = (R >= FLT_MAX) ? x1 : (int)floor(R - 0.5f);
-				xs = max(xs, x0);
-				xe = min(xe, x1);
-				for (x = xs; x <= xe; x++)
+				x = (int)L;
+				x += x < L;
+				k = (int)R;
+				q = occ_pb*y + occ_pc;
+				for (i = y*OCC_W+x; x <= k; x++, i++)
 				{
-					int c = y*OCC_W+x;
 					float d;
-					if (occ_z[c] != FLT_MAX)
+					c = occ_cell[i];
+					if (c & OCC_COVERED)
 						continue;
-					d = occ_pa*(x+0.5f) + occ_pb*cy + occ_pc - occ_pk;
-					d = (d > 0) ? 1.0f/d : FLT_MAX;
-					if (d > occ_acc[c])
-						occ_acc[c] = d;
-					occ_claim[c] = 1;
-					if (!occ_cnt[c])
-						R_Occlusion_Freeze(c);
+					d = max(0, occ_pa*x + q);
+					occ_inv[i] = (c & OCC_TOUCHED) ? min(occ_inv[i], d) : d;
+					occ_cell[i] = c | OCC_TOUCHED|OCC_CLAIM;
+					if (!(c & OCC_OPEN))
+						R_Occlusion_Cover(x, y);
 				}
 			}
 			continue;
@@ -4597,7 +4668,7 @@ static void R_Occlusion_Face(struct msurface_s *surf, const mesh_t *mesh)
 			if ((pass == 0) != (eop[i] > 0))
 				continue;
 			a = in[i];
-			b = in[(i+1)%n];
+			b = in[(i+1 == n) ? 0 : i+1];
 			if (surfedges && surfedges[i] <= 0)
 			{
 				const float *t = a;
@@ -4606,31 +4677,26 @@ static void R_Occlusion_Face(struct msurface_s *surf, const mesh_t *mesh)
 			}
 			if (a[3] < OCC_NEAR && b[3] < OCC_NEAR)
 				continue;
-			memcpy(ca, a, sizeof(ca));
-			memcpy(cb, b, sizeof(cb));
-			if (ca[3] < OCC_NEAR)
+			if (a[3] < OCC_NEAR || b[3] < OCC_NEAR)
 			{
-				float f = (OCC_NEAR - a[3]) / (b[3] - a[3]);
+				float f = (OCC_NEAR - a[3]) / (b[3] - a[3]), *c = (a[3] < OCC_NEAR) ? ca : cb;
+				memcpy(ca, a, sizeof(ca));
+				memcpy(cb, b, sizeof(cb));
 				for (k = 0; k < 4; k++)
-					ca[k] = a[k] + (b[k]-a[k])*f;
-				ca[3] = OCC_NEAR;
+					c[k] = a[k] + (b[k]-a[k])*f;
+				c[3] = OCC_NEAR;
+				a = ca;
+				b = cb;
 			}
-			else if (cb[3] < OCC_NEAR)
-			{
-				float f = (OCC_NEAR - a[3]) / (b[3] - a[3]);
-				for (k = 0; k < 4; k++)
-					cb[k] = a[k] + (b[k]-a[k])*f;
-				cb[3] = OCC_NEAR;
-			}
-			R_Occlusion_ClipToScreen(ca, &ax, &ay);
-			R_Occlusion_ClipToScreen(cb, &bx, &by);
+			R_Occlusion_ClipToScreen(a, &ax, &ay);
+			R_Occlusion_ClipToScreen(b, &bx, &by);
 			R_Occlusion_Edge(ax, ay, bx, by, eop[i]);
 		}
-		if (pass == 0)
+		if (pass == 0 && cut)
 		{	//the near plane's cut: open for good
 			for (i = 0; i < cn; i++)
 			{
-				j = (i+1)%cn;
+				j = (i+1 == cn) ? 0 : i+1;
 				if (out[i][3] == OCC_NEAR && out[j][3] == OCC_NEAR)
 					R_Occlusion_Edge(sx[i], sy[i], sx[j], sy[j], 1);
 			}
@@ -4666,53 +4732,108 @@ void R_Occlusion_Surface(struct msurface_s *surf)
 	R_Occlusion_Face(surf, mesh);
 }
 
+#define OCC_NEARBOX 1
+//a box that reaches behind the near plane, but not around the eye: the screen's rectangle and the nearest depth of the part that is in the view. false: none is
+static qboolean R_Occlusion_BoxInView(const float corner[8][3], float *minw, float *minx, float *maxx, float *miny, float *maxy)
+{
+	static const qbyte side[6][4] = {{0,1,3,2},{4,5,7,6},{0,1,5,4},{2,3,7,6},{0,2,6,4},{1,3,7,5}};
+	qboolean any = false;
+	int f, pl, i, n, o;
+	for (f = 0; f < 6; f++)
+	{
+		float v[2][12][3], (*a)[3] = v[0], (*b)[3] = v[1], (*t)[3];
+		for (n = 0; n < 4; n++)
+			VectorCopy(corner[side[f][n]], a[n]);
+		for (pl = 0; pl < 5 && n; pl++)
+		{	//the near plane, left, right, bottom, top
+			#define OCC_DIST(p) ((pl == 0) ? (p)[2]-OCC_NEAR : (pl == 1) ? (p)[2]+(p)[0] : (pl == 2) ? (p)[2]-(p)[0] : (pl == 3) ? (p)[2]+(p)[1] : (p)[2]-(p)[1])
+			for (o = 0, i = 0; i < n; i++)
+			{
+				const float *p = a[i], *q = a[(i+1 == n) ? 0 : i+1];
+				float dp = OCC_DIST(p), dq = OCC_DIST(q);
+				if (dp >= 0)
+				{
+					VectorCopy(p, b[o]);
+					o++;
+				}
+				if ((dp >= 0) != (dq >= 0))
+				{
+					float w = dp / (dp - dq);
+					VectorInterpolate(p, w, q, b[o]);
+					o++;
+				}
+			}
+			#undef OCC_DIST
+			t = a;	a = b;	b = t;
+			n = o;
+		}
+		for (i = 0; i < n; i++)
+		{
+			float iw = 0.5f / a[i][2], x = (a[i][0]*iw + 0.5f) * OCC_W, y = (a[i][1]*iw + 0.5f) * OCC_H;
+			*minw = min(*minw, a[i][2]);
+			*minx = min(*minx, x);	*maxx = max(*maxx, x);
+			*miny = min(*miny, y);	*maxy = max(*maxy, y);
+			any = true;
+		}
+	}
+	return any;
+}
 static qboolean R_Occlusion_Test(const vec3_t mins, const vec3_t maxs)
 {
-	float minw = FLT_MAX, minx = FLT_MAX, maxx = -FLT_MAX, miny = FLT_MAX, maxy = -FLT_MAX;
-	int i, x, y, x0, x1, y0, y1, tx, ty;
+	float minw = FLT_MAX, minx = FLT_MAX, maxx = -FLT_MAX, miny = FLT_MAX, maxy = -FLT_MAX, lim, c[8][3];
+	int i, x, y, x0, x1, y0, y1, tx, ty, behind = 0;
+	if (!occ_covered)
+		return true;
 	for (i = 0; i < 8; i++)
 	{
-		float p[3], c[4];
+		float p[3];
 		p[0] = (i&1)?maxs[0]:mins[0];
 		p[1] = (i&2)?maxs[1]:mins[1];
 		p[2] = (i&4)?maxs[2]:mins[2];
-		c[0] = occ_vp[0]*p[0] + occ_vp[4]*p[1] + occ_vp[8]*p[2] + occ_vp[12];
-		c[1] = occ_vp[1]*p[0] + occ_vp[5]*p[1] + occ_vp[9]*p[2] + occ_vp[13];
-		c[3] = occ_vp[3]*p[0] + occ_vp[7]*p[1] + occ_vp[11]*p[2] + occ_vp[15];
-		if (c[3] < OCC_NEAR)
-			return true;	//reaches the eye
-		minw = min(minw, c[3]);
-		c[0] = (c[0]/c[3]*0.5f + 0.5f) * OCC_W;
-		c[1] = (c[1]/c[3]*0.5f + 0.5f) * OCC_H;
-		minx = min(minx, c[0]);	maxx = max(maxx, c[0]);
-		miny = min(miny, c[1]);	maxy = max(maxy, c[1]);
+		c[i][0] = occ_vp[0]*p[0] + occ_vp[4]*p[1] + occ_vp[8]*p[2] + occ_vp[12];
+		c[i][1] = occ_vp[1]*p[0] + occ_vp[5]*p[1] + occ_vp[9]*p[2] + occ_vp[13];
+		c[i][2] = occ_vp[3]*p[0] + occ_vp[7]*p[1] + occ_vp[11]*p[2] + occ_vp[15];
+		behind += c[i][2] < OCC_NEAR;
+		minw = min(minw, c[i][2]);
 	}
-	x0 = (int)floor(minx) - 1;	x1 = (int)ceil(maxx) + 1;
-	y0 = (int)floor(miny) - 1;	y1 = (int)ceil(maxy) + 1;
-	x0 = max(x0, 0);	y0 = max(y0, 0);
-	x1 = min(x1, OCC_W-1);	y1 = min(y1, OCC_H-1);
-	if (x0 > x1 || y0 > y1)
+	if (!behind)
+	{
+		for (i = 0; i < 8; i++)
+		{
+			float iw = 0.5f / c[i][2], sx = (c[i][0]*iw + 0.5f) * OCC_W, sy = (c[i][1]*iw + 0.5f) * OCC_H;
+			minx = min(minx, sx);	maxx = max(maxx, sx);
+			miny = min(miny, sy);	maxy = max(maxy, sy);
+		}
+	}
+	else
+	{
+		if (!OCC_NEARBOX || behind == 8)
+			return true;
+		for (i = 0; i < 3; i++)
+			if (r_origin[i] < mins[i]-2 || r_origin[i] > maxs[i]+2)
+				break;
+		minw = FLT_MAX;
+		if (i == 3 || !R_Occlusion_BoxInView(c, &minw, &minx, &maxx, &miny, &maxy))
+			return true;	//around the eye, or out of the view: the frustum's to say
+	}
+	if (maxx < -1 || minx > OCC_W+1 || maxy < -1 || miny > OCC_H+1)
 		return true;	//off the buffer: the frustum's to say
+	x0 = (minx > 2) ? (int)minx - 1 : 0;	x1 = (maxx < OCC_W-2) ? (int)maxx + 2 : OCC_W-1;
+	y0 = (miny > 2) ? (int)miny - 1 : 0;	y1 = (maxy < OCC_H-2) ? (int)maxy + 2 : OCC_H-1;
+	lim = 1.00001f / minw;
 	for (ty = y0/OCC_TS; ty <= y1/OCC_TS; ty++)
 		for (tx = x0/OCC_TS; tx <= x1/OCC_TS; tx++)
 		{
-			int cx0 = tx*OCC_TS, cx1 = cx0+OCC_TS-1, cy0 = ty*OCC_TS, cy1 = cy0+OCC_TS-1;
-			if (occ_tdirty[ty*OCC_TW+tx])
-			{
-				float m = 0;
-				for (y = cy0; y <= cy1; y++)
-					for (x = cx0; x <= cx1; x++)
-						m = max(m, occ_z[y*OCC_W+x]);
-				occ_tmax[ty*OCC_TW+tx] = m;
-				occ_tdirty[ty*OCC_TW+tx] = 0;
-			}
-			if (occ_tmax[ty*OCC_TW+tx] < minw)
+			int t = ty*OCC_TW+tx, cx0 = tx*OCC_TS, cx1 = cx0+OCC_TS-1, cy0 = ty*OCC_TS, cy1 = cy0+OCC_TS-1;
+			if (occ_tcovered[t] == OCC_TS*OCC_TS && occ_tinv[t] > lim)
 				continue;	//the whole tile is nearer
+			if (!occ_tcovered[t])
+				return true;
 			cx0 = max(cx0, x0);	cx1 = min(cx1, x1);
 			cy0 = max(cy0, y0);	cy1 = min(cy1, y1);
 			for (y = cy0; y <= cy1; y++)
 				for (x = cx0; x <= cx1; x++)
-					if (occ_z[y*OCC_W+x] >= minw)
+					if (!(occ_cell[y*OCC_W+x] & OCC_COVERED) || occ_inv[y*OCC_W+x] <= lim)
 						return true;
 		}
 	RQuantAdd(RQUANT_OCCLUDED, 1);
