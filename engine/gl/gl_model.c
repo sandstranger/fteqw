@@ -2109,7 +2109,7 @@ static const char *Mod_RemapBuggyTexture(const char *name, const qbyte *data, un
 cvar_t r_hidetextures = CVARFD("r_hidetextures", "", CVAR_ARCHIVE|CVAR_SHADERSYSTEM, "Comma-separated list of BSP texture names to not draw, e.g. \"nodraw,clip_side\". Applies to world faces and brush entities alike. Names are matched whole and case-insensitively; use the `surf_info` command to read the name off the surface under your crosshair. Empty = draw everything (default).");
 
 //nettest: GoldSrc alpha-tests a '{'-masked texture ONLY when the surface belongs to an
-//ENTITY whose Render Mode is Solid (kRenderTransAlpha).  On a WORLD brush the engine
+//ENTITY whose Render Mode is Solid.  On a WORLD brush the engine
 //draws palette index 255 as its literal colour - pure blue (0,0,255) in every sample in
 //this corpus - which is exactly why every mapping guide tells you to tie a '{' brush to
 //a func_wall/func_illusionary before it will go see-through.

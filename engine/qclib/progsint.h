@@ -102,6 +102,7 @@ typedef struct
 	int				pushed;
 	prclocks_t		timestamp;
 	prclocks_t		excluded;	//FTESurf Patch 800: profile_excluded when this frame was entered
+	void			*ret;	//FTESurf Patch 2936: where its machine code goes on (pr_jit64.c); NULL when C entered it
 } prstack_t;
 
 #if defined(QCGC) && defined(MULTITHREAD)
@@ -115,12 +116,29 @@ typedef struct
 typedef struct
 {
 	unsigned int size;			//size of the data.
+	unsigned int named;			//FTESurf Patch 3030: a stringindex_t may hold its hash (PR_FindStringField)
 	char value[4];				//contents of the tempstring (or really any binary data - but not tempstring references because we don't mark these!).
 } tempstr_t;
 
 //FIXME: the defines hidden inside this structure are evil.
+/*FTESurf Patch 3030: what find() saw in one text field of every entity the last time it looked. handle is the field's own
+  value; while it is still that, hash is its text's. Any other handle is read again, so whoever writes the field need not say so.*/
+typedef struct
+{
+	unsigned int field, gen, max, used;	//gen: prinst.stringgen when the hashes were taken
+	struct stringseen_s
+	{
+		const string_t *at;	//the field itself; NULL: look the entity up
+		string_t handle;
+		unsigned int hash;
+	} *seen;				//max of them
+} stringindex_t;
+#define STRINGINDEXES 8		//fields; the least recently used one goes
 typedef struct prinst_s
  {
+	stringindex_t stringindex[STRINGINDEXES];
+	unsigned int stringgen;	//moves whenever a temp string's number can come to mean another text
+	unsigned int stringused;
 	//temp strings are GCed, and can be created by engine, builtins, or just by ent parsing code.
 	tempstr_t **tempstrings;
 	unsigned int maxtempstrings;
@@ -202,6 +220,8 @@ typedef struct prinst_s
 	prclocks_t profile_exclstart;	//when the open window last (re)started
 	int profile_excldepth;			//pr_depth it was opened at, plus one; 0 = none open
 	int profile_exclnest;
+	struct jit64_s *jit64;	//FTESurf Patch 2936: machine code for progs 0 (pr_jit64.c)
+	pbool jit64tried;
 	mfunction_t	*pr_xfunction;	//active function
 	int pr_xstatement;			//active statement
 
@@ -591,6 +611,7 @@ extern pvec3_t pvec3_origin;
 struct qcthread_s *PDECL PR_ForkStack	(pubprogfuncs_t *progfuncs);
 void PDECL PR_ResumeThread			(pubprogfuncs_t *progfuncs, struct qcthread_s *thread);
 void	PDECL PR_AbortStack			(pubprogfuncs_t *progfuncs);
+void	PR_FreeJit64				(progfuncs_t *progfuncs);
 void	PDECL PR_ProfileExclude		(pubprogfuncs_t *progfuncs, pbool begin);	//FTESurf Patch 800
 pbool	PDECL PR_GetBuiltinCallInfo	(pubprogfuncs_t *ppf, int *builtinnum, char *function, size_t sizeoffunction);
 

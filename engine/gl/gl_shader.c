@@ -99,7 +99,11 @@ cvar_t r_glsl_warm = CVARFD("r_glsl_warm", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
 #define GLSLWARM_SEED "glsl/warmseed.txt"	//FTESurf Patch 1282: the release's starter list, read beside this PC's
 #define GLSLWARM_MAX 65536					//permutations kept, all programs together
 cvar_t r_mapready_routeprepare = CVARFD("r_mapready_routeprepare", "18", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Seconds (0 to 20) spent preparing a map's graphics effects behind the loading screen. 0 skips it.");
+#ifdef ANDROID	//the linked programs are kept on disk (gl_shadercache.c): a longer wait at a first visit gains nothing
 cvar_t r_mapready_predict = CVARFD("r_mapready_predict", "4", CVAR_ARCHIVE, "Extra seconds (0 to 10) at map start to prepare graphics effects ahead of time and avoid stutter. 0 skips it.");
+#else
+cvar_t r_mapready_predict = CVARFD("r_mapready_predict", "10", CVAR_ARCHIVE, "Extra seconds (0 to 10) at map start to prepare graphics effects ahead of time and avoid stutter. 0 skips it.");
+#endif
 cvar_t r_mapready_budget = CVARFD("r_mapready_budget", "6", CVAR_ARCHIVE, "Seconds (0 to 10) at map start to load models, images and shaders so play is smooth.");
 static struct
 {
@@ -460,7 +464,7 @@ void GLSLWarm_Save(void)
 	else
 		glslwarm_dirty = false;
 }
-cvar_t r_halfrate = CVARFD("r_halfrate", "0", CVAR_ARCHIVE|CVAR_SHADERSYSTEM, "Use half-rate shading (where supported by gpu).");
+cvar_t r_halfrate = CVARFD("r_halfrate", "0", CVAR_ARCHIVE|CVAR_SHADERSYSTEM, "1 shades the walls, props and water of Source maps once for every four pixels: faster, their textures a little softer. Edges, fences, text and menus stay sharp. Needs Vulkan and a card that can do it.");
 
 extern cvar_t r_glsl_offsetmapping_reliefmapping;
 extern cvar_t r_drawflat;
@@ -3401,9 +3405,12 @@ void Shader_UnloadProg(program_t *prog)
 
 	Z_Free(prog);
 }
+unsigned int shader_genericepoch = 1;	//FTESurf Patch 2940
 static void Shader_FlushGenerics(void)
 {
 	sgeneric_t *g;
+	if (!++shader_genericepoch)
+		shader_genericepoch = 1;
 	while (sgenerics)
 	{
 		g = sgenerics;
@@ -4412,7 +4419,7 @@ static shaderkey_t shaderkeys[] =
 //	{"lpp_light",			Shader_Deferredlight,		"fte"},	//(sort = prelight)
 	{"affine",				Shader_Affine,				"fte"},	//some hardware is horribly slow, and can benefit from certain hints.
 	{"fullrate",			Shader_FullRate,			"fte"},	//blocks half-rate shading on this surface.
-	{"wireframe",			Shader_Wireframe,			"fte"},	//FTESurf Patch 780: Source's MATERIAL_VAR_WIREFRAME (GL only)
+	{"wireframe",			Shader_Wireframe,			"fte"},	//FTESurf Patch 780: triangles as lines, for Source's Wireframe (GL only)
 	{"reflectnoentities",	Shader_ReflectNoEntities,	"fte"},	//FTESurf Patch 868: fte_reflectnoentities
 	{"waterlod",			Shader_WaterLod,			"fte"},	//FTESurf Patch 1729: fte_waterlod
 	{"materialnofog",		Shader_MaterialNoFog,		"fte"},
@@ -7879,6 +7886,25 @@ static void Shader_Programify (parsestate_t *ps)
 	}
 }
 
+//FTESurf Patch 3025: what r_halfrate shades once per 2x2 pixels: the materials that cost the most and change the least from
+//one pixel to the next. It was everything but text: the menus, the HUD and every full screen effect too, so the whole
+//picture went coarse. Holes (fences, leaves) stay sharp, their outline is made by the shader.
+static qboolean Shader_HalfRatePass (const shader_t *s, const shaderpass_t *pass)
+{
+	static const char *const progs[] = {"vmt/lightmapped", "vmt/transition", "vmt/vertexlit", "vmt/water", "vmt/wateranim"};
+	const program_t *p = s->prog ? s->prog : pass->prog;
+	size_t i, len;
+	if (!p || !p->name || (s->usageflags & SUF_2D) || (pass->shaderbits & SBITS_ATEST_BITS) || strstr(p->name, "#MASK"))
+		return false;
+	for (i = 0; i < countof(progs); i++)
+	{
+		len = strlen(progs[i]);
+		if (!Q_strncasecmp(p->name, progs[i], len) && (!p->name[len] || p->name[len] == '#'))
+			return true;
+	}
+	return false;
+}
+
 static void Shader_Finish (parsestate_t *ps)
 {
 	shader_t *s = ps->s;
@@ -8564,12 +8590,10 @@ done:;
 		}
 	}
 
-	if (!r_halfrate.ival)
+	for (i = 0; i < s->numpasses; i++)
 	{
-		for (i = 0; i < s->numpasses; i++)
-		{
+		if (!r_halfrate.ival || !Shader_HalfRatePass(s, &s->passes[i]))
 			s->passes[i].shaderbits |= SBITS_MISC_FULLRATE;
-		}
 	}
 }
 /*

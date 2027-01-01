@@ -1,7 +1,7 @@
 !!ver 110
 !!samps img=0
 //Source's SpriteCard with $addself (FTESurf Patch 2912): the texture premultiplied by its alpha and the
-//particle's, times $overbrightfactor, then added to itself (spritecard_ps2x's ADDSELF), drawn ONE /
+//particle's, times $overbrightfactor, then added to itself, drawn ONE /
 //ONE_MINUS_SRC_ALPHA with no fog. Source sums that in linear light; this writes the sum's own encoding and
 //the destination factor that is exact on black and on a 0.6 grey, as ftesurf_flame does (cl_emit.qc).
 #ifndef OB

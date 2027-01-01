@@ -140,7 +140,7 @@ static float R_SourceBloomGain(void)
 		scale = 1;
 		lastframe = -1;
 	}
-	// GetBloomAmount: ease the controller by 5% per frame, not once per eye.
+	// Ease towards the map's strength by 5% per frame, not once per eye.
 	if (lastframe != host_framecount)
 	{
 		lastframe = host_framecount;

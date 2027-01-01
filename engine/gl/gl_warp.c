@@ -532,7 +532,7 @@ static qboolean R_SkyCameraOrigin(vec3_t out)
 
 int r_skyroomlevel = -1;	//FTESurf Patch 1018: the recursion level the 3D sky room is drawing at, else -1
 /*
-FTESurf Patch 1192: Source draws its whole 2D box behind the 3D sky (R_DrawSkyBox), not only
+FTESurf Patch 1192: Source draws its whole 2D box behind the 3D sky, not only
 where the sky room's own sky faces drew.  surf_olivia's sky camera stands in an area holding
 the lower box; the sky ceiling is another area of the same cluster, which the sky pass never
 enables, so the hub showed the clear colour where the sky should be.
@@ -618,9 +618,9 @@ qboolean R_DrawSkyroom(shader_t *skyshader)
 		  them could work.
 
 		  The constant was standing in for a real quantity: Source divides 3D
-		  skybox fog distances by the sky_camera scale (viewrender.cpp
-		  Enable3dSkyboxFog -- scale = 1/m_skybox3d.scale, then
-		  FogStart(GetSkyboxFogStart()*scale)).  FTE's skyroom renders the small
+		  skybox fog distances by the sky_camera scale, the one
+		  where the fog begins and the one where it is full
+		  alike.  FTE's skyroom renders the small
 		  geometry at true size and only moves the camera, so the same division
 		  is needed -- but the gamecode is what knows the scale, so the gamecode
 		  does it when it emits `skyroomfog` and the engine stops guessing 64.
@@ -645,7 +645,7 @@ qboolean R_DrawSkyroom(shader_t *skyshader)
 		VectorCopy(sky, r_refdef.pvsorigin);
 
 		/* FTESurf Patch 880: Source draws the 3D sky with the sky camera's own vis and area alone,
-		   wherever the scaled eye lands (viewrender.cpp:4627-4630, 4675). From the eye, a view
+		   wherever the scaled eye lands. From the eye, a view
 		   past the room's walls was in solid -- cluster -1, area 0, the whole map from the sky
 		   (surf_tendies save 5: no sky, 426 draws, 4.5 ms; save 6, 36 units lower, 46). */
 		if (cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) && cl.worldmodel->funcs.InfoForPoint)

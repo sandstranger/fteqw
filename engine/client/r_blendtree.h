@@ -36,6 +36,9 @@ extern unsigned int r_batchgeneration;	//gl_model.c
 static cvar_t r_blendtree = CVARFD("r_blendtree", "1", CVAR_ARCHIVE, "Draws glass, see-through walls, zones, trails and effects in one correct back-to-front order, from any angle. 1 on, 0 the old order. Needs r_blendsort 1.");
 static cvar_t r_blendtree_merge = CVARD("r_blendtree_merge", "1", "Debug: r_blendtree joins draws of one material when nothing between them overlaps. 0 off, 1 glass and moving things, 2 everything.");
 static cvar_t r_blendtree_copies = CVARFD("r_blendtree_copies", "12", CVAR_ARCHIVE, "How many panes of bending glass a view may show other glass behind them, the largest on screen first. The rest bend what the pane before them saw. Each costs a little of the graphics card. 0: all.");
+static cvar_t r_blendtree_models = CVARD("r_blendtree_models", "1", "Debug: r_blendtree knows how much of the screen a see-through model covers, so glass before and behind it copies only that part. 0: all of the screen.");
+static cvar_t r_blendtree_sheets = CVARD("r_blendtree_sheets", "1", "Debug: r_blendtree knows how much of the screen glass and water that are not flat cover, and parts of one sheet share a screen copy. 0: each takes one of the whole screen.");
+static cvar_t r_blendtree_solids = CVARD("r_blendtree_solids", "1", "Debug: r_blendtree knows which faces belong to one piece of glass, and they share a screen copy: glass bends what is behind it once, not again at its far side. 0: a face bends what the one behind it already bent.");
 static cvar_t r_blendtree_check = CVARD("r_blendtree_check", "0", "Debug: r_blendtree looks at every pair of flat see-through things that overlap on screen and counts those drawn in the wrong order (r_blendtree_info), except moving ones among themselves. Slow.");
 static cvar_t r_blendtree_things = CVARD("r_blendtree_things", "1", "Debug: r_blendtree also places moving things (models, zones, trails). 0 draws them after the map's see-through faces.");
 
@@ -65,6 +68,8 @@ typedef struct
 	vec3_t	mid;		//a sphere round it
 	float	radius;
 	qboolean whole;	//not flat: see btpoly_t
+	int		sheet;	//glass that is not flat and shares edges with more of its material: all of it has one number. 0: none
+	int		solid, plane;	//flat glass: the piece of glass it is a side of, and the plane it is in with this side out. 0: not known
 	qboolean away;	//it faces the back of its node's plane
 } btpiece_t;
 typedef struct
@@ -100,6 +105,8 @@ static struct
 	btface_t *faces; int numfaces;
 	btsource_t *sources; int numsources;
 	int		*hash; unsigned int hashmask;
+	struct btside_s {int plane; struct btside_s *next;} **solids; int numsolids, numplanes;	//Patch 3032: the planes each piece of glass has a side in
+	unsigned int *solidskip, *planeskip, *sideskip, skip;	//BT_JoinStart
 	int		splits, depth;
 	double	buildtime;
 } bt;
@@ -730,6 +737,262 @@ static int BT_MapOrder(const void *a, const void *b)
 		return (!t || (s && s < t)) ? -1 : 1;
 	return i - j;
 }
+/*FTESurf Patch 2942: the parts of a curved sheet of glass (a waterfall's displacements) that meet edge to edge. They are
+  sorted by their centres, so no order of theirs is right from everywhere, and each took a screen copy to bend the last.*/
+static qboolean BT_Meet(const btpiece_t *a, const btpiece_t *b)
+{	//two corners in the same places
+	const btpiece_t *p[2] = {a, b};
+	vec3_t mins[2], maxs[2], met = {0};
+	int i, j, k, n[2], found = 0;
+	const vec3_t *edge[2][64];
+	for (i = 0; i < 2; i++)
+	{
+		ClearBounds(mins[i], maxs[i]);
+		for (j = 0; j < p[i]->mesh->numvertexes; j++)
+			AddPointToBounds(p[i]->world[j], mins[i], maxs[i]);
+	}
+	for (i = 0; i < 2; i++)
+		for (j = 0, n[i] = 0; j < p[i]->mesh->numvertexes && n[i] < 64; j++)
+		{
+			for (k = 0; k < 3; k++)
+				if (p[i]->world[j][k] < mins[!i][k] - 0.1f || p[i]->world[j][k] > maxs[!i][k] + 0.1f)
+					break;
+			if (k == 3)
+				edge[i][n[i]++] = (const vec3_t*)&p[i]->world[j];
+		}
+	for (i = 0; i < n[0]; i++)
+		for (j = 0; j < n[1]; j++)
+			if (fabs((*edge[0][i])[0] - (*edge[1][j])[0]) < 0.1f && fabs((*edge[0][i])[1] - (*edge[1][j])[1]) < 0.1f && fabs((*edge[0][i])[2] - (*edge[1][j])[2]) < 0.1f)
+			{
+				if (found && (fabs((*edge[0][i])[0] - met[0]) > 0.2f || fabs((*edge[0][i])[1] - met[1]) > 0.2f || fabs((*edge[0][i])[2] - met[2]) > 0.2f))
+					return true;
+				if (!found)
+					VectorCopy(*edge[0][i], met);
+				found = 1;
+			}
+	return false;
+}
+static void BT_Sheets(void)
+{
+	int *glass = BZ_Malloc(sizeof(*glass) * (bt.numpieces + 1)), n = 0, i, j, k, from, to;
+	vec3_t d;
+	float r;
+	for (i = 0; i < bt.numpieces; i++)
+		if (bt.pieces[i].whole && BT_ScreenShader(bt.sources[bt.pieces[i].source].batch->shader) > 0)
+			glass[n++] = i;
+	for (i = 0; i < n && n <= 2048; i++)
+		for (j = 0; j < i; j++)
+		{
+			btpiece_t *a = &bt.pieces[glass[i]], *b = &bt.pieces[glass[j]];
+			if ((a->sheet && a->sheet == b->sheet) || bt.sources[a->source].batch->shader != bt.sources[b->source].batch->shader)
+				continue;
+			VectorSubtract(a->mid, b->mid, d);
+			r = a->radius + b->radius + 1;
+			if (DotProduct(d, d) > r*r || !BT_Meet(a, b))
+				continue;
+			to = b->sheet ? b->sheet : a->sheet ? a->sheet : glass[j]+1;
+			from = (a->sheet && a->sheet != to) ? a->sheet : 0;
+			a->sheet = b->sheet = to;
+			for (k = 0; from && k < n; k++)
+				if (bt.pieces[glass[k]].sheet == from)
+					bt.pieces[glass[k]].sheet = to;
+		}
+	BZ_Free(glass);
+}
+/*FTESurf Patch 3032: the sides of one piece of glass. Source's glass is $nocull, so a pane that is a box shows its far side
+  too, and with a screen copy of its own the near side bent what the far one had bent: surf_calzone's woven glass (a normal
+  map of steep one-texel threads) became noise that jumped with every pixel of turning, tinted twice. Source copies the
+  screen once for all of it (Patch 895), and the near side covers the far one. Nothing in a map names the brush a face came
+  from, and the sides between are often nodraw: two faces are of one brush when the way from just inside one to just inside
+  the other never leaves a solid.*/
+typedef struct
+{
+	btpiece_t *p;
+	vec3_t	in, out;	//a point just behind it, and the way it faces
+	float	dist, lo, hi;
+	int		up;			//of the same solid; itself: the first
+} btglass_t;
+static int BT_GlassOrder(const void *a, const void *b)
+{
+	float x = ((const btglass_t*)a)->lo, y = ((const btglass_t*)b)->lo;
+	return (x < y) ? -1 : x > y;
+}
+static int BT_GlassTop(btglass_t *g, int i)
+{
+	while (g[i].up != i)
+		i = g[i].up = g[g[i].up].up;
+	return i;
+}
+static void BT_SolidPlane(int solid, int plane)
+{
+	struct btside_s *s;
+	for (s = bt.solids[solid]; s; s = s->next)
+		if (s->plane == plane)
+			return;
+	s = ZG_Malloc(&bt.mem, sizeof(*s));
+	s->plane = plane;
+	s->next = bt.solids[solid];
+	bt.solids[solid] = s;
+}
+static void BT_Solids(const btbuild_t *c)
+{
+	btglass_t *glass = BZ_Malloc(sizeof(*glass) * (bt.numpieces + 1)), *a, *b;
+	struct {int a, b;} *bends = NULL;
+	int n = 0, i, j, k, pass, numbends = 0, maxbends = 0, traces = 0, heads[256], *chain;
+	for (i = 0; i < bt.numpieces; i++)
+	{
+		btpiece_t *p = &bt.pieces[i];
+		if (p->whole || !p->mesh->numvertexes || !bt.faces[c->polys[c->piecepoly[i]].face].surf || BT_ScreenShader(bt.sources[p->source].batch->shader) <= 0)
+			continue;
+		a = &glass[n++];
+		a->p = p;
+		VectorScale(bt.nodes[p->node].normal, p->away ? -1 : 1, a->out);
+		VectorClear(a->in);
+		for (j = 0; j < p->mesh->numvertexes; j++)
+			VectorAdd(a->in, p->world[j], a->in);
+		VectorScale(a->in, 1.0f / p->mesh->numvertexes, a->in);
+		a->dist = DotProduct(a->in, a->out);
+		VectorMA(a->in, -0.125f, a->out, a->in);
+		a->lo = p->mid[0] - p->radius;
+		a->hi = p->mid[0] + p->radius + 1;
+	}
+	qsort(glass, n, sizeof(*glass), BT_GlassOrder);
+	for (i = 0; i < n; i++)
+		glass[i].up = i;
+	for (i = 0; i < n; i++)
+		for (a = &glass[i], j = i+1; j < n && glass[j].lo <= a->hi; j++)
+		{
+			const btsource_t *src = &bt.sources[a->p->source];
+			model_t *m = src->model ? src->model : bt.model;
+			vec3_t d, from, to;
+			float r = a->p->radius + glass[j].p->radius + 1;
+			trace_t tr;
+			b = &glass[j];
+			if (src->model != bt.sources[b->p->source].model)
+				continue;
+			VectorSubtract(a->p->mid, b->p->mid, d);
+			if (DotProduct(d, d) > r*r)
+				continue;
+			if (DotProduct(b->in, a->out) < a->dist && DotProduct(a->in, b->out) < b->dist && m->funcs.NativeTrace &&
+				BT_GlassTop(glass, i) != BT_GlassTop(glass, j) && ++traces <= 50000)
+			{
+				VectorSubtract(a->in, src->origin, from);
+				VectorSubtract(b->in, src->origin, to);
+				memset(&tr, 0, sizeof(tr));
+				m->funcs.NativeTrace(m, 0, NULL, NULL, from, to, vec3_origin, vec3_origin, false, ~0u, &tr);
+				if (tr.allsolid)
+					glass[BT_GlassTop(glass, j)].up = BT_GlassTop(glass, i);
+			}
+			//a bend in glass made of several brushes: at the joint one's near side is before the other's far side
+			if (DotProduct(a->out, b->out) > 0.7f && DotProduct(a->out, b->out) < 0.9999f && BT_Meet(a->p, b->p))
+			{
+				if (numbends == maxbends)
+					bends = BZ_Realloc(bends, sizeof(*bends) * (maxbends = maxbends*2 + 64));
+				bends[numbends].a = i;
+				bends[numbends++].b = j;
+			}
+		}
+	//number the solids and the planes from 1
+	for (i = 0; i < n; i++)
+		if (glass[i].up == i)
+			glass[i].p->solid = ++bt.numsolids;
+	bt.solids = ZG_Malloc(&bt.mem, sizeof(*bt.solids) * (bt.numsolids + 1));
+	memset(bt.solids, 0, sizeof(*bt.solids) * (bt.numsolids + 1));
+	memset(heads, 0xff, sizeof(heads));
+	chain = BZ_Malloc(sizeof(*chain) * (n + 1));
+	for (i = 0, a = glass; i < n; i++, a++)
+	{
+		a->p->solid = glass[BT_GlassTop(glass, i)].p->solid;
+		for (pass = -1; pass < 2 && !a->p->plane; pass++)
+			for (k = heads[(int)floor(a->dist*0.25f + pass*0.05f) & 255]; k >= 0; k = chain[k])
+				if (fabs(glass[k].dist - a->dist) < 0.1f && DotProduct(glass[k].out, a->out) > 0.99999f)
+				{
+					a->p->plane = glass[k].p->plane;
+					break;
+				}
+		if (!a->p->plane)
+		{
+			a->p->plane = ++bt.numplanes;
+			k = (int)floor(a->dist*0.25f) & 255;
+			chain[i] = heads[k];
+			heads[k] = i;
+		}
+		BT_SolidPlane(a->p->solid, a->p->plane);
+	}
+	for (i = 0; i < numbends; i++)
+	{
+		a = &glass[bends[i].a];
+		b = &glass[bends[i].b];
+		BT_SolidPlane(a->p->solid, b->p->plane);
+		BT_SolidPlane(b->p->solid, a->p->plane);
+	}
+	bt.solidskip = ZG_Malloc(&bt.mem, sizeof(int) * (bt.numsolids + 1));
+	bt.planeskip = ZG_Malloc(&bt.mem, sizeof(int) * (bt.numplanes + 1));
+	bt.sideskip = ZG_Malloc(&bt.mem, sizeof(int) * (bt.numplanes + 1));
+	memset(bt.solidskip, 0, sizeof(int) * (bt.numsolids + 1));
+	memset(bt.planeskip, 0, sizeof(int) * (bt.numplanes + 1));
+	memset(bt.sideskip, 0, sizeof(int) * (bt.numplanes + 1));
+	Con_DPrintf("r_blendtree: %i faces of glass are %i solids in %i planes, %i bends, %i traces\n", n, bt.numsolids, bt.numplanes, numbends, traces);
+	BZ_Free(chain);
+	BZ_Free(bends);
+	BZ_Free(glass);
+}
+static qboolean BT_HasSide(const btpiece_t *of, const btpiece_t *p)
+{
+	const struct btside_s *s;
+	for (s = bt.solids[of->solid]; s; s = s->next)
+		if (s->plane == p->plane)
+			return true;
+	return false;
+}
+//two pieces of glass that show the same screen copy even where one is in front of the other
+static qboolean BT_OneGlass(const btpiece_t *a, const btpiece_t *b)
+{
+	if (a->sheet && a->sheet == b->sheet)
+		return !!r_blendtree_sheets.ival;	//one sheet of glass does not bend what it shows of itself
+	if (!a->solid || !b->solid || !r_blendtree_solids.ival)
+		return false;
+	//panes side by side in one plane: at the joint one's near side is before the other's far side
+	return a->solid == b->solid || BT_HasSide(a, b) || BT_HasSide(b, a);
+}
+/*Such pieces do overlap, so a batch may not take one past another that is drawn later: BT_JoinStart for each batch, then
+  BT_JoinSkip for what it leaves and BT_JoinPast before it takes one.*/
+static void BT_JoinStart(void)
+{
+	if (bt.solids && !++bt.skip)
+	{
+		memset(bt.solidskip, 0, sizeof(int) * (bt.numsolids + 1));
+		memset(bt.planeskip, 0, sizeof(int) * (bt.numplanes + 1));
+		memset(bt.sideskip, 0, sizeof(int) * (bt.numplanes + 1));
+		bt.skip = 1;
+	}
+}
+static void BT_JoinSkip(const btpiece_t *p)
+{
+	const struct btside_s *s;
+	if (!p->solid || bt.solidskip[p->solid] == bt.skip)
+	{
+		if (p->solid)
+			bt.planeskip[p->plane] = bt.skip;
+		return;
+	}
+	bt.solidskip[p->solid] = bt.planeskip[p->plane] = bt.skip;
+	for (s = bt.solids[p->solid]; s; s = s->next)
+		bt.sideskip[s->plane] = bt.skip;
+}
+static qboolean BT_JoinPast(const btpiece_t *p)
+{
+	const struct btside_s *s;
+	if (!p->solid)
+		return true;
+	if (bt.solidskip[p->solid] == bt.skip || bt.sideskip[p->plane] == bt.skip)
+		return false;
+	for (s = bt.solids[p->solid]; s; s = s->next)
+		if (bt.planeskip[s->plane] == bt.skip)
+			return false;
+	return true;
+}
+
 static void BT_Rebuild(model_t *m, const btcount_t *count)
 {
 	btbuild_t c;
@@ -798,7 +1061,8 @@ static void BT_Rebuild(model_t *m, const btcount_t *count)
 			VectorCopy(p->mid, bt.pieces[i].mid);
 			bt.pieces[i].radius = p->radius;
 			if (f->surf && f->surf->plane && !p->whole)
-				bt.pieces[i].away = (DotProduct(f->surf->plane->normal, nodes[bt.pieces[i].node].normal) < 0) != !!(f->surf->flags & SURF_PLANEBACK);
+				bt.pieces[i].away = (DotProduct(f->surf->plane->normal, nodes[bt.pieces[i].node].normal) < 0) !=
+					(!(m->engineflags & MDLF_SOURCEBSP) && (f->surf->flags & SURF_PLANEBACK));	//Patch 3032: a Source face's plane is its own, its side only the node's
 			bt.pieces[i].world = ZG_Malloc(&bt.mem, sizeof(vec3_t) * p->numverts);
 			for (j = 0; j < p->numverts; j++)
 				VectorCopy(p->v + j*BTA_COUNT, bt.pieces[i].world[j]);
@@ -812,6 +1076,8 @@ static void BT_Rebuild(model_t *m, const btcount_t *count)
 			f->numpieces++;
 			src->tree.maxmeshes++;
 		}
+		BT_Sheets();
+		BT_Solids(&c);
 		for (i = 0, k = 0; i < bt.numfaces; i++)
 		{
 			bt.faces[i].firstpiece = k;
@@ -1123,6 +1389,79 @@ static qboolean BT_RectsApart(const float *a, const float *b)
 {
 	return a[0] >= b[2] - 0.25f || b[0] >= a[2] - 0.25f || a[1] >= b[3] - 0.25f || b[1] >= a[3] - 0.25f;
 }
+/*FTESurf Patch 2948: a rigid model, the rectangle round its box. As "anywhere on screen" one vine between two waterfalls
+  made the renderers end the pass, and so resolve and copy, for all of the screen: surf_olivia did six a view.*/
+static qboolean BT_ModelShape(btview_t *v, const batch_t *b, btshape_t *s)
+{
+	const entity_t *e = b->ent;
+	float m[16], modelview[16], mvp[16];
+	int rect[4], i;
+	if (!r_blendtree_models.ival || !e || !e->model || (e->flags & RF_XFLIP) || b->meshes - b->firstmesh != 1 || b->shader->remapto->numdeforms)
+		return false;
+	R_RotateForEntity(m, modelview, e, e->model);
+	Matrix4_Multiply(r_refdef.m_projection_std, modelview, mvp);
+	if (!R_AliasScreenRect(b, mvp, rect))
+		return false;
+	if (rect[2] <= rect[0] || rect[3] <= rect[1])
+		return true;	//off screen: no corners
+	s->n = 4;
+	s->p = BT_Alloc(v, sizeof(vec2_t) * 4);
+	for (i = 0; i < 4; i++)
+	{
+		s->p[i][0] = rect[(i == 1 || i == 2) ? 2 : 0] - r_refdef.pxrect.x - v->w;
+		s->p[i][1] = v->h - (rect[(i >= 2) ? 1 : 3] - r_refdef.pxrect.y);
+	}
+	BT_ShapeBox(s);
+	return true;
+}
+static void BT_RectShape(btview_t *v, const vec2_t lo, const vec2_t hi, btshape_t *s)
+{	//off screen: no corners
+	int i;
+	if (lo[0] > v->w || lo[1] > v->h || hi[0] < -v->w || hi[1] < -v->h)
+		return;
+	s->n = 4;
+	s->p = BT_Alloc(v, sizeof(vec2_t) * 4);
+	for (i = 0; i < 4; i++)
+	{
+		s->p[i][0] = (i == 1 || i == 2) ? hi[0] : lo[0];
+		s->p[i][1] = (i >= 2) ? hi[1] : lo[1];
+	}
+	BT_ShapeBox(s);
+}
+//FTESurf Patch 2942: a face that is not flat, the rectangle round its corners. surf_rookie's waterfall is seven of them
+static void BT_WholeShape(btview_t *v, const btpiece_t *piece, btshape_t *s)
+{
+	const float *t = v->mvp;
+	const vec3_t *c = (const vec3_t*)piece->world;
+	vec2_t lo = {FLT_MAX, FLT_MAX}, hi = {-FLT_MAX, -FLT_MAX};
+	float w, x, y, e;
+	unsigned int out = ~0u;
+	qboolean behind = false;
+	int i;
+	for (i = 0; i < piece->mesh->numvertexes; i++, c++)
+	{
+		x = t[0]*(*c)[0] + t[4]*(*c)[1] + t[8]*(*c)[2] + t[12];
+		y = t[1]*(*c)[0] + t[5]*(*c)[1] + t[9]*(*c)[2] + t[13];
+		w = t[3]*(*c)[0] + t[7]*(*c)[1] + t[11]*(*c)[2] + t[15];
+		e = w*1.001f + 0.01f;	//BT_Shape's
+		out &= (x < -e) | (x > e)<<1 | (y < -e)<<2 | (y > e)<<3 | (w < 0.01f)<<4;
+		if (!(w >= 1))
+		{
+			behind = true;
+			continue;
+		}
+		x = x / w * v->w;
+		y = y / w * v->h;
+		lo[0] = min(lo[0], x), hi[0] = max(hi[0], x);
+		lo[1] = min(lo[1], y), hi[1] = max(hi[1], y);
+	}
+	if (out)
+		return;	//all of it past one side of the screen, or behind the eye
+	if (behind)
+		s->all = true;	//it reaches the eye
+	else
+		BT_RectShape(v, lo, hi, s);
+}
 static const btshape_t *BT_MemberShape(btview_t *v, btmember_t *m)
 {
 	const btsoup_t *s;
@@ -1137,15 +1476,18 @@ static const btshape_t *BT_MemberShape(btview_t *v, btmember_t *m)
 	m->shape->all = false;
 	if (m->piece)
 	{
-		if (m->from->shader->remapto->numdeforms || m->piece->whole)
+		if (m->from->shader->remapto->numdeforms || (m->piece->whole && !r_blendtree_sheets.ival))
 			m->shape->all = true;
+		else if (m->piece->whole)
+			BT_WholeShape(v, m->piece, m->shape);
 		else
 			BT_Shape(v, v->mvp, (const vec3_t*)m->piece->world, m->piece->mesh->numvertexes, m->shape);
 		return m->shape;
 	}
 	if (!m->item || !(s = m->item->soup))
-	{	//a model or a sprite: it may cover any of the screen
-		m->shape->all = true;
+	{	//a sprite may cover any of the screen
+		if (!m->item || !BT_ModelShape(v, m->item->batch, m->shape))
+			m->shape->all = true;
 		return m->shape;
 	}
 	if (m->numunits == 1)
@@ -1180,16 +1522,7 @@ static const btshape_t *BT_MemberShape(btview_t *v, btmember_t *m)
 			hi[j] = max(hi[j], c[j]);
 		}
 	}
-	if (lo[0] > v->w || lo[1] > v->h || hi[0] < -v->w || hi[1] < -v->h)
-		return m->shape;
-	m->shape->n = 4;
-	m->shape->p = BT_Alloc(v, sizeof(vec2_t) * 4);
-	for (i = 0; i < 4; i++)
-	{
-		m->shape->p[i][0] = (i == 1 || i == 2) ? hi[0] : lo[0];
-		m->shape->p[i][1] = (i >= 2) ? hi[1] : lo[1];
-	}
-	BT_ShapeBox(m->shape);
+	BT_RectShape(v, lo, hi, m->shape);
 	return m->shape;
 }
 static void BT_GroupGrow(btview_t *v, btgroup_t *g, btmember_t *m)
@@ -1283,6 +1616,8 @@ static qboolean BT_Overlaps(btview_t *v, btgroup_t *g, btmember_t *list)
 		for (b = g->first; b; b = b->next)
 		{
 			if (BT_RectsApart(b->rough, a->rough))
+				continue;
+			if (a->piece && b->piece && BT_OneGlass(a->piece, b->piece))
 				continue;
 			sa = BT_MemberShape(v, a);
 			sb = BT_MemberShape(v, b);
@@ -2467,13 +2802,16 @@ blendorder_t *Surf_BlendOrder(batch_t **world, batch_t **things, batch_t ***orde
 			b->user.bmodel.sortsequence = 0;	//a list of this view only: not for vk_world_index_cache
 			b->mesh = BT_Alloc(v, sizeof(mesh_t*) * g->count);
 			b->firstmesh = b->meshes = 0;
+			BT_JoinStart();
 			for (n = m; n; n = n->next)
-				if (n->piece && n->from == m->from)
+				if (n->piece && n->from == m->from && (n == m || BT_JoinPast(n->piece)))
 				{
 					b->mesh[b->meshes++] = n->piece->mesh;
 					if (n != m)
 						n->piece = NULL;
 				}
+				else if (n->piece)
+					BT_JoinSkip(n->piece);
 			b->maxmeshes = b->meshes;
 			BT_Out(v, b, g->kind == BTG_GLASS ? BLENDORDER_GLASS : BLENDORDER_WORLD);
 			if (g->copy && !i++)
@@ -2522,6 +2860,9 @@ static void BT_Register(void)
 	Cvar_Register(&r_blendtree, "Graphical Nicaties");
 	Cvar_Register(&r_blendtree_merge, "Graphical Nicaties");
 	Cvar_Register(&r_blendtree_copies, "Graphical Nicaties");
+	Cvar_Register(&r_blendtree_models, "Graphical Nicaties");
+	Cvar_Register(&r_blendtree_sheets, "Graphical Nicaties");
+	Cvar_Register(&r_blendtree_solids, "Graphical Nicaties");
 	Cvar_Register(&r_blendtree_check, "Graphical Nicaties");
 	Cvar_Register(&r_blendtree_things, "Graphical Nicaties");
 	Cvar_Register(&r_skipinvisible, "Graphical Nicaties");

@@ -1,24 +1,15 @@
 /*
 ===========================================================================
-  mod_phy.c -- Source .phy VPhysics collision hulls.          FTESurf Build 8
+  mod_phy.c -- the collision shapes of Source models (.phy).  FTESurf Build 8
 
   WHAT THIS IS FOR.
 
-  Until now every Source model in this plugin collided against its VISIBLE
-  MESH.  Mod_LoadHL2Model finished by handing mod->meshinfo -- the render
-  geometry -- straight to BIH_BuildAlias, and mod_vbsp.c put a BIH_MODEL leaf
-  per solid static prop into the world tree pointing at that same model.  The
-  file's own header comment admitted it:
-
-      "Static Props - these are solid, but use the visible mesh for collisions
-       instead of the special/simpler collision mesh."
-
-  Source does not do that.  Every solid model ships a sibling `.phy` holding a
-  VPhysics hull, and that hull is what the player collides with.  The two are
-  not the same shape and are not meant to be: props_c17/fence01a is 12
-  collision triangles (two boxes) against a render mesh with every rail, post
-  and wire in it.  Colliding against the render mesh makes the game STRICTER
-  than Source everywhere a prop has foliage, a railing, a grate or a skirt --
+  A solid Source model has a second file beside it, `.phy`, with simple convex
+  shapes, and those are what a player collides with.  Before this file existed,
+  every such model collided here by the mesh that is drawn.  The two are not the
+  same shape: props_c17/fence01a is 12 triangles (two boxes) in its .phy, against
+  a mesh with every rail, post and wire in it.  Colliding with the drawn mesh made
+  the game STRICTER wherever a prop has foliage, a railing, a grate or a skirt --
   which is exactly the shape of "an invisible block stopped me mid-surf".
 
   WHAT WAS MEASURED BEFORE ANY OF THIS WAS WRITTEN.
@@ -26,19 +17,25 @@
   Every .phy in the mounted CS:S and Half-Life 2 archives was extracted and run
   through this algorithm offline: 3,084 files, 3,081 of them valid, ZERO parse
   failures.  Of those, 2,922 pass the acceptance rules below, and against the
-  MDL's own hull bounds the assembled hull's worst overshoot is
-      median -0.28   p99 -0.25   (units; negative == INSIDE the render bounds)
-  which is what a simplified collision hull should look like.  Only 16 of 2,922
+  model's own bounds the assembled shape's worst overshoot is
+      median -0.28   p99 -0.25   (units; negative == INSIDE the model's bounds)
+  which is what a simplified collision shape should look like.  Only 16 of 2,922
   stick out by more than 4 units and every one of those is a jointed model whose
-  solid is expressed in a bone's space -- see THE BOUNDS CHECK below, which is
-  what catches them.
+  shape is given about a bone -- see THE BOUNDS CHECK below, which is what catches
+  them.
 
-  Coordinate convention: IVP works in metres and in its own axis order.  The
-  mapping was NOT taken from memory -- all 48 signed axis permutations were
-  fitted against the MDL hull bounds of every sample, and one wins by a factor
-  of twelve over the next distinguishable candidate:
+  THE FILE, as it is read here.  A head of 16 bytes says how many bodies follow.  A
+  body starts with its size, "VPHY", a version and a type.  Then comes a tree: a
+  node is either a branch with two children or a leaf that points at one convex
+  piece.  A piece is a list of triangles; each corner is a number into a list of
+  points, which several pieces may share.  How many points there are is not written
+  anywhere.
 
-      HL = ( ivp.x, ivp.z, -ivp.y ) * (1 / 0.0254)
+  The points are in metres, with the axes in another order.  Which order was
+  fitted: all 48 signed orders were tried against the bounds of every sample, and
+  one wins by a factor of twelve over the next that can be told apart:
+
+      ours = ( file.x, file.z, -file.y ) * (1 / 0.0254)
 
 ===========================================================================
 */
@@ -46,31 +43,29 @@
 #include "../plugin.h"
 #include "../engine/common/com_mesh.h"
 
-/* IVP is metric; Source is inches.  0.0254 m per inch. */
-#define PHY_IVP2HL          (1.0f / 0.0254f)
+/* The file is in metres, our units are inches: 0.0254 m each. */
+#define PHY_UNITS           (1.0f / 0.0254f)
 
-/* sizeof(IVP_Compact_Ledgetree_Node): two offsets, a sphere, three box bytes
-   and a pad.  Getting this wrong walks the tree into hyperspace, so it is
-   spelled out rather than sizeof()'d off a struct the compiler may pad. */
+/* Bytes of a tree node: where the second child is (0: this is a leaf), where a
+   leaf's piece is, a sphere and a small box around it.  Written out instead of
+   sizeof(), because one byte too many walks the tree into nonsense. */
 #define PHY_NODE_SIZE       28
 
-/* sizeof(IVP_Compact_Triangle): a packed index word plus three 4-byte edges. */
+/* Bytes of a triangle: one word, then a word for each of its three corners. */
 #define PHY_TRI_SIZE        16
 
-/* sizeof(IVP_U_Float_Point4): xyz plus an unused w. */
+/* Bytes of a point: x, y, z and an unused fourth number. */
 #define PHY_POINT_SIZE      16
 
-/* The only compact-surface version this parser has ever been checked against.
-   Every one of the 3,081 valid files in CS:S and HL2 is 256.  257 exists in
-   Strata Source content (two weapon models in Momentum's own tree) and moves
-   at least one field; it is REFUSED rather than guessed at, because a hull
-   parsed at the wrong offset is not a failure you can see -- it is a plausible
-   solid in the wrong place. */
-#define PHY_VERSION_IVPS    256
+/* The only version of a body this parser has ever been checked against: every one
+   of the 3,081 valid files in CS:S and HL2 has it.  257 exists in Strata content
+   (two weapon models of Momentum) and has at least one field elsewhere; it is
+   REFUSED rather than guessed at, because a shape read at the wrong offset is not a
+   failure you can see -- it is a plausible solid in the wrong place. */
+#define PHY_VERSION_KNOWN   256
 
-/* modelType 0 is IVP_COMPACT_SURFACE.  Anything else (mopp) is a different
-   structure entirely. */
-#define PHY_MODELTYPE_IVPS  0
+/* The only type we can read: a tree of convex pieces. */
+#define PHY_TYPE_KNOWN      0
 
 /* Sanity caps.  These are diagnostics, not limits: nothing legitimate comes
    close, so tripping one means the file is not what we think it is. */
@@ -154,23 +149,21 @@ typedef struct
 	int checksum;
 } phyheader_t;
 
-/* Offsets INSIDE one solid, measured from the solid's leading size field.
-   size(4) + "VPHY"(4) + version(2) + modelType(2) + surfaceSize(4)
-   + dragAxisAreas(12) + axisMapSize(4)  ==  32, where the compact surface
-   (IVP's legacysurfaceheader_t) begins. */
+/* Offsets INSIDE one body, measured from its leading size field: "VPHY", the
+   version, the type, and where the part with the tree begins. */
 #define PHY_SOLID_MAGIC_OFS      4
 #define PHY_SOLID_VERSION_OFS    8
 #define PHY_SOLID_MODELTYPE_OFS  10
 #define PHY_SOLID_SURFACE_OFS    32
 
-/* ...and offsets inside the compact surface itself.
-   mass_center(12) rotation_inertia(12) upper_limit_radius(4)
-   max_deviation:8|byte_size:24 (4) offset_ledgetree_root(4) dummy[3](12) */
+/* ...and inside that part: where the first tree node is, and the four letters
+   "IVPS", which every file we read has there. */
 #define PHY_SURF_ROOT_OFS        32
-#define PHY_SURF_IVPS_OFS        44
+#define PHY_SURF_MARK_OFS        44
 
-/* compactledge_t: c_point_offset(4) ledgetree_node_offset(4) flags(4)
-   n_triangles(2) pad(2) */
+/* Bytes before a piece's triangles: where its points are (4), a number stored with
+   it (4; for a brush entity, which brush it is), one we do not use (4), how many
+   triangles (2), 2 unused. */
 #define PHY_LEDGE_HEADER_SIZE    16
 
 typedef struct
@@ -208,8 +201,8 @@ typedef struct
 	size_t           numarrays;
 	vec3_t           mn, mx;	/* over every point read: the bounds check's input */
 	qboolean         anypoint;
-	/* FTESurf Patch 1713: when set, each accepted ledge's client_data (VBSP stores the brush number there,
-	   SetConvexGameData), parallel to ledgestart; grown with it. */
+	/* FTESurf Patch 1713: when set, each accepted ledge's stored number (in a map file: which brush it is), parallel to
+	   ledgestart; grown with it. */
 	int             *ledgedata;
 } phyctx_t;
 
@@ -278,7 +271,7 @@ static qboolean PHY_CollectLedges (phyctx_t *ctx, size_t surf, size_t end,
 		offl = PHY_ReadI32(ctx->base + o + 4);
 
 		if (offr == 0)
-		{	/* leaf: offset_compact_ledge is relative to the node */
+		{	/* leaf: its piece's place is relative to the node */
 			size_t l = o + (size_t)(ptrdiff_t)offl;
 			if (offl < 0 && (size_t)(-(ptrdiff_t)offl) > o)
 				return false;
@@ -332,9 +325,9 @@ static qboolean PHY_GrowIdx (phyctx_t *ctx, size_t want)
 static void PHY_PointAt (const phyctx_t *ctx, size_t points, unsigned int i, vec3_t p)
 {
 	const qbyte *pp = ctx->base + points + (size_t)i*PHY_POINT_SIZE;
-	p[0] =  PHY_ReadF32(pp+0) * PHY_IVP2HL;
-	p[1] =  PHY_ReadF32(pp+8) * PHY_IVP2HL;
-	p[2] = -PHY_ReadF32(pp+4) * PHY_IVP2HL;
+	p[0] =  PHY_ReadF32(pp+0) * PHY_UNITS;
+	p[1] =  PHY_ReadF32(pp+8) * PHY_UNITS;
+	p[2] = -PHY_ReadF32(pp+4) * PHY_UNITS;
 }
 static void PHY_KeepPoint (phyctx_t *ctx, size_t points, unsigned int i, vecV_t *out)
 {
@@ -365,8 +358,8 @@ static void PHY_KeepPoint (phyctx_t *ctx, size_t points, unsigned int i, vecV_t 
 }
 
 /*
-  A ledge's points live at `c_point_offset` from the ledge and are indexed by
-  the triangles' edges.  There is NO point count in the format: the array is
+  A ledge (a convex piece) says where its points are, counted from itself, and its
+  triangles' corners are numbers into them.  There is NO point count in the format: the array is
   sized by the highest index any of this ledge's triangles reaches, which is
   what everything that reads these files does.
   1 = points and maxidx set, 0 = no triangles (legal), -1 = malformed.
@@ -389,7 +382,7 @@ static int PHY_LedgePoints (const phyctx_t *ctx, size_t lo, size_t surf, size_t 
 		const qbyte *tp = ctx->base + lo + PHY_LEDGE_HEADER_SIZE + (size_t)t*PHY_TRI_SIZE;
 		for (k = 0; k < 3; k++)
 		{
-			unsigned e = PHY_ReadU32(tp + 4 + k*4) & 0xffff;   /* start_point_index:16 */
+			unsigned e = PHY_ReadU32(tp + 4 + k*4) & 0xffff;   /* the corner's point: the low 16 bits */
 			if (e > *maxidx)
 				*maxidx = e;
 		}
@@ -525,7 +518,7 @@ static qboolean PHY_ReadLedge (phyctx_t *ctx, size_t lo, size_t surf, size_t end
 	      cross(p1-p2, p3-p2) == -cross(p2-p1, p3-p1)
 	  the engine's convention is CLOCKWISE as seen from outside.
 
-	  IVP's compactledge triangles are ANTICLOCKWISE from outside, and the
+	  The triangles in a .phy are ANTICLOCKWISE from outside, and the
 	  (x, z, -y) map above is a determinant +1 rotation, so it preserves that.
 	  Measured over 166 .phy files: 25181 of 25182 faces anticlockwise, 0
 	  clockwise.  Every .phy hull in the game has therefore been inside out since
@@ -568,7 +561,7 @@ static qboolean PHY_ReadLedge (phyctx_t *ctx, size_t lo, size_t surf, size_t end
 		ctx->maxledges = want;
 	}
 	if (ctx->ledgedata)
-		ctx->ledgedata[ctx->numledges] = PHY_ReadI32(ctx->base + lo + 4);	/* Patch 1713: client_data */
+		ctx->ledgedata[ctx->numledges] = PHY_ReadI32(ctx->base + lo + 4);	/* Patch 1713: the stored number */
 	ctx->ledgestart[ctx->numledges++] = ctx->numidx;
 
 	{
@@ -684,7 +677,7 @@ static qboolean PHY_Parse (phyctx_t *ctx, const char *dbgname)
 		return false;
 
 	ssize = PHY_ReadI32(ctx->base + off);
-	if (ssize < PHY_SOLID_SURFACE_OFS + PHY_SURF_IVPS_OFS ||
+	if (ssize < PHY_SOLID_SURFACE_OFS + PHY_SURF_MARK_OFS ||
 	    off + 4 + (size_t)ssize > ctx->filelen)
 		return false;
 
@@ -696,7 +689,7 @@ static qboolean PHY_Parse (phyctx_t *ctx, const char *dbgname)
 
 	ver   = PHY_ReadI16(ctx->base + base + PHY_SOLID_VERSION_OFS);
 	mtype = PHY_ReadI16(ctx->base + base + PHY_SOLID_MODELTYPE_OFS);
-	if (ver != PHY_VERSION_IVPS || mtype != PHY_MODELTYPE_IVPS)
+	if (ver != PHY_VERSION_KNOWN || mtype != PHY_TYPE_KNOWN)
 	{
 		Con_DPrintf("%s: .phy version %i type %i is not the checked layout -- using the render mesh\n",
 		            dbgname, ver, mtype);
@@ -704,12 +697,12 @@ static qboolean PHY_Parse (phyctx_t *ctx, const char *dbgname)
 	}
 
 	surf = base + PHY_SOLID_SURFACE_OFS;
-	if (surf + PHY_SURF_IVPS_OFS + 4 > end)
+	if (surf + PHY_SURF_MARK_OFS + 4 > end)
 		return false;
-	/* "IVPS" sits at a fixed place in the compact surface.  If it is not there,
+	/* "IVPS" sits at a fixed place in the surface data.  If it is not there,
 	   the layout is not the one these offsets describe and nothing below is
 	   trustworthy. */
-	if (memcmp(ctx->base + surf + PHY_SURF_IVPS_OFS, "IVPS", 4))
+	if (memcmp(ctx->base + surf + PHY_SURF_MARK_OFS, "IVPS", 4))
 		return false;
 
 	{
@@ -845,7 +838,7 @@ static galiasinfo_t *PHY_CollisionMesh (model_t *mod, int mode, int winding,
 	  DOES collide and which the render mesh honestly approximates.
 
 	  Acting on that distinction here would mean deciding a PROP's solidity in the
-	  MODEL loader, which does not know the prop: m_Solid 2 asks for the model's
+	  MODEL loader, which does not know the prop: "solid" 2 asks for the model's
 	  bounding box and needs no .phy at all, so it must keep colliding.  The decision
 	  therefore lives in mod_vbsp's BIH leaf builder, which has the prop record in
 	  front of it.  See VBSP_ModelHasPhy there.
@@ -1000,7 +993,7 @@ galiasinfo_t *Mod_PHY_CollisionMesh(model_t *mod, int mode, int winding,
 
 /*
   FTESurf Patch 764.  Mode 1's hull from the same parse and bounds check as
-  Mod_PHY_CollisionMesh, kept as the convex pieces (ledges) IVP stored it in, for
+  Mod_PHY_CollisionMesh, kept as the convex pieces (ledges) the file stores, for
   mod_vbsp to turn into a static prop's brushes.  Model space.  Ledge i is
   idx[ledgestart[i] .. ledgestart[i+1]), indexing xyz; xyz can hold points that
   ledge does not use.  False is "no usable .phy" with nothing to free; on true
@@ -1072,10 +1065,9 @@ qboolean Mod_PHY_ConvexPieces (model_t *mod, plugfsfuncs_t *phy_filefuncs,
 }
 
 /*
-  FTESurf Patch 1713.  One solid of a BSP's physcollide lump -- a brush entity's
-  vcollide, which VBSP builds from the model's brushes without their bevels and
-  with each visible side pulled in 0.5 (utils/vbsp/ivp.cpp) -- as convex pieces
-  in model space, exactly as Mod_PHY_ConvexPieces hands back a .phy's.  `solid`
+  FTESurf Patch 1713.  The physics shape of a brush entity, stored in the map file
+  (see the note in mod_vbsp.c), as convex pieces in model space, exactly as
+  Mod_PHY_ConvexPieces hands back a .phy's.  `solid`
   points at the solid's leading size field and `len` covers it.  The parse is a
   one-solid .phy's (fixed layout), so the lump goes through the same checks.
 */

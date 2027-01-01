@@ -322,6 +322,7 @@ typedef struct progexterns_s {
 	size_t gcbytetrigger;	//FTESurf P2080: also start a collection once this many temp bytes are new (0: off; the server's only)
 	size_t gcalloctrigger;	//FTESurf P2080: ...or once this many temps are new (0: off)
 	qcgcstats_t *gcstats;	//FTESurf P2080: if set, qclib keeps it up to date
+	const int *jit;	//FTESurf Patch 2936: machine code (pr_jit64.c) while this is nonzero; NULL: never
 } progparms_t, progexterns_t;
 
 #if defined(QCLIBDLL_EXPORTS)
@@ -332,6 +333,7 @@ typedef struct progexterns_s {
 	#endif
 #endif
 pubprogfuncs_t * PDECL InitProgs(progparms_t *ext);
+int PR_FindStringField(pubprogfuncs_t *progfuncs, unsigned int field, unsigned int first, const char *match);	//FTESurf Patch 3030: find() by a text field
 
 typedef union eval_s
 {	//FIXME: we should not be using a leading underscore here. that is reserved for libc.

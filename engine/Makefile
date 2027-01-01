@@ -58,7 +58,7 @@ endif
 #different arithmetic on the Pi and on a Windows client -- and the engine's hot
 #paths are made of exactly the contractable shape: DotProduct (mathlib.h:72) is
 #a*b+c*d+e*f and appears in every plane distance in com_bih.c's trace and 48
-#times in pm_source.c's mover.
+#times in the player's movement.
 #
 #MEASURED on the Pi, same source, same machine, this flag the ONLY difference
 #(`pm_dettest` on bhop_eazy, engine patch 323):
@@ -993,6 +993,7 @@ MASTER_OBJS=		\
 	common/log.c		\
 	common/fs.c			\
 	common/fs_stdio.c	\
+	common/blake2b.c	\
 	common/common.c		\
 	common/translate.c	\
 	common/zone.c		\
@@ -1068,9 +1069,23 @@ COMMON_OBJS = \
 	sv_move.o 		\
 	pmove.o		\
 	pmovetst.o		\
-	pm_source.o		\
+		pm_player.o \
+		pm_player_test.o \
 		pm_ag.o \
 		pm_ag_world.o \
+		mover_crouch.o \
+		mover_eye.o \
+		mover_floor.o \
+		mover_forces.o \
+		mover_jump.o \
+		mover_keys.o \
+		mover_fly.o \
+		mover_ladder.o \
+		mover_swim.o \
+		mover_tick.o \
+		mover_travel.o \
+		pm_mover.o \
+		pm_mover_test.o \
 	iwebiface.o		\
 	translate.o		\
 	plugin.o		\
@@ -2606,7 +2621,7 @@ droid-help:
 
 $(BASE_DIR)/libs-$(ARCH)/SDL2-$(SDL2VER)/i686-w64-mingw32/bin/sdl2-config:
 	wget http://www.libsdl.org/release/SDL2-devel-$(SDL2VER)-mingw.tar.gz -O $(BASE_DIR)/sdl2.tar.gz
-	cd $(BASE_DIR)/libs-$(ARCH) && tar -xvzf $(BASE_DIR)/sdl2.tar.gz
+	mkdir -p $(BASE_DIR)/libs-$(ARCH) && cd $(BASE_DIR)/libs-$(ARCH) && tar -xvzf $(BASE_DIR)/sdl2.tar.gz
 	rm $(BASE_DIR)/sdl2.tar.gz
 $(BASE_DIR)/libs-$(ARCH)/SDL2-$(SDL2VER)/x86_64-w64-mingw32/bin/sdl2-config: $(BASE_DIR)/libs-$(ARCH)/SDL2-$(SDL2VER)/i686-w64-mingw32/bin/sdl2-config
 

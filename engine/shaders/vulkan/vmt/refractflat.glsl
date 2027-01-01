@@ -17,6 +17,7 @@
 !!argb additive=false
 #include "sys/defs.h"
 #include "sys/fog.h"
+#include "sys/surf_surfaces.h"
 layout(location=0) varying vec2 tc;
 layout(location=1) varying vec3 incident;
 layout(location=2) varying mat3 tbn;
@@ -43,9 +44,8 @@ void main()
 			discard;
 		vec3 tn = normalize(vec3(n.r, 1.0 - n.g, n.b) - 0.5);
 		vec3 ray = (m_model * vec4(reflect(incident, normalize(tbn * tn)), 0.0)).xyz;
-		vec3 spec = textureCube(s_reflectcube, ray).rgb * n.a * arg_envtint;
-		spec = mix(spec, spec * spec, arg_envcontrast);
-		spec = mix(vec3(dot(spec, vec3(0.299, 0.587, 0.114))), spec, arg_envsat);
+		vec3 spec = textureCube(s_reflectcube, ray).rgb * n.a;
+		spec = mix(surf_cube_colour(spec, arg_envtint, arg_envcontrast, 0.0), surf_cube_colour(spec, arg_envtint, arg_envcontrast, 1.0), arg_envsat);
 		gl_FragColor = vec4(arg_nofog ? spec : fog3additive(spec), 1.0);
 		return;
 	}

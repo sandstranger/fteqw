@@ -23,7 +23,9 @@ assert 'texelFetch(s_lightmap, at, 0)' in view and 'texture2D(s_lightmap, uv)' i
 assert 'SourceLightmapTexel(' not in view  # no bicubic reconstruction in either debug view
 for path in ['sys/source_world_env.h', 'vmt/vertexlit.glsl']:
     text = (vulkan / path).read_text()
-    assert text.index('arg_envdefault ? source_envscale : 1.0') < text.index('spec = cube * mask * tint;') < text.index('mix(spec, spec * spec')
+    assert text.index('arg_envdefault ? source_envscale : 1.0') < text.index('spec = surf_cube_colour(cube * mask, tint, TINT_ENVCONTRAST, TINT_ENVSAT);')
+colour = (vulkan / 'sys/surf_surfaces.h').read_text().split('vec3 surf_cube_colour(', 1)[1].split('\n}', 1)[0]
+assert colour.index('cube * tint') < colour.index('mix(c, c * c') < colour.index('SURF_LUMA')  # tint, contrast, saturation
 
 fixture = r'''
 #include <assert.h>

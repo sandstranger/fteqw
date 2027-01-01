@@ -3,30 +3,11 @@
 !!samps diffuse lower fullbright
 !!samps =OPAQUEBASE upper
 
-// ftesurf (P250): Source's $emissiveblend pass -- a self-illumination layer whose
-// lookup is displaced by a flow map and then scrolled, which is what makes a rune
-// circle appear to churn rather than merely slide.
+// ftesurf (P250): the $emissiveblend pass: a glowing sign with light that moves inside it, which is what makes a
+// rune circle appear to churn rather than merely slide.  The light is surf_sign_glow (P3044, sys/surf_surfaces.h).
 //
-// This is emissive_scroll_blended_pass_ps20b.fxc:31-48 exactly:
-//
-//     float4 cBaseColor  = tex2D( g_tBaseSampler,     i.vTexCoord0.xy );
-//     float4 vFlowValue  = tex2D( g_tFlowSampler,     i.vTexCoord0.xy );
-//     float2 vEmissiveTexCoord = vFlowValue.xy + ( g_vEmissiveScrollVector.xy * g_flTime );
-//     float4 cEmissiveColor = tex2D( g_tSelfIllumSampler, vEmissiveTexCoord.xy );
-//     result.rgb = cBaseColor.rgb * cEmissiveColor.rgb * g_cSelfIllumTint.rgb;
-//     result.rgb *= g_flBlendStrength;
-//     result.a = 0.0f;
-//
-// Note the flow map REPLACES the texture coordinate rather than offsetting it --
-// vFlowValue.xy, not i.vTexCoord0.xy + vFlowValue.xy.  It is a lookup table into
-// the emissive texture, not a perturbation of the surface's own UV, so the
-// emissive texture is sampled in the flow map's space and the surface's own
-// mapping does not tile it.  Getting that backwards is a plausible-looking
-// mistake that produces a plausible-looking result, so it is written down.
-//
-// alpha 0 with blendFunc add is Source's own choice (the comment there reads "so
-// it doesn't change dest alpha"); mat_vmt.c forces st->additive for this arm, so
-// the progblendfunc in the shared tail supplies the ONE ONE.
+// The flow picture is a table of places in the light picture; it does not shift the surface's own coordinates.
+// mat_vmt.c forces st->additive for this arm, so the pass is added and its alpha is 0.
 
 // s_diffuse  = $emissiveblendbasetexture -- the shape, e.g. the circle artwork
 // s_lower    = $emissiveblendflowtexture -- the dudv/flow lookup
@@ -36,15 +17,15 @@
 #include "sys/fog.h"
 
 #ifndef SCROLL
-#define SCROLL 0.11,0.124	// kDefaultEmissiveScrollVector
+#define SCROLL 0.11,0.124	// what a material without $emissiveblendscrollvector gets
 #endif
 
 #ifndef TINT
-#define TINT 1.0,1.0,1.0	// kDefaultEmissiveTint. Not clamped: [10 0 0] is authored.
+#define TINT 1.0,1.0,1.0	// not clamped: [10 0 0] is authored
 #endif
 
 #ifndef STRENGTH
-#define STRENGTH 1.0		// kDefaultEmissiveBlendStrength
+#define STRENGTH 1.0		// the default in Source
 #endif
 
 #ifndef EMISUVSCALE
@@ -74,16 +55,43 @@ void main ()
 #endif
 
 #ifdef FRAGMENT_SHADER
+//surf text begin: surf_sign_glow
+#if __VERSION__ < 130
+#define texture texture2D
+#endif
+#ifndef GOT_SURF_MOST
+#define GOT_SURF_MOST
+// Limits that keep odd input from overflowing.
+const float SURF_MOST = 65504.0; // brightest colour, largest half float
+#endif
+#ifndef GOT_SURF_HUGE
+#define GOT_SURF_HUGE
+const float SURF_HUGE = 1.0e9;   // longest distance
+#endif
+#ifndef GOT_surf_sign_glow
+#define GOT_surf_sign_glow
+vec3 surf_sign_glow(sampler2D shape, sampler2D guide, sampler2D pattern,
+                    vec2 uv, vec2 drift, float time, vec3 tint)
+{
+    // Only the part after the point counts, as the pattern repeats.
+    // This keeps the position exact after a long time.
+    vec2 moved = fract(clamp(drift * time, -SURF_HUGE, SURF_HUGE));
+
+    // Minus: the light itself then moves towards +drift.
+    vec2 place = texture(guide, uv).rg - moved;
+
+    // A plain product, so black in any of the three stays black.
+    return texture(shape, uv).rgb * texture(pattern, place).rgb
+         * clamp(tint, 0.0, SURF_MOST);
+}
+#endif
+//surf text end
 void main ()
 {
-	vec4 base_f = texture2D(s_diffuse, tex_c);
-	vec4 flow_f = texture2D(s_lower, tex_c);
-
-	vec2 emis_c = flow_f.xy + vec2(SCROLL) * e_time;
-	vec4 emis_f = texture2D(s_fullbright, emis_c);
-
 	vec4 result;
-	result.rgb = base_f.rgb * emis_f.rgb * vec3(TINT) * float(STRENGTH);
+	//the material's scroll moves the place that is read, so the light itself drifts the other way
+	result.rgb = surf_sign_glow(s_diffuse, s_lower, s_fullbright, tex_c, -vec2(SCROLL), e_time, vec3(TINT) * float(STRENGTH));
+
 #ifdef OPAQUEBASE
 	result.rgb += texture2D(s_upper, base_c).rgb * lit_c;
 	result.a = 1.0;

@@ -2,6 +2,7 @@
 #ifndef SV_PM_SNAPSHOT_H
 #define SV_PM_SNAPSHOT_H
 #define SV_PMSNAPSHOT_VALUES 58
+#define SV_PMSNAPSHOT_KEYS 2 /* Patch 3045: two more behind them, only where they are not 0 (the new ahop's PMKEYS_* and legs) */
 #define SV_PMSNAPSHOT_TEXT 2048
 #define SV_PMSNAPSHOT_FLAGS (FL_ONGROUND | FL_WATERJUMP | FL_JUMPRELEASED)
 enum {
@@ -13,7 +14,7 @@ enum {
  PMS_TELEPORT, PMS_LIMIT, PMS_COOL, PMS_SLIDE, PMS_STATE
 };
 typedef struct {
- double v[SV_PMSNAPSHOT_VALUES];
+ double v[SV_PMSNAPSHOT_VALUES+SV_PMSNAPSHOT_KEYS];
  pmsourcestate_t state;
 } sv_pm_snapshot_t;
 unsigned int SV_PMSnapshotPin(const float *pin);

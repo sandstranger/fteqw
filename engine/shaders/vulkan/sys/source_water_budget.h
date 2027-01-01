@@ -1,5 +1,5 @@
 // Body of vmt/waterbudget and vmt/waterbudgetanim (plugins/hl2/glsl/vmt/waterbudget.glsl): capture-free water.
-// hl2_water 4's top-level program, and $forcecheap's opaque pass (#CHEAPOPAQUE, watercheap_ps20b BLEND 0).
+// hl2_water 4's top-level program, and $forcecheap's opaque pass (#CHEAPOPAQUE).
 // The includer declares the header lines; WATER_BUDGET_ANIM adds s_bumpanim (P867 AnimatedTexture frames).
 layout(location=0) varying vec2 tc;
 layout(location=1) varying vec3 eye;
@@ -22,6 +22,8 @@ void main()
 #endif
 
 #ifdef FRAGMENT_SHADER
+#include "sys/surf_surfaces.h"
+#include "sys/surf_water.h"
 void main()
 {
 #ifdef WATER_BUDGET_ANIM
@@ -35,14 +37,15 @@ void main()
 	vec3 normal = normalize(geometricnormal);
 	if (BUMP)
 	{
-		// No $bumptransform scroll here: watercheap_vs20.fxc:63-66 has it commented out.
+		// No $bumptransform scroll here: only the expensive water moves by that.
 		vec2 ntc = tc * arg_txscale1;
 		vec3 n = CHEAPBUMP(ntc).xyz * 2.0 - 1.0;
 		if (arg_multitexture)
 		{
-			vec2 tc1 = vec2(ntc.x + ntc.y, ntc.y - ntc.x) * 0.1;
-			vec3 n1 = CHEAPBUMP(tc1 + e_time * arg_scroll1).xyz * 2.0 - 1.0;
-			vec3 n2 = CHEAPBUMP(ntc.yx * 0.45 + e_time * arg_scroll2).xyz * 2.0 - 1.0;
+			vec2 broad, middle;	// P3044; the material's scroll moves the place that is read
+			surf_ripple_places(ntc, -e_time * arg_scroll1, -e_time * arg_scroll2, broad, middle);
+			vec3 n1 = CHEAPBUMP(broad).xyz * 2.0 - 1.0;
+			vec3 n2 = CHEAPBUMP(middle).xyz * 2.0 - 1.0;
 			n = (n + n1 + n2) / 3.0;
 		}
 		normal = normalize(tangenttoworld * normalize(n));
@@ -52,11 +55,11 @@ void main()
 		normal = -normal;
 	if (arg_cheapopaque)
 	{
-		// Opaque fog colour to the cubemap by (1-n.e)^5, or by $reflectblendfactor under $nofresnel.
+		// Opaque, from the fog colour to the cubemap by the angle, or by $reflectblendfactor under $nofresnel.
 		vec3 cheap = arg_fogtint;
 		if (REFLECTCUBEMASK)
 		{
-			float f = arg_nofresnel ? arg_reflectblend : pow(1.0 - clamp(dot(normal, viewdir), 0.0, 1.0), 5.0);
+			float f = arg_nofresnel ? arg_reflectblend : surf_water_mirror(-viewdir, normal);
 			cheap = mix(cheap, textureCube(s_reflectcube, reflect(-viewdir, normal)).rgb * arg_tint_refl, f);
 		}
 		gl_FragColor = vec4(fog3(cheap), 1.0);

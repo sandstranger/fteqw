@@ -2201,7 +2201,7 @@ static const char *glsl_hdrs[] =
 					"#define w_fogdepthbias	w_fog[1].y\n"
 					"#endif\n"
 					//FTESurf Patch 1213: view depth, or (w_fog[2] set) the distance from the eye, as Source
-					//fogs (common_fxc.h CalcRangeFogFactorNonFixedFunction). w_fog[2] rebuilds eye xy/depth from
+					//fogs. w_fog[2] rebuilds eye xy/depth from
 					//gl_FragCoord (GLBE_FogRadial); zero when off, so the factor is exactly 1.
 					"float fogdepth(void)"
 					"{"
@@ -2276,7 +2276,7 @@ static const char *glsl_hdrs[] =
 					"{"
 						"mediump float fac = fogfactor();\n"
 						//FTESurf Patch 2173: on a Source map (w_fog[1].z, GLBE r_fog_source) Source's blend, by the factor squared
-						//in linear light (common_ps_fxc.h BlendPixelFog), not by the factor in display values
+						//in linear light, not by the factor in display values
 						"if (w_fog[1].z > 0.5)\n"
 						"{\n"
 							"float f = 1.0 - fac;\n"

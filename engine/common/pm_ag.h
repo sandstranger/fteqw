@@ -30,7 +30,9 @@ const pmprofile_t *PM_ProfileBySelector(const char *selector);
 // Most fixed ticks one command may run: 8 at 100/250, 32 (32 ms) at 1000.
 int PMAg_TickBudget(float tick);
 int PMAg_CS16CommandParts(float carry, float msec, float parts[8]);
-float PMAg_CS16StaminaRatio(const playermove_t *move);
+float PMAg_TiredShare(const playermove_t *move);	//CS 1.6 (pm_ag_tired.h)
+void PMAg_TiredRest(playermove_t *move);
+void PMAg_TiredGround(playermove_t *move);
 
 int PMAg_ProfileRate(const char *identity, int version, float tick);
 qboolean PMAg_ContextValid(const movevars_t *vars);

@@ -4856,8 +4856,8 @@ static void T_Gen_CurrentRender(int tmu, qboolean pane)
 		return;
 	}
 	//FTESurf Patch 895: a world or brush Refract pane binds the view's most recent copy once one exists --
-	//Source's brushes never copy (c_baseentity.cpp:1801-1804), its model renderables do
-	//(c_baseanimating.cpp:799).  surf_pantheon's waterfalls took 61 a frame.  The water fallback at
+	//in Source too only a model's pane takes a copy of its own.
+	//surf_pantheon's waterfalls took 61 a frame.  The water fallback at
 	//r_refract_fbo 0 (pane FALSE), scripted shaders, particles and r_nearestsort 0 copy per batch.
 	if (pane && r_nearestsort.ival && !shaderstate.force2d && GLBE_FlatRefractPane())
 	{
@@ -5982,14 +5982,14 @@ static void tcgen_environment(float *st, unsigned int numverts, float *xyz, floa
 }
 
 //nettest: GOLDSRC STUDIO CHROME, which is not what tcgen environment does.
+//The mapping follows Valve's public Half-Life code.
+//In Half-Life a chrome texture lies across the SCREEN: which texel a vertex
+//shows depends only on how far its NORMAL points to the right and up as the
+//player sees it, not on where on the model it is.
 //
-//StudioSetupChrome (StudioModelRenderer.cpp) builds the chrome s/t axes from the
-//VIEW's right and up vectors and then maps the vertex NORMAL onto them:
-//
-//	CrossProduct(bonedir, m_vRight, chromeupvec);
-//	CrossProduct(bonedir, chromeupvec, chromerightvec);
-//	pchrome[0] = (DotProduct(normal, chromeright) + 1.0) * 32;   // 64-texel texture
-//	pchrome[1] = (DotProduct(normal, chromeup)    + 1.0) * 32;
+//A normal that points straight at the camera shows the middle of the texture;
+//one that points fully to the right, left, up or down shows
+//that edge of it.
 //
 //i.e. a MATCAP: the pattern is fixed to the SCREEN and the model turns inside it.
 //tcgen environment is Q3's reflection map instead, and it takes components [1] and
@@ -6001,8 +6001,8 @@ static void tcgen_environment(float *st, unsigned int numverts, float *xyz, floa
 //"Sci2_Chrome1.bmp", flags 0x3 = FLATSHADE|CHROME - the one flagged texture on the
 //whole model).
 //
-//The per-BONE refinement is deliberately not reproduced: it re-derives the axes
-//per bone from the direction to that bone, which only bends the mapping for bones
+//Half-Life also adjusts this for each BONE, and we deliberately do not: it goes
+//by the direction to that bone, which only bends the mapping for bones
 //well off the view centre, and the vertex normals here are already in model space
 //with no bone index to hand at this stage.  What matters - and what was wrong - is
 //that the basis follows the camera rather than the model.
@@ -11074,9 +11074,9 @@ static void GLBE_CaptureLog(batch_t *sub, shader_t *cs, const char *kind, batch_
 		cs->portalfboscale, cs->reflectnoents ? " noents" : "");
 }
 
-//FTESurf Patch 879: Source renders one water reflection and one refraction per view, for the one
-//fog volume GetVisibleFogVolume picks from the eye (viewrender.cpp:2400-2420, DetermineWaterRenderInfo
-//:2253-2392), and every water material samples those same targets (water.cpp:259-266). Per view the
+//FTESurf Patch 879: Source renders one water reflection and one refraction per view, for one
+//body of water, and every water material shows
+//those same two pictures. Per view the
 //water that most fills the screen on the eye's side of it is chosen before anything draws and captured
 //once, for all of its batches together (r_waterviews).
 extern cvar_t r_waterviews, r_waterwalls;
@@ -11180,7 +11180,7 @@ static void GLBE_WaterCandsUpdate(batch_t **worldbatches)
 }
 //level water seen from the eye's side: above, a top below the eye; in water, an underside above it.
 //Mod_VBSP's walk emits a water's underside whenever the eye is below its plane, in water or not. Source's
-//fog volume is level (m_flWaterHeight); sloped water captures on its own.
+//water is always level; sloped water captures on its own.
 static qboolean GLBE_WaterFacesEye(const plane_t *p, qboolean under)
 {
 	if (DotProduct(r_refdef.vieworg, p->normal) - p->dist < -r_refdef.mindist)
@@ -11461,7 +11461,7 @@ static qboolean GLBE_WaterOnScreen(const batch_t *b)
 	return false;
 }
 //FTESurf Patch 1729: hl2_water_lod's distance cutoff (Source's water LOD past its end distance renders no
-//refraction, viewrender.cpp DetermineWaterRenderInfo). A world batch whose shader has `fte_waterlod`, with some face
+//refraction). A world batch whose shader has `fte_waterlod`, with some face
 //on screen and every on-screen face at least its end from the eye: each of its pixels is cheap water (vmt/water
 //#CHEAPLOD returns before sampling the capture), so it needs none, weighs nothing in the view's choice and is not
 //gathered into a capture's visibility. r_origin is the shader's e_eyepos (a stereo eye's, not vieworg).
@@ -11731,8 +11731,8 @@ static void GLBE_WaterViewsBegin(batch_t **worldbatches, batch_t **entbatches)
 			}
 		if (detect)
 			break;
-		//the heaviest plane whose water the eye can see past the world's solids (Source picks the eye's fog
-		//volume engine-side; vvis only flags it, vvis.cpp:803-860): a pool behind a wall must not set every
+		//the heaviest plane whose water the eye can see past the world's solids (Source chooses by
+		//what the eye can see, too): a pool behind a wall must not set every
 		//other water's mirror plane. None seen: the heaviest anyway, level water before the rest.
 		for (t = 0; t < 4; t++)
 		{
@@ -14299,8 +14299,8 @@ static double GLBE_BlendBatchDepth(const batch_t *batch, const float *matrix)
 	return GLBE_BlendModelDepth(model, matrix);
 }
 
-//FTESurf Patch 900: Source draws a translucent brush entity whole, ordered by its box centre
-//(clientleafsystem.cpp:1758-1766, c_baseentity.cpp:1953). Sorted per face, VBSP's lightmap-limit
+//FTESurf Patch 900: Source draws a translucent brush entity whole, ordered by its box centre.
+//Sorted per face, VBSP's lightmap-limit
 //pieces of one long pane interleaved with another pane's, and bhop_eazy's rear windows drew over the front.
 static qboolean GLBE_BlendBrushEntity(const batch_t *batch)
 {
@@ -16027,10 +16027,10 @@ static int GLBudget_SortCat(int sort, qboolean world)
 
 /*
 FTESurf Patch 878: a pane that samples the screen ($currentrender: Refract at hl2_refract 1) sorts
-NEAREST (gl_shader.c Shader_Finish), after everything it can show.  Source draws its refracting
-renderables (models: C_BaseAnimating, c_baseanimating.cpp:799; brushes never copy, c_baseentity.cpp:
-1801-1804) back to front, each after a fresh copy (viewrender.cpp:4316-4374), and skips them in its
-water views (:4360-4363).  Here: world batches first in their old order, then the model list's
+NEAREST (gl_shader.c Shader_Finish), after everything it can show.  In Source such
+panes come back to front too; a model's shows a fresh copy of the screen,
+a brush's gets none of its own, and none of them is in
+water's pictures.  Here: world batches first in their old order, then the model list's
 other batches, then MODEL panes back to front by centre, each binding (so copying) the screen, then
 weapons and no-depth-test draws.  Only a model pane writes depth; a world or brush pane's depth
 write is dropped (be_nopanedepth) so the depth the material asks for (mat_vmt.c VMT_RefractBlend)
@@ -16115,8 +16115,8 @@ static qboolean GLBE_PickLate(const batch_t *b)
 }
 
 /*
-FTESurf Patch 1268: Source draws a translucent model whole after its screen copy, meshes in model order
-(viewrender.cpp:4339-4380), so a layer after its Refract mesh lands on top of the refraction. surf_starvald's
+FTESurf Patch 1268: Source draws a translucent model whole after its screen copy, meshes in model order,
+so a layer after its Refract mesh lands on top of the refraction. surf_starvald's
 start platform is refract_ice2 (mesh 4) under rune_floor (mesh 7): there the ice drew NEAREST after every
 BLEND batch and covered the rune floor with a warped copy of it. A model pane's later translucent meshes are
 held back from their sorts and drawn after their pane, in mesh order.
@@ -18657,8 +18657,8 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 	if (worldbatches)
 	{
 		//FTESurf Patch 868: a water capture shows the 2D skybox, not the 3D sky (r_waterskyroom), as
-		//Source's above-water views do; with the eye under water its refraction keeps the 3D sky
-		//(viewrender.cpp:5912-5927).
+		//Source's do while the eye is above water; with the eye under water
+		//its refraction keeps the 3D sky.
 		if (!(r_refdef.flags & RDF_WORLDONLY) && worldbatches[SHADER_SORT_SKY] && r_refdef.skyroom_enabled && !r_refdef.skyroom_noleafsky &&	//Patch 880
 			!(r_refdef.capturekind >= 1 && !r_refdef.insideportal && !r_waterskyroom.ival &&
 			  !(r_viewcontents & (FTECONTENTS_WATER|FTECONTENTS_SLIME|FTECONTENTS_LAVA))))	//FLUID includes SKY

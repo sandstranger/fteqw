@@ -247,7 +247,7 @@ static srceye_t srceye[MAX_SPLITS][SRCEYE_RING];
   prop.sequence still gets its duck/jump state.  surf_anubis (13 prederror reports, 12 Dec): an ack jump S->N within
   15 ms of N's send finalised S+1, which no snapshot acknowledges; the next frame's seed fell back to S (the newest ack
   <= prop.sequence) with a zeroed pmsrc, the held duck counted as a new press and lifted the body 8.5 u
-  (PMSrc_AirDuckShift) clear of an 8 u teleport slab.  P2267's lobby no-collide size 0 keeps PMSrc_ReconcileHull out.*/
+  clear of an 8 u teleport slab.  P2267's lobby no-collide size 0 keeps PMPlayer_FollowServer out.*/
 #define PROPRING UPDATE_BACKUP	//the replay finalises up to 63 past its seed
 static struct playerpredprop_s cl_propring[MAX_SPLITS][PROPRING];
 static int cl_propring_server[MAX_SPLITS], cl_propring_last[MAX_SPLITS];
@@ -295,7 +295,7 @@ static void CL_SourceEyeKeep (int seat, int frame, const vec3_t feet)
 	e->servercount = cl.servercount;
 	VectorCopy(feet, e->feet);
 	e->eye = feet[2] + pmove.viewheight;
-	e->raw = movevars.physicsmode == PHYSMODE_SOURCE ? PMSrc_UnclippedViewHeight() : pmove.viewheight;
+	e->raw = movevars.physicsmode == PHYSMODE_SOURCE ? PMPlayer_PostureEye() : pmove.viewheight;
 	e->clipped = movevars.physicsmode == PHYSMODE_SOURCE && pmove.pm_type == PM_NORMAL && pmove.viewheight < e->raw;
 }
 #define PRING_KEEP 120		//report files kept in data/prederr/ (a report is two)
@@ -1095,15 +1095,16 @@ static int cl_pred_diag_parts, cl_pred_diag_ticks;
 /* P924: packet snapshots never contained msec_carry. A player's last rendered
    prop is not an authoritative command's phase. One string stat keeps its tag
    and value atomic even when the stat sender runs out of packet space. */
-// Patch 1589: cs16's fuser2 after the tagged command, seeded with the phase (never networked otherwise).
+// Patch 1589: CS 1.6's tiredness after the tagged command, seeded with the phase (never networked otherwise).
 static float cl_srcstamina[MAX_SPLITS][UPDATE_BACKUP];
 static qboolean cl_srcstaminavalid[MAX_SPLITS][UPDATE_BACKUP];
+static unsigned int cl_srckeys[MAX_SPLITS][UPDATE_BACKUP];	//Patch 3045: and the new ahop's keys and legs, 0 if not said
 void CL_CacheSourcePhase(int seat, const char *text)
 {
 	float stamina = 0;
 	qboolean hasstamina = false;
 	unsigned long owner, lo, hi;
-	unsigned int tag, slot;
+	unsigned int tag, slot, keys = 0;
 	const char *p;
 	char *end;
 	float phase, tick = movevars.ticrate < 0.001f ? 0.015f : movevars.ticrate;
@@ -1133,11 +1134,17 @@ void CL_CacheSourcePhase(int seat, const char *text)
 		if (end == p || IS_NAN(stamina) || stamina < 0 || stamina > 2000) return;
 		hasstamina = true;
 	}
+	if (end != p && *end == ':' && end[1] == 'k' && end[2] >= '0' && end[2] <= '9' && PMMover_KeyRules())
+	{	//Patch 3045
+		keys = strtoul(end + 2, &end, 10);
+		if (keys < PMKEYS_WIREON || keys >= PMKEYS_WIREON*2) return;
+	}
 	if (end == p || *end || IS_NAN(phase) || phase < 0 || phase >= tick) return;
 	tag = ((unsigned int)hi << 16) | (unsigned int)lo;
 	slot = tag & UPDATE_MASK;
 	cl_srcstamina[seat][slot] = stamina;
 	cl_srcstaminavalid[seat][slot] = hasstamina;
+	cl_srckeys[seat][slot] = keys;
 	cl.sourcephase[seat][slot].sequence = tag;
 	cl.sourcephase[seat][slot].owner = owner;
 	cl.sourcephase[seat][slot].carry = phase;
@@ -1166,6 +1173,8 @@ static qboolean CL_PredictSourcePhase(int seat, int sequence, player_state_t *st
 	state->pmsrc.msec_carry = phase;
 	if (movevars.profilekind == PMPROFILE_CS16 && cl_srcstaminavalid[seat][slot])
 		state->pmsrc.stamina = cl_srcstamina[seat][slot];
+	if (cl_srckeys[seat][slot] && PMMover_KeyRules())
+		PMMover_KeysFromWire(cl_srckeys[seat][slot], &state->pmsrc.movekeys, &state->pmsrc.movelegs);
 	return true;
 }
 
@@ -1219,6 +1228,11 @@ static qboolean CL_PredictKeepAgrees(const player_state_t *s, const playerview_t
 		return false;
 	to = min(to, 1);	//review 1: a big tolerance would hide a teleport or reset locally
 	tv = min(tv, 8);
+	if ((cls.fteprotocolextensions2 & PEXT2_EXACTVELOCITY) && (cls.ezprotocolextensions1 & EZPEXT1_FLOATENTCOORDS))
+	{	//P2970: nothing is rounded on the wire, so a difference is a real one: take the server's
+		to = min(to, 0.002f);
+		tv = min(tv, 0.01f);
+	}
 	VectorSubtract(s->origin, pv->prop.origin, d);
 	if (DotProduct(d, d) > to * to)
 		return false;
@@ -1420,8 +1434,8 @@ static uint64_t PMMemo_WorldSerial(int epoch)
 	return pmmemo_world.serial;
 }
 //the move's inputs, field by field where padding could differ. P1733: of the physents only the portals (PM_PortalCSG
-//scans every one when a trace starts solid; PM_AnyPortals switches the mover) and whether any is a slide (pm_source.c's
-//pms_anyslide gates a contact probe and the bank-gravity observer); the rest by reach (PMMemo_Reached)
+//scans every one when a trace starts solid; PM_AnyPortals switches the mover) and whether any is a slide (the
+//movement looks for one only then); the rest by reach (PMMemo_Reached)
 static int PMMemo_Key(qbyte *key, float gamespeed, qboolean anyslide, int epoch, uint64_t serial)
 {
 	static cvar_t *propcol;
@@ -1669,6 +1683,91 @@ static void CL_PredictMemoMove(float gamespeed)
 	memcpy(m->touchindex, pmove.touchindex, sizeof(int)*pmove.numtouch);
 	memcpy(m->touchvel, pmove.touchvel, sizeof(vec3_t)*pmove.numtouch);
 }
+/*
+P2972: the server lists only the solids within 256 units of where a command starts (sv_user.c SV_RunCmd), so it tests
+the exit of a map's linked door without the brush entities there. The client has them all: it refused a door whose exit
+one reaches into, and stopped the player dead. Within reach of such a door, leave out what the server leaves out.
+P3045: with the new movements the server lists what stands behind such a door too, so here it stays in as well.
+*/
+static cvar_t cl_predict_doorlist = CVARFD("cl_predict_doorlist", "1", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Near a linked door, predict with the solids the server tests: those within 256 units of where the command starts and, with the new movements, those behind the door. 0 predicts with every solid the client knows.");
+static qboolean CL_PhysentInBox(const physent_t *pe, const vec3_t boxmins, const vec3_t boxmaxs)
+{	// World_LinkEdict's absmin and absmax against a box of sv_user.c's
+	const float *mins = pe->model ? pe->model->mins : pe->mins, *maxs = pe->model ? pe->model->maxs : pe->maxs;
+	float s = pe->model && pe->scale > 0 ? pe->scale : 1;
+	qboolean turned = pe->model && (pe->angles[0] || pe->angles[1] || pe->angles[2]);
+	vec3_t axis[3];
+	int i, k;
+	if (turned)
+	{
+		AngleVectors(pe->angles, axis[0], axis[1], axis[2]);
+		VectorNegate(axis[1], axis[1]);
+	}
+	for (k = 0; k < 3; k++)
+	{
+		float lo = mins[k]*s, hi = maxs[k]*s;
+		if (turned)
+			for (lo = hi = 0, i = 0; i < 3; i++)
+			{
+				lo += s * min(axis[i][k]*mins[i], axis[i][k]*maxs[i]);
+				hi += s * max(axis[i][k]*mins[i], axis[i][k]*maxs[i]);
+			}
+		if (pe->origin[k] + lo - 1 > boxmaxs[k] || pe->origin[k] + hi + 1 < boxmins[k])
+			return false;
+	}
+	return true;
+}
+static void CL_PredictDoorMove(float gamespeed)
+{
+	static struct {int num; qbyte nonsolid, slideflags; unsigned int contents;} out[MAX_PHYSENTS];
+	int i, k, n = 0, boxes = 1;
+	float reach = 256 + VectorLength(pmove.velocity) * pmove.cmd.msec * (2/1000.0f);
+	physent_t *pe;
+	vec3_t mins[8], maxs[8];	// pmove_mins and pmove_maxs, then what counts behind each door
+	for (i = 1; i < pmove.numphysent && cl_predict_doorlist.ival; i++)
+	{
+		pe = &pmove.physents[i];
+		if (pe->isportal != 1 || pe->portalhalf[0] <= 0)
+			continue;
+		for (k = 0; k < 3 && fabsf(pmove.origin[k] - pe->origin[k]) <= reach; k++)
+			;
+		if (k == 3)
+			break;
+	}
+	if (i < pmove.numphysent && cl_predict_doorlist.ival)
+	{
+		for (k = 0; k < 3; k++)
+		{
+			mins[0][k] = pmove.origin[k] - 256;
+			maxs[0][k] = pmove.origin[k] + 256;
+		}
+		for (i = 1; i < pmove.numphysent && boxes < countof(mins); i++)
+			if (PM_DoorExitBox(&pmove.physents[i], mins[boxes], maxs[boxes]))
+				boxes++;
+		for (i = 1; i < pmove.numphysent; i++)
+		{
+			pe = &pmove.physents[i];
+			for (k = 0; k < boxes && !CL_PhysentInBox(pe, mins[k], maxs[k]); k++)
+				;
+			if (pe->isportal || k < boxes)
+				continue;
+			out[n].num = i;
+			out[n].nonsolid = pe->nonsolid;
+			out[n].slideflags = pe->slideflags;
+			out[n++].contents = pe->forcecontentsmask;
+			pe->nonsolid = true;	// with no contents forced, nothing looks at it
+			pe->slideflags = 0;
+			pe->forcecontentsmask = 0;
+		}
+	}
+	CL_PredictMemoMove(gamespeed);
+	while (n-- > 0)
+	{
+		pe = &pmove.physents[out[n].num];
+		pe->nonsolid = out[n].nonsolid;
+		pe->slideflags = out[n].slideflags;
+		pe->forcecontentsmask = out[n].contents;
+	}
+}
 static void CL_PredictMemoStats_f(void)
 {
 	Con_Printf("cl_predict_memo %i: %u reused, %u run, %u not keyed, %u reused-and-checked, %u of those differed (must be 0)\n",
@@ -1831,7 +1930,7 @@ static void CL_PredictUsercmdPart (int pnum, int entnum, player_state_t *from, p
 	pmove.jump_held = from->jump_held;
 	pmove.waterjumptime = from->waterjumptime;
 	pmove.pm_type = from->pm_type;
-	PMSrc_LoadState(&from->pmsrc);	//FTESurf: duck/tick state, replayed forward
+	PMPlayer_Restore(&from->pmsrc);	//FTESurf: duck/tick state, replayed forward
 
 	pmove.cmd = *u;
 	pmove.skipent = entnum;
@@ -1868,7 +1967,7 @@ static void CL_PredictUsercmdPart (int pnum, int entnum, player_state_t *from, p
 	{
 		qboolean timing = r_speeds_timing;
 		double t0 = timing ? Sys_DoubleTime() : 0;
-		CL_PredictMemoMove (cl.gamespeed);	//FTESurf Patch 1720
+		CL_PredictDoorMove (cl.gamespeed);	//P2972, then the memo (Patch 1720)
 		if (timing)
 		{
 			double us = (Sys_DoubleTime() - t0) * 1e6;
@@ -1909,7 +2008,7 @@ static void CL_PredictUsercmdPart (int pnum, int entnum, player_state_t *from, p
 	to->waterjumptime = pmove.waterjumptime;
 	to->jump_held = pmove.jump_held;
 	to->jump_msec = pmove.jump_msec;
-	PMSrc_SaveState(&to->pmsrc);	//FTESurf
+	PMPlayer_Store(&to->pmsrc);	//FTESurf
 	pmove.jump_msec = 0;
 
 	VectorCopy (pmove.origin, to->origin);
@@ -2331,7 +2430,7 @@ static void CL_EntStateToPlayerState(player_state_t *plstate, entity_state_t *st
 	}
 	else
 	{
-		VectorScale(state->u.q1.velocity, 1/8.0, plstate->velocity);
+		VectorCopy(state->u.q1.exactvelocity, plstate->velocity);	//P2970
 		plstate->onground = !!(state->u.q1.pmovetype&128);
 		plstate->jump_held = !!(state->u.q1.pmovetype&64);
 	}
@@ -2738,7 +2837,7 @@ static qboolean CL_SourcePracticePosture(int oldsolid, int solid,
 		oldmaxs[0] != maxs[0] || oldmaxs[1] != maxs[1] ||
 		oldmaxs[0] <= 0 || oldmaxs[1] <= 0)
 		return false;
-	/* Same defaults as PMSrc_StandHeight/DuckHeight; presentation only. */
+	/* Same defaults as PMPlayer_TallBox/LowBox; presentation only. */
 	oldmaxs[2] = oldmins[2] + (standheight > 0 ? standheight : 62);
 	standsolid = COM_EncodeSize(oldmins, oldmaxs);
 	oldmaxs[2] = oldmins[2] + (duckheight > 0 ? duckheight : 45);
@@ -2832,7 +2931,7 @@ static void CL_UpdateSourcePracticeView(int seat, playerview_t *pv, qboolean nop
 		(ent->u.q1.pmovetype & 0x3f) == MOVETYPE_NONE;
 	if (!parked && (ent->u.q1.pmovetype & 0x3f) != MOVETYPE_WALK)
 		goto reset;
-	VectorScale(ent->u.q1.velocity, 1/8.0f, velocity);
+	VectorCopy(ent->u.q1.exactvelocity, velocity);	//P2970
 	if (s->blocked && sequence == s->sequence)
 	{
 		/* Even classic nopred can blend a short reset: hold its acknowledged
@@ -3385,6 +3484,7 @@ void CL_PredictMovePNum (int seat)
 
 	pred_view[seat].to = 0;	//early return, no prediction or a partial command breaks the pair
 	pv->simrampcontact = 0;
+	pv->simtopspeed = 0;
 	cl_predground[seat] = false;
 	if (!rotatingview || pv->rotatingbrushview.player != pv->playernum ||
 		pv->rotatingbrushview.servercount != cl.servercount ||
@@ -3877,9 +3977,9 @@ void CL_PredictMovePNum (int seat)
 				//block below does it.  Omitting it here is not a missing nicety --
 				//pmsrc is never networked, so from.state is whatever the snapshot
 				//ring slot last held, i.e. ducked==false.  The origin arriving from
-				//the server ALREADY contains the mid-air duck's +18
-				//(pm_source.c:1123), so a replay seeded with ducked==false runs
-				//PMSrc_FinishDuck a second time and adds another 18 units.  Whether
+				//the server ALREADY contains the mid-air duck's +18,
+				//so a replay seeded with ducked==false finishes the
+				//duck a second time and adds another 18 units.  Whether
 				//a rendered frame takes this path or the extrapolation one alternates
 				//with whether this loop runs any iterations at all, which is why the
 				//symptom was a camera shaking at exactly frame rate, and why it only
@@ -3905,7 +4005,7 @@ void CL_PredictMovePNum (int seat)
 			//resume after a no-prediction stretch seeds a zeroed pmsrc).  Our own
 			//predicted frames carry a matching hull, so this only acts on a snapshot.
 			diag_phasehit = CL_PredictSourcePhase(seat, from.frame, from.state);
-			PMSrc_ReconcileHull(&from.state->pmsrc, from.state->szmins, from.state->szmaxs, pv->statsf[STAT_VIEWHEIGHT]);
+			PMPlayer_FollowServer(&from.state->pmsrc, from.state->szmins, from.state->szmaxs, pv->statsf[STAT_VIEWHEIGHT]);
 			CL_PredictionDiagAnchor(&diag, from.frame, from.state->pmsrc.msec_carry, diag_phasehit);
 			cl_pred_localchain = true;	//FTESurf Patch 335
 			CL_PredictUsercmd (seat, trackent, from.state, to.state, to.cmd);
@@ -3926,7 +4026,7 @@ void CL_PredictMovePNum (int seat)
 				pv->prop.jump_held = pmove.jump_held;
 				pv->prop.jump_msec = pmove.jump_msec;
 				pv->prop.waterjumptime = pmove.waterjumptime;
-				PMSrc_SaveState(&pv->prop.pmsrc);	//FTESurf
+				PMPlayer_Store(&pv->prop.pmsrc);	//FTESurf
 				VectorCopy(pmove.gravitydir, pv->prop.gravitydir);
 				VectorCopy(pmove.velocity, pv->prop.velocity);	//FTESurf Patch 269c
 				VectorCopy(to.state->origin, pv->prop.origin);	//FTESurf Patch 335: for cl_prederror
@@ -3989,7 +4089,7 @@ void CL_PredictMovePNum (int seat)
 				else if (from.state != &framebuf[0] && from.state != &framebuf[1] && CL_PropRing(seat, from.frame))
 					CL_PropApply(from.state, CL_PropRing(seat, from.frame));	//FTESurf P2313
 				CL_PredictSourcePhase(seat, from.frame, from.state);
-				PMSrc_ReconcileHull(&from.state->pmsrc, from.state->szmins, from.state->szmaxs, pv->statsf[STAT_VIEWHEIGHT]);	//Patch 754
+				PMPlayer_FollowServer(&from.state->pmsrc, from.state->szmins, from.state->szmaxs, pv->statsf[STAT_VIEWHEIGHT]);	//Patch 754
 //				Con_DPrintf(" extrap %i: %f-%f (%g)\n", toframe, fromtime, simtime, simtime-fromtime);
 				cl_pred_localchain = true;	//FTESurf Patch 335
 				CL_PredictUsercmd (seat, trackent, from.state, to.state, to.cmd);
@@ -4004,13 +4104,19 @@ void CL_PredictMovePNum (int seat)
 		if (!pv->spectator && !cls.demoplayback && movevars.physicsmode == PHYSMODE_SOURCE && pv->pmovetype == PM_NORMAL)
 		{
 			if (pt_replays || pt_extrap)
+			{
 				pv->simrampcontact = to.state->pmsrc.rampcontact ? 1 : -1;
+				pv->simtopspeed = PMMover_TopSpeed(to.state->pmsrc.movekeys);
+			}
 			else if (pv->prop.sequence && pv->prop.sequence == to.frame)
+			{
 				pv->simrampcontact = pv->prop.pmsrc.rampcontact ? 1 : -1;
+				pv->simtopspeed = PMMover_TopSpeed(pv->prop.pmsrc.movekeys);
+			}
 		}
 
 		//FTESurf Patch 132b: take the PREDICTED eye height rather than the stat.
-		//pmove.viewheight is derived once per PM_PlayerMove (pm_source.c:1789) and
+		//pmove.viewheight is derived once per PM_PlayerMove and
 		//was then thrown away here, so the eye only ever moved when a snapshot
 		//arrived -- one server frame after the origin it belongs to.  Ducking in
 		//mid-air raises the origin by 18 and drops the eye by 18 in the same tick
@@ -4028,7 +4134,7 @@ void CL_PredictMovePNum (int seat)
 			}
 			if (movevars.sourceversion >= 11 && pmove.pm_type == PM_NORMAL)
 			{
-				source_eye_raw = PMSrc_UnclippedViewHeight();
+				source_eye_raw = PMPlayer_PostureEye();
 				source_eye_clipped = (pmove.viewheight < source_eye_raw);
 				source_eye_limit = pmove.origin[2] + pmove.viewheight;
 				source_eye_to = to.state->origin[2] + pmove.viewheight;
@@ -4420,13 +4526,13 @@ void CL_PredictMovePNum (int seat)
 			float up = max(0, pv->crouch);
 			float fromeye = e->clipped ? e->eye : e->eye + up;
 			float toeye = source_eye_clipped ? source_eye_limit : source_eye_limit + up;
-			pv->viewheight = PMSrc_ClipRenderEye(e->raw + (source_eye_raw - e->raw) * source_eye_f,	//P1686: the raw cap lerps too
+			pv->viewheight = PMPlayer_DrawnEye(e->raw + (source_eye_raw - e->raw) * source_eye_f,	//P1686: the raw cap lerps too
 				fromeye + (toeye - fromeye) * source_eye_f, pv->simorg[2] + pv->crouch);
 		}
 		else if (kept)	//P1686: unclipped too, or the 0.4 s duck slide steps once a tick (3 frames at 300 fps, 100 Hz)
 			pv->viewheight = e->eye + (source_eye_to - e->eye) * source_eye_f - pv->simorg[2];
 		else if (source_eye_clipped)
-			pv->viewheight = PMSrc_ClipRenderEye(source_eye_raw, source_eye_limit,
+			pv->viewheight = PMPlayer_DrawnEye(source_eye_raw, source_eye_limit,
 				pv->simorg[2] + pv->crouch);
 	}
 	if (pt_rec >= 0)
@@ -4642,6 +4748,7 @@ void CL_InitPrediction (void)
 	Cvar_Register (&cl_predict_memo_assoc, cl_predictiongroup);
 	Cvar_Register (&cl_predict_memo_telemetry, cl_predictiongroup);
 	Cvar_Register (&cl_predict_memo_world, cl_predictiongroup);
+	Cvar_Register (&cl_predict_doorlist, cl_predictiongroup);
 	Cvar_Register (&cl_predict_keep,	cl_predictiongroup);	//FTESurf Patch 1742
 	Cvar_Register (&cl_predict_keep_origin,	cl_predictiongroup);
 	Cvar_Register (&cl_predict_keep_velocity,	cl_predictiongroup);

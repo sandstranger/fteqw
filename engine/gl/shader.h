@@ -345,7 +345,7 @@ typedef struct shaderpass_s {
 #endif
 } shaderpass_t;
 
-#ifndef __cplusplus	//the enums inside shaderpass_t are members there (plugins/bullet)
+#ifndef __cplusplus	//iqm.cpp and plugins/bullet read this header too, and C++ keeps the names of the pass's lists inside the struct
 // FTESurf Patch 2764: the pass gives every vertex the same colour (no vertex colour, normal or position is read).
 fte_inlinestatic qboolean Shader_PassOneColour(const shaderpass_t *pass)
 {
@@ -678,6 +678,11 @@ typedef struct programshared_s
 	qboolean sourcecutoutcoverage;	// blob supports A2C and this material has an active cutout
 	qboolean sourcelinearblend;	// blob can remap straight alpha for display-space blending
 	qboolean vktints;	//P2760: blob takes a shared program's tints (sys/source_tints.h), pushed with every draw
+	struct programshared_s *sunvariant;	//FTESurf Patch 2940: VKBE_SourceSunVariant's answer, NULL for none, while
+	unsigned int sunvariantepoch;	//this is shader_genericepoch
+	unsigned int sunfacts;	//what its name says to the live sun (VKBE_SunNameFacts), 0 while it has not been read
+	float sunmask;
+	unsigned int drawfacts;	//FTESurf Patch 2951: what its name says to every draw (VKBE_DrawFacts), 0 while it has not been read
 #endif
 } program_t;
 
@@ -817,7 +822,7 @@ struct shader_s
 #define MATERIAL_FACTOR_COUNT 5
 	vec4_t factors[MATERIAL_FACTOR_COUNT];
 
-	qboolean wireframe;	//FTESurf Patch 780: `fte_wireframe` -- GL draws the triangles as lines (Source's MATERIAL_VAR_WIREFRAME). flags has no bit left.
+	qboolean wireframe;	//FTESurf Patch 780: `fte_wireframe` -- GL draws the triangles as lines (Source's Wireframe). flags has no bit left.
 	qboolean reflectnoents;	//FTESurf Patch 868: `fte_reflectnoentities` -- Source water with no $reflectentities: its reflection draws only the world. Appended: plugins read shader_t by offset.
 	qboolean materialnofog;	//Authored policy; keep the shared prefix and full flag word unchanged.
 	float depthpush;		//FTESurf Patch 1251: `depthpush N` -- N depth steps away from the eye, negative toward it (BE_PolyOffset). Appended.
@@ -926,6 +931,7 @@ void Shader_ReleaseGeneric(program_t *prog);
 qboolean Shader_ProgramIsLive(const program_t *prog);
 qboolean Shader_IsRegistered(const shader_t *s);	//one R_RegisterShader returned and that is not freed
 qboolean Shader_IsRegisteredCached(const shader_t *s);	//the same, remembering what it found (per-batch checks)	//prog is a generic or inline program that has not been freed
+extern unsigned int shader_genericepoch;	//FTESurf Patch 2940: goes up when the shared programs are all freed; never 0
 
 image_t *Mod_CubemapForOrigin(model_t *wmodel, vec3_t org);
 mfog_t *Mod_FogForOrigin(model_t *wmodel, vec3_t org);
@@ -1313,6 +1319,7 @@ void Sh_CheckSettings(void);
 qboolean Sh_CanFakeShadows(void);
 void Sh_SunThrowDirection(vec3_t out);	//FTESurf Patch 2470: the sun cascades' throw (GL and Vulkan)
 float Sh_SunCascadeOuter(void);	//FTESurf Patch 2470: their reach (the outermost cascade's radius)
+qboolean Sh_SunSealed(void);	//FTESurf Patch 3037: a cascade map without a sky face, where nothing casts a sun shadow
 void Sh_ShadowModeChanged(cvar_t *var);
 qboolean Sh_SunMapFitted(void);	//tile gpus: r_shadows 2 is one map fitted to its casters
 qboolean Sh_SunMapLive(void);	//and whether the current view has any

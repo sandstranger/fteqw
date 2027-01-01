@@ -67,7 +67,7 @@ static qboolean csqc_isdarkplaces;
 #endif
 static qboolean csqc_nogameaccess;	/*the module is not trusted by the server, so isn't allowed to access origins+stuffcmds+etc*/
 static qboolean csqc_singlecheats;	/*single player or cheats active, allowing custom addons*/
-static float *csqc_pmove_rampcontact;
+static float *csqc_pmove_rampcontact, *csqc_pmove_topspeed;
 //FTESurf Patch 1576: connected without cheats, no debugger may change the client's game code -- the ranked
 //input report lives there. poke_csqc's own rule, for every other way in (pipe, breakpoints, editor).
 qboolean CSQC_DebugAllowed(void)
@@ -86,6 +86,8 @@ static char csqc_printbuffer[8192];
 #define CSQCPROGSGROUP "CSQC progs control"
 cvar_t	pr_csqc_maxedicts = CVAR("pr_csqc_maxedicts", "65536");	//not tied to protocol nor server. can be set arbitrarily high, except for memory allocations.
 cvar_t	pr_csqc_memsize = CVAR("pr_csqc_memsize", "-1");
+//FTESurf Patch 2936: takes effect at once, in both directions
+static cvar_t	pr_csqc_jit = CVARFD("pr_csqc_jit", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Turns the client's game code into machine code as it runs, on 64-bit PCs. Faster. 0 interprets it, as before.");
 cvar_t	cl_csqcdebug = CVAR("cl_csqcdebug", "0");	//prints entity numbers which arrive (so I can tell people not to apply it to players...)
 static cvar_t	cl_csqc_nodeprecate = CVARAD("cl_csqc_nodeprecate", "0", "dpcompat_nocsqcwarnings", "When set, disables deprecation warnings.");
 cvar_t  cl_nocsqc = CVAR("cl_nocsqc", "0");
@@ -179,6 +181,8 @@ static void CSQC_ChangeLocalPlayer(int seat)
 
 	if (csqc_pmove_rampcontact)
 		*csqc_pmove_rampcontact = csqc_isdarkplaces ? 0 : csqc_playerview->simrampcontact;
+	if (csqc_pmove_topspeed)
+		*csqc_pmove_topspeed = csqc_isdarkplaces ? 0 : csqc_playerview->simtopspeed;
 	if (csqcg.view_angles)
 	{
 		csqcg.view_angles[0] = csqc_playerview->viewangles[0];
@@ -273,6 +277,7 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 #undef globalfunction
 
 	csqc_pmove_rampcontact = CSQC_FindFloatGlobal("pmove_rampcontact");
+	csqc_pmove_topspeed = CSQC_FindFloatGlobal("pmove_topspeed");
 	csqcg.predinput_sequence_lo = CSQC_FindFloatGlobal("predinput_sequence_lo");
 	csqcg.predinput_sequence_hi = CSQC_FindFloatGlobal("predinput_sequence_hi");
 	csqcg.portal_exitclip_normal = (float *)PR_FindGlobal(csqcprogs, "portal_exitclip_normal", 0, &typ);
@@ -305,13 +310,13 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 		csqcg.physics_mode = NULL;	//no thinks stuff
 		csqcg.pmove_org = NULL;	//can't make aimbots if you don't know where you're aiming from.
 		csqcg.pmove_vel = NULL;	//no dead reckoning please
-		csqc_pmove_rampcontact = NULL;
+		csqc_pmove_rampcontact = csqc_pmove_topspeed = NULL;
 		csqcg.pmove_mins = csqcg.pmove_maxs = csqcg.pmove_jump_held = csqcg.pmove_waterjumptime = csqcg.pmove_onground = NULL; //I just want to kill theses
 		csqcg.CSQC_PredictPlayerPreMove = 0;
 		csqcg.predinput_apply = csqcg.predinput_origin = csqcg.predinput_velocity = NULL;
 		csqcg.predinput_onground = csqcg.predinput_pmtype = csqcg.predinput_forceduck = NULL;
 		csqcg.predinput_sequence_lo = csqcg.predinput_sequence_hi = csqcg.predinput_held = NULL;
-		csqcg.predinput_entgravity = csqcg.predinput_version = csqcg.predinput_noclipspeed = NULL;
+		csqcg.predinput_entgravity = csqcg.predinput_version = csqcg.predinput_noclipspeed = csqcg.predinput_carry = NULL;
 		csqcg.CSQC_PredictGroundVelocity = 0;
 		csqcg.predground_active = NULL;
 		csqcg.CSQC_PredictPlayerMove = 0;	//FTESurf P335: an untrusted module must not rewrite predicted movement
@@ -319,7 +324,7 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 		csqcg.predmove_bvfired = csqcg.predmove_offset = NULL;
 		csqcg.predmove_bvset = csqcg.predmove_bvsetflag = csqcg.predmove_wasground = NULL;
 		csqcg.predmove_onground = csqcg.predmove_pmtype = csqcg.predmove_buttons = csqcg.predmove_fixangle = NULL;
-		csqcg.predmove_ticks = NULL;
+		csqcg.predmove_ticks = csqcg.predmove_viewheight = NULL;
 		csqcg.predmove_mins = csqcg.predmove_maxs = csqcg.predmove_anglesnap = csqcg.predmove_cmdangles = NULL;
 		csqcg.input_sequence = NULL;
 		csqcg.input_angles = csqcg.input_movevalues = csqcg.input_buttons = csqcg.input_impulse = csqcg.input_lightlevel = csqcg.input_servertime = NULL;
@@ -667,7 +672,12 @@ static void QCBUILTIN PF_cvar (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 
 	str = PR_GetStringOfs(prinst, OFS_PARM0);
 
-	if (!strcmp(str, "vid_conwidth"))
+	if (str[0] != 'v' || strncmp(str, "vid_con", 7))
+	{	//nearly every call: a thousand a frame
+		var = PF_Cvar_FindOrGet (str);
+		G_FLOAT(OFS_RETURN) = (var && !(var->flags & CVAR_NOUNSAFEEXPAND)) ? var->value : 0;
+	}
+	else if (!strcmp(str, "vid_conwidth"))
 	{
 		if (!csqc_isdarkplaces)	//don't warn when its unfixable...
 			csqc_deprecated("vid_conwidth - use (vector)getviewprop(VF_SCREENVSIZE)");
@@ -6168,14 +6178,19 @@ static int PR_CSQC_NamedBuiltinUnsupported(const char *name);
 static void QCBUILTIN PF_checkextension (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	const char *extname = PR_GetStringOfs(prinst, OFS_PARM0);
-	int i, ebi;
-	for (i = 0; i < QSG_Extensions_count; i++)
+	static unsigned short last[64];	//where the name at this address was found last time: tried first
+	unsigned short *l = &last[(((size_t)extname * 0x9E3779B1u) >> 16) & (countof(last)-1)];
+	int i = *l, ebi;
+	if (i >= QSG_Extensions_count || !QSG_Extensions[i].name || strcmp(QSG_Extensions[i].name, extname))
+		i = 0;
+	for (; i < QSG_Extensions_count; i++)
 	{
 		if (!QSG_Extensions[i].name)
 			continue;
 
 		if (!strcmp(QSG_Extensions[i].name, extname))
 		{
+			*l = i;
 			if (QSG_Extensions[i].extensioncheck)
 			{
 				extcheck_t ctx = {prinst->parms->user, cls.fteprotocolextensions, cls.fteprotocolextensions2};
@@ -6930,6 +6945,61 @@ static void QCBUILTIN PF_cl_snowtilecache(pubprogfuncs_t *prinst, struct globalv
 	G_FLOAT(OFS_RETURN) = 1;
 }
 
+/*FTESurf Patch 3055: the map's own particle effects. A map is a stranger's file, so its text never passes the
+  command buffer: the rows are strings for the game code, the looks go to the parser that takes only r_part blocks.*/
+static struct
+{
+	void *module;
+	plugmapeffectsfuncs_t *funcs;
+	const mapeffects_t *now;	//of this world:
+	model_t *world;
+	unsigned int checksum;
+} mapfx;
+qboolean CSQC_RegisterMapEffects(void *module, plugmapeffectsfuncs_t *funcs)
+{
+	if (!funcs && mapfx.module != module)
+		return false;
+	memset(&mapfx, 0, sizeof(mapfx));
+	mapfx.module = funcs?module:NULL;
+	mapfx.funcs = funcs;
+	return true;
+}
+qboolean CSQC_HasMapEffects(void)
+{
+	return !!mapfx.funcs;
+}
+static const mapeffects_t *MapEffects_Now(void)
+{
+	model_t *w = csqc_world.worldmodel;
+	return (w && w->loadstate == MLS_LOADED && w == mapfx.world && w->checksum == mapfx.checksum)?mapfx.now:NULL;
+}
+static void QCBUILTIN PF_cs_mapfx_load(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	model_t *w = csqc_world.worldmodel;
+	G_FLOAT(OFS_RETURN) = -1;
+	if (!mapfx.funcs || !w || w->loadstate != MLS_LOADED)
+		return;
+	mapfx.world = w;
+	mapfx.checksum = w->checksum;
+	mapfx.now = mapfx.funcs->Load(w);
+	G_FLOAT(OFS_RETURN) = mapfx.now?mapfx.now->numrows:0;
+}
+static void QCBUILTIN PF_cs_mapfx_row(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const mapeffects_t *fx = MapEffects_Now();
+	float i = G_FLOAT(OFS_PARM0);
+	RETURN_TSTRING((fx && i >= 0 && i < fx->numrows)?fx->row[(unsigned int)i]:"");
+}
+static void QCBUILTIN PF_cs_mapfx_looks(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const mapeffects_t *fx = MapEffects_Now();
+	G_FLOAT(OFS_RETURN) = 0;
+#ifdef PSET_SCRIPT
+	if (fx)	//a map of nothing but ropes has rows and no blocks
+		G_FLOAT(OFS_RETURN) = !fx->looks || PScript_QueueText(fx->looks, fx->lookslen, RESTRICT_INSECURE);
+#endif
+}
+
 static void QCBUILTIN PF_cl_getlight (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	vec3_t ambient, diffuse, dir;
@@ -7298,9 +7368,7 @@ void CSQC_EntStateToCSQC(unsigned int flags, float lerptime, entity_state_t *src
 	}
 
 	ent->v->movetype = src->u.q1.pmovetype;
-	ent->v->velocity[0] = src->u.q1.velocity[0] * (1/8.0);
-	ent->v->velocity[1] = src->u.q1.velocity[1] * (1/8.0);
-	ent->v->velocity[2] = src->u.q1.velocity[2] * (1/8.0);
+	VectorCopy(src->u.q1.exactvelocity, ent->v->velocity);	//P2970
 
 	if (model)
 	{
@@ -8623,6 +8691,9 @@ static struct {
 	{"tracebox",				PF_cs_tracebox,	90},
 	{"randomvec",				PF_randomvector,	91},		// #91 vector() randomvec (DP_QC_RANDOMVEC)
 	{"snowtilecache",			PF_cl_snowtilecache,	0},
+	{"mapfx_load",				PF_cs_mapfx_load,		0},	//FTESurf Patch 3055
+	{"mapfx_row",				PF_cs_mapfx_row,		0},
+	{"mapfx_looks",				PF_cs_mapfx_looks,		0},
 	{"getlight",				PF_cl_getlight,	92},			// #92 vector(vector org) getlight (DP_QC_GETLIGHT)
 	{"registercvar",			PF_registercvar,	93},		// #93 void(string cvarname, string defaultvalue) registercvar (DP_QC_REGISTERCVAR)
 	{"min",						PF_min,	94},				// #94 float(float a, floats) min (DP_QC_MINMAXBOUND)
@@ -10197,6 +10268,7 @@ qboolean CSQC_Init (qboolean anycsqc, const char *csprogsname, unsigned int chec
 	csqcprogparms.autocompile = PR_COMPILEIGNORE;//enum {PR_NOCOMPILE, PR_COMPILENEXIST, PR_COMPILECHANGED, PR_COMPILEALWAYS} autocompile;
 
 	csqcprogparms.gametime = &csqctime;
+	csqcprogparms.jit = &pr_csqc_jit.ival;
 #ifdef MULTITHREAD
 	csqcprogparms.usethreadedgc = pr_gc_threaded.ival;
 	csqcprogparms.gcwritewatch = pr_gc_writewatch.ival;
@@ -10823,6 +10895,7 @@ void CSQC_RegisterCvarsAndThings(void)
 #endif
 	Cvar_Register(&pr_csqc_formenus, CSQCPROGSGROUP);
 	Cvar_Register(&pr_csqc_memsize, CSQCPROGSGROUP);
+	Cvar_Register(&pr_csqc_jit, CSQCPROGSGROUP);
 	Cvar_Register(&pr_csqc_maxedicts, CSQCPROGSGROUP);
 	Cvar_Register(&cl_csqcdebug, CSQCPROGSGROUP);
 	Cvar_Register(&cl_nocsqc, CSQCPROGSGROUP);
@@ -12206,7 +12279,7 @@ qboolean CSQC_Parse_SetAngles(int seat, vec3_t newangles, qboolean wasdelta)
      that wrote it; it is folded into pmove.basevelocity at the top of the
      NEXT predicted command and zeroed as it is read -- the same one-command
      read-and-clear window engine Patch 240 gives .run_basevelocity on the
-     server, so the cash-out in PMSrc_StartGravity lands on the same command
+     server, so the movement cashes it out on the same command
      on both sides.  Keyed by command sequence, not by call, because
      CL_PredictUsercmd recurses over 50ms splits and the halves of one command
      must consume once, like the server's one SV_RunCmd.
@@ -12340,7 +12413,7 @@ static void CSQC_PredAngDump_f(void)
   re-armed it, (b) clears the flag unconditionally, (c) hands the held vector
   to the engine's one-command window (.run_basevelocity -> pmove.basevelocity,
   '0 0 0' on exactly the command the money is paid), and (d) spends the held
-  Z, because PMSrc_StartGravity is about to spend the window's.
+  Z, because the movement is about to spend the window's.
 
   The client mirror runs from the same two hooks around the same PM: the
   frame half here (restore, cash out, hand over, spend Z), the touch half in
@@ -12781,7 +12854,7 @@ qboolean CSQC_PredictsHeld(void)
 int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 {
 	pmpreinput_t input;
-	float flags, value, gravity = 0;
+	float flags, value, gravity = 0, carry = -1;
 	qboolean setgravity = false;
 	void *pr_globals;
 	int slot;
@@ -12814,7 +12887,9 @@ int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 	if (csqcg.predinput_entgravity)
 		*csqcg.predinput_entgravity = movevars.entgravity;
 	if (csqcg.predinput_version)
-		*csqcg.predinput_version = 2241;
+		*csqcg.predinput_version = 2973;
+	if (csqcg.predinput_carry)
+		*csqcg.predinput_carry = pmove.msec_carry;
 	if (csqcg.predinput_noclipspeed)
 		*csqcg.predinput_noclipspeed = 0;
 	pr_globals = PR_globals(csqcprogs, PR_CURRENT);
@@ -12826,7 +12901,7 @@ int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 
 	/* Check floats before casting; NaN/Inf/out-of-range casts are undefined. */
 	flags = *csqcg.predinput_apply;
-	if (IS_NAN(flags) || flags < 0 || flags > (PMPI_ALL | PMPI_GRAVITY) || flags != (int)flags)
+	if (IS_NAN(flags) || flags < 0 || flags > (PMPI_ALL | PMPI_GRAVITY | PMPI_CARRY) || flags != (int)flags)
 		goto invalid;
 	if ((int)flags & PMPI_GRAVITY)
 	{
@@ -12838,6 +12913,15 @@ int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 		gravity = value;
 		setgravity = true;
 		flags = (int)flags & ~PMPI_GRAVITY;
+	}
+	if ((int)flags & PMPI_CARRY)
+	{
+		if (!csqcg.predinput_carry)
+			goto invalid;
+		carry = *csqcg.predinput_carry;
+		if (IS_NAN(carry) || carry < 0 || carry >= (movevars.ticrate < 0.001f ? 0.015f : movevars.ticrate))
+			carry = -1;	/* a save made at another tick rate: the server does not put it back either */
+		flags = (int)flags & ~PMPI_CARRY;
 	}
 	memset(&input, 0, sizeof(input));
 	input.flags = (int)flags;
@@ -12872,6 +12956,8 @@ int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 	}
 	if (!PM_ApplyPreInput(&pmove, &input))
 		goto invalid;
+	if (carry >= 0)
+		pmove.msec_carry = carry;	/* P2973: a save's own, which the server's snapshot puts back */
 	if (setgravity)
 		movevars.entgravity = gravity;	/* this piece only: cl_pred.c resets it before the next */
 	if (csqcg.predinput_noclipspeed && movevars.noclipsmooth && (cmd->buttons & BUTTON_NOCLIP_SMOOTH) &&
@@ -12921,6 +13007,12 @@ static int CSQC_PredictGroundInfo(void)
 	vec3_t end, mins, maxs;
 	float standable = movevars.standablenormal > 0 ? movevars.standablenormal : 0.7f;
 	int q;
+
+	if (movevars.physicsmode == PHYSMODE_SOURCE && PMSRC_IS_NEW(movevars.sourceversion))
+	{	//Patch 3045: the new movement answers itself
+		q = PMMover_GroundEnt();
+		return q < 0 ? -1 : pmove.physents[q].info;
+	}
 
 	VectorCopy(pmove.origin, end);
 	end[2] -= movevars.groundtracedist > 0 ? movevars.groundtracedist : 2;
@@ -13057,6 +13149,8 @@ void CSQC_PredictPlayerMove(int seat, const usercmd_t *cmd, const float *preorig
 		VectorCopy(pmove.player_mins, csqcg.predmove_mins);
 	if (csqcg.predmove_maxs)
 		VectorCopy(pmove.player_maxs, csqcg.predmove_maxs);
+	if (csqcg.predmove_viewheight)	//FTESurf P2920
+		*csqcg.predmove_viewheight = pmove.viewheight;
 	if (csqcg.predmove_pmtype)
 		*csqcg.predmove_pmtype = pmove.pm_type;
 	if (csqcg.predmove_ticks)	//FTESurf P2305: a piece shorter than the tick left runs no tick but still touches

@@ -412,9 +412,9 @@ typedef struct
 #define SURF_DONTWARP		0x00100
 //#define SURF_BULLETEN		0x00200
 //FTESurf Patch 268 D1: per-LIGHTSTYLE lightmap stride, as EXTRA bytes per luxel beyond the
-//lightmap format's own (0 = the classic one luxel set per style).  Source's VRAD stores a
-//SURF_BUMPLIGHT face as 4 luxel sets per style (flat + 3 radiosity-normal-map basis maps:
-//vrad/lightmap.cpp:3401-3411, laid out [style][set][luxel] per radial.cpp:739), some
+//lightmap format's own (0 = the classic one luxel set per style).  A Source map holds for a
+//face with a normal map 4 luxel sets per style (one flat, and one for each of the three
+//directions light is stored from, in the order [style][set][luxel]), some
 //compilers write a second, non-lightmap 4-byte record after each style's sets (2/5 maps),
 //and nine BSP v21 maps append ns*luxels bytes AFTER all styles, which no walk touches --
 //Surf_BuildLightMap has to skip only what sits BETWEEN styles to reach the
@@ -1201,13 +1201,12 @@ typedef struct model_s
 	struct model_s *phyfixed;
 	//FTESurf Patch 1440: a Source MDL's bodyparts (fteplug_hl2 fills them; zero for every other format). A surface
 	//with geomset g < MAX_GEOMSETS and geomcount[g] set is drawn while (entity body / geombase[g]) % geomcount[g]
-	//is its geomid -- Source's packed m_nBody (studio.cpp). APPEND-ONLY like the fields above.
+	//is its geomid: one number holds the choice for every bodypart. APPEND-ONLY like the fields above.
 	unsigned int	geombase[32];	//MAX_GEOMSETS (client/render.h)
 	unsigned short	geomcount[32];
-	//FTESurf Patch 1713: a Source brush submodel whose entity Source makes SOLID_VPHYSICS (func_brush, doors,
-	//rotators...): the tree its vcollide builds, which a Source mover from 15 sweeps BOXES against instead of
-	//this model's brushes (Source's CEngineTrace::ClipRayToVPhysics; rays stay on the brushes).  A twin in
-	//memgroup with its own tree in its own group, like phyfixed; NULL = none.  APPEND-ONLY like the fields above.
+	//FTESurf Patch 1713: a second shape of a brush submodel, which the hl2 plugin builds for some entities (func_brush, doors,
+	//rotators...): boxes of movement numbers from 15 meet it instead of this model's brushes, lines keep the brushes.  A twin
+	//in memgroup with its own tree in its own group, like phyfixed; NULL = none.  APPEND-ONLY like the fields above.
 	struct model_s *vphysalt;
 	//FTESurf Patch 1717: the world's light sample for a Source MDL (MDLF_SOURCEPITCH): the hl2 plugin's VMT shaders
 	//ramp it by hl2_lt_fold's half-lambert, which LightPointValues' split does not fit.  NULL = LightPointValues for

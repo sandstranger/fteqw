@@ -67,6 +67,7 @@ static void VKBE_DrawRigidRun(vk_rigid_run_t *run)
 	offsets[VK_BUFF_SDIR] = (sizeof(vec4_t) + sizeof(vec3_t)) * VK_FALLBACK_VERTICES;
 	offsets[VK_BUFF_TDIR] = offsets[VK_BUFF_SDIR] + sizeof(vec3_t) * VK_FALLBACK_VERTICES;
 	buffers[VK_BUFF_COL] = k->bake;
+	vk_bound.vertexknown = vk_bound.indexknown = false;
 	vkCmdBindIndexBuffer(cmd, k->index, k->indexoffset, VK_INDEX_TYPE);
 
 	// The source program name includes the exact material specialization args.
@@ -149,6 +150,7 @@ static qboolean VKBE_QueueRigidProp(vk_rigid_run_t *run, batch_t *batch)
 	name = pass->prog->name;
 	if (!name || strncmp(name, "vmt/vertexlit", prefix) || (name[prefix] && name[prefix] != '#'))
 		return false;
+	VKBE_FullRateUnmipped(pass, shaderstate.curtexnums);
 	bits = VKBE_ApplyShaderBits(pass->shaderbits);
 	// The shader still applies the exact per-material discard; never
 	// group draws doing any colour/depth blend or non-solid primitive.

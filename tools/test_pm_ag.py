@@ -51,7 +51,7 @@ def main():
     # Unchanged source is stronger here than an uncalled alternate-mode assertion:
     # no selector, shared layout, native pin, dispatch, or build registration changed.
     for file in ('engine/common/pmove.c', 'engine/common/pmove.h',
-                 'engine/common/pm_source.c', 'engine/common/protocol.h',
+                 'engine/common/pm_player.c', 'engine/common/protocol.h',
                  'engine/server/sv_phys.c', 'engine/server/sv_user.c',
                  'engine/server/sv_ccmds.c', 'engine/client/cl_main.c',
                  'engine/client/cl_pred.c', 'engine/Makefile', 'CMakeLists.txt'):
@@ -61,7 +61,7 @@ def main():
         assert original.replace(b'\r\n', b'\n') == (ROOT / file).read_bytes().replace(b'\r\n', b'\n'), file + ' changed'
         preserved[file] = sha(ROOT / file)
 
-    flags = [args.cc, '-std=gnu99', '-Wall', '-Wextra', '-Werror',
+    flags = [args.cc, '-std=gnu99', '-DMULTITHREAD', '-Wall', '-Wextra', '-Werror',
              '-Wno-unused-parameter', '-ffp-contract=off',
              '-I', str(ROOT / 'engine/client'), '-I', str(ROOT / 'engine/common')]
     source = ROOT / 'engine/common/pm_ag.c'
@@ -83,8 +83,8 @@ def main():
         ('wrong-airborne-latch', 'move->jump_held = pressed;', 'move->jump_held = pressed && move->onground;'),
         ('wrong-no-autohop', '(!move->jump_held || vars->autobunny)', '!move->jump_held'),
         ('wrong-clock', 'move->cmd.msec * 0.001', '0.01f'),
-        ('wrong-jump-fixup', 'move->stamina = 1315.789429f;\n\t\t}\n\t\tPMAg_HalfGravity(move, vars);',
-         'move->stamina = 1315.789429f;\n\t\t}'),
+        ('wrong-jump-fixup', 'move->velocity[2] = sqrtf(2.0f * 800.0f * 45.0f);\n\t\tPMAg_HalfGravity(move, vars);',
+         'move->velocity[2] = sqrtf(2.0f * 800.0f * 45.0f);'),
         ('wrong-takeoff-cap', 'move->onground = false;',
          'move->onground = false;\n\t\tif (move->velocity[0] > 544) move->velocity[0] *= 0.65f;'),
     )

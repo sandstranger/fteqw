@@ -29,7 +29,7 @@
 	}
 
 	// P2181: on a Source map (w_fogsource.x, r_fog_source) Source's blend, by the factor squared in linear light
-	// (common_ps_fxc.h BlendPixelFog), as GL's sys/fog.h (P2173); additive and blended passes take that blend over black.
+	// too, as GL's sys/fog.h (P2173); additive and blended passes take that blend over black.
 	float fogfactorover()
 	{
 		float fac = fogfactor();

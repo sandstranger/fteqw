@@ -5,11 +5,16 @@
 #include <math.h>
 #include "sv_tas_strafe.h"
 
-typedef struct
+typedef struct sv_tas_guide_s
 {
 	float vx, vy, forward, side, maxspeed, accel, dt, surface;
 	float aircap, friction, stopspeed, amount, duckspeed;
 	int ground, ducked, sourceversion;
+	/* Patch 3045: the new movement says itself what a tick does. 0: reckoned here, from the fields above. */
+	float wish;		/* the speed the keys ask for */
+	double (*after)(const struct sv_tas_guide_s *g, unsigned short yaw);	/* the squared flat speed after a tick with this view */
+	const void *who;
+	int buttons;
 } sv_tas_guide_t;
 
 /* A change of hull can re-probe the surface mid-tick. Keep the authored
@@ -45,6 +50,8 @@ static double SV_TASGuideScore(const sv_tas_guide_t *g, unsigned short yaw)
 	float y = g->forward*sinf(r)-g->side*cosf(r);
 	float norm = sqrtf(x*x+y*y), wish = norm, vx = g->vx, vy = g->vy;
 	float speed, control, after, cap, add, impulse;
+	if (g->after)
+		return g->after(g,yaw);
 	x /= norm; y /= norm;
 	if (wish > g->maxspeed) wish = g->maxspeed;
 	wish *= SV_TASInputScale(g->sourceversion,g->ground,g->ducked,g->duckspeed);
@@ -80,7 +87,7 @@ static int SV_TASGuideYaw(const sv_tas_guide_t *g, unsigned short *yaw)
 	finite[7]=g->surface; finite[8]=g->aircap; finite[9]=g->friction;
 	finite[10]=g->stopspeed; finite[11]=g->amount; finite[12]=g->duckspeed;
 	for (i=0;i<13;++i) if (!SV_TASStrafeFinite(finite[i])) return 0;
-	if (!g->side || g->maxspeed <= 0 || g->accel <= 0 ||
+	if (!g->side || g->maxspeed <= 0 || (g->after && !(g->wish > 0)) || g->accel <= 0 ||
 		g->dt <= 0 || g->dt > .02f || g->surface <= 0 || g->aircap <= 0 ||
 		g->friction < 0 || g->stopspeed < 0 || g->amount < 0 || g->amount > 4 ||
 		SV_TASInputScale(g->sourceversion,g->ground,g->ducked,g->duckspeed) > 1)
@@ -90,6 +97,8 @@ static int SV_TASGuideYaw(const sv_tas_guide_t *g, unsigned short *yaw)
 	wish = sqrt((double)g->forward*g->forward + (double)g->side*g->side);
 	if (wish > g->maxspeed) wish = g->maxspeed;
 	wish *= SV_TASInputScale(g->sourceversion,g->ground,g->ducked,g->duckspeed);
+	if (g->after)
+		wish = g->wish;
 	if (g->ground)
 	{
 		double control = speed < g->stopspeed ? g->stopspeed : speed;

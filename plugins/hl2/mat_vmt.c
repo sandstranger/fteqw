@@ -37,8 +37,8 @@ was reachable from a cvar.  Now:
                   through, which on a fake-sky slab is the map's REAL sky
                1  the $envmap cubemap, sampled by view direction, opaque
                   and writing depth  (DEFAULT)  -- FTESurf Patch 263
-               2  as 1, blended with no depth writes like Source's
-                  windowimposter_dx90.cpp, ahead of other blended surfaces;
+               2  as 1, blended with no depth writes as in
+                  Source, ahead of other blended surfaces;
                   blended content behind an imposter then shows through it
                   -- FTESurf Patch 1033
 
@@ -1210,7 +1210,7 @@ typedef struct
 	FTESurf Patch 251: $bumpmap2, WorldVertexTransition's SECOND normal map.
 
 	Blended by the same factor as the two base textures, including the
-	$blendmodulatetexture reshaping (lightmappedgeneric_ps2_3_x.h:378-382).  The
+	$blendmodulatetexture reshaping.  The
 	old note here said "there's also bumpmap2, but rtlight glsl doesn't respect it
 	anyway", which was true of the RTLIGHT path and is beside the point for the
 	world one -- transition.glsl reads the normal for cubemap warping, and that
@@ -1247,17 +1247,10 @@ typedef struct
 	qboolean seamless_set;
 	/*
 	FTESurf Patch 250: the $emissiveblend* family -- Source's scrolling
-	self-illumination pass (emissive_scroll_blended_pass_helper.cpp).
+	self-illumination pass.
 
-	It is an EXTRA additive pass in Source, drawn after the material's own, and
-	its whole content is six lines of pixel shader
-	(emissive_scroll_blended_pass_ps20b.fxc:31-48):
-
-		base = tex2D(base, uv);  flow = tex2D(flow, uv);
-		emis = tex2D(selfillum, flow.xy + scroll*time);
-		rgb  = base.rgb * emis.rgb * tint * strength;  a = 0;
-
-	with EnableAlphaBlending(SHADER_BLEND_ONE, SHADER_BLEND_ONE) at helper:174.
+	It is an extra pass on top of the material's own: a sign glows where its shape
+	picture is bright, with light that moves inside it (surf_sign_glow, P3044).
 
 	Every one of the six materials that carries it on surf_demise has its
 	$basetexture COMMENTED OUT and sets $additive 1, so the base pass contributes
@@ -1399,7 +1392,7 @@ typedef struct
 	float refractamount, reflectamount;
 	float bluramount;	//FTESurf Patch 866
 	qboolean localrefract;	// a picture behind the glass, not the scene capture
-	qboolean blurrefract;	//FTESurf Patch 877: Water's BLURRY_REFRACT, the only path that applies $refracttint
+	qboolean blurrefract;	//FTESurf Patch 877: Water's blurred refraction, the only kind that applies $refracttint
 	qboolean nowritez;	//FTESurf Patch 878: Refract's $nowritez
 	qboolean alpha_set;	//FTESurf Patch 878: $alpha was given (alphaval 0 also means unset)
 	char normalmapkey[MAX_QPATH];	//FTESurf Patch 878: $normalmap's own value; normalmap also takes $bumpmap
@@ -1469,7 +1462,7 @@ typedef struct
 	char nobasetex;	//FTESurf Patch 190: the material named no $basetexture and there is nothing sane to guess at
 	char basedefaulted;	//FTESurf Patch 859: tex[0] is the material's own name, not a texture the VMT named
 	char envauthored;	//FTESurf Patch 859: the VMT named an $envmap (hl2_envmap 0 clears st->envmap)
-	char wireframe;	//FTESurf Patch 780: the Wireframe class or $wireframe -- MATERIAL_VAR_WIREFRAME, triangles drawn as lines
+	char wireframe;	//FTESurf Patch 780: the Wireframe class or $wireframe: triangles drawn as lines
 	/*
 	FTESurf Patch 233: $bottommaterial, the material Source draws on the UNDERSIDE
 	of this water.  Kept rather than discarded because it is the only place the link
@@ -1599,7 +1592,7 @@ FTESurf Patch 250: a bracketed vector, the way Source writes them.
 
 "[10 0 0]" is float, "{255 0 0}" is 0-255 integer -- the brace form is what the
 material system means by "this is a colour I authored in a paint program", and
-Source divides it by 255 (IMaterialVar's SetVecValue path).  Values above 1 in
+Source divides it by 255.  Values above 1 in
 the bracket form are deliberate and are NOT clamped: elly/demon_circle asks for
 a tint of [10 0 0], which is how it gets a red that survives being multiplied by
 a strength of 0.1.
@@ -1646,8 +1639,8 @@ static void VMT_ParseTint(const char *value, float *out)
 /*
 FTESurf Patch 250: IS THIS A REAL SOURCE SHADER PARAMETER?
 
-The list below is every SHADER_PARAM name declared by Source's own shaders
-(materialsystem/stdshaders, all .cpp and .h -- 441 of them) MINUS the 62 this file already
+The list below is the name of every key that Source's own material classes know,
+441 of them, collected from Valve's public SDK, MINUS the 62 this file already
 implements or deliberately ignores by name above.  It is not a guess at what
 mappers write; it is the authoritative set of keys a Source material is allowed
 to carry, so anything in it is a key we UNDERSTAND and have not built, and
@@ -1662,7 +1655,7 @@ $envmapanisotropy, $bumpscale), and typos ($surcefaceprop, $moidel).  An
 allow-list can enumerate the first group exactly and can never finish the second,
 which is why the two are separated here and counted separately below.
 
-Kept sorted so a diff against a newer SDK drop is readable.
+Kept sorted, so that a newer list is easy to compare with it.
 */
 static qboolean VMT_IsKnownSourceParam(const char *key)
 {
@@ -1773,7 +1766,7 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line);
 
 /*
 FTESurf Patch 2308: the shader-named fallback block CS:S's material system merges over the material's keys on a DX9
-card (materialsystem.so: after the DX-level names it tries "hdr_dx9", then "hdr" -- only while HDR is on -- then "dx9",
+card (after the DX-level names it tries "hdr_dx9", then "hdr" -- only while HDR is on -- then "dx9",
 each bare or as "<shader>_<suffix>", and takes the first found). HL2's citadel_tilefloor016a is $envmaptint .6 at the
 top and .01 + a normal-map-alpha mask in LightmappedGeneric_DX9 / _HDR_DX9; skipped, surf_fruits' walls mirrored
 the default cubemap at 0.6. 147 HL2 and 9 CS:S materials carry these blocks (mostly that tint fix and $bumpmap).
@@ -1800,8 +1793,8 @@ static int VMT_FallbackRank(const char *type, const char *key)
 /*
 FTESurf Patch 1731: a DX-level conditional block (">=dx90", "<dx90_20b", "<=dx81", ...) as Source's material system
 evaluates it on a current GPU (dxlevel 98, ps2.0b): true blocks merge into the material over its own keys, false ones
-are DX8 fallbacks. Skipped wholesale before, so HL2's canal water lost $refractamount .2 and $reflectentities 1 (Valve:
-"This *cannot* exist in the root level"), the toxic slime its DX9 bump maps, the Combine soldier skins their DX9 sheets.
+are DX8 fallbacks. Skipped wholesale before, so HL2's canal water lost $refractamount .2 and $reflectentities 1 (only
+such a block has them), the toxic slime its DX9 bump maps, the Combine soldier skins their DX9 sheets.
 Returns false for any other name; *truth says which way it went.
 */
 static qboolean VMT_DXBlock(const char *key, qboolean *truth)
@@ -1909,7 +1902,7 @@ static qboolean VMT_ScrollsDetail(const char *var)
 	return false;
 }
 
-//FTESurf Patch 878: ITexture::IsTranslucent -- the VTF says it has 1- or 8-bit alpha.
+//FTESurf Patch 878: can the texture be seen through -- the VTF says it has 1- or 8-bit alpha.
 static qboolean VMT_TextureHasAlpha(const char *name)
 {
 	char path[MAX_QPATH];
@@ -1986,7 +1979,7 @@ static qboolean VMT_MipFadeRead(const char *name)
 	fmt = hdr[52] | (hdr[53] << 8) | (hdr[54] << 16) | (hdr[55] << 24);
 	mips = hdr[56];
 	bs = (fmt == 13) ? 8 : (fmt == 15) ? 16 : 0;	//IMAGE_FORMAT_DXT1, DXT5
-	if (!bs || frames != 1 || (flags & 0x4000) || mips < 2)	//0x4000 TEXTUREFLAGS_ENVMAP
+	if (!bs || frames != 1 || (flags & 0x4000) || mips < 2)	//0x4000: a cubemap
 	{
 		VFS_CLOSE(f);
 		return false;
@@ -2070,13 +2063,13 @@ static qboolean VMT_MipFade(const char *name)
 }
 
 /*
-FTESurf Patch 878: how Source blends a Refract.  With a $normalmap and no $envmap,
-SetDefaultBlendingShadowState on the normal map: $additive always, otherwise only when translucent
--- $alpha other than 1, $vertexalpha, or a normal VTF with alpha and no $alphatest (BaseShader.cpp:
-499, 607-671).  Anything else is opaque and writes depth unless $nowritez (refract_dx9_helper.cpp:138; blending turns it
-off, BaseShader.cpp:593-598); the engine keeps that depth for model panes only (gl_backend.c
-GLBE_SubmitNearest).  $bumpmap is not a Refract parameter.  $masked (a dest-alpha overlay,
-refract_dx9_helper.cpp:228-231, refract_ps20b.fxc:199-206) is not drawn as Source does; no packed
+FTESurf Patch 878: how Source blends a Refract, by Valve's public code.  With a $normalmap and no $envmap
+it blends under $additive always, otherwise only when translucent
+-- $alpha other than 1, $vertexalpha, or a normal VTF with alpha and no $alphatest.
+Anything else is opaque and writes depth unless $nowritez (blending turns it
+off); the engine keeps that depth for model panes only (gl_backend.c
+GLBE_SubmitNearest).  $bumpmap is not a Refract parameter.  $masked (an overlay by the
+screen's own alpha) is not drawn as Source does; no packed
 material uses it.
 */
 enum {REFR_OPAQUE, REFR_BLEND, REFR_ADDALPHA, REFR_ADD};
@@ -2604,13 +2597,13 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 			{
 				/*FTESurf Patch 783: Source on PC takes the srgb? branch (Momentum's surf_boreas
 				water is its srgb? blue, not the plain white).  Only $fogcolor is followed:
-				water.cpp:331 converts it gamma-to-linear and the sRGB write converts it back,
+				Source blends it in linear light and turns the sum back for the screen,
 				so it shows as written.  The other srgb? keys in the library -- $alpha .375,
 				$overbrightfactor .75, the -dx10 tool textures -- compensate for blending in
 				linear light, which this renderer does not do.*/
 				cond = srgbkey = !Q_strcasecmp(qmark, "$fogcolor");
 			}
-			else if (!Q_strcasecmp(key, "hdr"))	//FTESurf Patch 2308: Source's GetHDRType() != NONE, see vmt_hdrmap
+			else if (!Q_strcasecmp(key, "hdr"))	//FTESurf Patch 2308: Source draws in HDR, see vmt_hdrmap
 				cond = vmt_hdrmap;
 			else if (!Q_strcasecmp(key, "ldr"))
 				cond = !vmt_hdrmap;
@@ -2692,7 +2685,7 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 		$seamless_base and $seamless_detail are accepted and ignored ON PURPOSE
 		rather than left to the unknown-key census.  $seamless_detail is not a real
 		Source parameter on a LightmappedGeneric at all -- only VertexlitGeneric
-		declares it (vertexlitgeneric_dx9.cpp:78-80) -- and $seamless_base selects
+		has it -- and $seamless_base selects
 		which of the base maps is projected, which is moot here because both are.
 		Silencing them beside the key they belong to keeps the family in one place.
 		*/
@@ -2891,9 +2884,9 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 			Q_strlcpy(st->envmap, value, sizeof(st->envmap));
 		else if (!Q_strcasecmp(key, "$envmapmask"))
 			Q_strlcpy(st->envmapmask, value, sizeof(st->envmapmask));
-		//FTESurf Patch 268 B: kept rather than dropped.  Source applies it as
-		//lerp(spec, spec*spec, contrast) between the tint and the saturation
-		//(..._bump_ps20b.fxc:296-312), which is the second bit of hl2_envmap_source.
+		//FTESurf Patch 268 B: kept rather than dropped.  By it Source pulls
+		//the reflection towards its own square, after the tint and before the saturation;
+		//that is the second bit of hl2_envmap_source.
 		else if (!Q_strcasecmp(key, "$envmapcontrast"))
 		{
 			st->envmapcontrast = atof(value);
@@ -3018,7 +3011,7 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 		else if (!Q_strcasecmp(key, "$fresnelpower"))
 			;	//nettest: recognised-but-ignored Source key; silenced (was per-field developer-1 spam)
 		//FTESurf Patch 1217: LightmappedReflective's R; $minreflectivity overrides $reflectance
-		//whichever comes first (lightmappedreflective.cpp SHADER_INIT_PARAMS).
+		//whichever comes first.
 		else if (!Q_strcasecmp(key, "$minreflectivity"))
 		{
 			st->reflectance = atof(value);
@@ -3186,14 +3179,14 @@ static qboolean VMT_UnlitProgramOK(vmtstate_t *st)
 }
 
 /*
-FTESurf Patch 783: the blend an $additive material gets.  Source's
-SetAdditiveBlendingShadowState (shaderlib/BaseShader.cpp:632-668) uses SRC_ALPHA ONE
+FTESurf Patch 783: the blend an $additive material gets.  As
+in Source it is SRC_ALPHA ONE
 when the alpha means opacity -- vertex alpha, a fractional $alpha, or a base texture's
-alpha, which TextureIsTranslucent (:404-435) counts only under $translucent and not
+alpha, which counts only under $translucent and not
 when spent on alphatest / $selfillum / $basealphaenvmapmask -- and ONE ONE otherwise.
 Under $translucent a texture with no alpha reads 1, where the two agree, so the
 texture itself need not be known here.  Sprite and SpriteCard add with SRC_ALPHA
-always (sprite_dx9.cpp:237-346, spritecard.cpp:234-236).  Always ONE ONE before:
+always.  All of them were ONE ONE before:
 surf_boreas's end-room smoke (vertex alpha) drew as a saturated white column.
 */
 static char *VMT_AdditiveBlend(const vmtstate_t *st)
@@ -3315,7 +3308,7 @@ static void VMT_MissPatternSet(vmtstate_t *st, const char *name, int p)
 }
 
 //FTESurf Patch 1039: the base texture as a shader image name -- $whiteimage when the material has
-//none (Source binds TEXTURE_WHITE, so $color/$color2 alone give a flat colour).
+//none (white in Source, so $color/$color2 alone give a flat colour).
 static const char *VMT_BaseImage(const vmtstate_t *st)
 {
 	static char img[MAX_QPATH+16];
@@ -3405,8 +3398,8 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 	Q_strlcpy(st->vmtclass, st->type, sizeof(st->vmtclass));	//FTESurf Patch 783, for VMT_AdditiveBlend
 
 	/*
-	FTESurf Patch 780: Source's Wireframe is VertexLitGeneric drawn with
-	MATERIAL_VAR_WIREFRAME and NOFOG (stdshaders/wireframe_dx9.cpp).  Drawn here as
+	FTESurf Patch 780: Source's Wireframe shows the edges of the
+	triangles as lines, without fog.  Drawn here as
 	UnlitGeneric -- a white base under $color when there is no $basetexture -- with
 	fte_wireframe turning its triangles into lines.  It was the unknown-class
 	fallback: the material's own name as a texture, i.e. the missing checker.
@@ -3661,7 +3654,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 	$bumpmap and no $envmap (surf_fantasy's island rocks: `$basetexture fan/moss
 	$bumpmap fan/moss_n`, nothing else) samples no normal map at all and draws flat.
 	Source lights that prop per PIXEL: the leaf's six-face ambient cube evaluated
-	with the bumped world-space normal (common_vertexlitgeneric_dx9.h).
+	with the bumped world-space normal.
 
 	#BUMPCUBE does that as a RATIO over the lighting FTE already has,
 	    light *= cube(n_bumped) / cube(n_vertex)
@@ -4076,11 +4069,11 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 	what they have always done, and it is why surf_demise's summoning circles and
 	its two credits banners have been invisible.
 
-	The defaults are Source's own, from emissive_scroll_blended_pass_helper.cpp:
-	scroll [0.11 0.124] (kDefaultEmissiveScrollVector), strength 1.0, tint white.
+	The defaults are Source's own, taken from Valve's public SDK:
+	scroll [0.11 0.124], strength 1.0, tint white.
 	Applied when the key is ABSENT rather than when it is zero -- a strength of 0
 	is a legitimate authoring choice meaning "off this frame", and Source honours
-	it by skipping the pass (helper:72).
+	it by skipping the pass.
 	*/
 	else if (hl2_emissive && hl2_emissive->ival && st->emisenabled &&
 	         *st->emistex && *st->emisbase && *st->emisflow)
@@ -4201,7 +4194,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		if (!strcmp(st->envmap, "env_cubemap") && hl2_envcubemap && hl2_envcubemap->ival)
 			st->wantenvcube = true;
 		if (st->envfrombase)
-		{	//base alpha is the mask, so Source drops the alpha test (vertexlitgeneric_dx9_helper.cpp:328-330);
+		{	//base alpha is the mask, so Source drops the alpha test;
 			//#MASK leaves the name too, or the depth and rtlight overrides still discard (gl_shader.c:6083)
 			char *m = strstr(progargs, "#MASK=");
 			char *e = m ? strstr(m, "#MASKLT") : NULL;
@@ -4862,7 +4855,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 	}
 	else if (!Q_strcasecmp(st->type, "Modulate"))
 	{
-		/* FTESurf Patch 767: as modulate_dx9.cpp -- DST_COLOR*ZERO (multiply), or
+		/* FTESurf Patch 767: as in Source -- DST_COLOR*ZERO (multiply), or
 		   DST_COLOR*SRC_COLOR under $mod2x, and $additive is never read. The two were
 		   the other way round, and the tail's progblendfunc add replaced the pass blend
 		   for $additive: surf_board_this wraps stage 1 in
@@ -4875,7 +4868,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		} else {
 			Q_strlcatfz(script, &offset, sizeof(script),"\t\tblendFunc gl_dst_color gl_zero\n");
 		}
-		//Patch 1270: only $vertexcolor/$vertexalpha read vertex colour (modulate_dx9.cpp:133). A model's vertex colours
+		//Patch 1270: only $vertexcolor/$vertexalpha read vertex colour. A model's vertex colours
 		//are its lighting, so surf_voyager's combine balls (comball_glow1, grey under $mod2x) drew black squares in space.
 		if (st->vertexcolor_on || st->vertexalpha_on)
 			Q_strlcatfz(script, &offset, sizeof(script),	"\trgbGen vertex\n");
@@ -4919,7 +4912,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 
 		if (st->water_cheap)
 			Q_strlcpy(progargs, "#LQWATER", sizeof(progargs));
-		if (st->water_expensive && !st->water_cheap)	//FTESurf Patch 879: $forcecheap clears it (water.cpp:96-99)
+		if (st->water_expensive && !st->water_cheap)	//FTESurf Patch 879: $forcecheap clears it
 			Q_strlcpy(progargs, "#HQWATER", sizeof(progargs));
 
 		/*
@@ -4993,9 +4986,9 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 					st->refracttint[0], st->refracttint[1], st->refracttint[2]);
 				Q_strlcat(progargs, t, sizeof(progargs));
 			}
-			else	//FTESurf Patch 867: water.cpp:29's default, not the shader's 0.7 0.8 0.7
+			else	//FTESurf Patch 867: Source's default, not our shader's 0.7 0.8 0.7
 				Q_strlcat(progargs, "#TINT_REFR=1.0,1.0,1.0", sizeof(progargs));
-			if (st->blurrefract)	//FTESurf Patch 877: water.cpp:245; no blur stage, but the tint is applied
+			if (st->blurrefract)	//FTESurf Patch 877: no blur stage, but the tint is applied
 				Q_strlcat(progargs, "#BLURREFRACT", sizeof(progargs));
 			//FTESurf Patch 867: the proxies that make Source water move -- a
 			//TextureScroll on $bumptransform and the AnimatedTexture on $normalmap
@@ -5118,11 +5111,11 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		}
 		else if (st->water_cheap && st->envauthored)	//authored, even if hl2_envmap 0 cleared it: then fog colour only
 		{
-			//FTESurf Patch 879: $forcecheap is Source's cheap water: DrawCheapWater with bBlend = !bForceCheap
-			//(water.cpp:493-518) binds no refraction and does not blend -- watercheap_ps20b's BLEND 0 is
+			//FTESurf Patch 879: $forcecheap is Source's cheap water:
+			//nothing is seen through it, it is
 			//opaque fog colour to the cubemap by (1-n.e)^5, or by $reflectblendfactor under $nofresnel.
-			//Nothing to capture, nothing to share. Undersides take it too (water.cpp has no case for them);
-			//without an $envmap Source draws neither pass (a bare Draw(), :520-525), so such water keeps the
+			//Nothing to capture, nothing to share. Undersides take it too;
+			//without an $envmap Source shows neither kind of water, so such water keeps the
 			//refraction path below.
 			char t[64];
 			qboolean anim = strstr(progargs, "#ANIMBUMP") != NULL;
@@ -5163,8 +5156,8 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 				}
 				if (VMT_WaterParallax(wmode, progargs))
 					Q_strlcat(wargs, "#PARALLAX", sizeof(wargs));
-				//FTESurf Patch 1729: hl2_water_lod -- Source's LOD mechanics (water.cpp DrawCheapWater's BLEND pass over
-				//the refraction between the distances; viewrender.cpp: no refraction past the end) on any water with an
+				//FTESurf Patch 1729: hl2_water_lod -- as Source's water by distance (cheap water fades in over
+				//the refraction between the distances; no refraction past the end) on any water with an
 				//$envmap (the cheap pass's) and distances: the map's under a WaterLOD proxy, else its own authored pair.
 				//Source keeps them for water without a local reflection; see the cvar.
 				if (wmode == 1 && hl2_waterlod && hl2_waterlod->ival && st->envauthored &&
@@ -5276,8 +5269,8 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		}
 		else if (!rmode && !st->basedefaulted)
 		{
-			//A real $basetexture replaces the screen as what Refract shows
-			//(refract_dx9_helper.cpp:240-247): the plain translucency it always was.
+			//A real $basetexture replaces the screen as what Refract shows:
+			//the plain translucency it always was.
 			Q_strlcatfz(script, &offset, sizeof(script),
 				"\t{\n"
 					"\t\tmap \"%s%s.vtf\"\n"
@@ -5347,7 +5340,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 					"\t\tmap %s\n"
 				"\t}\n", args, st->envauthored ? "#ENVMAPPED" : "", bump, tint);
 			//The tail would turn these into a progblendfunc on pass 0 and replace the
-			//multiply (the Modulate arm's fix); $alpha is "unused" on Refract (refract.cpp:18).
+			//multiply (the Modulate arm's fix); $alpha does nothing on Refract.
 			st->translucent = 0;
 			st->additive = 0;
 			st->alphaval = 0;
@@ -5367,7 +5360,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		else
 		{
 			/*
-			FTESurf Patch 866: mode 1 is refract_ps20b on the screen copy (vmt/refract):
+			FTESurf Patch 866: mode 1 is Source's Refract on the screen copy (vmt/refract):
 			the warp is normal.xy * normal.a * $refractamount, the colour is times
 			$refracttint (and the tint texture), $bluramount 1 is Source's 9-tap blur,
 			and the $envmap term is added.  Blending is VMT_RefractBlend (Patch 878).  The
@@ -5386,7 +5379,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 				Q_snprintfz(bump, sizeof(bump), "\"%s%s.vtf\"", strcmp(nm, "materials/")?"materials/":"", nm);
 			else
 				Q_strlcpy(bump, "$identitynormal", sizeof(bump));
-			//a real $basetexture is what Refract samples instead of the screen (refract_dx9_helper.cpp:240-247)
+			//a real $basetexture is what Refract samples instead of the screen
 			if (!st->basedefaulted)
 				Q_snprintfz(refr, sizeof(refr), "\"%s%s.vtf\"", strcmp(st->tex[0].name, "materials/")?"materials/":"", st->tex[0].name);
 			else
@@ -5424,7 +5417,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 			// $currentrender capture to a model when the texture is absent.
 			if (st->localrefract && !st->basedefaulted)
 				Q_strlcat(args, "#LOCALREFRACT", sizeof(args));
-			if ((int)st->bluramount >= 1)	//an integer combo clamped to 0..1 (refract_dx9_helper.cpp:92-105)
+			if ((int)st->bluramount >= 1)	//a whole number, on from 1
 				Q_strlcat(args, "#BLUR", sizeof(args));
 			if (!*nm)
 				Q_strlcat(args, "#NOWARP", sizeof(args));
@@ -5494,10 +5487,10 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 	DIRECTION, ignoring the face's orientation.  That last part is not a detail,
 	it is the whole shader -- it is what lets a flat ceiling read as open sky, and
 	it is why the trick works for "more than one skybox in one map".  Valve's
-	docs: "The faces orientation isn't taken into account when reflecting the
-	cubemap, which makes it very convenient for making windows/doors that hide
-	everything behind them while looking like they aren't, as well as faking
-	having multiple simultaneous skyboxes."  See glsl/vmt/imposter.glsl.
+	docs name both uses: a door or window that seems to look out on the sky but
+	is a blind panel with something hidden in back of it, and a map that appears
+	to own several skies.  Both rest on the tilt of the surface playing no part
+	in what it shows.  See glsl/vmt/imposter.glsl.
 
 	WHAT WE DREW INSTEAD, and why nothing said so.  The class matched no arm, so
 	it fell into the terminal else, which is silent.  That arm emits
@@ -5548,7 +5541,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		//steps in front of a fake sky is hidden: ~24 units at 14k (two pixels at 1920 across 100 degrees).
 		if (hl2_imposter && hl2_imposter->ival == 1)
 			Q_strlcatfz(script, &offset, sizeof(script),	"\tdepthpush -2\n");
-		//FTESurf Patch 1033: 2 = Source's state (windowimposter_dx90.cpp blends and writes no depth), ahead of
+		//FTESurf Patch 1033: 2 = as in Source, which blends it and writes no depth, ahead of
 		//other blended surfaces, so a fading func_lod outside bhop_ceaseless's fake sky is not cut by it. Opt-in:
 		//particles and blended faces behind an imposter then draw over it (Source sorts them back to front).
 		if (hl2_imposter && hl2_imposter->ival == 2)
@@ -5633,10 +5626,10 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 			program and reads the mask out of the normalmap's alpha instead, so a
 			VertexlitGeneric with a real mask texture has never used it.
 
-			Only with NO $bumpmap, because that is Source's own rule: the bumped
-			helper kills $envmapmask and $basealphaenvmapmask outright
-			(vertexlitgeneric_dx9_helper.cpp:187-199), and the unbumped pixel shader
-			is the one that samples the mask (_ps20b.fxc:327).  Under bit 1 only --
+			Only with NO $bumpmap, because that is how it is in Source: with
+			a $bumpmap neither $envmapmask nor $basealphaenvmapmask
+			does anything, and only without one
+			is the mask looked at.  Under bit 1 only --
 			it changes which program a shipped material gets.
 			*/
 			else if (*st->envmap && *st->envmapmask && !*st->normalmap &&
@@ -5741,8 +5734,8 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 	else if (!Q_strcasecmp(st->type, "LightmappedReflective"))
 	{
 		/*
-		FTESurf Patch 1217: func_reflective_glass's material (lightmappedreflective_ps20b.fxc, no
-		$basetexture combo): refraction * $refracttint * (1-F) + reflection * $reflecttint * F,
+		FTESurf Patch 1217: func_reflective_glass's material (without a
+		$basetexture): refraction * $refracttint * (1-F) + reflection * $reflecttint * F,
 		F = R + (1-R)(1-N.V)^5.  It fell to vmt/unlit $whiteimage, so surf_eternity's mirror water
 		drew white under its pink Refract sheet.  hl2_water sets the cost, as for Water: 2 renders
 		both; 1 and 5 refract and reflect the nearest baked cubemap; 0, 3 and 4 blend that cubemap
@@ -5946,7 +5939,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 	}
 
 	if (st->decal || st->decalsrc || !Q_strcasecmp(st->type, "DecalModulate"))
-	{	//FTESurf Patch 1721: Source sizes an infodecal by its base texture's top mip x $decalscale (r_decal.cpp)
+	{	//FTESurf Patch 1721: Source sizes an infodecal by its base texture's top mip x $decalscale
 		int dw, dh;
 		if (VMT_VTFSize(st->tex[0].name, &dw, &dh))
 		{
@@ -6366,7 +6359,7 @@ const char *VBSP_ColourCorrectScript(const char *name);	//FTESurf Patch 288, mod
 
 /*
 FTESurf Patch 1013: Source's $underwateroverlay. A leaf names its water by the SURFACE material's
-texinfo (dleafwaterdata_t); with the eye in the volume Source reads the overlay from that
+texinfo; with the eye in the volume Source reads the overlay from that
 material's $bottommaterial when it has one, else from the material itself. mod_vbsp.c resolves
 one per volume at map load and publishes the eye's in r_underwateroverlay. Returns -1 when the
 surface material cannot be read (the engine's warp stays), 0 for no overlay, 1 with out set.
@@ -6546,7 +6539,7 @@ static qboolean Shader_LoadVMT(parsestate_t *ps, const char *filename, void (*Lo
 	//FTESurf Patch 1035: "ftesurf/spranim/<rate>/<material>" is cl_sprites.qc asking for an env_sprite
 	//flipbook at its own framerate (see hl2_spranim, mod_vbsp.c).  <material> is the real VMT and <rate>
 	//feeds the AnimatedTexture synthesis; the full name stays the shader's identity, so each rate is its
-	//own shader.  Rate 0 is a still frame, as Source starts no animation then (sprite.cpp:560).
+	//own shader.  Rate 0 is a still frame, as Source starts no animation then.
 	if (!Q_strncasecmp(filename, "ftesurf/spranim/", 16))
 	{
 		const char *slash = strchr(filename + 16, '/');

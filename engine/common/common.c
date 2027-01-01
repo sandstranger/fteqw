@@ -91,8 +91,8 @@ cvar_t	host_mapname			= CVARAFD("mapname", "", "host_mapname", 0, "Cvar that hol
 cvar_t	ezcompat_markup			= CVARD("ezcompat_markup", "1", "Attempt compatibility with ezquake's text markup.0: disabled.\n1: Handle markup ampersand markup.\n2: Handle chevron markup (only in echo commands, for config compat, because its just too unreliable otherwise).");
 cvar_t	pm_noround				= CVARD("pm_noround", "0", "Disables player prediction snapping, in a way that cannot be reliably predicted but may be needed to avoid map bugs.");
 //FTESurf Patch 256, TEMPORARY.  Lives here beside pm_noround rather than with the
-//other pm_ cvars in sv_phys.c because pm_source.c reads it directly and that file
-//is linked into the client too -- a server-side definition would not link.
+//other pm_ cvars in sv_phys.c because the movement reads it directly and is
+//linked into the client too -- a server-side definition would not link.
 cvar_t	pm_dispprobe			= CVARFD("pm_dispprobe", "0", CVAR_NOSAVE, "Debug: print details when player movement is blocked. 0 off, 1 on the ground only, 2 any time on change, 3 every tick (very noisy).");
 //FTESurf Patch 258.  Same reason as pm_dispprobe above: com_bih.c reads this and
 //is linked into the client as well as the server, so it cannot live with the
@@ -7037,7 +7037,9 @@ void COM_Init (void)
 #endif
 	COM_InitFilesystem ();
 
+#ifndef MASTERONLY
 	QKU_Init();	//quakers: in-game delta updater. after the filesystem, so com_gamepath is known.
+#endif
 
 	Cvar_Register (&host_mapname, "Scripting");
 	Cvar_Register (&developer, "Debugging");
@@ -7058,15 +7060,19 @@ void COM_Init (void)
 	Cvar_Register (&pm_trisoup_bevels, NULL);	//Patch 258
 	Cvar_Register (&pm_rotatedboxhulls, NULL);	//Patch 320
 	Cvar_Register (&bih_tracecache, NULL);	//Patch 1266
+#ifndef MASTERONLY
 	{
 		extern void BIH_TraceStats_f(void);
 		Cmd_AddCommandD("bih_tracestats", BIH_TraceStats_f, "Debug: show collision cache statistics, then reset them.");
 	}
+#endif
 	Cvar_Register (&pm_physentcull, NULL);	//Patch 1714
+#ifndef MASTERONLY
 	{
 		extern void PM_PhysentStats_f(void);
 		Cmd_AddCommandD("pm_physentstats", PM_PhysentStats_f, "Debug: show movement culling statistics, then reset them.");
 	}
+#endif
 	Cvar_Register (&pm_ladderprobe, NULL);	//Patch 260, temporary
 	Cvar_Register (&pm_portalcsg_scanall, NULL);	//Patch 283
 	Cvar_Register (&pm_skipent_portals, NULL);		//Patch 283

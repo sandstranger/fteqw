@@ -5,7 +5,7 @@
 
 #include "sys/defs.h"
 
-//FTESurf Patch 1038: Source detail props (detailobjectsystem.cpp), one rigid mesh per cell built by
+//FTESurf Patch 1038: Source detail props, one rigid mesh per cell built by
 //mod_vbsp.c VBSP_DetailBuild.  v_normal carries the billboard: x along the viewer's horizontal right,
 //y up, z 1 when fully screen-aligned (orientation 1); 0,0,0 for a sprite or shape the map fixed in
 //place, whose corner is already in v_position.

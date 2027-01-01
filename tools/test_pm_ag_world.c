@@ -263,7 +263,7 @@ static void CS16(void)
 	puts("PASS CS16 bhop cap: 400 u/s jump drops to 0.8 x 300; plain AG keeps 400");
 	Reset(); movevars.profilekind=PMPROFILE_CS16; movevars.maxspeed=250; movevars.accelerate=5; movevars.stopspeed=75;
 	pmove.cmd.forwardmove=320; pmove.cmd.buttons=BUTTON_DUCK; PMAg_PlayerMove(1);
-	NEAR(pmove.velocity[0],5*250*0.333f*0.01f,0.001f); // clamp to maxspeed, then crop (PM_CheckParamters)
+	NEAR(pmove.velocity[0],5*250*0.333f*0.01f,0.001f); // clamp to maxspeed, then crop
 	Reset(); movevars.maxspeed=250; movevars.accelerate=5; movevars.stopspeed=75;
 	pmove.cmd.forwardmove=320; pmove.cmd.buttons=BUTTON_DUCK; PMAg_PlayerMove(1);
 	NEAR(pmove.velocity[0],12.5f,0.001f);

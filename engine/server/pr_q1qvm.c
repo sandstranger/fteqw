@@ -2098,6 +2098,8 @@ static qintptr_t QVM_uri_query (void *offset, quintptr_t mask, const qintptr_t *
 		Con_Printf("QVM_uri_query(\"%s\"): %s disabled\n", url, pr_enable_uriget.name);
 		return 0;
 	}
+	if (PM_TrialMap())	//FTESurf Patch 3042: nothing leaves the PC
+		return 0;
 
 	if (mimetype && *mimetype)
 	{

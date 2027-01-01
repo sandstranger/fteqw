@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "quakedef.h"
 #include "pm_ag.h"
+#include "pm_stamina.h"
 #if !defined(CLIENTONLY) || defined(CSQC_DAT)
 
 #include "pr_common.h"
@@ -45,11 +46,11 @@ solid_edge items only clip against bsp models.
 */
 
 //FTESurf: CVAR_SERVERINFO so client prediction can see it.  Momentum has exactly
-//ONE velocity cvar and this is it (CGameModeBase::SetGameModeVars sets it to 3500);
+//ONE velocity cvar and this is it (3500 in Surf);
 //pm_maxvelocity now merely overrides it when non-zero.  Without the serverinfo flag
 //the client could not read this number at all, so any map raising it desynced by
 //construction.
-cvar_t	sv_maxvelocity = CVARFD("sv_maxvelocity","10000", CVAR_SERVERINFO, "Maximum speed an entity may reach. Under pm_physicsmode 1 this is clamped PER AXIS, as Source's CheckVelocity does, so diagonal speed can exceed it; otherwise the whole vector is scaled down.");
+cvar_t	sv_maxvelocity = CVARFD("sv_maxvelocity","10000", CVAR_SERVERINFO, "Maximum speed an entity may reach. Under pm_physicsmode 1 this is clamped PER AXIS, as in Source, so diagonal speed can exceed it; otherwise the whole vector is scaled down.");
 
 cvar_t	sv_gravity			 = CVAR( "sv_gravity", "800");
 cvar_t	sv_stopspeed		 = CVAR( "sv_stopspeed", "100");
@@ -67,6 +68,16 @@ static cvar_t sv_goldsrcprofile = CVARFD("sv_goldsrcprofile", "ag-250", CVAR_NOT
 static cvar_t sv_goldsrcview = CVARFD("sv_goldsrcview", "auto", CVAR_NOTFROMSERVER|CVAR_MAPLATCH, "Server setting: eye height on GoldSrc maps. auto picks by movement style, hl always 28, cs always 17.");
 
 static cvar_t pm_sourceversion = CVARFD("pm_sourceversion", STRINGIFY(PMSRC_VERSION), CVAR_SERVERINFO|CVAR_NOSET, "Set by the game; leave it alone. The movement version this server uses.");
+/*Patch 3042 switched with it between the movement before this one and the new; Patch 3054 took the old one out. The name stays so
+  that a server's cfg that still sets it is no error.*/
+static cvar_t sv_newmovement = CVARFD("sv_newmovement", "1", CVAR_NOSET|CVAR_NOSAVE, "Always 1: there is only the new movement.");
+/*Patch 3045: the lobby code sets it (sv_lobby.qc) while the website that keeps the times has no board of its own for the new
+  ahop. Without the older movement there is nothing to stay on, so it does nothing any more.*/
+static cvar_t sv_newahop_hold = CVARFD("sv_newahop_hold", "0", CVAR_NOSAVE, "Does nothing any more. It kept ahop maps on the movement before this one.");
+static int sv_newmover;	//PMSRC_NEW... when this map runs it for real
+static cvar_t pm_mover_trial = CVARFD("pm_mover_trial", "0", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Developer: the player movement on trial, from the next map start on. Runs do not count unless it is 0.");
+static qboolean sv_movertrial;	//this map was started with pm_mover_trial on
+static qboolean sv_trialmover;	//and runs Source movement
 cvar_t	sv_friction			 = CVAR( "sv_friction", "4");
 cvar_t	sv_waterfriction	 = CVAR( "sv_waterfriction", "4");
 cvar_t	sv_wallfriction		 = CVARD( "sv_wallfriction", "1", "Additional friction when running into walls");
@@ -99,13 +110,13 @@ cvar_t	pm_stepdown			 = CVARFD("pm_stepdown", "", CVAR_SERVERINFO, "Causes physi
 cvar_t	pm_walljump			 = CVARFD("pm_walljump", "", CVAR_SERVERINFO, "Allows the player to bounce off walls while arborne.");
 cvar_t	pm_edgefriction		 = CVARAFD("pm_edgefriction", "", /*nq*/"edgefriction", CVAR_SERVERINFO, "Increases friction when about to walk over a cliff, so you're less likely to plummet by mistake. When empty defaults to 2, but uses a tracebox instead of a traceline to detect the drop.");
 
-//FTESurf: Counter-Strike: Source movement (engine/common/pm_source.c).
+//FTESurf: Counter-Strike: Source movement (engine/common/pm_player.c).
 //pm_physicsmode 0 keeps QuakeWorld's pmove.c and none of the rest is read,
 //so this whole block is inert for every other game on this engine.
-cvar_t	pm_physicsmode		 = CVARFD("pm_physicsmode", "0", CVAR_SERVERINFO, "0: QuakeWorld movement (pmove.c).\n1: Counter-Strike: Source movement (pm_source.c) - fixed tick, Source air acceleration, ClipVelocity with the adjust pass, Source ducking.");
+cvar_t	pm_physicsmode		 = CVARFD("pm_physicsmode", "0", CVAR_SERVERINFO, "0: QuakeWorld movement (pmove.c).\n1: Counter-Strike: Source movement (pm_player.c) - fixed tick, Source air acceleration, ClipVelocity with the adjust pass, Source ducking.");
 cvar_t	pm_ticrate			 = CVARFD("pm_ticrate", "0.015", CVAR_SERVERINFO, "Fixed physics step for pm_physicsmode 1, in seconds. 0.015 is 66.666.. Hz, which is 15ms exactly and therefore survives usercmd_t's integer msec field losslessly. Set cl_netfps to match.");
-cvar_t	pm_maxairspeed		 = CVARFD("pm_maxairspeed", "30", CVAR_SERVERINFO, "Source's GetAirSpeedCap: the most air acceleration may add along wishdir per tick. 30 in every Source game. This is the budget air-strafing spends.");
-cvar_t	pm_jumpvelocity		 = CVARFD("pm_jumpvelocity", "301.9933774", CVAR_SERVERINFO, "Upward impulse on jump. Momentum's CGameModeBase::GetJumpFactor() is sqrt(57*2*800) = 301.9933774, which every CS-based mode (surf, bhop, KZ) inherits. CS:S's own 268.3281572999747 (a 45 unit apex) is what FTESurf shipped up to build 40, and it made every plain jump 9.76 units lower than Momentum's.");
+cvar_t	pm_maxairspeed		 = CVARFD("pm_maxairspeed", "30", CVAR_SERVERINFO, "The most air acceleration may add along wishdir per tick. 30 in every Source game. This is the budget air-strafing spends.");
+cvar_t	pm_jumpvelocity		 = CVARFD("pm_jumpvelocity", "301.9933774", CVAR_SERVERINFO, "Upward impulse on jump. Momentum's is sqrt(57*2*800) = 301.9933774, which every CS-based mode (surf, bhop, KZ) inherits. CS:S's own 268.3281572999747 (a 45 unit apex) is what FTESurf shipped up to build 40, and it made every plain jump 9.76 units lower than Momentum's.");
 cvar_t	pm_standablenormal	 = CVARFD("pm_standablenormal", "0.7", CVAR_SERVERINFO, "Surfaces whose normal.z is below this leave you airborne and sliding. 0.7 (about 45 degrees) in every Source game. This one number is the whole of surfing.");
 //FTESurf Patch 260.  Ladders, ON by default: they are intended map content, and
 //242 library maps ship them.  0 bypasses the mover entirely and restores the old
@@ -119,32 +130,34 @@ cvar_t	pm_ladderangle		 = CVARFD("pm_ladderangle", "-0.707", CVAR_SERVERINFO, "M
 //of them and is nothing but slides), and 0 restores the pre-280 mover exactly --
 //no physent's flag byte is ever read, so no line of the slide path can run.
 cvar_t	pm_slide			 = CVARFD("pm_slide", "1", CVAR_SERVERINFO, "Honour func_slide as Momentum does: a brush the player slides on like a surf ramp even at shallow angles. Its faces are never ground (no friction, no walking, air acceleration only, gravity clipped along the face) and its stayonslide / allowjump / disablegravity keys apply. 0 makes every func_slide an ordinary solid brush again, which is exactly the pre-Patch-280 behaviour.");
-cvar_t	pm_sourcebounce		 = CVARFD("pm_sourcebounce", "0", CVAR_SERVERINFO, "sv_bounce equivalent: extra overbounce when an airborne player clips a wall, scaled by (1 - surfaceFriction).");
+cvar_t	pm_sourcebounce		 = CVARFD("pm_sourcebounce", "0", CVAR_SERVERINFO, "Does nothing any more: only the movement before 0.2.22 read it. Its value is still written into every recording.");
 cvar_t	pm_maxvelocity		 = CVARFD("pm_maxvelocity", "0", CVAR_SERVERINFO, "DEPRECATED override for the per-axis velocity clamp. 0 (the default) means follow sv_maxvelocity, which is the only such cvar Momentum has. Set non-zero only to make the player's clamp differ from every other entity's.");
-cvar_t	pm_standheight		 = CVARFD("pm_standheight", "62", CVAR_SERVERINFO, "Standing hull height. Momentum's g_ViewVectorsMom is 62 (mom_gamerules.cpp:36) - NOT CS:S's 72, which is what FTESurf shipped up to build 40. Note the eye at pm_viewheight 64 is deliberately ABOVE the crown.");
-cvar_t	pm_duckheight		 = CVARFD("pm_duckheight", "45", CVAR_SERVERINFO, "Ducked hull height. Momentum is 45 (mom_gamerules.cpp:39). The hull shrinks by 17, but the mid-air origin only moves by pm_viewscale times that - see pm_viewscale.");
+cvar_t	pm_standheight		 = CVARFD("pm_standheight", "62", CVAR_SERVERINFO, "Standing hull height. Momentum's is 62 - NOT CS:S's 72, which is what FTESurf shipped up to build 40. Note the eye at pm_viewheight 64 is deliberately ABOVE the crown.");
+cvar_t	pm_duckheight		 = CVARFD("pm_duckheight", "45", CVAR_SERVERINFO, "Ducked hull height. Momentum's is 45. The hull shrinks by 17, but the mid-air origin only moves by pm_viewscale times that - see pm_viewscale.");
 cvar_t	pm_duckspeed		 = CVARFD("pm_duckspeed", "0.34", CVAR_SERVERINFO, "Crouched input scale. Surf mover 24 applies it in flight too (0.34 times 260 gives 88.4).");
-cvar_t	pm_viewheight		 = CVARFD("pm_viewheight", "64", CVAR_SERVERINFO, "Eye height above the feet while standing (Source VEC_VIEW). The eye slides between this and pm_duckviewheight over the crouch, on a SimpleSpline.");
-cvar_t	pm_duckviewheight	 = CVARFD("pm_duckviewheight", "47", CVAR_SERVERINFO, "Eye height above the feet while ducked (Source VEC_DUCK_VIEW). Momentum is 47 (mom_gamerules.cpp:40).");
-cvar_t	pm_viewscale		 = CVARFD("pm_viewscale", "0.5", CVAR_SERVERINFO, "Momentum's IGameMode::GetViewScale(), 0.5 for every CS-based mode. Ducking in MID-AIR moves the origin by this fraction of (pm_standheight - pm_duckheight), so the hull shrinks from the top AND the bottom - 8.5 units each at 62/45 - rather than lifting the feet by the whole 17. 1 is the pre-build-41 behaviour, which lifted the feet by the full difference and left the head where it was. 0 is treated as unset and falls back to 0.5.");
+cvar_t	pm_viewheight		 = CVARFD("pm_viewheight", "64", CVAR_SERVERINFO, "Eye height above the feet while standing. The eye slides between this and pm_duckviewheight over the crouch, slowly at both ends.");
+cvar_t	pm_duckviewheight	 = CVARFD("pm_duckviewheight", "47", CVAR_SERVERINFO, "Eye height above the feet while ducked. Momentum's is 47.");
+cvar_t	pm_viewscale		 = CVARFD("pm_viewscale", "0.5", CVAR_SERVERINFO, "0.5 for every CS-based mode, as in Momentum. Ducking in MID-AIR moves the origin by this fraction of (pm_standheight - pm_duckheight), so the hull shrinks from the top AND the bottom - 8.5 units each at 62/45 - rather than lifting the feet by the whole 17. 1 is the pre-build-41 behaviour, which lifted the feet by the full difference and left the head where it was. 0 is treated as unset and falls back to 0.5.");
 cvar_t	pm_noclipsmooth		 = CVARFD("pm_noclipsmooth", "0", CVAR_SERVERINFO|CVAR_MAPLATCH, "Allow clients to opt into smooth noclip with cl_noclipsmooth. Normal movement is unchanged.");
 cvar_t	pm_noclipspeed		 = CVARFD("pm_noclipspeed", "4", CVAR_SERVERINFO, "Noclip flies at this multiple of sv_maxspeed, doubled while +speed is held (which needs the client's in_speedbutton set). Direction comes from the move keys but speed does not, so cl_movespeedkey cannot slow it down.");
-cvar_t	pm_stamina			 = CVARFD("pm_stamina", "0", CVAR_SERVERINFO, "Enable CS:S's stamina penalty: jumping and landing throttle maxspeed and jump height for about a second afterwards. This is what makes a landing bleed speed instead of holding it. Air acceleration is NOT affected, so surfing is unchanged.");
-cvar_t	pm_staminajumpcost	 = CVARFD("pm_staminajumpcost", "25", CVAR_SERVERINFO, "Percentage penalty applied on jump (CS:S STAMINA_COST_JUMP). Recovers linearly over cost/pm_staminarecovery seconds. Set to 0 to keep the landing penalty but let repeated jumps reach full height.");
-cvar_t	pm_staminalandcost	 = CVARFD("pm_staminalandcost", "20", CVAR_SERVERINFO, "Percentage penalty applied on landing (CS:S STAMINA_COST_FALL).");
-cvar_t	pm_staminarecovery	 = CVARFD("pm_staminarecovery", "19", CVAR_SERVERINFO, "CS:S STAMINA_RECOVERY_RATE. A cost of N recovers over N/this seconds, so the default 25 and 19 give a 1.32s jump penalty.");
+cvar_t	pm_stamina			 = CVARFD("pm_stamina", "0", CVAR_SERVERINFO, "Server setting: 1 lets jumps tire the player as in Counter-Strike: Source. For about 1.3 seconds after a jump the next one is lower, and movement on the ground loses speed faster. Air and water stay the same, so surfing does too. 0 is off.");
+cvar_t	pm_staminajumpcost	 = CVARFD("pm_staminajumpcost", "25", CVAR_SERVERINFO, "Server setting: how many percent weaker the player is right after a jump, with pm_stamina 1. This number divided by pm_staminarecovery is the rest a jump needs, in seconds. With 0 a jump does not tire.");
+cvar_t	pm_staminalandcost	 = CVARFD("pm_staminalandcost", "20", CVAR_SERVERINFO, "Does nothing: a landing does not tire the player. The name stays because recordings and saved TAS projects contain it.");
+cvar_t	pm_staminarecovery	 = CVARFD("pm_staminarecovery", "19", CVAR_SERVERINFO, "Server setting: how many percentage points of strength come back each second, with pm_stamina 1. 0 or less counts as 19.");
 cvar_t	pm_normalizejump	 = CVARFD("pm_normalizejump", "1", CVAR_SERVERINFO, "Momentum Mod's mom_mv_normalize_jump_height. Every jump reaches exactly pm_jumpvelocity^2/(2*sv_gravity), whatever your duck state and whatever pm_ticrate is. 0 is stock Source, where a standing jump reaches 43.0 units and a crouch-jump 45.0 - the two units you cannot make.");
-cvar_t	pm_jumpaddrise		 = CVARFD("pm_jumpaddrise", "0", CVAR_SERVERINFO, "Server setting: 0 a jump ignores upward speed you already had, so every jump is the same height. 1 adds them (higher jumps).");
-cvar_t	pm_jumpzoffset		 = CVARFD("pm_jumpzoffset", "0", CVAR_SERVERINFO, "Momentum Mod's sv_jump_z_offset, 1.5 there. PINS the takeoff height to this many units above the surface: the origin is traced down to the ground and then back up by this amount. It is not a bonus - it removes the up-to-pm_groundtracedist of jump-height variance you get from counting as grounded while not touching anything. Only used when pm_normalizejump is set; 0 disables it and leaves the variance in, except that pm_fixslopes 2 at mover 14 pins at 0 (Momentum 0.10's 2026 takeoff, from the floor itself).");
+cvar_t	pm_jumpaddrise		 = CVARFD("pm_jumpaddrise", "0", CVAR_SERVERINFO, "Does nothing any more: only the movement before 0.2.22 read it. Its value is still written into every recording.");
+cvar_t	pm_jumpzoffset		 = CVARFD("pm_jumpzoffset", "0", CVAR_SERVERINFO, "Does nothing any more: only the movement before 0.2.22 read it. Its value is still written into every recording.");
 cvar_t	pm_groundtracedist	 = CVARFD("pm_groundtracedist", "2", CVAR_SERVERINFO, "Momentum Mod's mom_mv_considered_on_ground: how far below you the ground trace looks, in units. 2 is stock Source. This is also the width of the band in which you count as standing on a surface without touching it, so it is how much your jump height can vary before pm_jumpzoffset pins it.");
 cvar_t	pm_bumpcount		 = CVARFD("pm_bumpcount", "8", CVAR_SERVERINFO, "Momentum Mod's sv_ramp_bumpcount: how many collide-and-slide iterations one movement tick may spend. Stock Source ships 4; Momentum ships 8 because its ramp recovery spends bumps re-tracing. Clamped to 4..16.");
 cvar_t	pm_snaptoground		 = CVARFD("pm_snaptoground", "1", CVAR_SERVERINFO, "Momentum Mod's mom_mv_snap_to_ground: move the player to exactly ground level when considered standing on the ground. Off, you take a series of tiny hops going downhill instead of staying glued to it.");
 cvar_t	pm_groundquadrants	 = CVARFD("pm_groundquadrants", "1", CVAR_SERVERINFO, "Momentum Mod's mom_mv_check_ground_quadrants: when the ground trace finds nothing standable, retest with four sub-boxes in case a shallower slope is under one corner of the hull. This is Source's own behaviour; the switch exists so it can be taken out of the picture while bisecting something else.");
 cvar_t	pm_fixslopes		 = CVARFD("pm_fixslopes", "1", CVAR_SERVERINFO, "Momentum Mod's sv_slope_fix, which is both of its mom_mv_fix_uphill_slopes and _downhill_slopes. When you would land on a slope, look one tick ahead: adopt the collision only if it GAINS horizontal speed (downhill, where it converts your fall into forward motion), and do not land at all if it would still be throwing you upward at over 140 u/s (uphill, where stock Source robs you of speed you already had). 0 is stock Source - land on the first standable plane, whatever it does to you. 2 is Momentum 0.10's surf/bhop (sv_rngfix_enable on, its demos say): every standable landing lands, keeping the speed it came in with unless the collision gains 2D speed, and an airborne hit on a standable uphill face is not taken at all. 2.5 is 2 with Source's own step up a slope, and its collision with one unless you hold an autohop jump, so running off a wedge without a jump boosts you (Trick Surf). 3 is Momentum 0.10's ahop: that landing rule without the collision and step halves, plus the HL2 jump boost (ABH) and no jump in the unduck transition. 2 and 3 need pm_sourceversion 14 and read as 1 below it.");
-cvar_t	pm_fixedges			 = CVARFD("pm_fixedges", "1", CVAR_SERVERINFO, "Momentum Mod's sv_edge_fix. Before landing, simulate the next tick: fall, clip, slide, then look for ground under where that ended up. If there would be none, you were about to edgebug - land and immediately drop off the lip - so stay airborne instead. Removes the RNG in both directions: an intentional edgebug becomes reliable, and an accidental one stops happening. Costs up to three extra traces, but only on the frame a landing is considered.");
+cvar_t	pm_fixedges			 = CVARFD("pm_fixedges", "1", CVAR_SERVERINFO, "Does nothing any more: only the movement before 0.2.22 read it. Its value is still written into every recording.");
 cvar_t	pm_fixrampbugs		 = CVARFD("pm_fixrampbugs", "1", CVAR_SERVERINFO, "Server setting: stop players getting stuck on ramp seams. 0 off, 1 older fix, 2 newer fix.");
-cvar_t	pm_rampretrace		 = CVARFD("pm_rampretrace", "0.2", CVAR_SERVERINFO, "Momentum Mod's sv_ramp_initial_retrace_length. How far pm_fixrampbugs nudges the player out along a recovered plane before re-tracing, and the step by which its 27-direction search grows on each failed attempt. Clamped to 0.2 if unset and to 4 at the top - it is a distance the player is teleported by, once per bump, so an unbounded value is a way through a wall rather than a setting.");
+cvar_t	pm_rampretrace		 = CVARFD("pm_rampretrace", "0.2", CVAR_SERVERINFO, "Does nothing any more: only the movement before 0.2.22 read it. Its value is still written into every recording.");
 cvar_t	pm_walkspeed		 = CVARFD("pm_walkspeed", "0", CVAR_SERVERINFO, "CS:S's CS_PLAYER_SPEED_WALK_MODIFIER: while the speed button is held, maxspeed is scaled by this. 0.52 is CS:S. 0 disables it, which is what every non-Source game on this engine wants - they use Quake's clientside cl_movespeedkey instead. Needs the client's in_speedbutton set, or the button never reaches the server.");
+cvar_t	pm_walkkeyspeed		 = CVARFD("pm_walkkeyspeed", "0", CVAR_SERVERINFO, "Server setting, ahop with the new movement only: the top speed while the walk key (+walk) is held, as a share of sv_maxspeed. 0 no such key.");
+cvar_t	pm_crouchroom		 = CVARFD("pm_crouchroom", "1", CVAR_SERVERINFO, "Server setting: letting go of duck never puts a player into a ramp or ground made of triangles, he stays ducked until there is room. 0 as before Patch 3065, which is what a recording without this setting means.");
 cvar_t	pm_lockmovement		 = CVARFD("pm_lockmovement", "0", CVAR_NOTFROMSERVER, "Lock the movement ruleset. Every cvar that feeds the mover is restored to this game's default at each map load, and refused thereafter unless sv_cheats is 1. The engine default is 0, so this does nothing until a game asks for it in its default.cfg.");
 
 /*
@@ -176,6 +189,7 @@ const char *SV_MovementProfileSwitch(const char *sel)
 }
 
 static void SV_BareMapName(const char *mapname, char *out, size_t outsize);
+static void SV_NewBhopSpeedCap(void);
 const char *SV_LobbyModeSwitch(const char *sel)
 {
 	const char *why = SV_MovementProfileSwitch(sel);
@@ -236,6 +250,9 @@ void WPhys_Init(void)
 	Cvar_Register (&sv_goldsrcview, cvargroup_serverphysics);
 	Cmd_AddCommandD ("movementprofile", SV_MovementProfile_f, "Set the movement style of a game you host and reload the map. Not allowed when not hosting.");
 	Cvar_Register (&pm_sourceversion,					cvargroup_serverphysics);
+	Cvar_Register (&sv_newmovement,					cvargroup_serverphysics);
+	Cvar_Register (&sv_newahop_hold,				cvargroup_serverphysics);
+	Cvar_Register (&pm_mover_trial,					cvargroup_serverphysics);
 	//Early +set survives registration even for NOSET cvars. Never advertise
 	//a mover different from SV_SetSourceMoveVars or the recorder's pin.
 	Cvar_ForceSet(&pm_sourceversion, STRINGIFY(PMSRC_VERSION));
@@ -300,14 +317,14 @@ static void WPhys_CheckVelocityInternal (world_t *w, wedict_t *ent, qboolean unc
 {
 	int		i;
 #ifdef HAVE_SERVER
-	//FTESurf: Source clamps each axis independently (CGameMovement::CheckVelocity,
-	//gamemovement.cpp:3060), so diagonal speed may exceed the cap.  FTE's default
+	//FTESurf: Source clamps each axis independently,
+	//so diagonal speed may exceed the cap.  FTE's default
 	//is the RADIAL clamp below, which scales the whole vector -- and because
 	//SV_RunCmd calls this on the player every usercmd (sv_user.c:7812) BEFORE the
 	//velocity reaches the mover, gaining downward speed while at the cap silently
 	//deleted horizontal speed: at 3500 and falling 2000, 628 u/s of it, 66 times a
 	//second.  The client has no equivalent call, so it was also a permanent
-	//prediction miss.  pm_source.c's own per-axis clamp was already correct; this
+	//prediction miss.  The movement's own per-axis clamp was already correct; this
 	//one ran first and undid it.
 	//
 	//Gated on the mode, not changed outright: quakers/nettest share this tree and
@@ -3057,7 +3074,7 @@ void SV_SetMoveVars(void)
 	movevars.edgefriction		= *pm_edgefriction.string?pm_edgefriction.value:2;
 	movevars.flags				= MOVEFLAG_VALID|MOVEFLAG_NOGRAVITYONGROUND|(*pm_edgefriction.string?0:MOVEFLAG_QWEDGEBOX);
 
-	//FTESurf: Counter-Strike: Source movement (engine/common/pm_source.c).
+	//FTESurf: Counter-Strike: Source movement (engine/common/pm_player.c).
 	SV_SetSourceMoveVars();
 }
 
@@ -3103,9 +3120,9 @@ void SV_ReportMoveVars(void)
 			movevars.standheight, movevars.duckheight);
 
 	if (movevars.stamina)
-		Con_Printf("^5CS:S stamina^7: jump %g%%, land %g%%, recovery rate %g (jump penalty lasts %.2fs)\n",
-			movevars.staminajumpcost, movevars.staminalandcost, movevars.staminarecovery,
-			movevars.staminarecovery > 0 ? movevars.staminajumpcost/movevars.staminarecovery : 0);
+		Con_Printf("^5CS:S stamina^7: a jump costs %g%% strength, %g%% come back per second (rested after %.2f s)\n",
+			movevars.staminajumpcost, movevars.staminarecovery,
+			PMStamina_Seconds(movevars.staminarecovery, movevars.staminajumpcost));
 }
 
 //FTESurf: kept separate from SV_SetMoveVars so the three other places that
@@ -3136,17 +3153,21 @@ static qboolean SV_SurfModeListed(const char *list, const char *name)
 	return false;
 }
 
-static qboolean SV_OrdinarySurf(void)
+//One of the three practice maps for tricks, even if a pack fails to load (sh_tricks.qc).
+static qboolean SV_TrickMap(void)
+{
+	char name[MAX_QPATH];
+	SV_BareMapName(svs.name, name, sizeof(name));
+	return !Q_strcasecmp(name, "surf_trick_xmasjungle_b16_v4") || !Q_strcasecmp(name, "surf_trick_appreciation_b09") ||
+		!Q_strcasecmp(name, "surf_trick_compact_b04");
+}
+
+//Neither one this server lists for Battle or Bomb...
+static qboolean SV_RaceMap(void)
 {
 	char name[MAX_QPATH];
 	const char *maps;
-	if (sv_profilekind != PMPROFILE_NONE || strcmp(pms_appliedmode, "surf"))
-		return false;
 	SV_BareMapName(svs.name, name, sizeof(name));
-	// Reserve the three practice maps even if a pack fails to load (sh_tricks.qc).
-	if (!Q_strcasecmp(name, "surf_trick_xmasjungle_b16_v4") || !Q_strcasecmp(name, "surf_trick_appreciation_b09") ||
-		!Q_strcasecmp(name, "surf_trick_compact_b04"))
-		return false;
 	if (SV_SurfModeListed(Cvar_VariableString("lobby_bomb_maps"), name) ||
 		SV_SurfModeListed(Cvar_VariableString("lobby_battle_maps"), name))
 		return false;
@@ -3156,13 +3177,77 @@ static qboolean SV_OrdinarySurf(void)
 	return *maps && !SV_SurfModeListed(maps, name);
 }
 
-int SV_SourceVersion(void)
+//...nor a practice map for tricks.
+static qboolean SV_OrdinaryMap(void)
+{
+	return !SV_TrickMap() && SV_RaceMap();
+}
+
+static qboolean SV_OrdinarySurf(void)
+{
+	return sv_profilekind == PMPROFILE_NONE && !strcmp(pms_appliedmode, "surf") && SV_OrdinaryMap();
+}
+
+/* Patch 3042: the movement's number for this map, or 0 when it does not run Source movement. */
+static int SV_NewMoverFor(void)
+{
+	if (pm_physicsmode.ival != PHYSMODE_SOURCE)
+		return 0;
+	if (sv_profilekind != PMPROFILE_NONE)
+		return PM_ProfileHL2(sv_profilekind) ? PMSRC_NEWHL2 : 0;
+	if (sv_surf24)
+		return PMSRC_NEWSURF;
+	if ((!strcmp(pms_appliedmode, "bhop") || !strcmp(pms_appliedmode, "bhop-hl1")) && SV_OrdinaryMap())
+		return PMSRC_NEWBHOP;
+	if (!strcmp(pms_appliedmode, "ahop"))	//Patch 3045
+		return PMSRC_NEWAHOP;
+	if (!strcmp(pms_appliedmode, "surf") && SV_TrickMap() && SV_RaceMap())
+		return PMSRC_NEWTRICK;
+	return PMSRC_NEWREST;
+}
+
+static int SV_TodaysSourceVersion(void)
 {
 	if (sv_surf24)
 		return 24;
 	if (sv.linkeddoors)
 		return 23;
 	return sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18;
+}
+
+int SV_SourceVersion(void)
+{	//Patch 3042: one number for both sides, so the client predicts with the same movement
+	if (sv_trialmover)
+		return PMSRC_TRIAL_BASE + SV_TodaysSourceVersion();
+	return sv_newmover ? sv_newmover : SV_TodaysSourceVersion();
+}
+
+/* Patch 3042: this map tries out the movement: nothing leaves the PC (PM_TrialMap). */
+qboolean SV_MoverTrialOn(void)
+{
+	return sv_movertrial && sv.state != ss_dead;
+}
+/* Before the new map's game code runs its first line: SV_MoverTrialPick is later, and the lobby code posts at once. */
+void SV_MoverTrialBegin(void)
+{
+	sv_movertrial = pm_mover_trial.ival != 0;
+	sv_trialmover = false;
+}
+
+static void SV_MoverTrialPick(void)
+{
+	sv_movertrial = pm_mover_trial.ival != 0;
+	sv_trialmover = false;
+	if (!sv_movertrial)
+		return;
+	if (pm_physicsmode.ival != PHYSMODE_SOURCE)
+	{
+		Con_Printf("pm_mover_trial: this map does not run Source movement, nothing to try\n");
+		sv_movertrial = false;
+		return;
+	}
+	sv_trialmover = true;
+	Con_Printf("pm_mover_trial: runs on this map do not count.\n");
 }
 
 /* Select once from the spawn text, not from the current set of open doors.
@@ -3173,49 +3258,34 @@ static void SV_ScanLinkedDoors(const char *entities)
 	// in full. COM_ParseOut can stop in its middle and lose key alignment.
 	char *QCC_COM_Parse(const char *data);
 	extern char qcc_token[];
-	qboolean linked = false, rolled = false;
+	qboolean linked = false;
 	int depth = 0;
 	while ((entities = QCC_COM_Parse(entities)))
 	{
 		if (!strcmp(qcc_token, "{"))
 		{
 			if (++depth == 1)
-				linked = rolled = false;
+				linked = false;
 		}
 		else if (!strcmp(qcc_token, "}"))
 		{
 			if (depth && !--depth && linked)
 			{
 				sv.linkeddoors = true;
-				if (rolled)
-				{
-					sv.rolleddoors = true;
-					return;
-				}
+				return;
 			}
 		}
 		else if (depth == 1)
 		{
 			size_t len = strlen(qcc_token);
-			qboolean classname, angles;
+			qboolean classname;
 			while (len && qcc_token[len-1] == ' ')
 				qcc_token[--len] = 0;
 			classname = !Q_strcasecmp(qcc_token, "classname");
-			angles = !Q_strcasecmp(qcc_token, "angles");
 			if (!(entities = QCC_COM_Parse(entities)))
 				break;
 			if (classname)
 				linked = !Q_strcasecmp(qcc_token, "linked_portal_door");
-			else if (angles)
-			{
-				vec3_t ang, right;
-				rolled = false;
-				if (sscanf(qcc_token, "%f %f %f", &ang[0], &ang[1], &ang[2]) == 3)
-				{
-					AngleVectors(ang, NULL, right, NULL);
-					rolled = fabs(right[2]) > 0.99999f;
-				}
-			}
 		}
 	}
 }
@@ -3224,9 +3294,18 @@ void SV_SelectPortalMover(const char *entities)
 {
 	// Latch the QC overrides once, before the serverinfo pin and the first command.
 	sv_surf24 = SV_OrdinarySurf();
-	sv.linkeddoors = sv.rolleddoors = false;
+	sv.linkeddoors = false;
 	if (Q_strcasestr(entities, "linked_portal_door"))
 		SV_ScanLinkedDoors(entities);
+	SV_MoverTrialPick();
+	sv_newmover = sv_movertrial ? 0 : SV_NewMoverFor();	//a trial has numbers of its own
+	if (sv_newmover == PMSRC_NEWBHOP)
+		SV_NewBhopSpeedCap();
+	//Patch 3045: the new movement was made and compared with it at 2; at anything less ramps feel a little different everywhere
+	if (sv_newmover && sv_newmover != PMSRC_NEWHL2 && !(pm_fixrampbugs.value >= 2))
+		Con_Printf(CON_WARNING "pm_fixrampbugs is %s. The movement of this map needs 2.\n", pm_fixrampbugs.string);
+	if (sv_movertrial || *InfoBuf_ValueForKey(&svs.info, "*pmtrial"))	//the clients hold their evidence and requests back too
+		InfoBuf_SetStarKey(&svs.info, "*pmtrial", sv_movertrial ? "1" : "");
 	Cvar_ForceSet(&pm_sourceversion, va("%d", SV_SourceVersion()));
 	SV_SetSourceMoveVars();
 }
@@ -3252,13 +3331,16 @@ void SV_SetSourceMoveVars(void)
 	movevars.noclipspeed		= pm_noclipspeed.value > 0 ? pm_noclipspeed.value : 4;
 	movevars.noclipsmooth		= pm_noclipsmooth.ival != 0;
 	movevars.stamina			= pm_stamina.value;
-	movevars.staminajumpcost	= pm_staminajumpcost.value;
+	//CL_CheckServerInfo must get the same values: an empty setting does not reach the client, so it is the default here too.
+	movevars.staminajumpcost	= *pm_staminajumpcost.string ? pm_staminajumpcost.value : PMSTAMINA_JUMPCOST;
 	movevars.staminalandcost	= pm_staminalandcost.value;
-	movevars.staminarecovery	= pm_staminarecovery.value > 0 ? pm_staminarecovery.value : 19;
+	movevars.staminarecovery	= PMStamina_Recovery(pm_staminarecovery.value);
 	movevars.normalizejump		= pm_normalizejump.value;
 	movevars.jumpaddrise		= pm_jumpaddrise.value;
 	movevars.jumpzoffset		= pm_jumpzoffset.value;
 	movevars.walkspeed			= pm_walkspeed.value;
+	movevars.walkkeyspeed		= pm_walkkeyspeed.value;
+	movevars.crouchroom			= pm_crouchroom.value;
 	movevars.groundtracedist	= pm_groundtracedist.value;
 	movevars.bumpcount			= pm_bumpcount.value;
 	movevars.snaptoground		= pm_snaptoground.value;
@@ -3345,6 +3427,7 @@ static cvar_t *pms_lockedmovevars[] =
 	&pm_staminarecovery,&pm_normalizejump,	&pm_jumpaddrise,
 	&pm_jumpzoffset,
 	&pm_walkspeed,		&pm_groundtracedist,&pm_bumpcount,
+	&pm_walkkeyspeed,	&pm_crouchroom,						//Patch 3045, 3065
 	&pm_snaptoground,	&pm_groundquadrants,&pm_fixslopes,
 	&pm_fixedges,		&pm_fixrampbugs,	&pm_rampretrace,
 	&pm_ladders,		&pm_ladderdampen,	&pm_ladderangle,	//Patch 260
@@ -3577,7 +3660,7 @@ void SV_PublishRuleset(void)
 	}
 
 	Q_snprintfz(val, sizeof(val), "%i %i %u %u",
-				SV_MovementLocked()?1:0, off, pms_seq, pms_breach);
+				(SV_MovementLocked() && !sv_movertrial)?1:0, off, pms_seq, pms_breach);	//Patch 3042: a trial is no ruleset, so its runs say so
 	InfoBuf_SetStarKey(&svs.info, "*ruleset", val);
 }
 
@@ -3717,9 +3800,9 @@ cvar_t	sv_gamemode = CVARFD("sv_gamemode", "", CVAR_NOTFROMSERVER, "Server setti
 
 /*Momentum's gamemode ids, as they appear in mapmeta.txt column 9. Kept in ITS
   numbering rather than renumbered, so the file and this table cannot drift.
-  Ported from src/menu/m_main.qc, which took them from Momentum's own
-  panorama/scripts/common/web/enums/gamemode.enum.ts after an earlier
-  reconstructed-by-census version turned out to be wrong for every id from 3 up.*/
+  The same list as in src/menu/m_main.qc.  The numbers are those of Momentum's
+  own list of modes; an earlier list of ours, worked out from the maps alone,
+  turned out to be wrong for every id from 3 up.*/
 static const char *pms_modename[] =
 {
 	NULL, "surf", "bhop", "bhop-hl1", "climb", "kz", "climb-16",
@@ -4048,9 +4131,9 @@ write would reach the lock's callback and be reverted on the spot.  The result
 was every one of those maps running at 3500 and being clipped where its author
 expected headroom.
 
-Momentum allows exactly this: CMomentumGameRules::RunPointServerCommandWhitelisted
-(mom_gamerules.cpp) whitelists sv_gravity, sv_maxvelocity, sv_airaccelerate and
-sv_accelerate for a map to set, gated on sv_allow_point_command.
+Momentum allows exactly this: as long as sv_allow_point_command permits it, a
+map may set sv_gravity, sv_maxvelocity, sv_airaccelerate and
+sv_accelerate.
 
 WHY A FILE AND NOT THE MAP'S OWN COMMAND.  Because the two are not the same
 trust boundary, and conflating them is how a timing game loses its leaderboard.
@@ -4640,7 +4723,7 @@ static void SV_ApplyMovementProfile(const char *mapname, const char *race)
 	// Keep the profile's default cap, but let the player follow live sv_maxvelocity.
 	SV_AGOverride("pm_maxvelocity", "0");
 	if (PM_ProfileHL2(p->kind))
-	{	// Stock HL2 (SDK gamemovement + hl2_player speeds) with Momentum's surf fixes off.
+	{	// Stock HL2, its movement and its speeds, with Momentum's surf fixes off.
 		SV_AGOverride("pm_physicsmode", "1"); SV_AGOverride("sv_gravity", "600");
 		SV_AGOverride("sv_stopspeed", "100"); SV_AGOverride("sv_accelerate", "10");
 		SV_AGOverride("sv_maxspeed", "190"); SV_AGOverride("pm_jumpvelocity", "160");
@@ -4678,6 +4761,17 @@ static void SV_ApplyMovementProfile(const char *mapname, const char *race)
 	sv_profilekind = p->kind;
 	sv_agprofile = PMAg_ProfileRate(p->identity, PMAG_VERSION, p->tick);
 	Con_Printf("Experimental %s: UNRANKED, %gs steps; analog-sign ladder, no longjump equipment.\n", p->identity, p->tick);
+}
+
+/* Momentum's speed cap in bhop. It comes with the number, so a run on the old mover never has it, and only where neither
+   cfg/maps, the zone file nor the player's own map settings name a cap: those stand. */
+static void SV_NewBhopSpeedCap(void)
+{
+	int i;
+	for (i = 0; i < pms_numover; i++)
+		if (pms_over[i].var == &sv_maxvelocity)
+			return;
+	SV_AGOverride("sv_maxvelocity", PMSRC_NEWBHOP_MAXVELOCITY);
 }
 
 void SV_ApplyGamemode(const char *mapname)
@@ -4752,6 +4846,8 @@ void SV_Movement_f(void)
 			   svs.name,
 			   *pms_appliedsrc?pms_appliedsrc:"nothing",
 			   *pms_appliedfile?va(" (%s)", pms_appliedfile):"");
+	if (movevars.physicsmode == PHYSMODE_SOURCE)	//Patch 3042
+		Con_Printf("  mover %i, the %s movement\n", SV_SourceVersion(), PMSRC_IS_NEW(SV_SourceVersion())?"new":"old");
 
 	/*Patch 267: named separately rather than folded into the line above. A
 	  per-map file is the one override source that is NOT the same for every map

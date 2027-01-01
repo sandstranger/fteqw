@@ -1240,7 +1240,7 @@ unsigned int SV_HeldPhysicalTest(unsigned int *checks, unsigned int *acted)
 	HP_REQUIRE(SV_HeldRecordU(&ctx,"ctx_pmsrcver",HELD_SOURCE_VERSION));
 	memset(&replay,0,sizeof(replay));
 	HP_REQUIRE(SV_HeldPhysicalBegin(&replay,&ctx,&initial,world));
-	PMSrc_SaveState(&source_state);
+	PMPlayer_Store(&source_state);
 	HP_REQUIRE(SV_PMStateText(&source_state,tokens,sizeof(tokens)) != 0);
 	Q_snprintfz(legacy,sizeof(legacy),"seed %.9g %.9g %.9g %.9g %.9g %.9g 0 %s\n",
 		pmove.origin[0],pmove.origin[1],pmove.origin[2],pmove.velocity[0],pmove.velocity[1],pmove.velocity[2],tokens);
@@ -1267,7 +1267,7 @@ unsigned int SV_HeldPhysicalTest(unsigned int *checks, unsigned int *acted)
 			pmove.origin[0],pmove.origin[1],pmove.origin[2],pmove.velocity[0],pmove.velocity[1],pmove.velocity[2],tokens);
 		HP_TEST(Held_LegacySeed(legacy,strlen(legacy),&initial) == (i == 0));
 	}
-	PMSrc_SaveState(&source_state); HP_REQUIRE(SV_PMStateText(&source_state,tokens,sizeof(tokens)) != 0);
+	PMPlayer_Store(&source_state); HP_REQUIRE(SV_PMStateText(&source_state,tokens,sizeof(tokens)) != 0);
 	Q_snprintfz(legacy,sizeof(legacy),"seed %.9g %.9g %.9g %.9g %.9g %.9g 0 %s\n",
 		nextafterf(pmove.origin[0],INFINITY),pmove.origin[1],pmove.origin[2],pmove.velocity[0],pmove.velocity[1],pmove.velocity[2],tokens);
 	HP_TEST(!Held_LegacySeed(legacy,strlen(legacy),&initial));

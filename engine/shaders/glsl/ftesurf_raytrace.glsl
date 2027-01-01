@@ -124,9 +124,96 @@ vec3 sky(vec3 d, float side, vec3 fallback)
 	return id.x < 0.0 ? fallback : tile(s_albedo, id.x, side, uv).rgb;
 }
 
-// P2595: Source tangent-space basis from vmt/lightmapped. UV derivatives
-// here are triangle edges, not neighbouring pixels (which can hit another room).
-const mat3 basis = mat3(vec3(0.816497,0.0,0.577350),vec3(-0.408248,0.707107,0.577350),vec3(-0.408248,-0.707107,0.577350));
+// P2595: bumped walls as vmt/lightmapped lights them, blended ground as vmt/transition shapes it (P3044: sys/surf_layers.h).
+// UV derivatives here are triangle edges, not neighbouring pixels (which can hit another room).
+//surf text begin: surf_layer_edge surf_three_parts surf_three_normal surf_three_light
+#ifndef GOT_surfl_BIG
+#define GOT_surfl_BIG
+// Upper limit for inputs, so that products of them stay finite.
+const float surfl_BIG = 1e15;
+#endif
+#ifndef GOT_surfl_TINY
+#define GOT_surfl_TINY
+// Sums of squares or products below this count as zero.
+const float surfl_TINY = 1e-30;
+#endif
+#ifndef GOT_surfl_STEP
+#define GOT_surfl_STEP
+// Narrowest border between two layers. A power of two, so 1 - step is exact.
+const float surfl_STEP = 1.0 / 4096.0;
+#endif
+#ifndef GOT_surfl_DIRS
+#define GOT_surfl_DIRS
+// The three light directions in wall space, one per column.
+// They are unit length and at right angles, each with z = 1/sqrt(3).
+const mat3 surfl_DIRS = mat3(
+    vec3( 0.81649658,  0.0,        0.57735027),
+    vec3(-0.40824829,  0.70710678, 0.57735027),
+    vec3(-0.40824829, -0.70710678, 0.57735027));
+#endif
+#ifndef GOT_surfl_sum
+#define GOT_surfl_sum
+float surfl_sum(vec3 v)
+{
+    return v.x + v.y + v.z;
+}
+#endif
+#ifndef GOT_surf_layer_edge
+#define GOT_surf_layer_edge
+// Share of the second ground layer.
+float surf_layer_edge(float amount, vec2 guide)
+{
+    // The soft zone is cut off at 0 and 1, so the end values of amount
+    // always give one pure layer. It never gets narrower than one step.
+    float lo = clamp(guide.y - guide.x, 0.0, 1.0 - surfl_STEP);
+    float hi = min(max(guide.y + guide.x, lo + surfl_STEP), 1.0);
+
+    float t = clamp((amount - lo) / (hi - lo), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t); // flat at both ends, so no crease
+}
+#endif
+#ifndef GOT_surf_three_parts
+#define GOT_surf_three_parts
+// How much a point with normal n takes from each of the three lights.
+vec3 surf_three_parts(vec3 n)
+{
+    // Vector times matrix: one dot product per light direction.
+    vec3 c = clamp(n * surfl_DIRS, 0.0, 1.0);
+    return c * c;
+}
+#endif
+#ifndef GOT_surf_three_normal
+#define GOT_surf_three_normal
+// Direction in which a point with these parts looks.
+vec3 surf_three_normal(vec3 parts)
+{
+    vec3 p = clamp(parts, 0.0, surfl_BIG);
+    // The directions are at right angles, so the sum is as long as p.
+    float len2 = dot(p, p);
+    return len2 > surfl_TINY ? (surfl_DIRS * p) * inversesqrt(len2)
+                             : vec3(0.0, 0.0, 1.0);
+}
+#endif
+#ifndef GOT_surf_three_light
+#define GOT_surf_three_light
+// Factor from the average of the three stored lights to the light here.
+float surf_three_light(vec3 parts, vec3 stored, bool even)
+{
+    vec3 p = clamp(parts, 0.0, surfl_BIG);
+    vec3 s = clamp(stored, 0.0, surfl_BIG);
+    float psum = surfl_sum(p);
+
+    // Light here = dot(p, s), divided by the sum of the parts if even.
+    // Average    = sum(s) / 3.
+    float below = surfl_sum(s) * (even ? psum : 1.0);
+    if (below > surfl_TINY)
+        return 3.0 * dot(p, s) / below;
+
+    // Nothing to compare: act as if the three lights (or parts) were equal.
+    return even ? 1.0 : psum;
+}
+#endif
+//surf text end
 vec4 hitUV(int i, vec2 b)
 {
 	return readHit(i,3)*(1.0-b.x-b.y) + readHit(i,4)*b.x + readHit(i,5)*b.y;
@@ -148,7 +235,7 @@ vec3 bend(int i, vec3 n, vec3 bump, bool ssbump, float strength)
 	vec3 s = normalize((e*b.y-f*a.y)*sign(det));
 	vec3 t = normalize((f*a.x-e*b.x)*sign(det));
 	// t follows increasing texture V (down), so DX green already points along t.
-	vec3 m = ssbump ? basis*bump : bump*2.0-1.0;
+	vec3 m = ssbump ? surfl_DIRS*bump : bump*2.0-1.0;
 	return normalize(n + strength*(s*m.x+t*m.y));
 }
 
@@ -193,9 +280,7 @@ vec3 hitAlbedo(int hit, vec2 b, vec2 uv, float side)
 	float blend = dot(vec3(1.0-b.x-b.y,b),vec3(alpha))/255.0;
 	if (terrain.z >= 0.0)
 	{
-		vec2 modulate = tile(s_albedo,terrain.z,side,fract(uv)).rg;
-		float lo = max(0.0,modulate.g-modulate.r), hi = min(1.0,modulate.g+modulate.r);
-		blend = hi > lo ? smoothstep(lo,hi,blend) : step(lo,blend);
+		blend = surf_layer_edge(blend,tile(s_albedo,terrain.z,side,fract(uv)).rg);
 	}
 	return mix(base,rayBase(terrain.y,side,uv,coord,weights),blend);
 }
@@ -212,17 +297,11 @@ vec3 shade(int hit, vec2 b, vec2 sides, float scale, bool bumps)
 	colour *= tile(s_baked,page,sides.y,uv.zw).rgb*scale;
 	if (bumps && mat.y >= 0.0)
 	{
-		vec3 share = max((tile(s_baked,mat.y,sides.y,uv.zw).rgb*2.0-1.0)*basis,vec3(0.0));
-		vec3 w = bumpTile(mat,uv.xy,sides.x).rgb;
-		if (mat.w == 0.0)
-		{
-			w = max((w*2.0-1.0)*basis,vec3(0.0));
-			w *= w;
-			w /= max(dot(w,vec3(1.0)),0.0001);
-		}
-		float total = dot(share,vec3(1.0));
-		if (total >= 0.01)
-			colour *= pow(3.0*dot(share,w)/total,1.0/2.2);
+		vec3 stored = max((tile(s_baked,mat.y,sides.y,uv.zw).rgb*2.0-1.0)*surfl_DIRS,vec3(0.0));
+		vec3 bump = bumpTile(mat,uv.xy,sides.x).rgb;
+		bool even = mat.w == 0.0;	// a normal map, not an ssbump
+		if (dot(stored,vec3(1.0)) >= 0.01)
+			colour *= pow(surf_three_light(even ? surf_three_parts(bump*2.0-1.0) : bump,stored,even),1.0/2.2);
 	}
 	return colour;
 }
@@ -489,21 +568,162 @@ vec3 viewVector(vec2 uv, vec4 right, vec4 up, vec4 forward)
 }
 #endif
 
+//model_lamps.h begin (P3040: a copy of engine/shaders/vulkan/sys/model_lamps.h, tools/test_model_lamps.py compares them)
+// model_lamps.h: the light of a few lamps and of six-sided ambient light on a model.
+// GLSL text with functions only; the OpenGL and the Vulkan renderer both include it.
+//
+// Written from a description (clean room, 29 Dec 2026).
+//
+// This program is free software; you can redistribute it and/or modify it under the terms of the
+// GNU General Public License as published by the Free Software Foundation; either version 2 of the
+// License, or (at your option) any later version. It comes WITHOUT ANY WARRANTY; see the license.
+//
+// Units: map units, world space, linear light with 1.0 = full white and no upper limit.
+//
+// A lamp is four vec4, made by the caller:
+//   a: rgb colour; w kind: 0 = all directions, 1 = cone, 2 = sun
+//   b: xyz place; w cone power
+//   c: xyz the way the lamp shines, unit length; w cosine of the outer cone edge
+//   d: xyz the distance numbers k0 k1 k2; w 1 / (cosine of inner edge - cosine of outer edge)
+// All 16 numbers 0 means no lamp.
+//
+// Many tests below are written as !(x > 0.0) and not as x <= 0.0: a broken number (NaN) fails
+// every comparison, so this form sends it to the safe answer too.
+
+#ifndef MODEL_LAMPS_H
+#define MODEL_LAMPS_H
+
+// Unit vector along v, or 0 0 0 if v has no length.
+// The largest part is divided out first, because the square of a long distance does not fit into
+// the small floats that some phones use in pixel shaders.
+vec3 ModelLight_Direction (vec3 v)
+{
+	float big = max(max(abs(v.x), abs(v.y)), abs(v.z));
+
+	if (!(big > 1.0e-30))
+		return vec3(0.0);
+	v /= big;
+	return v / length(v);
+}
+
+// One colour from linear light to its display value.
+float ModelLight_DisplayOne (float l)
+{
+	if (!(l > 0.0))
+		return 0.0;
+	if (l <= 0.0031308)
+		return 12.92 * l;
+	return 1.055 * pow(l, 1.0 / 2.4) - 0.055;
+}
+
+// Ambient light from six sides. The squares of a unit normal add up to 1, so the result is a true
+// blend of the three sides the normal looks at and never brighter than the brightest of them.
+vec3 ModelLight_Ambient (vec3 px, vec3 nx, vec3 py, vec3 ny, vec3 pz, vec3 nz, vec3 n)
+{
+	vec3 part = n * n;
+	vec3 light = part.x * ((n.x >= 0.0) ? px : nx);
+
+	light += part.y * ((n.y >= 0.0) ? py : ny);
+	light += part.z * ((n.z >= 0.0) ? pz : nz);
+	return max(light, vec3(0.0));
+}
+
+// How much of the lamp arrives at p, without the facing of the surface.
+// Meant for the corners of the triangles, also when the model has a normal map.
+float ModelLight_Reach (vec4 a, vec4 b, vec4 c, vec4 d, vec3 p)
+{
+	vec3 way = p - b.xyz;
+	float dist;
+	float sum;
+	float base;
+	float x;
+
+	// The sun comes first: it has no place, so its distance numbers must not be able to switch it off.
+	if (a.w > 1.5)
+		return 1.0;
+
+	// Nested form of k0 + k1 * D + k2 * D * D. It never squares D alone, so a far lamp with k2 = 0
+	// does not run out of the number range.
+	dist = length(way);
+	sum = d.x + dist * (d.y + dist * d.z);
+
+	// This is also where an empty lamp (all numbers 0) ends.
+	if (!(sum > 0.0))
+		return 0.0;
+
+	// Very close to a lamp with k0 = 0 the sum can be so small that 1 / sum is no longer a number.
+	base = 1.0 / max(sum, 1.0e-20);
+
+	if (a.w < 0.5)
+		return base;
+
+	x = (dot(c.xyz, ModelLight_Direction(way)) - c.w) * d.w;
+	if (!(x > 0.0))
+		return 0.0;
+	x = min(x, 1.0);
+
+	// x is above 0 here, so the power is always defined.
+	return base * min(pow(x, max(b.w, 0.0)), 1.0);
+}
+
+// How the surface looks at the lamp.
+// Meant for the corners without a normal map and for every pixel with one.
+float ModelLight_Facing (vec4 a, vec4 b, vec4 c, vec3 p, vec3 n, bool soft)
+{
+	vec3 t;
+	float x;
+
+	if (a.w > 1.5)
+		t = -c.xyz;
+	else
+		t = ModelLight_Direction(b.xyz - p);
+
+	// t is either a unit vector or nothing. Without a direction the soft curve would still give a
+	// quarter of the light, so this case has to leave early.
+	if (dot(t, t) < 0.5)
+		return 0.0;
+
+	x = dot(n, t);
+	if (soft)
+		x = x * 0.5 + 0.5;
+
+	// Cut before squaring: a value below 0 would come back as light on the far side.
+	if (!(x > 0.0))
+		return 0.0;
+	x = min(x, 1.0);
+	return soft ? x * x : x;
+}
+
+// The whole light of one lamp, for models without a normal map. The caller adds up all lamps and
+// the ambient light and blends the sum over the triangle.
+vec3 ModelLight_Lamp (vec4 a, vec4 b, vec4 c, vec4 d, vec3 p, vec3 n, bool soft)
+{
+	// The upper end is far above any real lamp. It only makes sure that the colour times the largest
+	// possible reach, added up over four lamps, still fits into a float.
+	vec3 colour = clamp(a.rgb, 0.0, 1.0e15);
+
+	return colour * (ModelLight_Reach(a, b, c, d, p) * ModelLight_Facing(a, b, c, p, n, soft));
+}
+
+// Linear light to display values, sRGB standard curve. Light above 1 stays on the curve, so the
+// caller decides what to do with it.
+vec3 ModelLight_Display (vec3 l)
+{
+	return vec3(ModelLight_DisplayOne(l.r), ModelLight_DisplayOne(l.g), ModelLight_DisplayOne(l.b));
+}
+
+#endif // MODEL_LAMPS_H
+//model_lamps.h end
+
 // Source has already baked the diffuse light. Only add the broad specular
 // response and a single scattering sample near the closest point on the
-// visible camera segment. Light colour, cone and attenuation are from the BSP.
-vec3 irradiance(int i, vec3 toLight)
+// visible camera segment. The lamps are entity_t::srclight's, copied from it.
+// This is the light of the one at texel i that arrives at p, rolled off so
+// that a near lamp does not blow out.
+vec3 lampEnergy(int i, vec3 p)
 {
-	vec4 light = readTree(i), falloff = readTree(i+3);
-	float d = max(length(toLight),0.01);
-	float att = 1.0/max(dot(falloff.xyz,vec3(1.0,d,d*d)),1e-6);
-	if (light.w > 0.5)
-	{
-		vec4 cone = readTree(i+2);
-		float x = clamp((dot(cone.xyz,-toLight/d)-cone.w)*falloff.w,0.0,1.0);
-		att *= pow(x,max(0.001,readTree(i+1).w));
-	}
-	vec3 energy = max(light.rgb*att,vec3(0.0));
+	vec4 light = readTree(i);
+	vec3 energy = max(light.rgb*ModelLight_Reach(light,readTree(i+1),readTree(i+2),readTree(i+3),p),vec3(0.0));
 	return energy/(1.0+energy);
 }
 
@@ -600,7 +820,7 @@ vec3 volumeLight(vec3 eye, vec3 dir, float limit, vec4 options, vec4 layoutInfo,
 			vec3 toLight = distant ? source : source-t*dir;
 			float dist = distant ? 0.0 : length(toLight);
 			vec3 ld = distant ? source : toLight/max(dist,0.001);
-			vec3 energy = distant ? sun/(1.0+sun) : irradiance(i,toLight);
+			vec3 energy = distant ? sun/(1.0+sun) : lampEnergy(i,eye+t*dir);
 			// Forward-scattering Henyey-Greenstein lobe, g = 0.45.
 			float phase = 0.7975*pow(max(0.3025,1.2025-0.9*dot(ld,dir)),-1.5);
 			// Do not flash the screen on a flight directly through a BSP point
@@ -705,7 +925,7 @@ vec3 lamps(vec3 p, vec3 n, vec3 view, vec3 eye, float polish, int count, int end
 		float halfDot = clamp(dot(n,bisector)/max(length(bisector),0.0001),0.0,1.0);
 		float spec = max(dot(n,ray),0.0)*pow(halfDot,mix(12.0,56.0,polish));
 		if (reach > 0.0 && spec > 0.001 && unblocked(p,ray,reach,end))
-			sum += irradiance(i,l)*spec*mix(0.055,0.15,polish);
+			sum += lampEnergy(i,p)*spec*mix(0.055,0.15,polish);
 		float t = dot(light-eye,view);
 #ifdef COMPOSITEGI
 		if (readTree(28).y > 0.0 || readTree(i).w < 0.5) // no bare point-light halos in movie lighting
@@ -722,7 +942,7 @@ vec3 lamps(vec3 p, vec3 n, vec3 view, vec3 eye, float polish, int count, int end
 			{
 				reach = radius-0.1;
 				if (radius < 0.1 || unblocked(from,l/radius,reach,end))
-					sum += irradiance(i,l)*mist*0.6;
+					sum += lampEnergy(i,from)*mist*0.6;
 			}
 		}
 	}

@@ -24,6 +24,7 @@ void SourceEnvVertex()
 #endif
 
 #ifdef FRAGMENT_SHADER
+#include "sys/surf_surfaces.h"
 // Source's mask defaults under #ENVSRCMASK, else FTE's older ones (GL's refl macro).
 float SourceEnvMask(float basealpha, float bumpalpha, vec2 tc)
 {
@@ -55,11 +56,7 @@ vec3 SourceEnvAdd(vec3 rgb, vec3 normal, float mask)
 	vec3 tint = TINT_ENVTINT * (arg_envdefault ? source_envscale : 1.0);
 	vec3 spec;
 	if (arg_envsrcspec)
-	{	// lightmappedgeneric_ps2_3_x.h:553-561
-		spec = cube * mask * tint;
-		spec = mix(spec, spec * spec, TINT_ENVCONTRAST);
-		spec = mix(vec3(dot(spec, vec3(0.299, 0.587, 0.114))), spec, TINT_ENVSAT);
-	}
+		spec = surf_cube_colour(cube * mask, tint, TINT_ENVCONTRAST, TINT_ENVSAT);	// P3044
 	else	// identity at the defaults, so transition's untinted GL arm matches too
 		spec = mix(vec3(dot(cube, vec3(0.2126, 0.7152, 0.0722))), cube, TINT_ENVSAT) * tint * mask;
 	// GL scales by cvar_r_autoexposure_sky^2.2. A VK !!cvar is a specialization

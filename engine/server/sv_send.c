@@ -2563,9 +2563,9 @@ Performs a delta update of the stats array.  This should only be performed
 when a reliable message can be delivered this frame.
 =======================
 */
-//FTESurf Patch 1942: the QC's phase text, parsed with the grammar CL_CacheSourcePhase reads (owner:lo:hi:carry[:stamina]).
+//FTESurf Patch 1942: the QC's phase text, parsed with the grammar CL_CacheSourcePhase reads (owner:lo:hi:carry[:stamina][:k<PMKEYS wire number>]).
 //Anything else stays text, so the client's own checks see it.
-static qboolean SV_PhaseFromText(const char *s, unsigned int *owner, unsigned int *tag, float *carry, float *stamina, qboolean *hasst)
+static qboolean SV_PhaseFromText(const char *s, unsigned int *owner, unsigned int *tag, float *carry, float *stamina, qboolean *hasst, unsigned int *keys)
 {
 	unsigned long o, lo, hi;
 	char *end;
@@ -2584,12 +2584,18 @@ static qboolean SV_PhaseFromText(const char *s, unsigned int *owner, unsigned in
 	*carry = strtof(s, &end);
 	if (end == s) return false;
 	*hasst = false;
-	if (*end == ':')
+	*keys = 0;
+	if (*end == ':' && end[1] != 'k')
 	{
 		s = end + 1;
 		*stamina = strtof(s, &end);
 		if (end == s) return false;
 		*hasst = true;
+	}
+	if (*end == ':' && end[1] == 'k' && end[2] >= '0' && end[2] <= '9')
+	{	//Patch 3045
+		*keys = strtoul(end + 2, &end, 10);
+		if (*keys < PMKEYS_WIREON || *keys >= PMKEYS_WIREON*2) return false;
 	}
 	if (*end) return false;
 	*owner = o;
@@ -2601,7 +2607,7 @@ static qboolean SV_WritePendingStringStat(client_t *client, int pnum, sizebuf_t 
 {
 	extern cvar_t sv_phasebin;
 	const char *s;
-	unsigned int owner, tag;
+	unsigned int owner, tag, keys;
 	float carry, stamina = 0;
 	qboolean hasst;
 	if (!(client->pendingstats[(i+MAX_CL_STATS)>>5u] & (1u<<((i+MAX_CL_STATS)&0x1f))))
@@ -2610,9 +2616,9 @@ static qboolean SV_WritePendingStringStat(client_t *client, int pnum, sizebuf_t 
 	if (!s)
 		s = "";
 	if (i == STAT_FS_SOURCEPHASE && client->phasebin && sv_phasebin.ival && ISQWCLIENT(client) && strlen(s) < 64 &&
-		SV_PhaseFromText(s, &owner, &tag, &carry, &stamina, &hasst))
+		SV_PhaseFromText(s, &owner, &tag, &carry, &stamina, &hasst, &keys))
 	{	//same pending/resend bookkeeping as the text below; a resend sends the current value. <64: the client's cap.
-		if (msg->cursize + (pnum ? 2 : 0) + (hasst ? 15 : 11) > msg->maxsize)
+		if (msg->cursize + (pnum ? 2 : 0) + (hasst ? 15 : 11) + 3 > msg->maxsize)
 			return false;
 		if (frame->numresendstats >= sizeof(frame->resendstats)/sizeof(frame->resendstats[0]))
 			return false;
@@ -2624,12 +2630,19 @@ static qboolean SV_WritePendingStringStat(client_t *client, int pnum, sizebuf_t 
 			MSG_WriteByte(msg, pnum);
 		}
 		MSG_WriteByte(msg, svcfte_sourcephase);
-		MSG_WriteByte(msg, hasst ? 1 : 0);
+		//Patch 3045: 2 the new ahop's keys and legs follow in three bytes, 4 it has none now. Only a client that runs number 27
+		//gets either, for this server let no other in (SV_New_f).
+		MSG_WriteByte(msg, (hasst ? 1 : 0) | (keys > PMKEYS_WIREON ? 2 : keys ? 4 : 0));
 		MSG_WriteByte(msg, owner);
 		MSG_WriteLong(msg, (int)tag);
 		MSG_WriteFloat(msg, carry);
 		if (hasst)
 			MSG_WriteFloat(msg, stamina);
+		if (keys > PMKEYS_WIREON)
+		{
+			MSG_WriteByte(msg, keys & 0xff);
+			MSG_WriteShort(msg, (keys >> 8) & 0xffff);
+		}
 		return true;
 	}
 	if (msg->cursize+4+strlen(s) >= msg->maxsize)

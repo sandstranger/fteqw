@@ -110,7 +110,7 @@ cvar_t in_windowed_mouse						= CVARF ("in_windowed_mouse","1",
 cvar_t con_ocranaleds						= CVAR  ("con_ocranaleds", "2");
 
 cvar_t cl_cursor							= CVAR  ("cl_cursor", "");
-cvar_t cl_cursorscale						= CVAR  ("cl_cursor_scale", "1.0");
+cvar_t cl_cursorscale						= CVARFD("cl_cursor_scale", "1.0", CVAR_ARCHIVE, "Size of the mouse pointer. 1 is normal; it grows with the resolution by itself.");
 cvar_t cl_cursorbiasx						= CVAR  ("cl_cursor_bias_x", "0.0");
 cvar_t cl_cursorbiasy						= CVAR  ("cl_cursor_bias_y", "0.0");
 //nettest: ignore a filesystem gfx/palette.lmp + gfx/colormap.lmp and use the engine's built-in
@@ -204,6 +204,7 @@ what a frame is actually spending its time on.
 */
 cvar_t r_drawentities						= CVARFD  ("r_drawentities", "1", 0, "Controls whether to draw entities or not.\n0: Draw no entities.\n1: Draw everything as normal.\n2: Draw everything but bmodels.\n3: Draw bmodels only.");
 cvar_t r_max_gpu_bones						= CVARD  ("r_max_gpu_bones", "", "Specifies the maximum number of bones that can be handled on the GPU. If empty, will guess.");
+cvar_t r_gpuskin_unlit						= CVARD  ("r_gpuskin_unlit", "1", "The graphics card also moves the unlit parts of models (eyes, mouths, visors) with their bones. 0: the processor does, in the picture and again in every layer of the shadow maps.");	//FTESurf Patch 2941
 cvar_t r_drawflat							= CVARAF ("r_drawflat", "0", "gl_textureless",
 													CVAR_ARCHIVE | CVAR_SEMICHEAT | CVAR_RENDERERCALLBACK | CVAR_SHADERSYSTEM);
 //FTESurf Patch 2329: no longer CVAR_SEMICHEAT (P2297's rule for purely visual views) nor archived (a debug view that
@@ -352,13 +353,13 @@ cvar_t r_refractreflect_scale				= CVARD ("r_refractreflect_scale", "0.25", "Use
 #else
 cvar_t r_refractreflect_scale				= CVARD ("r_refractreflect_scale", "0.5", "Use a different scale for refraction and reflection texturemaps. Because $reasons.");
 #endif
-//FTESurf Patch 868: Source's water views (viewrender.cpp CAboveWaterView::CReflectionView::Setup, :5690-5700).
+//FTESurf Patch 868: the pictures of a water's reflection and refraction.
 cvar_t r_watertargetsize					= CVARD ("r_watertargetsize", "1024", "Biggest size of a water reflection or refraction image, in pixels. Lower is faster but blurrier. 0 for no limit.");
 cvar_t r_waterskyroomcapture				= CVARD ("r_waterskyroomcapture", "0", "Whether water inside the 3D sky draws its own reflections. 0 reuse the main water's (faster), 1 draw its own, 2 share when recent.");
 cvar_t r_waterskyroom						= CVARD ("r_waterskyroom", "0", "Whether water reflections and refractions show the 3D sky. 0 no (like Source), 1 yes.");
 cvar_t r_waterviews						= CVARD ("r_waterviews", "1", "How many water reflection and refraction images are drawn per view. 0 one for every water surface, 1 one shared pair (fastest), 2 one pair per water level.");
-//FTESurf Patch 1729: the map's water_lod_control distances (Source's view pair, viewrender.cpp m_flCheapWaterStart/
-//EndDistance); the hl2 plugin sets them at each load, 0/0 for a map without one
+//FTESurf Patch 1729: the two distances of the map's water_lod_control, where cheap water begins and where only it is
+//left; the hl2 plugin sets them at each load, 0/0 for a map without one
 cvar_t r_cheapwaterstart					= CVARFD("r_cheapwaterstart", "0", CVAR_NOSAVE, "Set by the game; leave it alone. Distance where the map's cheap water begins.");
 cvar_t r_cheapwaterend						= CVARFD("r_cheapwaterend", "0", CVAR_NOSAVE, "Set by the game; leave it alone. Distance beyond which the map's distant water is drawn cheaply.");
 cvar_t r_waterwalls						= CVARD ("r_waterwalls", "1", "How sloped or wall-like water gets reflections. 1 shares the main water's picture (faster), 0 draws separate ones for each.");
@@ -970,7 +971,7 @@ cvar_t vid_conwidth							= CVARFD ("vid_conwidth", "0",
 //Patch 494: NOTFROMSERVER -- an archived value is loaded at RESTRICT_LOCAL on the
 //next launch, so a server-written "gl <dll>" here outlived Patch 488's gate.
 cvar_t vid_renderer							= CVARFD ("vid_renderer", "",
-													 CVAR_ARCHIVE | CVAR_VIDEOLATCH | CVAR_NOTFROMSERVER, "Specifies which backend is used. Empty: Vulkan on Linux, OpenGL on Windows. Values that might work are: sv (dedicated server), headless (null renderer), vk (vulkan), gl (opengl), egl (opengl es), d3d9 (direct3d 9), d3d11 (direct3d 11, with default hardware rendering), d3d11 warp (direct3d 11, with software rendering).");
+													 CVAR_ARCHIVE | CVAR_VIDEOLATCH | CVAR_NOTFROMSERVER, "Specifies which backend is used. Empty: Vulkan on Linux, OpenGL on Windows (Vulkan with dlss/nvngx_dlssnr.dll there). Values that might work are: sv (dedicated server), headless (null renderer), vk (vulkan), gl (opengl), egl (opengl es), d3d9 (direct3d 9), d3d11 (direct3d 11, with default hardware rendering), d3d11 warp (direct3d 11, with software rendering).");
 cvar_t vid_renderer_opts					= CVARFD ("_vid_renderer_opts", NULL, CVAR_NOSET|CVAR_NOSAVE, "The possible video renderer apis, in \"value\" \"description\" pairs, for gamecode to read.");
 
 cvar_t vid_bpp								= CVARFD ("vid_bpp", "0",
@@ -1354,8 +1355,8 @@ cvar_t r_fog_permutation					= CVARFD ("r_fog_permutation", "1", CVAR_SHADERSYST
 //FTESurf Patch 266: r_fog_permutation only reaches shaders that HAVE a program.
 //This covers the ones that do not, which until now were never fogged at all.
 cvar_t r_fog_progless						= CVARFD ("r_fog_progless", "1", CVAR_ARCHIVE, "Fog surfaces whose material has no GLSL program (Source UnlitGeneric, q3 shaders, anything drawn through the fixed-function path) using fixed-function fog. 0 restores the pre-Patch-266 behaviour, in which those surfaces took no distance fog.");
-//FTESurf Patch 1213: Source fogs by distance from the eye (common_fxc.h CalcRangeFogFactorNonFixedFunction:
-//distance(eyePos, worldPos)), FTE by view depth; they part toward the screen edges.
+//FTESurf Patch 1213: Source fogs by distance from the eye,
+//FTE by view depth; they part toward the screen edges.
 //FTESurf Patch 2171 (OpenGL), Patch 2184: here so every renderer registers it
 cvar_t r_source_specularonly = CVARFD("r_source_specularonly", "1", CVAR_NOTFROMSERVER, "Strength of shine-only lights on newer Source maps. 0 none, 1 normal.");
 //FTESurf Patch 2171 (OpenGL), Patch 2184: here so every renderer registers it (r_strata_inpass); Vulkan draws them in its light passes
@@ -2252,6 +2253,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_snowcover, GRAPHICALNICETIES);	//FTESurf Patch 2287
 	Cvar_Register (&r_snowcover_slope, GRAPHICALNICETIES);
 	Cvar_Register (&r_max_gpu_bones, GRAPHICALNICETIES);
+	Cvar_Register (&r_gpuskin_unlit, GRAPHICALNICETIES);
 	Cvar_Register (&r_drawflat, GRAPHICALNICETIES);
 	Cvar_Register (&r_lightmap, GRAPHICALNICETIES);
 	Cvar_Register (&r_menutint, GRAPHICALNICETIES);
@@ -2817,6 +2819,7 @@ qboolean R_ApplyRenderer_Load (rendererstate_t *newr)
 
 	vid.dpi_x = 96;
 	vid.dpi_y = 96;
+	vid.desktopscale = 0;
 
 	Cvar_ApplyLatches(CVAR_RENDEREROVERRIDE, true);
 
@@ -3340,13 +3343,31 @@ static qboolean R_ForceOpenGL(void)
 	return wantgl && !strcmp(wantgl, "1");
 }
 
-//FTESurf Patch 2850: with vid_renderer empty Linux takes Vulkan where the window system offers both
+#if defined(_WIN32) && defined(VKQUAKE)
+//FTESurf Patch 3004: nobody has NVIDIA's Neural Rendering runtime in the dlss folder by accident, and it needs Vulkan
+static qboolean R_NeuralRuntime(void)
+{
+	static int there = -1;
+	vfsfile_t *f;
+	if (there < 0)
+	{
+		there = (f = FS_OpenVFS("dlss/nvngx_dlssnr.dll", "rb", FS_BINARYPATH)) != NULL;
+		if (f)
+			VFS_CLOSE(f);
+	}
+	return there;
+}
+#endif
 static int R_PriorityForRenderer2(rendererinfo_t *r);
+//FTESurf Patch 2850: with vid_renderer empty Linux takes Vulkan where the window system offers both
 static int R_PriorityForRenderer(rendererinfo_t *r)
 {
 	int pri = R_PriorityForRenderer2(r) * 2;
 #if defined(__linux__) && !defined(ANDROID)
 	if (pri > 0 && r->rtype == QR_VULKAN && !R_ForceOpenGL())
+		pri++;
+#elif defined(_WIN32) && defined(VKQUAKE)
+	if (pri > 0 && r->rtype == QR_VULKAN && !R_ForceOpenGL() && R_NeuralRuntime())
 		pri++;
 #endif
 	return pri;
@@ -3731,6 +3752,12 @@ void R_RestartRenderer (rendererstate_t *newr)
 			for (i = 0; failed && i < countof(sorted); i++)
 			{
 				newr->renderer = sorted[i].r;
+				/*FTESurf Patch 2926: the desktop is gone. From a window, never on to a renderer without one (egl_headless
+				  and dedicated are at the end of the list): the game crashed, or played on where nobody could see it.
+				  Below it saves and closes.*/
+				if (sorted[i].pri <= 0 && newr->renderer && oldr.renderer && oldr.renderer->rtype != QR_NONE && oldr.renderer->rtype != QR_HEADLESS &&
+					(newr->renderer->rtype == QR_NONE || sorted[i].pri < 0))
+					continue;
 				if (newr->renderer && newr->renderer != skip && newr->renderer->rtype != QR_HEADLESS)
 				{
 					newr->width = asked.width;

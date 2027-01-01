@@ -4284,7 +4284,7 @@ static int SV_DetRange (unsigned int *s, int lo, int hi)
 */
 #define PMDET_TICRATE 0.015f
 
-#include "com_bih_ts.h"	//bih_sourceclip, bih_phybrushes, bih_phyfix, bih_phypick, bih_probe_kind, bih_probe_model (Patch 1467)
+#include "com_bih_ts.h"	//bih_sourceclip, bih_phybrushes, bih_phyfix, bih_probe_kind, bih_probe_model (Patch 1467)
 
 static unsigned long long SV_DetHashTrace(unsigned long long h, const trace_t *tr)
 {
@@ -4343,31 +4343,21 @@ static unsigned long long SV_DetTraceHash(model_t *world, unsigned int *seed, co
 	return htrace;
 }
 
-//Patch 1255: mover 12's plane pick (bih_phypick) against mover 9-11's on the same draws, hashing the
-//pick, and the prop contacts found on the way, which seed the rides.  Caller sets the other bih_ flags.
-#define PMDET_PROPPTS 64	//prop contacts kept, each sampled PMDET_NEAR times and ridden PMDET_RIDES ways
+//Patch 1255: more sweeps, many of them near props, hashing the face each one meets, and the prop contacts
+//found on the way.  Caller sets the bih_ flags.
+#define PMDET_PROPPTS 64	//prop contacts kept, each sampled PMDET_NEAR times
 #define PMDET_NEAR 1024
-#define PMDET_RIDES 4
-#define PMDET_RIDETICKS 132
-typedef struct { unsigned long long h; int changed, npts; vec3_t pts[PMDET_PROPPTS], ptn[PMDET_PROPPTS]; } detpick_t;
+typedef struct { unsigned long long h; int npts; vec3_t pts[PMDET_PROPPTS], ptn[PMDET_PROPPTS]; } detpick_t;
 
-//One sample both ways; true when a prop piece decided the pick.  FTESurf's hull (origin at the feet),
+//One sample; true when a prop piece decided it.  FTESurf's hull (origin at the feet),
 //so a contact is a place the colliding mover can stand.
 static qboolean SV_DetPickOne(model_t *world, const vec3_t s1, const vec3_t e1, detpick_t *dp, trace_t *tr)
 {
 	vec3_t tmins = {-16,-16,0}, tmaxs = {16,16,62};
-	trace_t t0;
-	memset(&t0, 0, sizeof(t0));
 	memset(tr, 0, sizeof(*tr));
-	bih_phypick = 0;
-	world->funcs.NativeTrace(world, 0, PE_FRAMESTATE, NULL, s1, e1, tmins, tmaxs, false, MASK_PLAYERSOLID, &t0);
-	bih_phypick = 1;
 	bih_probe_kind = 0;
 	world->funcs.NativeTrace(world, 0, PE_FRAMESTATE, NULL, s1, e1, tmins, tmaxs, false, MASK_PLAYERSOLID, tr);
-	bih_phypick = 0;
 	dp->h = SV_DetHashTrace(dp->h, tr);
-	if (t0.fraction != tr->fraction || t0.plane.dist != tr->plane.dist || !VectorCompare(t0.plane.normal, tr->plane.normal))
-		dp->changed++;
 	return tr->fraction < 1 && !tr->startsolid && bih_probe_kind == 2 && bih_probe_model;
 }
 
@@ -4448,9 +4438,23 @@ static void SV_DetPinMover(model_t *world, int fixrampbugs, int sourceversion, q
 	movevars.fixrampbugs   = fixrampbugs;
 	movevars.sourceversion = sourceversion;
 	if (collide)
+	{
 		movevars.standheight = 62;	//the picks' hull, so a contact is a standing place
+		//FTESurf Patch 2962: the passes that touch the world read these too. They kept what the last move of the running
+		//game had left, the client's prediction or the server's, so one build gave two answers on the same map, by chance.
+		//Pinned to what a dedicated server has, whose recorded values stay.
+		movevars.edgefriction = 1;
+		movevars.slidefix     = false;
+		movevars.stepdown     = false;
+		movevars.slidyslopes  = false;
+		movevars.flags        = MOVEFLAG_VALID|MOVEFLAG_NOGRAVITYONGROUND;
+		movevars.fixslopes    = 2;
+		movevars.fixedges     = 0;
+		movevars.ladders      = 1;
+	}
 }
 
+#include "sv_det_new.inc"	//Patch 3042: the new player mover
 static void SV_DetTest_Run (void);
 static void SV_DetTest_f (void)
 {	//Patch 1266: reads the probe record after its traces, which a cached trace does not write
@@ -4466,27 +4470,18 @@ static void SV_DetTest_Run (void)
 	model_t *world = sv.state?sv.world.worldmodel:NULL;
 	unsigned long long htrace = SV_DETHASH_INIT;
 	unsigned long long hlibm  = SV_DETHASH_INIT;
-	unsigned long long hmover = SV_DETHASH_INIT;
-	unsigned long long htick  = SV_DETHASH_INIT;	//FTESurf Patch 325
-	unsigned long long hsrctrace, hsrcmover = SV_DETHASH_INIT;	//Patch 492
-	unsigned long long hproptrace, hpropmover = SV_DETHASH_INIT;	//Patch 764
-	unsigned long long hpinmover = SV_DETHASH_INIT;	//Patch 813
-	unsigned long long hfixtrace, hfixmover = SV_DETHASH_INIT;	//Patch 888
+	unsigned long long hsrctrace;	//Patch 492
+	unsigned long long hproptrace;	//Patch 764
+	unsigned long long hfixtrace;	//Patch 888
 	int                fixwins = 0, wrapwins = 0;	//Patch 888
 	int                propwins = 0;					//Patch 764
-	unsigned long long hpickmover = SV_DETHASH_INIT;	//Patch 1255
-	unsigned long long hsurf24 = SV_DETHASH_INIT;
-	int surfduck = 0;
-	unsigned long long hride[2] = {SV_DETHASH_INIT, SV_DETHASH_INIT};
 	unsigned int       seedpick;
-	int                picksamples, rides = 0, ridediff = 0, picktouch = 0, ridetouch[2] = {0, 0};
-	unsigned int       seq0;
+	int                picksamples;
 	detpick_t          dp;
-	unsigned int       ticktotal = 0;				//FTESurf Patch 325
 	unsigned int seed = 20260914u, seedrerun, seedprop, seedfix;
 	int ntrace = atoi(Cmd_Argv(1));
 	int ntick  = atoi(Cmd_Argv(2));
-	int lo[3], hi[3], i, k, pass;
+	int lo[3], hi[3], i, k;
 
 	if (ntrace <= 0) ntrace = 4096;
 	if (ntick  <= 0) ntick  = 2048;
@@ -4541,7 +4536,7 @@ static void SV_DetTest_Run (void)
 	hproptrace = SV_DetTraceHash(world, &seedprop, lo, hi, ntrace, false, &propwins, &wrapwins);
 	bih_phyfix = 1;	//Patch 888: `fixtrace`, mover 9's hulls
 	hfixtrace = SV_DetTraceHash(world, &seedfix, lo, hi, ntrace, false, NULL, &fixwins);
-	//Patch 1255: the pick only differs at near-ties on prop pieces, so many more draws, then near props
+	//Patch 1255: props are met seldom, so many more draws, then near the props they found
 	memset(&dp, 0, sizeof(dp));
 	dp.h = SV_DETHASH_INIT;
 	picksamples = SV_DetPickHash(world, &seedpick, lo, hi, ntrace*4, &dp);
@@ -4549,158 +4544,7 @@ static void SV_DetTest_Run (void)
 	bih_phybrushes = 0;
 	bih_phyfix = 0;
 
-	/* ---- 3. the mover, for real. ---------------------------------------- */
-	/* Patch 492: pass 0 is `mover`, pinned to fixrampbugs 1, the value every
-	   recorded reading ran at; pass 1 is `srcmover`, the same walk at 2.
-	   Patch 764: both at mover 6, which they had run at live; pass 2 is
-	   `propmover`, the walk at 2 on mover 7.  Patch 813: pass 3 is `pinmover`,
-	   the same walk on mover 8.  Patch 888: pass 4 is `fixmover`, on mover 9.
-	   Patch 1255: pass 5 is `pickmover`, on mover 12, with collision.
-	   P2676: pass 6 repeats those inputs with Surf tuning and duck edges. */
-	seedrerun = seed;
-	for (pass = 0; pass < 7; pass++)
-	{
-		movevars_t savemv = movevars;
-		playermove_t savepm = pmove;
-		unsigned long long *hashes[] = {&hmover, &hsrcmover, &hpropmover, &hpinmover, &hfixmover, &hpickmover, &hsurf24};
-		static const int versions[] = {6, 6, 7, 8, 9, 12, 24};
-		unsigned long long *hm = hashes[pass];
-
-		if (pass)
-			seed = seedrerun;
-
-		SV_DetPinMover(world, pass ? 2 : 1, versions[pass], pass >= 5);
-		if (pass == 6)
-		{
-			movevars.autobunny = true;
-			movevars.maxspeed = 260;
-			movevars.airaccelerate = 150;
-			movevars.duckspeed = 0.34f;
-			movevars.jumpvelocity = 301.9933774f;
-		}
-
-		/* Start in the middle of the world's box, well above the floor, so the
-		   first few ticks are a fall onto whatever is there rather than a
-		   stuck-in-solid no-op.  (Patch 1255: it is usually void, and passes 0-4
-		   collide with nothing anyway; pickmover starts on the first prop contact.) */
-		for (k = 0; k < 3; k++)
-			pmove.origin[k] = (float)((lo[k] + hi[k]) / 2);
-		if (pass >= 5 && dp.npts)
-			VectorCopy(dp.pts[0], pmove.origin);
-
-		for (i = 0; i < ntick; i++)
-		{
-			pmove.cmd.msec         = 15;
-			pmove.cmd.forwardmove  = (short)(SV_DetRange(&seed, -40, 40) * 8);
-			pmove.cmd.sidemove     = (short)(SV_DetRange(&seed, -40, 40) * 8);
-			pmove.cmd.upmove       = 0;
-			pmove.cmd.buttons      = (SV_DetRand(&seed) & 8) ? BUTTON_JUMP : 0;
-			if (pass == 6 && (i & 16))
-				pmove.cmd.buttons |= BUTTON_DUCK;
-			pmove.cmd.angles[0]    = (short)SV_DetRange(&seed, -4096, 4096);
-			pmove.cmd.angles[1]    = (short)SV_DetRange(&seed, -32768, 32767);
-			pmove.cmd.angles[2]    = 0;
-			pmove.angles[0] = pmove.cmd.angles[0] * (360.0f/65536.0f);
-			pmove.angles[1] = pmove.cmd.angles[1] * (360.0f/65536.0f);
-			pmove.angles[2] = 0;
-			pmove.momlimit = pmove.momslide = 0;	pmove.momcool = 0;	//FTESurf Patch 882: no trigger state here
-
-			seq0 = bih_probe_seq;	//Patch 1255: bumped by every hit a trace records (com_bih.c)
-			PM_PlayerMove(1.0f);
-
-			*hm = SV_DetHash(*hm, pmove.origin,   sizeof(pmove.origin));
-			*hm = SV_DetHash(*hm, pmove.velocity, sizeof(pmove.velocity));
-			*hm = SV_DetHash(*hm, &pmove.onground, sizeof(pmove.onground));
-			if (pass == 6)
-			{
-				*hm = SV_DetHash(*hm, &pmove.surfacefriction, sizeof(pmove.surfacefriction));
-				*hm = SV_DetHash(*hm, &pmove.ducked, sizeof(pmove.ducked));
-				if (!pmove.onground && pmove.ducked)
-					surfduck++;
-			}
-			if (pass == 5 && (bih_probe_seq != seq0 || pmove.onground))
-				picktouch++;	//Patch 1255: a trace hit something, so the walk's hash can mean something
-
-			/* FTESurf Patch 325.  Kept OUT of hmover deliberately: folding it in
-			   would change a hash whose measured values are recorded against
-			   patches 322/323, and a determinism control you cannot compare with
-			   the readings that established it is worth less than a second line. */
-			if (pass)
-				continue;
-			ticktotal += pmove.ticksrun;
-			htick = SV_DetHash(htick, &pmove.ticksrun, sizeof(pmove.ticksrun));
-
-			if (i < 4 || i == ntick-1)
-				Con_Printf("  tick[%i] org %08x %08x %08x  vel %08x %08x %08x  ground %i\n",
-				           i,
-				           *(unsigned int*)&pmove.origin[0],
-				           *(unsigned int*)&pmove.origin[1],
-				           *(unsigned int*)&pmove.origin[2],
-				           *(unsigned int*)&pmove.velocity[0],
-				           *(unsigned int*)&pmove.velocity[1],
-				           *(unsigned int*)&pmove.velocity[2],
-				           pmove.onground);
-		}
-
-		movevars = savemv;
-		pmove = savepm;
-	}
-
-	/* Patch 1255: from each prop contact, PMDET_RIDES hands-off rides at 2000 u/s along the face
-	   (a random integer direction with its normal part removed), on mover 11 and then 12.  Rides
-	   that differ are mover 12's rule at work; the hashes are what two machines compare. */
-	{
-		movevars_t savemv = movevars;
-		playermove_t savepm = pmove;
-		vec3_t dir[PMDET_PROPPTS * PMDET_RIDES];
-		unsigned long long last[PMDET_PROPPTS * PMDET_RIDES];
-		int c, r;
-		for (c = 0; c < dp.npts; c++)
-			for (r = 0; r < PMDET_RIDES; r++)
-			{
-				float *d = dir[c * PMDET_RIDES + r], dn;
-				for (k = 0; k < 3; k++)
-					d[k] = (float)SV_DetRange(&seedpick, -100, 100);
-				dn = DotProduct(d, dp.ptn[c]);	//once: VectorMA repeats its arguments per component
-				VectorMA(d, -dn, dp.ptn[c], d);
-				if (VectorNormalize(d) < 1)
-					VectorClear(d);	//along the normal: not ridden
-			}
-		for (pass = 0; pass < 2; pass++)
-			for (c = 0; c < dp.npts * PMDET_RIDES; c++)
-			{
-				unsigned long long hw = SV_DETHASH_INIT;
-				if (DotProduct(dir[c], dir[c]) == 0)
-					continue;
-				SV_DetPinMover(world, 2, pass ? 12 : 11, true);
-				VectorCopy(dp.pts[c / PMDET_RIDES], pmove.origin);
-				VectorScale(dir[c], 2000, pmove.velocity);
-				for (i = 0; i < PMDET_RIDETICKS; i++)
-				{
-					pmove.cmd.msec = 15;
-					pmove.momlimit = pmove.momslide = 0;	pmove.momcool = 0;
-					seq0 = bih_probe_seq;
-					PM_PlayerMove(1.0f);
-					hw = SV_DetHash(hw, pmove.origin,   sizeof(pmove.origin));
-					hw = SV_DetHash(hw, pmove.velocity, sizeof(pmove.velocity));
-					hw = SV_DetHash(hw, &pmove.onground, sizeof(pmove.onground));
-					if (bih_probe_seq != seq0 || pmove.onground)
-						ridetouch[pass]++;
-				}
-				hride[pass] = SV_DetHash(hride[pass], &hw, sizeof(hw));
-				if (!pass)
-				{
-					last[c] = hw;
-					rides++;
-				}
-				else if (last[c] != hw)
-					ridediff++;
-			}
-		movevars = savemv;
-		pmove = savepm;
-	}
-
-	/* ---- 3b. FTESurf Patch 325: the tick count, and the control that makes it
+	/* ---- 3. FTESurf Patch 325: the tick count, and the control that makes it
 	   a measurement rather than a smoke test. -------------------------------
 
 	   Counting ticks and counting COMMANDS give the same answer at the shipped
@@ -4776,38 +4620,22 @@ static void SV_DetTest_Run (void)
 	Con_Printf("^5pm_dettest^7 mapcrc %08x\n", (unsigned int)world->checksum);
 	Con_Printf("^5pm_dettest^7 libm   %016llx\n", hlibm);
 	Con_Printf("^5pm_dettest^7 trace  %016llx\n", htrace);
-	Con_Printf("^5pm_dettest^7 mover  %016llx\n", hmover);
-	/* FTESurf Patch 325.  `tick` is the per-command tick-count sequence hashed,
-	   and `ticks` its total -- at the pinned 0.015 with msec 15 that total MUST
-	   equal the tick count asked for, which is the cheapest possible statement
-	   of "the mover ran the simulation it was asked to run". */
-	Con_Printf("^5pm_dettest^7 tick   %016llx  ticks %u/%i\n", htick, ticktotal, ntick);
-	/* Patch 492.  Equal to `trace`/`mover` says this map's sample never met a case
+	/* Patch 492.  Equal to `trace` says this map's sample never met a case
 	   where the rules differ, not that the clip is idle. */
 	Con_Printf("^5pm_dettest^7 srctrace %016llx\n", hsrctrace);
-	Con_Printf("^5pm_dettest^7 srcmover %016llx\n", hsrcmover);
-	/* Patch 764.  Equal to srctrace/srcmover on a map whose sample met no prop. */
+	/* Patch 764.  Equal to srctrace on a map whose sample met no prop. */
 	Con_Printf("^5pm_dettest^7 proptrace %016llx  prop pieces decided %i traces\n", hproptrace, propwins);
-	Con_Printf("^5pm_dettest^7 propmover %016llx\n", hpropmover);
-	/* Patch 813.  Equal to propmover where the walk never pinned against a face. */
-	Con_Printf("^5pm_dettest^7 pinmover %016llx\n", hpinmover);
-	/* Patch 888.  Equal to proptrace/pinmover on a map with no wrapped .phy hull. */
+	/* Patch 888.  Equal to proptrace on a map with no wrapped .phy hull. */
 	/* wrapwins: what those hulls' OLD geometry decided at proptrace; 0 on a map with them means
 	   the twins were never built.  On surf_pantheon ramp07's real hull lies under a clip brush, so
 	   fixwins is 0 there while wrapwins is not. */
 	Con_Printf("^5pm_dettest^7 fixtrace %016llx  unwrapped hulls decided %i traces, wrapped %i at proptrace\n",
 	           hfixtrace, fixwins, wrapwins);
-	Con_Printf("^5pm_dettest^7 fixmover %016llx\n", hfixmover);
-	/* Patch 1255.  "0 rides" compares nothing about mover 12 on this map; "0 differ" says its rides
-	   never met the rule; "touched" counts ticks where a trace recorded a hit (ClipEye's and the
-	   ground probe's count too) or the mover stood: 0 is free fall or stuck in solid.  Every line reads unpinned settings (maxvelocity and other movevars, pm_trisoup_bevels,
+	/* Patch 1255.  Every line reads unpinned settings (pm_trisoup_bevels,
 	   pm_rotatedboxhulls, pm_portalcsg_scanall): compare only servers on the same config. */
-	Con_Printf("^5pm_dettest^7 picktrace %016llx  pick changed %i of %i traces, %i near %i prop contacts\n",
-	           dp.h, dp.changed, picksamples, picksamples - ntrace*4, dp.npts);
-	Con_Printf("^5pm_dettest^7 pickmover %016llx  touched %i of %i ticks\n", hpickmover, picktouch, ntick);
-	Con_Printf("^5pm_dettest^7 surf24 %016llx  airborne duck %i of %i ticks\n", hsurf24, surfduck, ntick);
-	Con_Printf("^5pm_dettest^7 ride11 %016llx  ride12 %016llx  rides %i, %i differ, touched %i (11) %i (12) of %i ticks\n",
-	           hride[0], hride[1], rides, ridediff, ridetouch[0], ridetouch[1], rides * PMDET_RIDETICKS);
+	Con_Printf("^5pm_dettest^7 picktrace %016llx  %i traces, %i near %i prop contacts\n",
+	           dp.h, picksamples, picksamples - ntrace*4, dp.npts);
+	SV_DetNewMover(world, lo, hi);	//Patch 3042
 }
 
 /*
@@ -4837,7 +4665,7 @@ static void SV_DetTest_Run (void)
       i.e. a third copy of a two-copy fact.  That is arithmetic on paper.  Arm 1
       hands the mover the derived duration and asks how many ticks it ran, then
       compares against the file's own movetick delta.  It tests the paper
-      against pm_source.c -- and it tests one thing the paper cannot: <carry> is
+      against the movement -- and it tests one thing the paper cannot: <carry> is
       written at %.5f, so the reconstruction is fed a ROUNDED number while a
       tick boundary sits 0.01 away.  If that rounding ever costs a tick, this is
       where it shows, and a tick is a rank.
@@ -4886,7 +4714,7 @@ typedef struct
 	float  carry;		/* <carry> sub-tick remainder before it */
 	float  mv[3];		/* forward side up, as handed to the mover */
 	vec3_t ang;			/* pitch yaw roll */
-	int    bt;			/* the three bits pm_source reads: 1 jump 2 duck 4 speed */
+	int    bt;			/* the bits a movement reads: 1 jump 2 duck 4 speed 8 walk key */
 	int    nsam;		/* samples that preceded this row in the file */
 	int    fl;			/* v9: 1 onground as the engine read it, 2 teleport_time, 4 not WALK; -1 absent */
 } recsim_in_t;
@@ -5022,7 +4850,7 @@ static const char *SV_RecSim_CheckSaveJoin(const recsim_sess_t *s, const float *
  const sv_pm_snapshot_t *p=&s->snapshot;
  pmsourcestate_t actual, seed=s->st;
  int k, ground=pmove.onground ? (pmove.groundent ? 2 : 1) : 0;
- PMSrc_SaveState(&actual);
+ PMPlayer_Store(&actual);
  if(p->v[PMS_MODEL]!=pin[1] || p->v[PMS_VERSION]!=pin[0] ||
     p->v[PMS_PIN]!=SV_PMSnapshotPin(pin) || (float)p->v[PMS_TICK]!=movevars.ticrate)
   return "saved physics identity differs from the retained move";
@@ -5039,7 +4867,7 @@ static const char *SV_RecSim_CheckSaveJoin(const recsim_sess_t *s, const float *
  }
  /* P2176: jump_held is mover state only where the mover reads it. The AG mover
   * rewrites it from the held button every tick (pm_ag.c), so a replay reproduces
-  * it and it must match. The Source mover never reads it: PMSrc_CheckJumpButton
+  * it and it must match. The Source mover never reads it: it
   * only latches it true (only a practice reset or a state load sets it again),
   * and the recording does not carry the value it had before the run began.
   * Comparing it there held every surf run whose player had jumped earlier on the
@@ -5616,6 +5444,8 @@ static qboolean SV_RecSim_SessionFields(const char *args, int *sn, int *mt, floa
  *sn=n[0]; *mt=n[1]; *ticks=n[3]; return true;
 }
 
+#include "sv_moverbox.inc" /* P3036: pm_moverbox; SV_RecSim_Run calls its MB_Record functions */
+
 static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const char *source_challenge)
 {
 	model_t      *world = sv.state?sv.world.worldmodel:NULL;
@@ -5679,6 +5509,9 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 	float         viewwall = 0, viewtotal = 0, lastviewwall = 0, closingview = 0;
 	float         closeorigin = 0, closecarry = 0, closefrozen = 0;
 	qboolean      haveviewwall = false, haveclosingview = false;
+	/* FTESurf Patch 2985: a run that ended before its finish (`abandon`, `clockend kept`). */
+	qboolean      keptclose = false, parkedclose = false;	/* parked: the file ends at its `pause`, never resumed */
+	int           nabandon = 0, abandonticks = -1;
 	const char   *viewbad = NULL;
 	int           nspec = 0, nspinside = 0, spinside_row = -1;
 	char          spinside_kind[16] = "";
@@ -5818,6 +5651,8 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 		sv_pm_snapshot_t joinsnapshot;
 		int joinphase = 0; /* 1: pause owed, 2: resume owed, 3: session owed */
 		qboolean floorwin = false, openpause = false, viewpausevalid = false;
+		char lastwhy[16] = "";	/* FTESurf Patch 2985: the last `pause`, its reason and its row */
+		int  pauserow = -1;
 		p = buf; end = buf + fsz; inbody = false;
 		while (p < end)
 		{
@@ -6118,7 +5953,12 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 				if (pass == 0)
 				{
 					nclock++;
-					if (!clockbad)
+					/* FTESurf Patch 2985: SV_RecKeepEvidence closes an unfinished run with exactly
+					   this word: there is no finish clock to state. Its tick count is checked
+					   against the trace instead (see keptclose in the verdict chain). */
+					if (filever >= 11 && filever <= 14 && !strcmp(clockargs, "kept"))
+						keptclose = true;
+					else if (!clockbad)
 						{
 						if (filever == 12 || filever == 13 || filever == 14)
 						{
@@ -6144,6 +5984,17 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 							clockbad = filever == 11 ? SV_RecSim_ClockRefusal(clockargs)
 							                        : "a v11 closing clock under another format";
 					}
+				}
+			}
+			else if (!strncmp(ln, "abandon ", 8))
+			{	/* FTESurf Patch 2985 */
+				if (pass == 0)
+				{
+					const char *q = ln + 8;
+					char *tail;
+					unsigned long v = strtoul(q, &tail, 10);
+					nabandon++;
+					abandonticks = (*q >= '0' && *q <= '9' && !*tail && v <= 0x7fffffffUL) ? (int)v : -1;
 				}
 			}
 			else if (!strncmp(ln, "hold", 4) && (!ln[4] || ln[4] == ' ' || ln[4] == '\t'))
@@ -6378,6 +6229,8 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 				else if (pass == 0)
 				{
 					npause++;
+					Q_strncpyz(lastwhy, why, sizeof(lastwhy));
+					pauserow = cin;
 					viewpausevalid = viewpausevalid && ppmt >= 0 && pptk >= 0 && ppc >= 0 && ppc < rate &&
 					    (!strcmp(why, "retry") || !strcmp(why, "load") || !strcmp(why, "drop") || !strcmp(why, "rotate") || !strcmp(why, "server"));
 					if (viewowner) viewbad = "a viewing window open across a pause";
@@ -6496,7 +6349,17 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 			if (sopen && !specbad)
 				specbad = "a spec window open at the finish";
 			if (joinphase && !sesbad) sesbad = "an unmatched savejoin snapshot";
-			if (openpause && !sesbad)
+			/* FTESurf Patch 2985: a run parked for !resume that nobody resumed ends at its `pause`,
+			   which states the mover's horizon and the timer's count: the same two facts
+			   `inend` and `abandon` state. Only where nothing else closes the file. */
+			if (openpause && !sesbad && viewpausevalid && strcmp(lastwhy, "retry") && strcmp(lastwhy, "load") &&
+			    pauserow == cin && !haveend && inend_mt < 0 && !nclock && !nabandon)
+			{
+				keptclose = parkedclose = haveend = true;
+				inend_mt = ppmt; inend_carry = ppc;
+				endticks = abandonticks = pptk; nabandon = 1;
+			}
+			else if (openpause && !sesbad)
 				sesbad = "a `pause` no `session` answers (the run is still parked)";
 			if (!nin)
 			{
@@ -6626,28 +6489,18 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 	if (pinbad)
 		Con_Printf("  ^1pmsrcver %g at fixrampbugs %g: %s; an exact replay cannot vouch"
 		           " for this file^7\n", pinbad[0], pinbad[SV_PMPIN_FIXRAMPBUGS],
-		           (pinbad[0] == 1 && SV_PMSrcVer(pinbad) == 2)
-		           ? "an engine that pinned 1 at 2 ran other rules (pre-492, or 492's first cut)"
-		           : "not a mover this engine has");
-	//FTESurf Patch 1748: a note, not a verdict -- such a run moved on the far brushes mover 16 rebuilt (review)
-	if (exact && pinfound && !pinbad && hdrpin[1] == PHYSMODE_SOURCE && SV_PMSrcVer(hdrpin) < 16 && sv.world.worldmodel && sv.world.worldmodel->farfixbrushes)
-		Con_Printf("  ^3mover %g on a map with %u far brushes mover 16 rebuilt: replayed on their pre-1748 collision^7\n",
-		           hdrpin[0], sv.world.worldmodel->farfixbrushes);
-	//FTESurf Patch 1812: likewise -- a run below 17 met any solid prop model here as triangle prisms (review 1)
-	if (exact && pinfound && !pinbad && hdrpin[1] == PHYSMODE_SOURCE && SV_PMSrcVer(hdrpin) < 17)
+		           "not a mover this engine has");
+	/* Patch 3045: whoever compares below must know that a difference says nothing about the run. */
+	for (i = -1; pinfound && i < npm; i++)
 	{
-		int mi, n = 0;
-		for (mi = 1; mi < MAX_PRECACHE_MODELS; mi++)
-			if (sv.models[mi] && sv.models[mi]->type == mod_alias && sv.models[mi]->vphysalt)
-				n++;
-		if (n)
-			Con_Printf("  ^3mover %g on a map with %i prop model(s) mover 17 sweeps as .phy pieces: replayed on their"
-			           " pre-1812 triangle collision^7\n", hdrpin[0], n);
+		const float *p = i < 0 ? hdrpin : pms[i].pin;
+		if ((i < 0 || pms[i].row >= 0) && p[1] == PHYSMODE_SOURCE && !PMSRC_IS_NEW(PMSRC_PINPLAYS(p[0])))
+		{
+			Con_Printf("  ^3mover %g: needs the older build^7. This engine does not have the movement with numbers up to %i any more.\n",
+			           p[0], PMSRC_OLDMOVER);
+			break;
+		}
 	}
-	//FTESurf Patch 2150: likewise -- a run below 19 met the map's scaled static props at scale 1
-	if (exact && pinfound && !pinbad && hdrpin[1] == PHYSMODE_SOURCE && SV_PMSrcVer(hdrpin) < 19 && sv.world.worldmodel && sv.world.worldmodel->scaledprops)
-		Con_Printf("  ^3mover %g on a map with %u static props placed at a scale: replayed on their pre-2150 scale-1 collision^7\n",
-		           hdrpin[0], sv.world.worldmodel->scaledprops);
 	if (nlong)
 		Con_Printf("  ^1%i line(s) over %i bytes were truncated^7\n", nlong, (int)sizeof(line)-1);
 
@@ -6759,14 +6612,23 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 		   checks can hide it. This only selects which refusal to report. */
 		else if (clockbad)
 			refuse = clockbad;
-		else if ((filever == 12 || filever == 13 || filever == 14) && (viewcap != 1 || viewowner || endviews < 0 || !haveclosingview || closingview != viewtotal))
+		/* FTESurf Patch 2985: an unfinished run. It states no closing equation, so its count
+		   must be the trace's own: the last session's base plus the ticks flown since. A clock
+		   that was frozen for a while does not fit that and stays refused. */
+		else if (keptclose && (nabandon != 1 || abandonticks < 0 || abandonticks != endticks))
+			refuse = "a kept closing clock without one matching `abandon`";
+		else if (keptclose && (double)endticks != (nses ? (double)ses[nses-1].ticks - ses[nses-1].mt : -(double)instart_run) + inend_mt)
+			refuse = "a kept closing clock that is not the trace's (frozen clock not modelled)";
+		else if (keptclose && filever >= 12 && (viewcap != 1 || viewowner || (endviews < 0 && !parkedclose) || haveclosingview))
 			refuse = "an incomplete or inconsistent v12 viewing clock";
-		else if ((filever == 12 || filever == 13 || filever == 14) && (inend_mt < 0 ||
+		else if (!keptclose && (filever == 12 || filever == 13 || filever == 14) && (viewcap != 1 || viewowner || endviews < 0 || !haveclosingview || closingview != viewtotal))
+			refuse = "an incomplete or inconsistent v12 viewing clock";
+		else if (!keptclose && (filever == 12 || filever == 13 || filever == 14) && (inend_mt < 0 ||
 		         endticks != floor((float)((float)((float)inend_mt - closeorigin) + closecarry) - closefrozen + 0.5f) + floor((float)closingview / (float)rate + 0.5f)))
 			refuse = "an inconsistent inclusive closing equation";
 		else if ((filever == 12 || filever == 13 || filever == 14) && viewtotal > 0)
 			refuse = "positive viewing-wall carry (held-world replay not modelled)";
-		else if (filever >= 11 && nclock != 1)
+		else if (filever >= 11 && nclock != 1 && !parkedclose)
 			refuse = "missing or duplicate v11 closing clock";
 		else if (nrestart && !(svprogfuncs && (vf_restart = PR_FindFunction(svprogfuncs, "SV_VerifyRestart", PR_ANY))))
 			refuse = "a stage restart (these progs have no SV_VerifyRestart, Patch 369)";
@@ -6774,9 +6636,12 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 			refuse = "a different map";
 		else if (hdrentbad || hdrentfile != (int)world->entitiescrc)	/* Patch 890 */
 			refuse = hdrentbad ? "an unreadable `entfile`" : "a different entity lump (entfile: an entity fix or .ent differs)";
+		else if (PMSRC_IS_TRIAL(hdrpin[0]))	/* Patch 3042 */
+			refuse = "a run with the movement on trial (pm_mover_trial), which never counts";
+		else if (pinbad && pinbad[1] == PHYSMODE_SOURCE && !PMSRC_IS_NEW(PMSRC_PINPLAYS(pinbad[0])))	/* Patch 3045: says nothing about the run (surfd/sweep.py knows these words) */
+			refuse = "needs the older build: a run with the older movement, which this one does not have";
 		else if (pinbad)
-			refuse = (pinbad[0] == 1 && SV_PMSrcVer(pinbad) == 2)
-			         ? "a mover before Patch 492's review (pmsrcver 1 at fixrampbugs 2)" : "a different mover (pmsrcver)";
+			refuse = "a different mover (pmsrcver)";
 		else if (!havezseed)
 			refuse = "no `zseed` (recorder before QC build 88)";
 		else if (nlong)
@@ -7006,12 +6871,12 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 		   boundary without snapping would be one simulation reported twice under
 		   two names.  (It was, in the first cut of this command.)
 		   mode 0 = open, mode 1 = pinned. */
-		for (mode = 0; mode < (verify ? 1 : 2); mode++)	/* Patch 349: the verifier is the open loop */
+		for (mode = 0; mode < (verify || mb_rec.in ? 1 : 2); mode++)	/* Patch 349: the verifier is the open loop; so is P3036's recorder */
 		{
 			/* Seed from the sample immediately before the first `in` row.  NOT
 			   from `instart`, which is a HORIZON and not a state: it says which
 			   mover tick the recording opened on and carries no position. */
-			PMSrc_LoadState(&zerostate);
+			PMPlayer_Restore(&zerostate);
 			pmove.onground = false;
 			VectorClear(pmove.origin);
 			VectorClear(pmove.velocity);
@@ -7026,7 +6891,7 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 				pmove.player_maxs[2] = movevars.standheight;
 				gamespeed = hdrpin[3];
 				svmaxvel = hdrpin[9];
-				PMSrc_LoadState(&seedstate);
+				PMPlayer_Restore(&seedstate);
 				VectorCopy(seedorg, pmove.origin);
 				VectorCopy(seedvel, pmove.velocity);
 				pmove.onground = (seedground & 1) != 0;
@@ -7090,6 +6955,8 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 
 				if (stopat > 0 && r->pk - ins[0].pk >= stopat)
 					break;
+				if (mb_rec.in && mb_rec.done >= mb_rec.count)	/* P3036 */
+					break;
 
 				/* Patch 367: a session starts on this row.  Its pause parked the
 				   clock and the state the last one ended in; the resume must take
@@ -7136,7 +7003,7 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 					if (s->seeded)
 					{
 						if (exact)
-							PMSrc_LoadState(s->savejoin ? &s->snapshot.state : &s->st);
+							PMPlayer_Restore(s->savejoin ? &s->snapshot.state : &s->st);
 						if (s->savejoin)
 						{
 							pmove.jump_held = s->snapshot.v[PMS_JUMP];
@@ -7258,9 +7125,7 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 				pmove.cmd.forwardmove = (int)r->mv[0];	/* Patch 345: the wire field is int, not short */
 				pmove.cmd.sidemove    = (int)r->mv[1];
 				pmove.cmd.upmove      = (int)r->mv[2];
-				pmove.cmd.buttons     = ((r->bt & 1) ? BUTTON_JUMP  : 0) |
-				                        ((r->bt & 2) ? BUTTON_DUCK  : 0) |
-				                        ((r->bt & 4) ? BUTTON_SPEED : 0);
+				pmove.cmd.buttons     = PMMover_UnpackButtons(r->bt);
 				pmove.cmd.angles[0]   = SV_RecSim_AngleShort(r->ang[0]);
 				pmove.cmd.angles[1]   = SV_RecSim_AngleShort(r->ang[1]);
 				pmove.cmd.angles[2]   = SV_RecSim_AngleShort(r->ang[2]);
@@ -7302,7 +7167,11 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 					}
 				}
 
+				if (mb_rec.in && exact)
+					MB_RecordBefore(i, gamespeed);	/* P3036 */
 				PM_PlayerMove(exact ? gamespeed : 1.0f);
+				if (mb_rec.in && exact)
+					MB_RecordAfter(i);
 				if(provedresumes && !mode && pmove.ticksrun!=(unsigned int)wantticks) {
 					savebad="snapshot move tick count differs from the native mover"; savebad_n=scur;
 					goto recsim_replay_done;
@@ -7396,7 +7265,7 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 				   client has emptied its usercmd it stays empty until `ghost 0`. */
 				if (ghosting && !mode)
 				{
-					qboolean empty = !r->mv[0] && !r->mv[1] && !r->mv[2] && !(r->bt & 7);
+					qboolean empty = !r->mv[0] && !r->mv[1] && !r->mv[2] && !(r->bt & PMKEYS_PACKED_MAX);
 					if (empty)
 						gempty = true;
 					else if (ginput_row < 0 && (gempty || (r->mt - gwin_mt) * rate >= RECSIM_GHOST_LAG))
@@ -7942,8 +7811,8 @@ static void SV_StepSim_f (void)
 		if (strcmp(Cmd_Argv(a), "mover") || a + 1 >= Cmd_Argc())
 			{ Con_Printf("pm_stepsim <in> <out> [chain] [mover N]\n"); return; }
 		mover = atoi(Cmd_Argv(++a));
-		if (mover < 3 || mover > PMSRC_VERSION)
-			{ Con_Printf("pm_stepsim: mover %i is not a Source mover this build runs (3..%i)\n", mover, PMSRC_VERSION); return; }
+		if (mover < 3 || !PMSRC_KNOWN(mover))	//Patch 3042: or one on trial
+			{ Con_Printf("pm_stepsim: mover %i is not one this build runs (%i..%i)\n", mover, PMSRC_OLDMOVER + 1, PMSRC_VERSION); return; }
 	}
 	len = strlen(Cmd_Argv(2));
 	if (strncmp(Cmd_Argv(2), "momstep/", 8) || len < 13 || strcmp(Cmd_Argv(2) + len - 4, ".txt"))
@@ -8004,13 +7873,13 @@ static void SV_StepSim_f (void)
 
 		if (chain && seeded)
 		{	// open loop: only the command is read from the line; state is what the last tick left
-			PMSrc_LoadState(&carried);
+			PMPlayer_Restore(&carried);
 			VectorCopy(pmove.origin, f + 1);
 			VectorCopy(pmove.velocity, f + 4);
 			f[7] = pmove.onground;
 			f[8] = pmove.ducked;
 		}
-		PMSrc_LoadState(chain && seeded ? &carried : &zero);
+		PMPlayer_Restore(chain && seeded ? &carried : &zero);
 		pmove.pm_type = PM_NORMAL;
 		pmove.skipent = -1;
 		pmove.waterjumptime = 0;
@@ -8041,7 +7910,7 @@ static void SV_StepSim_f (void)
 		pmove.cmd.sidemove = (int)f[14];
 		pmove.cmd.upmove = (int)f[15];
 		k = (int)f[16];
-		pmove.cmd.buttons = ((k & 1) ? BUTTON_JUMP : 0) | ((k & 2) ? BUTTON_DUCK : 0) | ((k & 4) ? BUTTON_SPEED : 0);
+		pmove.cmd.buttons = PMMover_UnpackButtons(k);
 		pmove.cmd.angles[0] = ANGLE2SHORT(f[17]);
 		pmove.cmd.angles[1] = ANGLE2SHORT(f[18]);
 		pmove.cmd.angles[2] = 0;
@@ -8079,9 +7948,9 @@ static void SV_StepSim_f (void)
 				VectorCopy(smaxs, pmove.player_maxs);
 				if (pass)
 					break;
-				PMSrc_TASContactBegin(true);
+				PMPlayer_WatchContacts(true);
 				PM_PlayerMove(1.0f);
-				kind = PMSrc_TASContactEnd(cn, &cd, cp);
+				kind = PMPlayer_Contact(cn, &cd, cp);
 			}
 			VFS_PRINTF(out, "%i %.4f %.4f %.4f %.4f %.4f %.4f %i %i %u %i %.5f %.5f %.5f %.5f %.5f %.5f"
 			           " %.4f %.5f %.4f %.5f\n",
@@ -8091,7 +7960,7 @@ static void SV_StepSim_f (void)
 			           cn[0], cn[1], cn[2], pmove.groundnormal[0], pmove.groundnormal[1], pmove.groundnormal[2],
 			           fd[0], fnz[0], fd[1], fnz[1]);
 		}
-		PMSrc_SaveState(&carried);
+		PMPlayer_Store(&carried);
 		seeded = true;
 		rows++;
 	}
@@ -8282,6 +8151,7 @@ void SV_InitOperatorCommands (void)
 #endif
 	Cmd_AddCommandD("pm_recsim", SV_RecSim_f, "Debug: re-run a recording's inputs and measure how closely the path matches: <file.rec> [packets].");
 	Cmd_AddCommandD("pm_stepsim", SV_StepSim_f, "Debug: compare another game's recorded movement ticks with this server: <in> <out>.");
+	Cmd_AddCommandD("pm_moverbox", SV_MoverBox_f, "Debug: the player movement as a black box: runs single ticks from a text file and writes the state after each: <in> <out>.");
 
 	//FTESurf Patch 349
 	Cmd_AddCommandD("pm_snapshot_test", SV_PMSnapshotTest_f, "Debug: self-test of full save snapshots.");

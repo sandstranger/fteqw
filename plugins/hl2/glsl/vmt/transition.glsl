@@ -110,13 +110,10 @@ varying vec4 vex_color;
 //ftesurf (P251): $seamless_scale, the same triplanar projection lightmapped.glsl
 //gained in this patch and for the same reason -- 12 of the library's 26
 //$seamless_scale materials are WorldVertexTransition, so implementing it only in
-//the other shader would have covered less than half of them.  Valve's PC math,
-//from lightmappedgeneric_vs20.fxc:117/:212 and
-//common_lightmappedgeneric_fxc.h:103-130; the full derivation is written out in
-//lightmapped.glsl rather than repeated here.
+//the other shader would have covered less than half of them.
 #ifdef SEAMLESS
 varying vec3 seam_c;	//world position * $seamless_scale
-varying vec3 seam_w;	//normal*normal, summing to 1
+varying vec3 seam_n;	//world normal: how much of each of the three
 #endif
 
 varying vec2 lm0;
@@ -170,10 +167,7 @@ varying vec2 lm1, lm2, lm3;
 
 	#ifdef SEAMLESS
 		seam_c = (m_model * vec4(v_position.xyz, 1.0)).xyz * float(SEAMLESS);
-		{
-			vec3 wn = (m_model * vec4(v_normal, 0.0)).xyz;
-			seam_w = wn * wn;
-		}
+		seam_n = (m_model * vec4(v_normal, 0.0)).xyz;
 	#endif
 
 	/* CUBEMAPS ONLY */
@@ -241,14 +235,75 @@ varying vec2 lm1, lm2, lm3;
 		#define LIGHTMAP LMSAMPLE(s_lightmap, lm0)
 	#endif
 
-	//$seamless_scale sampling -- see lightmapped.glsl for the derivation.  Applied
-	//to the base, the SECOND base and both normal maps, because Source projects
-	//all of them through the same GetBaseTextureAndNormal call.  NOT applied to
-	//$blendmodulatetexture: Source samples that from lightmapTexCoord3.zw, a
-	//separate coordinate set it never puts through the projection
-	//(lightmappedgeneric_ps2_3_x.h:321).
+	//surf text begin: surf_cube_colour surf_three_sides surf_layer_edge
+#if __VERSION__ < 130
+#define texture texture2D
+#endif
+#ifndef GOT_SURF_LUMA
+#define GOT_SURF_LUMA
+// Luminance shares of red, green and blue (BT.709).
+const vec3 SURF_LUMA = vec3(0.2126, 0.7152, 0.0722);
+#endif
+#ifndef GOT_SURF_MOST
+#define GOT_SURF_MOST
+// Limits that keep odd input from overflowing.
+const float SURF_MOST = 65504.0; // brightest colour, largest half float
+#endif
+#ifndef GOT_SURF_TINY
+#define GOT_SURF_TINY
+const float SURF_TINY = 1.0e-6;  // smallest divisor
+#endif
+#ifndef GOT_surf_cube_colour
+#define GOT_surf_cube_colour
+vec3 surf_cube_colour(vec3 cube, vec3 tint, float contrast, float saturation)
+{
+    // The order matters: tint, contrast, saturation.
+    vec3 c = clamp(cube * tint, 0.0, SURF_MOST);
+    c = mix(c, c * c, clamp(contrast, 0.0, 1.0));
+
+    // Saturation may lie outside 0 to 1; the limit only stops overflow.
+    float s = clamp(saturation, -SURF_MOST, SURF_MOST);
+    return mix(vec3(dot(c, SURF_LUMA)), c, s);
+}
+#endif
+#ifndef GOT_surf_three_sides
+#define GOT_surf_three_sides
+vec4 surf_three_sides(sampler2D image, vec3 p, vec3 n)
+{
+    // Squares have no kink at 0, unlike abs, so no crease can be seen.
+    // The tiny extra keeps the sum above 0 even for an empty normal.
+    vec3 share = min(n * n, 1.0) + SURF_TINY;
+    share /= share.x + share.y + share.z;
+
+    return texture(image, p.zy) * share.x
+         + texture(image, p.xz) * share.y
+         + texture(image, p.xy) * share.z;
+}
+#endif
+#ifndef GOT_surfl_STEP
+#define GOT_surfl_STEP
+// Narrowest border between two layers. A power of two, so 1 - step is exact.
+const float surfl_STEP = 1.0 / 4096.0;
+#endif
+#ifndef GOT_surf_layer_edge
+#define GOT_surf_layer_edge
+// Share of the second ground layer.
+float surf_layer_edge(float amount, vec2 guide)
+{
+    // The soft zone is cut off at 0 and 1, so the end values of amount
+    // always give one pure layer. It never gets narrower than one step.
+    float lo = clamp(guide.y - guide.x, 0.0, 1.0 - surfl_STEP);
+    float hi = min(max(guide.y + guide.x, lo + surfl_STEP), 1.0);
+
+    float t = clamp((amount - lo) / (hi - lo), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t); // flat at both ends, so no crease
+}
+#endif
+	//surf text end
+	//$seamless_scale sampling -- see lightmapped.glsl.  Applied to the base, the SECOND base and both normal maps.
+	//NOT applied to $blendmodulatetexture, which keeps the painted coordinates.
 #ifdef SEAMLESS
-	#define SEAMSAMP(s) (seam_w.x*texture2D(s, seam_c.zy) + seam_w.y*texture2D(s, seam_c.xz) + seam_w.z*texture2D(s, seam_c.xy))
+	#define SEAMSAMP(s) surf_three_sides(s, seam_c, seam_n)
 #else
 	#define SEAMSAMP(s) texture2D(s, tex_c)
 #endif
@@ -523,16 +578,10 @@ varying vec2 lm1, lm2, lm3;
 #else
 		float blend = vex_color.a;
 	#ifdef BLENDMOD
-		// Source's shaped transition.  The modulate map's green channel is the
-		// midpoint and its red channel the half-width, so the crossover happens
-		// over [g-r, g+r] instead of linearly across the whole range -- which is
-		// what makes a blend read as gravel through tarmac rather than as a fade.
-		// smoothstep is undefined when its edges are equal, and r == 0 is a
-		// legitimate authoring choice meaning "hard edge", so that case is a step.
-		vec4 mod_f = texture2D(s_lower, tex_c);
-		float lo = clamp(mod_f.g - mod_f.r, 0.0, 1.0);
-		float hi = clamp(mod_f.g + mod_f.r, 0.0, 1.0);
-		blend = (hi > lo) ? smoothstep(lo, hi, blend) : step(lo, blend);
+		// The guide picture gives the border a natural shape: green is the amount at which it lies, red how far the
+		// soft zone reaches to either side.  That is what makes a blend read as gravel through tarmac rather than as
+		// a fade.  surf_layer_edge: P3044, sys/surf_layers.h.
+		blend = surf_layer_edge(blend, texture2D(s_lower, tex_c).rg);
 	#endif
 		diffuse_f = mix(base_f, SEAMSAMP(s_upper), blend);
 #endif
@@ -692,19 +741,8 @@ varying vec2 lm1, lm2, lm3;
 		/* Source's normalmaps are in the DX format where the green channel is flipped */
 		vec4 normal_f = SEAMSAMP(s_normalmap);
 		//ftesurf (P251): $bumpmap2 -- the second normal map, blended by the SAME
-		//factor as the two base textures.  Valve, lightmappedgeneric_ps2_3_x.h:378-382:
-		//
-		//	vNormal.xyz = lerp( vNormal.xyz, vNormal2.xyz, blendfactor );
-		//
-		//Three details worth having right, all of them from those lines:
-		//  - the factor is `blendfactor`, the one the diffuse already used, INCLUDING
-		//    the $blendmodulatetexture reshaping at :321-331.  So this must sit after
-		//    `blend` has been through the BLENDMOD smoothstep, and it does.
-		//  - it is a lerp of the two normals, NOT of the raw texels and NOT
-		//    renormalised afterwards.  Doing it before the DX green flip and the
-		//    -0.5 unpack keeps that true, because both are affine in the texel.
-		//  - same texture coordinates as $bumpmap (the separate-coords case is
-		//    BUMPMASK, which Source itself excludes from this path).
+		//factor as the two base textures, so after surf_layer_edge has shaped it.  The two pictures are blended as
+		//they are, before the green flip and the unpacking, at the same coordinates as $bumpmap.
 		//
 		//#BUMP2 is only emitted when the material has a $basetexture2, so `blend`
 		//is always in scope here -- with #NOBLEND there is nothing to blend toward
@@ -718,19 +756,10 @@ varying vec2 lm1, lm2, lm3;
 		vec4 normal_f = vec4(0.0,0.0,1.0,0.0);
 	#endif
 
-	//FTESurf Patch 268 B: Source's own mask defaults, under #ENVSRCMASK.
-	//  no mask key at all      -> specularFactor stays 1.0.  vNormal's default is
-	//                             float4(0,0,1,1) (lightmappedgeneric_ps2_3_x.h:205),
-	//                             so even the bNormalMapAlphaEnvmapMask-without-a-
-	//                             bumpmap arm at :396-399 reads 1.0
-	//  $basealphaenvmapmask    -> 1.0 - blendedAlpha, i.e. 1.0 - diffuse_f.a here --
-	//                             and on THIS shader diffuse_f.a is already the
-	//                             lerp of the two base alphas by `blend`, which is
-	//                             exactly Source's blendedAlpha (:334, :408-411,
-	//                             "Reversing alpha blows!").  Source inverts this
-	//                             one and only this one
-	//  $normalmapalphaenvmapmask -> the normalmap's alpha, uninverted (:391-394), and
-	//                             only when there is a normalmap to read it from
+	//FTESurf Patch 268 B: which picture masks the reflection, under #ENVSRCMASK.
+	//  no mask key at all        -> no mask, full strength
+	//  $basealphaenvmapmask      -> one minus the base alpha (here already the blend of both layers); this is the only inverted one
+	//  $normalmapalphaenvmapmask -> the normal map's alpha as it is, and only when there is a normal map
 	#ifdef ENVSRCMASK
 		#if defined(ENVFROMMASK)
 			//We have a dedicated reflectmask
@@ -788,16 +817,9 @@ varying vec2 lm1, lm2, lm3;
 		if ((refl) != 0.0 && snowk != 1.0)
 			envLight = materialEnvironment(rayOrigin, cube_c, envLight, probeScale);
 	#endif
-	//FTESurf Patch 268 B: Source's envmap term, under #ENVSRCSPEC --
-	//    spec  = cube * mask;
-	//    spec *= tint;
-	//    spec  = lerp(spec, spec*spec, contrast);
-	//    spec  = lerp(luma(0.299,0.587,0.114), spec, saturation);
-	//(lightmappedgeneric_ps2_3_x.h:553-561).  This shader applies NONE of the three
-	//today -- it adds the raw cube sample -- so the whole chain, and the ENVTINT /
-	//ENVSAT / ENVCONTRAST defaults it now carries, arrive together under this switch.
-	//ENVSRCPOST is a no-op here: this shader already adds after the lightmap multiply
-	//(:263), which is where Source adds it too.
+	//FTESurf Patch 268 B, P3044: under #ENVSRCSPEC the reflection takes the material's settings in the order the
+	//materials were made for: mask and tint, contrast, saturation (surf_cube_colour, sys/surf_surfaces.h).
+	//Without it this shader adds the plain cubemap: no tint, no contrast, no saturation.
 	//`refl` is a macro that may expand to `1.0 - diffuse_f.a`, so it is always
 	//spelled vec3(refl,refl,refl) here and never used as a bare factor.
 	//FTESurf Patch 1811: in LINEAR light, as Source: cube * mask * tint, contrast, saturation, then the tonemap scale (the
@@ -806,9 +828,7 @@ varying vec2 lm1, lm2, lm3;
 		vec3 cube_tint = vec3(ENVTINT) * probeScale;	//FTESurf Patch 2320
 		vec3 cube_sat = vec3(ENVSAT);
 		vec3 spec = pow(envLight, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl);	//snow is matte
-		spec *= cube_tint;
-		spec = mix(spec, spec*spec, float(ENVCONTRAST));
-		spec = mix(vec3(dot(spec, vec3(0.299,0.587,0.114))), spec, cube_sat.r);
+		spec = surf_cube_colour(spec, cube_tint, float(ENVCONTRAST), cube_sat.r);
 		diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + spec * pow(cvar_r_autoexposure_sky, 2.2), vec3(1.0/2.2));
 	//FTESurf Patch 268 B: without #ENVSRCSPEC, today's line, verbatim.
 	#else

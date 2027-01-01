@@ -1581,10 +1581,18 @@ static qboolean R_ModelLightSettles(void)
 //for all their once-a-second re-samples in one frame (37 props, 344 rays, 2.5 ms on bhop_canals): past
 //MODELLIGHT_FRAMETIME the ones that still have a usable sample keep it, and are asked in one of the next frames.
 #define MODELLIGHT_FRAMETIME 0.0002
+//FTESurf Patch 3035: a moving model that nobody saw for a while is too far from its last sample to use it, so a swarm
+//coming into view at once was sampled in one frame (surf_centipedes, 45 flying skulls: 5.9 ms). Past this much time the
+//rest show their old light until their turn comes, a few frames later.
+#define MODELLIGHT_FARTIME 0.001
 static double modellightframe, modellightspent;	//realtime (one value a frame), seconds
 static qboolean R_ModelLightFrameSpent(void)
 {
 	return modellightframe == realtime && modellightspent >= MODELLIGHT_FRAMETIME;
+}
+static qboolean R_ModelLightFrameFull(void)
+{
+	return modellightframe == realtime && modellightspent >= MODELLIGHT_FARTIME;
 }
 static void R_ModelLightFrameSpend(double start)
 {
@@ -1711,7 +1719,8 @@ static qboolean R_SampleModelSrcLight(entity_t *e, model_t *clmodel, const float
 // Never assign entity lighting, wait on a model or touch the approximate fold.
 void R_WarmSourceModelLights(void)
 {
-	extern cvar_t r_srclight_warm, r_shadows;
+	extern cvar_t r_srclight_warm;
+	extern qboolean Sh_LiveSunPredicted(void);
 	cvar_t *memo, *walls, *occlusion, *lights, *blend;
 	entity_t hint;
 	qboolean nosun;
@@ -1733,9 +1742,9 @@ void R_WarmSourceModelLights(void)
 		return;
 	SCR_LoadTimesStage("Source model lights");
 	begin = Sys_DoubleTime();
-	// Predict the common cascade permutation (Sh_ShadowMapsAsked). Don't
-	// build the sun mesh here. A different decision at draw is a cache miss.
-	nosun = r_shadows.value == 2 || (r_shadows.value == -1 && qrenderer == QR_OPENGL);
+	// Predict the live sun. Don't build the sun mesh here. A different decision at draw is a cache miss.
+	// FTESurf Patch 2928: this was OpenGL's rule on Vulkan too, which kept 1000 samples nobody asked for again.
+	nosun = Sh_LiveSunPredicted();
 	memset(&hint, 0, sizeof(hint));
 	R_AnimateLight();	//FTESurf Patch 2817: r_modellight_seq as the first frame will have it
 	for (i = 1; i < cl_baselines_count && attempts < 1536; ++i)
@@ -1807,6 +1816,11 @@ static void R_ModelSrcLight(entity_t *e, model_t *clmodel, const float *samplepo
 		if (!modelsrclight)
 			modelsrclight = BZ_Malloc(sizeof(*modelsrclight) * MODELLIGHTCACHE_BUCKETS);
 		slot = modelsrclight[cache - modellightcache];
+		if (cachehit && cache->nosun != nosun && R_ModelLightFrameSpent())
+		{	//FTESurf Patch 2928: its turn has not come (see where cachehit is set). A state says itself if it has the sun
+			nosun = cache->nosun;
+			want = cache->src ? cache->src : nosun ? 2 : 1;
+		}
 		if (cachehit && cache->src == want)
 		{
 			memcpy(e->srclight, slot, sizeof(e->srclight));
@@ -2230,15 +2244,19 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 			{
 				qboolean exact;
 				qboolean spent = R_ModelLightFrameSpent();	//FTESurf Patch 2817
+				qboolean sunkept;
 				double age;
 				cache = &modellightcache[(unsigned int)e->keynum & (MODELLIGHTCACHE_BUCKETS-1)];
 				VectorSubtract(e->origin, cache->origin, moved);
 				age = realtime - cache->time;
+				//FTESurf Patch 2928: the live sun came or went. Every prop in view was sampled again in that one frame;
+				//now as many as a frame has time for, and the others keep their light, sun and all, until their turn.
+				sunkept = cache->nosun != nosun && spent;
 				//Identity fallback also depends on physical placement (fractional +24/-24 rounding).
 				exact = cache->alternate == (samplepoint != NULL) &&
 					VectorEquals(cache->origin, e->origin) &&
 					(!samplepoint || VectorEquals(cache->samplepoint, samplepoint)) && cache->fold == R_ModelLightFold(clmodel) &&
-					cache->nosun == nosun &&	//FTESurf Patch 1917
+					(cache->nosun == nosun || sunkept) &&	//FTESurf Patch 1917
 					(!R_ModelLightSettles() || (age >= 0 &&
 					 (spent || age < 1 + (e->keynum & 63) * (1/64.0))));	//Patch 1283; spread, not all in one frame
 				//FTESurf Patch 1398: on a Source map (where a sample traces world lights) a model that moved keeps the
@@ -2248,15 +2266,18 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 				//borrows it (two still ones would swap samples); keynum 0 temp entities never use it. Entities sharing
 				//keynum and model (same-model tag children of one parent; FTESurf's QC attaches none) still can.
 				own = !samplepoint && !cache->alternate && rate > 0 && e->keynum && cache->seq == r_modellight_seq && cache->keynum == e->keynum &&
-					cache->model == clmodel && cache->nosun == nosun && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) && realtime >= cache->time;
+					cache->model == clmodel && (cache->nosun == nosun || sunkept) && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) && realtime >= cache->time;
 				if (cache->seq == r_modellight_seq && (exact ||
-					(own && DotProduct(moved, moved) < 64*64 &&
-					 age < (0.75 + (e->keynum & 15) * (1/32.0)) * (spent ? 2 : 1) / rate)))
+					(own && ((DotProduct(moved, moved) < 64*64 &&
+					 age < (0.75 + (e->keynum & 15) * (1/32.0)) * (spent ? 2 : 1) / rate) ||
+					 R_ModelLightFrameFull()))))	//FTESurf Patch 3035
 				{
 					R_ModelLightShown(cache, shadelight, ambientlight, lightdir);
 					cachehit = true;	//fall through to the per-frame dlight/clamp tail
+					if (sunkept)
+						e->flags = (e->flags & ~RF_LIGHTNOSUN) | (cache->nosun ? RF_LIGHTNOSUN : 0);
 
-					if (r_modellight_cache.ival == 2 && exact && !R_ModelLightSettles() &&
+					if (r_modellight_cache.ival == 2 && exact && !sunkept && !R_ModelLightSettles() &&
 						(cache->blend <= 0 || realtime - cache->time >= cache->blend))
 					{	/*self-check: re-sample and prove the cached value is EXACT. Any
 						  hit here is a real cache bug (a missed invalidation), not a
@@ -3042,12 +3063,19 @@ extern cvar_t vk_gpu_skinning;	//FTESurf Patch 2487
 static qboolean R_GAlias_ShaderSkeletal(const shader_t *s)
 {
 	int p;
+	extern cvar_t r_gpuskin_unlit;	//FTESurf Patch 2941
 #ifdef VKQUAKE
 	if (qrenderer == QR_VULKAN && !vk_gpu_skinning.ival)
 		return false;	// pose on the CPU, as Vulkan did before P2487
 #endif
 	if (s->remapto)
 		s = s->remapto;
+	if (!r_gpuskin_unlit.ival)
+	{
+		const program_t *u = s->prog ? s->prog : s->numpasses ? s->passes[0].prog : NULL;
+		if (u && u->name && !strncmp(u->name, "vmt/unlit", 9) && (!u->name[9] || u->name[9] == '#'))
+			return false;
+	}
 	if (s->prog)
 		return !!(s->prog->supportedpermutations & PERMUTATION_SKELETAL);
 	if (!s->numpasses)
@@ -3280,7 +3308,7 @@ void R_GAlias_DrawBatch(batch_t *batch)
 }
 
 /*FTESurf Patch 1810: Source's LOD metric for a model at view depth z: 100 / the pixel width of a unit-diameter sphere
-  (studio.h LODMetric, ComputePixelWidthOfSphere(origin, 0.5)), from the camera's fov and the view's own pixel width --
+  at the model's origin, from the camera's fov and the view's own pixel width --
   which a shadow pass keeps (it swaps only pxrect and the projection). 0 (level 0) nearer than the camera.*/
 float R_SourceLODMetric(float z)
 {
@@ -3501,7 +3529,7 @@ void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
 
 			if (clmodel->engineflags & MDLF_SOURCELOD)
 			{	//FTESurf Patch 1810: Source's metric, 100 / the pixel width of a unit-diameter sphere at the model
-				//(studio.h LODMetric, ComputePixelWidthOfSphere(origin, 0.5)), against the VTX switch points -- from the
+				//is held against the VTX switch points -- from the
 				//camera's fov and the window's width, which a perspective shadow face keeps (it swaps only pxrect and the
 				//projection), so a caster casts the level it draws; a viewmodel always takes level 0
 				lod = (e->flags & RF_WEAPONMODEL) ? 0 : R_SourceLODMetric(z);
@@ -4898,7 +4926,7 @@ typedef struct
 	unsigned long long key;	//FTESurf Patch 2185: the order, precomputed: the batches are not touched while sorting
 	batch_t *b;
 } batchsort_t;
-//Patch 831's order: blended (late) last as they came; then non-alias as they came; then alias batches by shader, model,
+//Patch 831's order: blended (late) last as they came; then non-alias as they came; then alias batches by kind, shader, model,
 //surface and the rest.  A pointer's 64 bits hashed to a field: the fields only have to group equal values (a collision
 //merely splits a group), and comparing the key alone kept the qsort off the batches (13% of NaissanceE's shaft CPU before)
 static unsigned long long R_BatchSortHash(unsigned long long x, int bits)
@@ -4908,7 +4936,9 @@ static unsigned long long R_BatchSortHash(unsigned long long x, int bits)
 }
 static unsigned long long R_BatchSortKey(const batch_t *b, qboolean late)
 {
-	unsigned long long rest;
+	const shader_t *sh = b->shader->remapto ? b->shader->remapto : b->shader;
+	const texnums_t *t = b->skin ? b->skin : sh->defaulttextures;
+	unsigned long long rest, how;
 	if (late)
 		return 1ull << 63;
 	if (!b->buildmeshes && b->ent && b->ent != &r_worldentity && b->ent->model && b->ent->model->type == mod_brush &&
@@ -4921,8 +4951,16 @@ static unsigned long long R_BatchSortKey(const batch_t *b, qboolean late)
 	rest = rest * 0x100000001b3ull ^ (uintptr_t)b->envmap;
 	rest = rest * 0x100000001b3ull ^ (uintptr_t)b->fog;
 	rest = rest * 0x100000001b3ull ^ b->flags;
-	return (1ull << 62) | (R_BatchSortHash((uintptr_t)b->shader, 24) << 38) | (R_BatchSortHash((uintptr_t)b->ent->model, 20) << 18) |
-		R_BatchSortHash(rest, 18);
+	//FTESurf Patch 2951: first the materials that draw the same way (program, state, kinds of texture) together: one
+	//pipeline on Vulkan, one program on OpenGL
+	how = (uintptr_t)(sh->prog ? sh->prog : sh->numpasses ? sh->passes[0].prog : NULL);
+	how = how * 0x100000001b3ull ^ (sh->numpasses ? sh->passes[0].shaderbits : 0);
+	how = how * 0x100000001b3ull ^ (sh->flags & (SHADER_CULL_FRONT|SHADER_CULL_BACK|SHADER_POLYGONOFFSET)) ^ (sh->materialnofog ? 1 : 0);
+	if (t)
+		how = how * 0x100000001b3ull ^ ((t->bump ? 1 : 0) | (t->fullbright ? 2 : 0) | ((t->upperoverlay || t->loweroverlay) ? 4 : 0) |
+			((t->reflectcube || t->reflectmask) ? 8 : 0));
+	return (1ull << 62) | (R_BatchSortHash(how, 12) << 50) | (R_BatchSortHash((uintptr_t)b->shader, 18) << 32) |
+		(R_BatchSortHash((uintptr_t)b->ent->model, 16) << 16) | R_BatchSortHash(rest, 16);
 }
 //FTESurf Patch 2189: a stable radix sort on the key, a byte a pass (passes where every key has the same byte skipped):
 //equal keys keep the order they came in, exactly what Patch 2185's qsort did with its sequence tie-break.  glibc's qsort

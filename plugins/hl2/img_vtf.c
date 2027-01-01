@@ -109,8 +109,8 @@ static uploadfmt_t ImageVTF_VtfToFTE(fmtfmt_t f, unsigned int vtfflags)
 		return PTI_L8A8;
 	/*
 	FTESurf Patch 783: Source's 16-bit formats are bitfields with the FIRST-named channel
-	in the low bits (public/bitmap/imageformat.h:230-284, BGRA4444_t: b bits 0-3 .. a
-	bits 12-15).  These PTIs only size the mip chain at 2 bytes a texel; the texels are
+	in the low bits (BGRA4444: b in bits 0-3 .. a
+	in bits 12-15).  These PTIs only size the mip chain at 2 bytes a texel; the texels are
 	expanded to BGRA8/BGRX8 after the layout -- see the Patch 783 block there.
 	*/
 	case VMF_BGRA4444:
@@ -205,8 +205,8 @@ struct pendingtextureinfo *Image_ReadVTFFile(unsigned int flags, const char *fna
 		/*
 		FTESurf Patch 239: the resource table starts at 80, not at 72.
 
-		Valve's VTFFileHeader_t ends `unsigned int numResources;` followed by
-		`unsigned char pad5[8];`, and this struct omitted the padding -- so
+		The file's header does not stop at the resource count: eight
+		unused bytes come after it, and this struct omitted the padding -- so
 		`filedata+sizeof(*vtf)` addressed the table eight bytes, i.e. exactly
 		one entry, early.  Every restable[i] then read entry i-1, and the loop
 		(i < numresources) fell one short of the last real entry.
@@ -417,7 +417,7 @@ struct pendingtextureinfo *Image_ReadVTFFile(unsigned int flags, const char *fna
 		/*
 		FTESurf Build 13: VTF cubemaps before 7.5 store SEVEN faces, not six.
 
-		Valve's CVTFTexture::FaceCount() returns CUBEMAP_FACE_COUNT (7) for an
+		Source counts 7 faces for an
 		envmap when the minor version is below 5, and 6 at 7.5 and above -- the
 		seventh is a precomputed spheremap that was dropped in 7.5.  It is
 		stored per mip level, interleaved with the real faces, so it is part of
@@ -798,10 +798,10 @@ struct pendingtextureinfo *Image_ReadVTFFile(unsigned int flags, const char *fna
 	// prefix (IF_HDRDECOMPRESS). Uploading the raw bytes treated the scale as alpha -> banded/
 	// dark. Decode to linear float (the engine repacks RGBA32F -> RGBA16F/byte on upload):
 	//   linear.rgb = (rgb/255) * (alpha/255) * 8.0
-	// as Valve's sky_hdr_compressed_rgbs shader (result.rgb = rgb*alpha; result *= InputScale=8).
+	// (it follows Valve's public shader: colour by alpha, then by a constant 8).
 	// $color tint is ignored (defaults to white).
-	//FTESurf Patch 1758: the rgb bytes are LINEAR, not sRGB -- the shader samples them with sRGB
-	// reads off (sky_hdr_dx9.cpp), and vtex chose each texel's scale so rgb*scale is the linear
+	//FTESurf Patch 1758: the rgb bytes are LINEAR, not sRGB -- Source samples them with sRGB
+	// reads off, and vtex chose each texel's scale so rgb*scale is the linear
 	// colour.  The sRGB read this used to do bent every texel by its own scale step, which drew
 	// contour bands through the clouds and turned bhop_canals' sky_day01_05_hdr a dark green; a
 	// linear read of the same bytes is smooth and grey, as Momentum draws it.  Then, as Patch 887
@@ -815,7 +815,7 @@ struct pendingtextureinfo *Image_ReadVTFFile(unsigned int flags, const char *fna
 		for (s = 0; s < 256; s++)
 			for (c = 0; c < 256; c++)
 			{
-				float v = (float)(c * s) * (8.0f / (255.0f * 255.0f));	//alpha = linear HDR scale; *8 = InputScale
+				float v = (float)(c * s) * (8.0f / (255.0f * 255.0f));	//alpha = linear HDR scale; 8 as above
 				lut[(s << 8) | c] = encode ? VTF_SRGBEncode(v) : v;
 			}
 		for (m = 0; m < mips->mipcount; m++)

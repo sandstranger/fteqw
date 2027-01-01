@@ -95,7 +95,7 @@ int main(void) {
   b.ducktime=200;b.agwaterjump=true;b.waterjumpremaining=1.5f;
   b.waterjumpdir[0]=50;b.waterjumpdir[1]=-5;b.oldbuttons=BUTTON_DUCK;
   b.msec_carry=duration?movevars.ticrate*0.25f:0;
-  PMSrc_LoadState(&b);
+  PMPlayer_Restore(&b);
   VectorSet(pmove.origin,wet?10:110,7,36);VectorSet(pmove.velocity,31,2,0);
   VectorCopy(pmove.origin,origin);VectorCopy(pmove.velocity,velocity);
   pmove.pm_type=PM_NORMAL;pmove.onground=true;pmove.cmd.msec=duration;
@@ -106,7 +106,7 @@ int main(void) {
   if(duration){pmove.physents[1].info=42;pmove.physents[2].info=7;}
   body.flags=FL_ONGROUND;body.groundentity=support==0?0:support==1?42:99;
   waterz=50;oldtouch=touches;carry=b.msec_carry+duration*0.001f;
-  server_call();PMSrc_SaveState(&after);
+  server_call();PMPlayer_Store(&after);
   CHECK(pmove.ticksrun==0&&touches==oldtouch);
   CHECK(!memcmp(origin,pmove.origin,sizeof(origin))&&!memcmp(velocity,pmove.velocity,sizeof(velocity)));
   CHECK(after.ducktime==b.ducktime&&after.waterjumpremaining==b.waterjumpremaining&&after.agwaterjump);
@@ -139,11 +139,11 @@ def main():
   d=pathlib.Path(temp);s=d/'check.c';exe=d/('check.exe' if os.name=='nt' else 'check');s.write_text(c)
   subprocess.run([a.cc,'-std=gnu99','-Wall','-Wextra','-Werror',str(s),'-o',str(exe)],check=True,timeout=30);subprocess.run([str(exe)],check=True,timeout=10)
   if a.ag_isolation:
-   carry=(ROOT/'engine/common/pm_source.c').read_text()
+   carry=(ROOT/'engine/common/pm_player.c').read_text()
    water_start=source.index('sv_player->v->waterlevel = pmove.waterlevel;')
    water_end=source.index('if (pmove.jump_held',water_start)
    bind=lambda text:text.replace('sv_player','test_player').replace('svprogfuncs','test_vm')
-   ag=AG.replace('__FIXTURE__',(ROOT/'tools/test_pm_ag_world.c').as_posix()).replace('__CARRY__',function(carry,'void PMSrc_SaveState (')+'\n'+function(carry,'void PMSrc_LoadState (')+'\n'+function((ROOT/'engine/common/pmove.c').read_text(),'void PM_NoclipStep(')).replace('__HELPER__',helper).replace('__CALLER__',bind(caller)).replace('__WRITEBACK__',bind(source[start:end])).replace('__WATERBACK__',bind(source[water_start:water_end]))
+   ag=AG.replace('__FIXTURE__',(ROOT/'tools/test_pm_ag_world.c').as_posix()).replace('__CARRY__',function(carry,'void PMPlayer_Store (')+'\n'+function(carry,'void PMPlayer_Restore (')+'\n'+function((ROOT/'engine/common/pmove.c').read_text(),'void PM_NoclipStep(')).replace('__HELPER__',helper).replace('__CALLER__',bind(caller)).replace('__WRITEBACK__',bind(source[start:end])).replace('__WATERBACK__',bind(source[water_start:water_end]))
    s.write_text(ag)
    # -DMULTITHREAD: pmove.h's FTE_TLS (sys.h defines it only there), as the engine build does.
    argv=[a.cc,'-std=gnu99','-DMULTITHREAD','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-ffp-contract=off','-I'+str(ROOT/'engine/client'),'-I'+str(ROOT/'engine/common'),str(s),str(ROOT/'engine/common/pm_ag.c'),str(a.world_source or ROOT/'engine/common/pm_ag_world.c'),'-lm','-o',str(exe)]

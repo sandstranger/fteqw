@@ -220,6 +220,7 @@ void P_EmitEffect (vec3_t pos, vec3_t orientation[3], unsigned int modeleflags, 
 int P_FindParticleType(const char *efname);
 #ifdef PSET_SCRIPT
 void PScript_ClearSurfaceParticles(struct model_s *mod);
+qboolean PScript_QueueText(const char *text, size_t len, int level);	/*FTESurf Patch 3055: r_part blocks from memory, parsed when the command buffer gets there*/
 void PScript_LoadedCensus(const char *where);	/*FTESurf Patch 272: the scripted system's half of P_LoadedCensus*/
 #endif
 

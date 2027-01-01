@@ -1334,6 +1334,7 @@ enum
 	globalfloat (predinput_sequence_hi)       /*P675: read-only exact sequence high 16 bits*/ \
 	globalfloat (predinput_held)              /*P754: nonzero lets the replay run through PM_NONE*/ \
 	globalfloat (predinput_entgravity)        /*P1211 GRAVITY: this piece's entity gravity, preloaded with the server's*/ \
+	globalfloat (predinput_carry)             /*P2973 CARRY: the unfinished tick before this piece, seconds, preloaded with the replay's*/ \
 	globalfloat (predinput_noclipspeed)       /*P2241: optional target multiplier on a smooth noclip command*/ \
 	globalfloat (predinput_version)           /*P1211: read-only; 1211+ when PMPI_GRAVITY is honoured*/ \
 	\
@@ -1350,6 +1351,7 @@ enum
 	globalfloat (predground_active)			/*P924: opt in to ground-carrier probes on this map*/ \
 	globalvector(predmove_mins)				/*FTESurf P335: player hull (ro)*/ \
 	globalvector(predmove_maxs)				/*FTESurf P335: player hull (ro)*/ \
+	globalfloat (predmove_viewheight)		/*FTESurf P2920: the eye above the origin this command left, a crouch's curve included: the server's view_ofs_z (ro)*/ \
 	globalfloat (predmove_pmtype)			/*FTESurf P335: pmove.pm_type of the command just run (ro)*/ \
 	globalfloat (predmove_ticks)			/*FTESurf P2305: mover ticks the piece just run completed (pmove.ticksrun); 0 = touches only (ro)*/ \
 	globalfloat (predmove_buttons)			/*FTESurf P335: cmd.buttons of the command just run (ro)*/ \

@@ -6,9 +6,9 @@
 
 #include "sys/defs.h"
 
-// FTESurf Patch 1217: Source's LightmappedReflective (lightmappedreflective_ps20b.fxc) without its
-// $basetexture combo: refraction * (1-F) + reflection * F, F = R + (1-R)(1-N.V)^5, both lookups
-// moved by normal.xy * normal.a * amount.  Gamma space, like refract.glsl.
+// FTESurf Patch 1217: the LightmappedReflective material without a $basetexture: refraction and reflection mixed by
+// Schlick's approximation F = R + (1-R)(1-N.V)^5, both lookups moved by normal.xy * normal.a * amount.  Gamma space,
+// like refract.glsl.
 //   CUBEREFL  the nearest baked cubemap stands in for the reflection capture
 //   BLENDED   no refraction capture either: blend the reflection over the framebuffer by F
 // With CUBEREFL and no cubemap bound (hl2_envcubemap 0, a map with none) there is nothing to

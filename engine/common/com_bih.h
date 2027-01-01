@@ -73,11 +73,11 @@ enum bihtype_e
 	BIH_TRIANGLE,
 	BIH_MODEL,
 	BIH_TRIANGLE_REWOUND,	//FTESurf Patch 1630: a displacement triangle Patch 256 re-wound; traced in its render winding
-							//unless bih_oldwind (Source movers below 13). Appended: the hl2 plugin bakes these values.
-	BIH_BRUSHPAIR,			//FTESurf Patch 1748: data.brushpair; traced as its farfix brush unless bih_oldbevel (Source
-							//movers below 16). Appended likewise.
+							//unless bih_oldwind (movement numbers below 13). Appended: the hl2 plugin bakes these values.
+	BIH_BRUSHPAIR,			//FTESurf Patch 1748: data.brushpair; traced as its farfix brush unless bih_oldbevel
+							//(movement numbers below 16). Appended likewise.
 	BIH_MODELSCALED,		//FTESurf Patch 2150: data.mesh, a static prop the map places at a scale, in the shape and box it
-							//always had (scale 1): traced as BIH_MODEL only while bih_oldscale (Source movers below 19),
+							//always had (scale 1): traced as BIH_MODEL only while bih_oldscale (movement numbers below 19),
 							//and skipped otherwise -- its scaled shape is in the world's scaledtree (gl_model.h), which
 							//is walked only then.  Appended likewise; the plugin emits it only on an exe answering
 							//plugmodeltail2150_name.
@@ -166,12 +166,12 @@ void BIH_BuildAlias (model_t *mod, struct galiasinfo_s *meshes);
 //FTESurf Patch 317: print the identity of whatever stopped the last trace --
 //leaf type, model, triangle, surface, and which of BIH_ClipToTriangle's planes.
 //com_bih.c owns the bih_probe_* record, and is linked into client and server, so
-//the mover (pm_source.c) and solid_here (view.c) can both print the same line.
+//the mover (pm_player.c) and solid_here (view.c) can both print the same line.
 void BIH_ProbeReport (const trace_t *t, const char *tag);
 
 //...and the record itself, for a caller that wants to LATCH on it rather than
 //print every tick (pm_dispprobe 2 does; a surfer clips every single tick).
-//Patch 258 declared these as bare externs inside pm_source.c; they are here now
+//Patch 258 declared these as bare externs inside the mover; they are here now
 //so the two readers cannot drift apart.
 
 /* Native artifact ownership. Epochs are volatile, never recording fields.

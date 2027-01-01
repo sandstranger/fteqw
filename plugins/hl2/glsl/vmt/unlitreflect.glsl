@@ -37,8 +37,7 @@
 #define DETAILBLEND 1.0
 #endif
 
-// UnlitGeneric with an $envmap: base x $color plus the reflection (vertexlit_and_unlit_generic_ps2x.fxc
-// :361-467). Without #BASE the base is Source's TEXTURE_BLACK (vertexlitgeneric_dx9_helper.cpp:938-941).
+// UnlitGeneric with an $envmap: base x $color plus the reflection. Without #BASE the base is black.
 // $color never scales the reflection (Patch 990: bhop_ceaseless's $color2 {0 0 0} props drew black).
 varying vec3 incident;
 varying vec3 normal;
@@ -68,6 +67,31 @@ void main()
 
 #ifdef FRAGMENT_SHADER
 #include "sys/fog.h"
+//surf text begin: surf_cube_colour
+#ifndef GOT_SURF_LUMA
+#define GOT_SURF_LUMA
+// Luminance shares of red, green and blue (BT.709).
+const vec3 SURF_LUMA = vec3(0.2126, 0.7152, 0.0722);
+#endif
+#ifndef GOT_SURF_MOST
+#define GOT_SURF_MOST
+// Limits that keep odd input from overflowing.
+const float SURF_MOST = 65504.0; // brightest colour, largest half float
+#endif
+#ifndef GOT_surf_cube_colour
+#define GOT_surf_cube_colour
+vec3 surf_cube_colour(vec3 cube, vec3 tint, float contrast, float saturation)
+{
+    // The order matters: tint, contrast, saturation.
+    vec3 c = clamp(cube * tint, 0.0, SURF_MOST);
+    c = mix(c, c * c, clamp(contrast, 0.0, 1.0));
+
+    // Saturation may lie outside 0 to 1; the limit only stops overflow.
+    float s = clamp(saturation, -SURF_MOST, SURF_MOST);
+    return mix(vec3(dot(c, SURF_LUMA)), c, s);
+}
+#endif
+//surf text end
 void main()
 {
 	vec3 ray = reflect(incident, normalize(normal));
@@ -81,8 +105,8 @@ void main()
 	vec2 btc = tex_c + e_time * vec2(SCROLL);
 	vec4 base = texture2D(s_diffuse, btc);
 #ifdef DETAILMASK
-	//$detailblendmode 9, TCOMBINE_MASK_BASE_BY_DETAIL_ALPHA (common_ps_fxc.h:730), lerped by $detailblendfactor
-	base.a = mix(base.a, base.a * texture2D(s_upper, (tex_c + e_time * vec2(DETAILSCROLL)) * float(DETAILSCALE)).a, float(DETAILBLEND));	//BaseVSShader.cpp:351-357 scales the scroll too
+	//$detailblendmode 9: the detail picture's alpha cuts into the base's, as much as $detailblendfactor says
+	base.a = mix(base.a, base.a * texture2D(s_upper, (tex_c + e_time * vec2(DETAILSCROLL)) * float(DETAILSCALE)).a, float(DETAILBLEND));	//the scroll is scaled too
 #endif
 #if defined(MASKLT) && !defined(ENVFROMBASE)	//base alpha as the mask turns the alpha test off
 	#ifdef FTE_ALPHACOVERAGE	// FTESurf Patch 1262, as vmt/lightmapped
@@ -95,16 +119,15 @@ void main()
 	#endif
 #endif
 #ifdef ENVFROMMASK
-	rgb *= texture2D(s_reflectmask, btc).rgb;	//at the base's coordinates (ps2x.fxc:331)
+	rgb *= texture2D(s_reflectmask, btc).rgb;	//at the base's coordinates
 #endif
 #ifdef ENVFROMBASE
-	rgb *= 1.0 - base.a;	//"this blows!" -- Source's own comment on the inverted mask
+	rgb *= 1.0 - base.a;	//the base alpha masks inverted
 #endif
 #endif
-	vec3 grey = vec3(dot(rgb, vec3(0.2126, 0.7152, 0.0722)));
-	rgb = mix(grey, rgb, vec3(ENVSAT));
-	rgb = mix(rgb, rgb * rgb, float(ENVCONTRAST));
-	rgb *= vec3(ENVTINT) * e_colourident.rgb;
+	//this material type wants saturation, contrast, tint, unlike the walls; saturation by channel (P3044: sys/surf_surfaces.h)
+	rgb = mix(surf_cube_colour(rgb, vec3(1.0), 0.0, 0.0), rgb, vec3(ENVSAT));
+	rgb = surf_cube_colour(rgb, vec3(1.0), float(ENVCONTRAST), 1.0) * vec3(ENVTINT) * e_colourident.rgb;
 #ifdef ADDALPHA
 	rgb *= float(ADDALPHA);	//an additive $alpha, folded into COLOR for the base (mat_vmt.c)
 #endif

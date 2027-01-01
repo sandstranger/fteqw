@@ -58,7 +58,7 @@ static int pre_move(void)
     return 0;
 }
 static void cash_out(void) { if (edits) pmove.velocity[0] += 600; }
-static void CL_PredictMemoMove(float gamespeed)
+static void CL_PredictDoorMove(float gamespeed)
 {
     if (movevars.physicsmode == PHYSMODE_AG) PMAg_PlayerMove(gamespeed);
 }
@@ -144,7 +144,7 @@ static void compare(int ticks, qboolean uncapped)
     if (edits) body.velocity[0] = 3400 + 600;
     VectorCopy(body.origin,pmove.origin); VectorCopy(body.velocity,pmove.velocity);
     pmove.cmd = input; pmove.pm_type = seed.pm_type;
-    PMSrc_LoadState(&seed.pmsrc);
+    PMPlayer_Restore(&seed.pmsrc);
     PMAg_PlayerMove(1);
     CHECK(pmove.ticksrun == (unsigned int)ticks);
     VectorCopy(pmove.origin,pos); VectorCopy(pmove.velocity,vel);
@@ -172,7 +172,7 @@ static void compare_parts(int expect)
     actor.v = &body;
     VectorCopy(seed.velocity,body.velocity); VectorCopy(seed.origin,body.origin);
     sv_maxvelocity.value = Q_atof(advertised);
-    PMSrc_LoadState(&seed.pmsrc);
+    PMPlayer_Restore(&seed.pmsrc);
     for (k = 0; k < n; k++)
     {
         WPhys_CheckVelocityInternal(NULL,&actor,false);
@@ -247,12 +247,12 @@ def main():
     args = parser.parse_args()
     client = args.client_source.read_text()
     server = (ENGINE / 'server/sv_phys.c').read_text()
-    carry = (ENGINE / 'common/pm_source.c').read_text()
+    carry = (ENGINE / 'common/pm_player.c').read_text()
     source = HARNESS.replace('__SERVER__', function(server, 'static void WPhys_CheckVelocityInternal ('))
     source = source.replace('__COMMON__', '\n'.join([
         function((ENGINE / 'common/common.c').read_text(), 'float Q_atof ('),
         function((ENGINE / 'common/pmove.c').read_text(), 'void PM_NoclipStep('),
-        function(carry, 'void PMSrc_SaveState ('), function(carry, 'void PMSrc_LoadState (')]))
+        function(carry, 'void PMPlayer_Store ('), function(carry, 'void PMPlayer_Restore (')]))
     source = source.replace('__CLIENT__', function(client, 'static void CL_PredictUsercmdPart (') +
                             '\n' + function(client, 'void CL_PredictUsercmd ('))
     with tempfile.TemporaryDirectory(prefix='ag-entry-', dir=args.work_dir) as temp:

@@ -8,7 +8,7 @@
 
 #include <math.h>
 
-/* gamebspfile.h: STATIC_PROP_SCREEN_SPACE_FADE = 0x20. FADES (0x1) is
+/* STATIC_PROP_SCREEN_SPACE_FADE = 0x20 in the map file. The fade flag (0x1) is
  * a runtime-computed Source flag, not an additional enable gate here. */
 typedef struct
 {

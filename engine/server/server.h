@@ -141,7 +141,7 @@ typedef struct server_s
 	char		modelname[MAX_QPATH];		// maps/<name>.bsp, for model_precache[0]
 
 	world_t world;
-	qboolean linkeddoors, rolleddoors;	// fixed at spawn; rolleddoors is the old v20 pin selector
+	qboolean linkeddoors;	// fixed at spawn
 
 	union {
 #ifdef Q2SERVER
@@ -460,7 +460,9 @@ enum serverprotocols_e
 	//note, nq is nq+
 };
 
-#define SV_PMPIN_COUNT 73	//FTESurf Patch 346: entries in sv_pmpin_names (sv_user.c)
+#define SV_PMPIN_COUNT 75	//FTESurf Patch 346: entries in sv_pmpin_names (sv_user.c)
+#define SV_PMPIN_WALKKEY 73	//Patch 3045: "walkkeyspeed", written for the new ahop alone, 0 where it is missing
+#define SV_PMPIN_CROUCHROOM 74	//Patch 3065: "crouchroom", written where it is 1. Missing is 0: the recording is from before it. Nothing demands it
 #define SV_PMPIN_COUNT_PRE882 70	//Patch 882: the names a pin below mover 10 publishes (SV_PMPinNeed)
 #define SV_PMPIN_FIXRAMPBUGS 63	//Patch 492: "fixrampbugs" in that table; SV_PMPinFill checks the name
 #define SV_PMPIN_FIXSLOPES 61	//Patch 1709: "fixslopes"; SV_PMSrcVer checks the name
@@ -523,7 +525,7 @@ typedef struct client_s
 	usercmd_t		lastcmd;			// for filling in big drops and partial predictions
 	double			localtime;			// of last message
 	qboolean jump_held;
-	pmsourcestate_t	pmsrc;	//FTESurf: pm_source.c cross-command state (duck, tick carry)
+	pmsourcestate_t	pmsrc;	//FTESurf: the Source movement's cross-command state (duck, tick carry)
 	held_coverage_t held_coverage; /* Inactive until an admitted recording bind. */
 	quint64_t anglecause_op;
 	int anglecause_map;
@@ -1621,7 +1623,10 @@ extern const char *sv_pmpin_names[SV_PMPIN_COUNT];
 int SV_PMSrcVer(const float *pin);
 int SV_SourceVersion(void);	// map-selected Source mover, including 18/19 on maps without linked doors
 void SV_SelectPortalMover(const char *entities);
+void SV_MoverTrialBegin(void);	//Patch 3042
+qboolean SV_MoverTrialOn(void);
 int SV_PMPinNeed(const float *pin);
+int SV_PMPinNames(const float *pin);	//Patch 3045: how many of the names this number's recordings carry
 int SV_PMPinNamesBelow(const char *text, int below);
 size_t SV_PMPinText(const float *v, char *out, size_t outsz);
 size_t SV_PMStateText(const pmsourcestate_t *st, char *out, size_t outsz);

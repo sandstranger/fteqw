@@ -88,6 +88,7 @@ void *PR_PointerToNative_MoInvalidate(pubprogfuncs_t *inst, pint_t ptr, size_t o
 #include "xmmintrin.h"
 #endif
 
+static cvar_t pr_find_index = CVARD("pr_find_index", "1", "Game code finds entities by name with the help of a hash. 0 compares every name, 2 does both and reports a difference.");
 void PF_Common_RegisterCvars(void)
 {
 #ifndef QUAKETC
@@ -119,6 +120,7 @@ void PF_Common_RegisterCvars(void)
 
 
 	Cvar_Register (&sv_gameplayfix_blowupfallenzombies, cvargroup_progs);
+	Cvar_Register (&pr_find_index, cvargroup_progs);	//FTESurf Patch 3030
 	Cvar_Register (&sv_gameplayfix_findradiusdistancetobox, cvargroup_progs);
 	Cvar_Register (&sv_gameplayfix_linknonsolid, cvargroup_progs);
 	Cvar_Register (&sv_gameplayfix_droptofloorstartsolid, cvargroup_progs);
@@ -1857,6 +1859,12 @@ void QCBUILTIN PF_FindString (pubprogfuncs_t *prinst, struct globalvars_s *pr_gl
 	}
 	else
 	{	//should be safe to assume that null is empty and thus never a match. speed
+		int found = pr_find_index.ival ? PR_FindStringField(prinst, f, e+1, s) : -1;	//FTESurf Patch 3030
+		if (found >= 0 && pr_find_index.ival != 2)
+		{
+			RETURN_EDICT(prinst, WEDICT_NUM_PB(prinst, found));	//0 is the world
+			return;
+		}
 		for (e++ ; e < *prinst->parms->num_edicts ; e++)
 		{
 			ed = WEDICT_NUM_PB(prinst, e);
@@ -1867,10 +1875,14 @@ void QCBUILTIN PF_FindString (pubprogfuncs_t *prinst, struct globalvars_s *pr_gl
 				continue;
 			if (!strcmp(PR_GetString(prinst, t),s))
 			{
+				if (found >= 0 && found != e)
+					Con_Printf(CON_ERROR"pr_find_index: \"%s\" is entity %i, not %i\n", s, e, found);
 				RETURN_EDICT(prinst, ed);
 				return;
 			}
 		}
+		if (found > 0)
+			Con_Printf(CON_ERROR"pr_find_index: \"%s\" is no entity, not %i\n", s, found);
 	}
 
 	RETURN_EDICT(prinst, *prinst->parms->edicts);
@@ -7529,6 +7541,75 @@ static void PR_uri_get_callback(struct dl_download *dl)
 // uri_get() gets content from an URL and calls a callback "uri_get_callback" with it set as string; an unique ID of the transfer is returned
 // returns 1 on success, and then calls the callback with the ID, 0 or the HTTP status code, and the received data in a string
 //float(string uril, float id) uri_get = #513;
+/*
+  FTESurf Patch 3042: NOTHING FROM A TRIAL LEAVES THE PC.  On a map with pm_mover_trial on, no game code reaches the web,
+  whatever it asks for; and what such a map left on disk (a TAS run, a project) is refused later by the mover number in its
+  pin line.  The evidence has its own stop in cl_receipt.c.  With the setting off nothing here says no.
+*/
+qboolean PM_TrialMap(void)
+{
+#ifndef CLIENTONLY
+	if (SV_MoverTrialOn())
+		return true;
+#endif
+#ifndef SERVERONLY
+	if (cls.state >= ca_connected && *InfoBuf_ValueForKey(&cl.serverinfo, "*pmtrial"))
+		return true;
+#endif
+	return false;
+}
+#ifdef WEBCLIENT
+static qboolean PR_TrialHeld(void)
+{
+	static double said;
+	if (!PM_TrialMap())
+		return false;
+	if (!said || realtime - said > 60)
+	{
+		said = realtime;
+		Con_Printf("This map tries out a movement (pm_mover_trial): the game sends and fetches nothing here.\n");
+	}
+	return true;
+}
+//a pin line of a trial: "pmsrcver=1024", also as a form writes it ("pmsrcver%3D1024")
+static qboolean PR_TrialPinned(const char *text)
+{
+	while ((text = strstr(text, "pmsrcver")))
+	{
+		text += 8;
+		if (!strncmp(text, "%3D", 3) || !strncmp(text, "%3d", 3))
+			text += 3;
+		else
+			text += strspn(text, "=:\" ");
+		if (PMSRC_IS_TRIAL(atoi(text)))
+		{
+			Con_Printf("Not sent: a run from a map that tried out a movement (pm_mover_trial). It never counts.\n");
+			return true;
+		}
+	}
+	return false;
+}
+static qboolean PR_TrialPinnedFile(vfsfile_t *file)
+{
+	char buf[65536+1];
+	size_t keep = 0;
+	int got;
+	qboolean held = false;
+	while (!held && (got = VFS_READ(file, buf + keep, sizeof(buf)-1 - keep)) > 0)
+	{
+		size_t i, len = keep + got;
+		buf[len] = 0;
+		for (i = 0; i < len; i++)
+			if (!buf[i])
+				buf[i] = ' ';	//read on past a zero
+		held = PR_TrialPinned(buf);
+		keep = min(len, 32);	//a number across two reads
+		memmove(buf, buf + len - keep, keep);
+	}
+	VFS_SEEK(file, 0);
+	return held;
+}
+#endif
 void QCBUILTIN PF_uri_get  (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 #ifndef WEBCLIENT
@@ -7548,6 +7629,12 @@ void QCBUILTIN PF_uri_get  (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 	if (!pr_enable_uriget.ival)
 	{
 		Con_Printf("%s: blocking \"%s\"\n", pr_enable_uriget.name, url);
+		G_FLOAT(OFS_RETURN) = 0;
+		return;
+	}
+
+	if (PR_TrialHeld())	//Patch 3042
+	{
 		G_FLOAT(OFS_RETURN) = 0;
 		return;
 	}
@@ -7605,14 +7692,16 @@ void QCBUILTIN PF_uri_get  (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 
 				//add the null and send it
 				data[datalen] = 0;
-				dl = HTTP_CL_Put(url, mimetype, data, strlen(data), PR_uri_get_callback);
+				if (!PR_TrialPinned(data))
+					dl = HTTP_CL_Put(url, mimetype, data, strlen(data), PR_uri_get_callback);
 				free(data);
 			}
 		}
 		else
 		{
 			//simple data post.
-			dl = HTTP_CL_Put(url, mimetype, dataorsep, strlen(dataorsep), PR_uri_get_callback);
+			if (!PR_TrialPinned(dataorsep))
+				dl = HTTP_CL_Put(url, mimetype, dataorsep, strlen(dataorsep), PR_uri_get_callback);
 		}
 	}
 	else
@@ -7676,6 +7765,8 @@ void QCBUILTIN PF_uri_postfile(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	if (!pr_enable_uriget.ival || (strncmp(url, "https://", 8) && strncmp(url, "http://", 7)) || !*mimetype
 		|| strlen(mimetype) >= sizeof(dl->postmimetype) || headlen > 4096)
 		return;
+	if (PR_TrialHeld())	//Patch 3042
+		return;
 	for (slot = 0; slot < countof(uri_posts); slot++)
 		if (!uri_posts[slot].dl)
 			break;
@@ -7701,6 +7792,11 @@ void QCBUILTIN PF_uri_postfile(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	if (len == qofs_ErrorValue() || len <= 0 || len > (qofs_t)1<<30)
 	{
 		Con_Printf("uri_postfile: \"%s\" is empty or over 1 GiB\n", PR_GetStringOfs(prinst, OFS_PARM4));
+		VFS_CLOSE(file);
+		return;
+	}
+	if (PR_TrialPinned(head) || (!QC_MenuUploadPath(prinst, fallbackread) && PR_TrialPinnedFile(file)))	//Patch 3042
+	{
 		VFS_CLOSE(file);
 		return;
 	}
@@ -10105,6 +10201,13 @@ static qboolean check_source_floor_snow(extcheck_t *extcheck)
 	return (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN) && m && m->loadstate == MLS_LOADED &&
 		(m->engineflags & MDLF_SOURCEBSP);
 }
+#if defined(HAVE_CLIENT) && defined(CSQC_DAT)
+static qboolean check_mapeffects(extcheck_t *extcheck)	//FTESurf Patch 3055: the plugin makes them; without it the builtins do nothing
+{
+	(void)extcheck;
+	return CSQC_HasMapEffects();
+}
+#endif
 static qboolean check_floor_snow(extcheck_t *extcheck)	//FTESurf Patch 2848: GoldSrc's walls take it on Vulkan too
 {
 	const model_t *m = extcheck->world ? extcheck->world->worldmodel : NULL;
@@ -10302,6 +10405,9 @@ qc_extension_t QSG_Extensions[] = {
 	{"FTESURF_2D_COVERAGE", check_2d_coverage, 0,{NULL}, "setproperty(VF_RT_COVERAGE (226), 1) while a 2D render target is bound: a blend over the target adds to its alpha and an additive one leaves it, and drawsetcliparea is not mirrored there, so the target composites exactly with blendfunc gl_one gl_one_minus_src_alpha (FTESurf Patch 871)."},
 	{"FTESURF_SNOW_TIERS", check_source_floor_snow, 0,{NULL}, "Supports quarter-sized snow fields, with density intervals in glowmod.x."},
 	{"FTESURF_SNOW_LIGHTMAP", check_source_floor_lightmap, 0,{"getlight"}, "The active Source map has a floor lightmap reader. getlight(org, 3, scale) scales only lightmap hits. Unlit points fall back to ordinary getlight."},
+#ifdef CSQC_DAT
+	{"FTESURF_MAPEFFECTS", check_mapeffects, 3,{"mapfx_load", "mapfx_row", "mapfx_looks"}, "The current map's own particle systems, converted from the .pcf files in its pak: float mapfx_load() returns the number of rows (0 none, -1 no map yet), string mapfx_row(float) one of them, float mapfx_looks() queues their r_part blocks (FTESurf Patch 3055)."},
+#endif
 	{"FTESURF_SNOW_TILES", check_source_floor_snow, 0,{"snowtilecache"}, "Bounded session cache for unmarked Source floor tiles, plus CSQCRF_PVSBOX."},
 	{"FTESURF_VK_SNOW2", check_vk_snow, 0,{NULL}, "Vulkan supports the two-texel rolling roof mask in ftesurf_snow and the pressure/light grids of ftesurf_snowpatch2."},
 	{"FTESURF_VK_AURASHELL", check_vk_snow, 0,{NULL}, "Vulkan has a program for cl_inventory.qc's inline OpenGL aura shell: ftesurf_aura_shell (the body pushed out along its normals by colormod's red, ice blue at the entity's alpha). FTESurf Patch 2472."},

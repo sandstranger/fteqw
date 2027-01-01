@@ -1166,7 +1166,7 @@ static void R_SetupGL (const float eyematrix[12]/*can be null*/, const vec4_t fo
 				if (sh_config.stencilbits && Sh_StencilShadowsActive())
 					maxdist = 0;	//if we're using stencil shadows then force the maxdist to infinite to ensure the shadow volume is sealed.
 				Matrix4x4_CM_Projection_Offset(r_refdef.m_projection_std, fov_l, fov_r, fov_d, fov_u, r_refdef.mindist, maxdist, false);
-				//FTESurf Patch 1257: viewmodels keep a near plane of 1 under a farther gl_mindist (Source's zNearViewmodel, view.cpp:560)
+				//FTESurf Patch 1257: viewmodels keep a near plane of 1 under a farther gl_mindist, as Source's have one of their own
 				Matrix4x4_CM_Projection_Offset(r_refdef.m_projection_view, -fovv_x/2, fovv_x/2, -fovv_y/2, fovv_y/2, min(r_refdef.mindist, 1), maxdist, false);
 
 				r_refdef.m_projection_std[8] += r_refdef.projectionoffset[0];
@@ -1293,8 +1293,8 @@ static void R_RenderScene_Internal(void)
 		r_refdef.visskipfrom = r_visdynamic;
 		r_refdef.visskipto = cl_numvisedicts;
 	}
-	//FTESurf Patch 868: Source's water reflection without $reflectentities draws only the world
-	//(viewrender.cpp CReflectionView::Setup, :5697-5700): none of the frame's entities, and the
+	//FTESurf Patch 868: Source's water reflection without $reflectentities draws only the world:
+	//none of the frame's entities, and the
 	//plugin skips its props walk under RDF_NOENTS.
 	if (r_refdef.recurse && r_refdef.capturekind == 1)
 	{
@@ -1302,7 +1302,7 @@ static void R_RenderScene_Internal(void)
 		if (r_capturenoents)
 		{
 			r_noentsfirstvisedict = r_refdef.firstvisedict;	//R_DrawSkyroom gives it back to the 3D sky
-			r_refdef.flags |= RDF_NOENTS;	//not RDF_DISABLEPARTICLES: it also drops world decals and paint, which DrawWorld keeps
+			r_refdef.flags |= RDF_NOENTS;	//not RDF_DISABLEPARTICLES: it also drops world decals and paint, which Source keeps
 			r_refdef.firstvisedict = cl_numvisedicts;
 		}
 	}

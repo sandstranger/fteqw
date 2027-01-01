@@ -1,5 +1,1175 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3071 — surf_bossfight's bed, its trains, and the map logic behind them (server QC only: sv_entities.qc, sv_timer.qc, sv_player.qc; tools/test_source_io_order.py)
+
+**Problem.** On surf_bossfight the bed did nothing and the two trains stood still. An audit of the map's 72 outputs found three causes.
+- The bed answers only a player named `pfilter_skip_intro_no`. The map writes that name where it spawns him and sends him on to the bedroom. Arming there counted as a new attempt and cleared it (P1874), on the first spawn and after every `!r`.
+- The switch for the intro asks two filters on one use, "no? then yes" beside "yes? then no". Outputs without a delay were delivered at once, so the second undid the first. Its door lets players through, so +use went past it as well.
+- The trains are props on chains of four and five doors that let players through, run by a `logic_timer`. Doors moved on battle maps only.
+
+**Change.**
+- A reset gives back the name and class the map writes at the player's own spawn point (`SV_SpawnGives`), not none. What the intro switch makes of it stays his choice until he spawns again. Going from one box of a start to another of the same start is no new attempt for the map's names (`run_t_startmove`): the intro leads through four such boxes.
+- A `TestActivator` without a delay is judged in its turn and answers after the other outputs of that fire, as in Source's queue (`SV_TestActivator`).
+- +use finds a door that lets players through by its box, no further than what the eye's trace hit (`SV_UsePassDoor`).
+- `func_door` and `func_door_rotating` that let players through move, in P860's chains and with its entities, so clients of 0.2.26 show them. A door stays frozen when nothing on the map opens it, when it starts open, when it has an `OnClose`, `OnFullyOpen` or `OnFullyClosed`, when what it rides stays, or when anything that hangs on it, however far down, cannot follow.
+
+**Verified (2 Jan, Linux).**
+- The 0.2.26 game with this server code and the released client files, a scripted player. The bed leads through its 14 rooms onto the start, on joining and after `!r`; with the old code the player walks across it. The switch turns the intro off and on, and the choice outlives `!r` and a fall. +use in an intro room does not spoil the next `!r`.
+- The same on a dedicated server with the released client, at 10 and 300 ms and at 120 ms with 16 ms jitter, and then 2% loss with spikes of 250 ms, or bursts: 30 of 30 beds led to the start, and 4 of 4 with the intro off. Twice more the player did not move at all, his client still loading after the join.
+- The trains, in server and client, 24 samples each, against positions worked out from the map's file alone: never more than 0.3 units off. Pictures show both pass. The sky doors swing away from the player, 30 degrees after 1.5 s as the map asks, and close once he leaves; the full 75 were not waited for. The boss's pictures, holes and lightning, their reset and the end teleport already worked.
+- 52 other maps that name players at the spawn, ask filters or have such doors, old code beside new: no error, and on the 19 where `!r` found a name to clear it gives back the one held before. The nine with such doors were run again with the final code. Doors now move on surf_apollonian, surf_legends, surf_vegetables, df_poon-fragmentary_vq3 and bhop_monster_jam; of these only that they are set up was checked.
+- `tools/test_source_io_order.py` passes, its `--baseline` shows the switch undoing itself, and six deliberate faults fail. `test_timer_course.py` and `test_trigger_filters.py` do not compile, before this patch either.
+- Left as it was: the clock hands (solid props do not ride), the trains' light trails (`env_spritetrail`), and the map's "touch a surface and go back" box (`filter_momentum_surface_collision`, P892).
+- Not verified: a person playing the map, Windows.
+
+## Patch 3070 — A mouse pointer that can be seen at any resolution (cl_screen.c, keys.h, renderer.c, vid.h, gl_vidnt.c, gl_vidwayland.c, gl_vidlinuxglx.c)
+
+**Problem.** A player at 4K could not find the mouse. No pointer image is shipped, so the engine fell back to an arrow of 8x15 pixels at every resolution, black with a grey edge, on a dark menu.
+
+**Change.** The fallback is now drawn by `SCR_DrawPointer` for the size it is shown at: a white to sky blue arrow with a dark edge and a soft shadow.
+- Its height is 26 pixels at 1080p, 35 at 1440p and 52 at 4K, and at least 26 times the desktop's own scale (`vid.desktopscale`, new: Windows and Wayland). It is drawn again when the window, the scale or `cl_cursor_scale` changes.
+- `cl_cursor_scale` (0.5 to 4) is saved now.
+- Wayland: the pointer's image is in the window's buffer pixels, as elsewhere, and its surface is scaled back with a viewport, so it is sharp at 125% or 150%. The converted image and the record of a destroyed pointer were never freed.
+- X11: Xcursor wants premultiplied colours; soft edges would have had a light halo.
+- An image named by `cl_cursor`, `gfx/cursor.lmp` or the game code is used as before. Without hardware pointers the plus sign that stands in grows too.
+
+**Verified (2 Jan).**
+- The 0.2.26 game with this engine on a hidden Linux desktop, the picture taken with its pointer: 1920x1080, 2560x1440 and 3840x2160 with OpenGL, 4K at 150% with Vulkan, 1440p changed to 4K at 150% while the menu was open, and 4K through X11. Each shows the drawn size with its tip on the mouse's pixel. The 0.2.26 engine at 4K, the control, shows the old arrow.
+- `cl_cursor_scale 1.7` is in ftesurf.cfg after quitting and is 1.7 at the next start.
+- The Windows client builds. `WIN_CreateCursor` on its own under Wine gives pointers of 26 to 160 pixels with the right size, tip and colours.
+- Not verified: real Windows, several monitors with different scales there, and real hardware pointers on Linux.
+
+## Patch 3069 — Individual stages on the TAS upload board (service only: tasupd, tasplaus, tasindex)
+
+**Problem.** A stage time could not be uploaded. Main and Stage 1 both start on segment zero, and the upload board and its mirror only knew whole courses.
+
+**Change.** File, rank and serve main-stage uploads separately by leg. Check the chosen start, required gates and next start or map finish. An unsampled native finish teleport needs review. Old uploads stay on their original boards. The stage-aware mirror must precede the web service; the installer keeps stage submissions closed during its rollback window. No engine, gamecode or recording-format change.
+
+**Verified.** Offline tests exercised stage and whole-course isolation, stored rows, review, replay copies, withdrawal and installer probes. A generated fifth-stage finish went through the web form on loopback, appeared only on that stage and played back; with review enabled it waited instead. Not a live deployment.
+
+## Patch 3068 — Surf Analyser: a run shown part by part on the ramp (client QC only: cl_breakdown.qc, _cam, _draw, _card, cl_adviser.qc, cl_adviser_stats.qc, cl_describe.qc, cl_hudedit.qc, cl_main.qc, cl_raceghost.qc, cl_trail.qc; default.cfg)
+
+**Problem.** After a fail the game shows numbers that come and go. They do not say where the run was lost or where a good run was instead, and a beginner cannot use them.
+
+**Change.** When a try ends, a small tag with its key (`breakdown`, H) comes up, and nothing else (`hud_breakdown 1`, on by default). It opens a full-screen view.
+- The try is split at the reference's ramps into start, air and ramps, at most six ramps. Each part is judged only on what happened in it, with the Surf Adviser's limits.
+- A camera at the run paint's place in the frame looks at the part. The lines lie on the surface the player touched, found by a trace along the contact plane, because a ramp can be a brush entity with its visible face some units outside its clip wall. The gap is shaded by the distance to the nearest good run; both riders go at half speed.
+- `hud_breakdown_run` picks what to compare with: every ticked finish of one kind together, one run alone, or the PB. The choice is made when the try ends, so it can be made again; the try's line is kept past the trail's fade while the tag is up.
+- On a stage, a whole run is cut from where it leaves that stage's box to where it leaves the next one's.
+- Recordings and what the game sends are unchanged. The engine commit is these notes.
+
+**Verified (1 Jan, Linux, OpenGL).**
+- `tools/test_surf_breakdown.py` passes and fails on each of 23 deliberate faults. qwprogs.dat and menu.dat are byte for byte those of P3067.
+- The client of 0.2.25 with this client QC and a scripted player: fails on Medley bonus 4, finished runs there and on Hades 2 bonus 4, a fail on stage 2 of Anubis, the run changed after a fail and while the next run was on.
+- Cost: 3.3 ms once as a try ends with five good runs loaded; per frame nothing measurable.
+- Not verified: mouse and keys by hand, Vulkan, Windows. Moving pieces the server sends only to players near them can be missing in the view.
+
+## Patch 3067 — Surf Adviser: one practice tip after each ramp (client QC only: cl_adviser.qc, cl_adviser_stats.qc, cl_adviser_gap.qc, cl_compare.qc, cl_describe.qc, cl_hudedit.qc, cl_lines.qc, cl_trail.qc, cl_watch.qc; default.cfg)
+
+**Problem.** The Comparison window shows how far behind a run is, not what was done differently. On the hardest bonuses all good runs look nearly alike, so what they share is worth telling.
+
+**Change.** `hud_compare_adviser 1` (off by default) matches each ramp you rode with the same ramp in up to 8 loaded finishes of the same port and style, by place and direction, and names what cost you most.
+- Measured per ramp: launch, air gain and time, entry speed, energy lost at the board and on the ride, backturn, steadiness, exit speed and angle, ducking, and the height you will have where the reference meets the next ramp.
+- With 4 or more finishes each limit is 1.5 times their own range, never above the fixed limit and never below what one tick changes. Below 4 the fixed limits stand.
+- `hud_compare_report 1` shows the numbers, `hud_compare_gap 1` an estimate of the next gap, `compare adviser` prints the last rides.
+- Only complete finishes count: no flag but the nonce and multi-session bits. Recordings and what the game sends are unchanged. The engine commit is these notes.
+
+**Verified (1 Jan, Linux).**
+- `tools/test_surf_adviser.py` passes and fails on each of 12 deliberate faults; `tools/test_reccheck.py` passes 158 cases. qwprogs.dat and menu.dat are byte for byte those of P3066.
+- Five KSF finishes of surf_medley_fix bonus 4: the slowest, judged by the other four, gets a tip on one of six ramps. The same run changed to leave ramp 3 with 15 u/s less vertical speed is named; with fixed limits it takes 30.
+- The client of 0.2.25 with this client QC and a scripted player on the first ramp of Medley bonus 4: the tips match what it did.
+- Not verified: a person playing a whole bonus, the gap estimate in the game, Windows. On 33 staged maps with logged failures the tighter limits tell failed from passed tries no better than the fixed ones.
+
+## Patch 3066 — A run continued from a save keeps its recording on the website (server QC only: sv_lobby.qc, sv_timer.qc)
+
+**Problem.** A run continued from a save is recorded into the saved run's file, and that file's header names the saved run. The recorder keeps the id of the run in hand when the save was loaded (`rec_rec_rid`), and the finish posted that one. The website compares the two, finds another run and drops the recording: the time stands, with no replay and nothing to check. It happened whenever another recorded run was in hand at the load, after a map change or a lobby restart too. With no run in hand the finish carried no id, and the website linked it.
+
+**Change.** When a continued run's file is finished, `SV_RecOtherId` reads the id in its header. If it is another one, the finish is posted without an id (`Lobby_RunBody`), as in the case that always worked. Ordinary runs are not read and post what they posted before.
+- The saved run's id is not posted instead. Built and tried: the saved run's own stage times then showed the continued run's recording, and that id also decides other things about that run.
+- A held recording is not asked (`rec_held_metadata` is 0 everywhere).
+- Recordings dropped before stay as they are. The engine commit is these notes.
+
+**Verified (31 Dec, Linux).** A private server of 0.2.25 with a private copy of the website and one scripted player:
+- 18 finishes: ordinary ones, continued once and three times, one save finished twice, after a map change, after a lobby restart, a stage, a bonus, a bonus save with a main run in hand, left and resumed. With the game code of 0.2.25, the control, the website keeps 8 recordings and drops 10. With this change it keeps all 18, each once, and every finish is posted once. The checker passes 16 and refuses the two that were left and resumed, as it does with any such run.
+- The saved run finished or given up before the save is continued: its stage times keep showing its own recording.
+- The posts of ordinary runs have the same fields and fixed values with both. Server QC compiles without warnings.
+- The public client of 0.2.25 joins a server with this game code, moves and chats.
+
+## Patch 3065 — Letting go of duck never puts a player into a prop (mover_crouch.c, mover.h, pm_mover.c, pmove.h, cl_main.c, sv_phys.c, sv_user.c, sv_main.c, server.h, sv_moverbox.inc; pm_mover_test.c, pm_player_test.c)
+
+**Problem.** Whoever let go of duck in the air close above a prop made of triangles, a ramp or the ground in front of it for example, could end up inside it and stop dead, at any speed, until he pressed duck again. Ducking, jumping and letting go in the same tick is enough. That came with the new movement of 0.2.22: the files with the crouching and the tick are the same from there to 0.2.24. It was tried with 0.2.24. Patch 3063 makes the ground in front of a map's door solid and so brings it to the last 16 units before a door as well.
+- In the air the box grows downwards by up to 18 units when a player gets up, and the mover asks first whether there is room (`Mover_RoomToStand`, and `Crouch_StandOnFloorBelow` for a floor just below). The question goes to `PM_TestPlayerPosition`, which reads `allsolid`. For a prop made of triangles that is never set, see Patch 3064, so the answer is always yes.
+
+**Change.** Numbers 25 to 30, with the setting below.
+- `Crouch_IntoSomething`: before the box grows, a trace of no length asks whether the tall box at its new place begins inside something. If it does, and the low box he has now does not, there is no room and he stays ducked until there is, as over blocks.
+- Whoever is inside something already gets up as before, or he could be kept down there.
+- Blocks and patches set both marks together, so the answer changes only at props made of triangles. The question for room itself stays as it is.
+- **New setting `pm_crouchroom`, 1.** Recordings carry it as `crouchroom=1`, the last name in their list of settings. A recording without the name replays with 0, the answer of before, so every older one stays exact. A server with 0 writes the list as before, letter for letter. No new number.
+- `walkkeyspeed` stays with number 27 alone. The other numbers do not get it because a name comes after it; `SV_PMPinText` writes the new name by itself.
+- `SV_PMPinNames`, the names a recording must have, does not count it, and neither does the checksum of a save (`SV_PMSnapshotPin`): saves and parked runs of 0.2.24 are still accepted. A parked run that goes on here gets a new `pm` row, so its first part replays with the old answer and its second with the new one.
+- **The program that checks recordings has to be updated before the servers that make them.** An older one skips the name it does not know, replays with the old answer and says HOLD to a good run in which a player let go of duck close above such a prop.
+- A client of before on a new server predicts the old answer and is corrected.
+
+**Verified.**
+- The mover's own test has five new cases (77 checks now): letting go of duck while jumping, falling, flying over a floor and standing under a ceiling, over ground that the question for room does not see, and starting inside. Nobody is put into anything, and the way is the same as over blocks to the last bit. Without the check four of them fail.
+- tools/test_crouch_props.py in World of Surf: the same with both controls (no check, setting off), and the recorder's list: the old line unchanged, the new name last, missing is 0, nothing demands it, a save's checksum the same.
+- Surfing on surf_kitsune2 with duck let go up to six times in a play, starts inside something left out. Away from the doors, 1,254 plays: the last build with the movement before stops nobody, 0.2.24 stops 816, this one nobody. At the doors, 1,331 plays: 0, 748 and 0.
+- 8,114 free starts in front of the linked doors of 11 maps, jump and letting go in the same tick: 54 are held only in 0.2.24, 6 in both, none only here.
+- Random keys, with Patches 3063 and 3064: 14,736 plays at every way through a linked door of 11 maps. Nobody is held who was not before; 27 are held only in 0.2.24.
+- 4,320 plays on 52 maps without doors with the settings of all six numbers: 4,318 the same to the last bit; in the other two, on kz_persia, 0.2.24 puts the player into a prop.
+- 265 recordings of players, on a PC (x86-64) and on ARM: every one comes out as with 0.2.24. On ARM an old recording that contains the case passes on 0.2.24 and here, 1,867 of 1,867 ticks.
+- With real clients: a run parked on a server of 0.2.24 and continued on this one. In the first half the player was stuck after each of ten jumps, in the second after none, and the run finished.
+- Two recordings from there, on a PC. One made on this engine alone, in which the check acts ten times: PASS here. 0.2.24 says HOLD to it (132 of 1,867 states differ), and so does this engine once the name is taken out of the line, from the same tick on. The continued run, on a copy without the parked clock: PASS. Without the name in the second half it is held from there, and with the name in the first half too from the first half on. So each half needs its own answer and gets it.
+- Real clients on surf_kitsune2 at 8 places, 0 and 100 ms, 0.2.24 and this one on both sides, 24 passes for each of the four pairs. On a server of 0.2.24 the player is held in 9 of 24, with either client; on this one never. A client of 0.2.24 on this server sees one jerk of 12 to 35 units when he lets go where it expects to be stuck, and is right again after it.
+- Duck let go while going through a door, from 6 ticks before it to 16 behind, at every way that lets a ducked player through (11 maps): 13,664 plays, 144 held only in 0.2.24, none here.
+- With the setting 0, 2,880 plays away from the doors are the same to the last bit as 0.2.24.
+- Time of a tick with all three patches, 0.2.24 first, in microseconds: walking 32.5 and 32.5, hopping 29.5 and 30, standing on a prop 17.5 and 17, pressing against a wall 11.5 and 18.5.
+**Not tested.** A player's own screen. The checker refuses every run that was continued after a parked clock, before this patch as well, so the two halves of such a run were compared on a copy without that clock.
+
+## Patch 3064 — Whoever hangs on a wall by a hair gets loose (mover_tick.c, pm_mover.c, mover.h, pmovetst.c, pmove.h; pm_mover_test.c)
+
+**Problem.** A player could hang on a prop, and no key got him away. Two things came together.
+- **The question for room does not see props made of triangles.** `PM_TestPlayerPosition` asks whether a trace stays in solid all the way (`allsolid`). For such a prop a trace that begins inside says `startsolid`, never `allsolid`, at any depth. So the answer to "is there room here" is always yes, `Mover_Free`, which frees players who are inside something, asks that first and never acts, and every move from there begins in solid and goes nowhere. **Do not trust that question near such a prop**; `Mover_Clear` asks for a way out as well. A door's exit asks the same question and does not see them either. That stays as it is, because an answer that changed would change recordings.
+- Every move stops 1/32 before the thing it meets, so nobody should get there. But far out in a map a place is only known to 1/1024, and a step shorter than 1/32 can end exactly on a face.
+
+On surf_kitsune2, 102 of 7,200 walks along the ramp's foot at the doors ended like that. A second place is the jamb of a door's exit, level with the opening. Who touches it to the last bit begins the way out of the opening in solid, and that way is not taken. Patch 3063 keeps the player properly outside such a wall, so more walks met it (276 instead of 62 of 2,400 along the wall at one door of ahop_follow_freeman): the two patches belong together.
+
+**Change.** Numbers 25 to 30. After a tick that led nowhere, and only then, the mover asks why.
+- `Mover_Tick`: the place has not changed, there is room, and all six ways along the axes begin inside something. Then the player is put 1/32 to the side, along one axis if that is enough, at a place with room from where the way down is open, and the tick is made again from the old speed. If there is no such place he stays.
+- `PMMover_MakeTick`: the place has not changed and the exit of a door held him because the rest of the way began in solid. Then the same 1/32, beside the way out, and it counts only if he comes further out of the door by it.
+- Before the 26 places are tried, one trace asks for a box that is smaller by 1/32 on every side. If that begins inside something, no place 1/32 away can be free, so a player deep inside a prop costs one trace in a tick and not dozens.
+- A tick that gets the player anywhere is never made again, so nothing changes for anybody who is not stuck, and recordings replay as before. No new setting and no new number.
+- A player freed along a wall keeps his speed. The tick in which he meets a jamb or the end of a foot head on still takes it, because that tick got him somewhere; from there he starts again.
+
+**Verified.**
+- The mover's own test has a new part for this and passes (72 checks). Without the repair 4 of them fail, with only one of the six ways asked 1, and with a repair on every tick 5. A player deep inside a prop costs one question in a tick; without the first trace it was 32.
+- The tests of the door code in World of Surf (tools/test_portal_carveexit.py, _rim, _collision) pass, each with controls that must fail.
+- The stuck walks, against Patch 3063 alone: 7,200 along the ramp's foot, 3,552 along the sides of surf_kitsune2's 28 doors, 2,400 and 864 at the jambs, 700 that start on the face itself: everyone who hung goes through or walks on. Along the foot 10 of the 49 who hung there lose their speed once.
+- **Only who is stuck.** 15,912 plays with the settings of all six numbers: 2,154 differ, each of them first in a tick in which the player had not moved before. The 77,114 plays through all doors: not one tick made again. 30,719 plays on 313 maps, standing still and pressing against walls: not one; 8 plays on surf_funhouse_v1 differ, where moving things are at another time. 7,082 plays with walks and hops on 115 maps, about 1,150 to 1,230 for each number, against the engine before both patches: 4.98 million ticks and 73,238 landings the same to the last bit.
+- Time of a tick for a player who hangs, 0.2.24 first: 78 and 88 microseconds in a prop, 16 and 367 at the dearest place, where all 26 places are tried in every tick.
+- Client and server, Linux and Windows, without a new warning.
+
+**Not tested.** A player's own screen. Far out in a map the exit of a door can still put somebody into a prop made of triangles; he is freed if there is a way out within 1/32, else he stays, as before. 11 plays on bhop_canals begin in a wedge in front of a door and stay in it, with and without this patch.
+
+## Patch 3063 — A map's door no longer cuts away the ground in front of it (pmovetst.c, com_bih.c, com_bih_ts.h; tools/test_bih_triangle.py)
+
+**Problem.** While a player's box touches the plane of a linked_portal_door, the map inside the opening does not count, or the wall the door sits in would stop him. That went for both sides of the plane. On bhop_canals the ground in front of two doors is higher than the lower edge of the opening (131 to 135 at `portal_12to13`) and a little higher than the exit place, so whoever turned back through the canal sank up to 130 units into the ground and stood in front of a wall of it. On ahop_medieval a player on top of the pillar in front of `infinite_2` came out inside the pillar in front of `infinite_1`.
+
+**Change.** Numbers 25 to 30. The opening cuts away only what lies behind the plane. What stands in front of it stays solid, on the way in, for the question whether there is room at the exit, and for every trace as long as the box touches the plane. No room then moves the player towards the middle of the opening, as since Patch 3045. This patch belongs together with Patch 3064 and is not released without it. Patch 3065 belongs to it too: ground that is solid now is ground a player could be put into when he lets go of duck.
+- `PM_PortalCSG` is still the only place that forgives. Before it does, `PM_DoorFront` asks the map once more, with only that part of the box that is in front of the plane and inside the opening. That part grows or shrinks once a side of the box passes the plane or an edge of the opening, so the move is taken in stretches between those places. In each of them a second trace with the part held still covers the rest, so nothing thin is missed.
+- That part of the box is not square. A triangle of a turned prop took the box's sides along the prop's axes, so at a prop turned by 90 degrees the width and the depth of the box changed places. A player's box is square and cannot tell. For this one question (`bih_turnback`) such a triangle is turned into the map's axes first; every other trace stays as it is.
+- Rounding can leave a player's box exactly on the face of such a thing, with no gap. A trace from there begins "in solid". In the doorway he may slide along it and leave it, but come no nearer. Whether there is room at the exit is still asked strictly, or he would come out a little inside a pillar.
+- "In front" begins 6/32 before the plane, "inside" 3/64 from the edges. A door flush with its wall or up to 5/32 behind its face works as before, and so do floors and walls level with the opening's edges.
+- Where nothing stands in front, the result is the same to the last bit, so recordings with these numbers replay as before unless they touch such ground. No new setting and no new number.
+- A door more than 6/32 behind the face of its wall lets nobody out into that wall. Before, it let him out and held him there. No such door is on the maps here.
+- Portal gun openings, brush entities, numbers up to 24 and doors that face along no axis of the map (4 of 177 known, all on noneuclidean) keep the old cut.
+
+**Verified.**
+- Every way through a linked door on the maps of this PC (159), standing and ducked, walking and at two flying speeds, before against this patch with Patch 3064: 77,114 plays, 76,834 the same to the last bit. The 280 others are at 34 ways: bhop_canals, ahop_medieval, ahop_outlands, ahop_follow_freeman and surf_kitsune2. From free starts 48 differ: 11 who were held go through, 1 is held as before, 36 go through as before. The rest begins inside something solid; there, too, nobody is held who was not before.
+- 4,000 fine walks along the walls and pillars of bhop_canals and ahop_medieval: 270 stood in the exit for good, now 1.
+- **One place is a little worse.** ahop_follow_freeman, `portalDoor2` to `portalDoor1`, along the wall by a hair: 178 of 2,400 walks lose their speed once in the exit and end 10 to 13 units behind. In the same walks 62 stood there for good and now go on.
+- Traces: tools/test_bih_triangle.py. Switch off, 5 million random ones against the triangle code of before: the same to the last bit. Switch on, 501,000 at turned and tilted props: no difference from triangles turned beforehand, 8 of 219,288 from the box cut into square pieces (a touch by a hair); without the switch 28,748 and 3,941 differ.
+- The server's own movement test (`pm_selftest`) passes with this patch alone. The tests of the door code in World of Surf (tools/test_portal_*.py) belong to both patches.
+
+**Not tested.** bhop_everfast and surf_4plar (not on this PC), a player's own screen, doors turned off the map's axes with ground in front of them.
+
+**Known.** Whoever begins deep inside the ground in front of a door stays there; before, he fell through it or went on into the door. In none of the plays above does anybody get there with this patch. Before it a player could be there for a moment, so a run parked or a place saved just then can hang when it goes on here: 1 of 150 such places at `portal_10to09` of bhop_canals. A restart helps.
+
+## Patch 3062 — CMake on processors with half floats (sv_held_clock.c)
+
+**Problem.** The CMake build takes everything the building machine's processor can do. On one with half floats (AVX512-FP16, some of GitHub's machines) sv_held_clock.c refused to compile, so the same commit passed the test on one machine and failed it on the next.
+
+**Change.** The check at the top of the file also accepts what GCC reports there (FLT_EVAL_METHOD 16). It means that half floats stay half floats; ordinary floats are still computed as ordinary floats, which is what the file needs.
+
+**Verified.** The file compiled with GCC 16 for such a processor: refused before, now accepted, and the machine code is the same as with the half floats switched off. For the processors the game is built for, the machine code is the same before and after. The whole CMake build was not run on such a machine; the test on GitHub does that when it gets one.
+
+## Patch 3061 — CMake in Debug and with older compilers (plugin.c, iqm/util.h)
+
+**Problem.** After Patch 3059 the project's own CMake test on GitHub still stopped in two places that did not show on this PC. GCC 15 did not know placement `new` in iqm/util.h, which GCC 16 gets from another header. In a Debug build the server did not link: five functions of plugin.c that pass a plugin's input on to the client were in it, too.
+
+**Change.** iqm/util.h asks for `<new>` itself. The five functions are for programs with a client only, like the table that names them.
+
+**Verified.** CMake on Linux with GCC 16, all 20 targets, Release and Debug: no error (Debug was not tried in Patch 3059). GCC 15 is not on this PC; the test on GitHub shows it after the push. A client or server built with `make` stays as it was: the client keeps the five functions, an optimised server had dropped them before.
+
+## Patch 3060 — Setup scripts and links name a tag instead of an old commit (tools/dlss/setup-linux.py, setup-proton-nr.py, README.md; no engine or plugin file)
+
+**Problem.** The two DLSS setup scripts fetch three engine files from this repository by the number of one commit, and the Windows guide links the source ZIP of patch 2672. Both break when old commits and tags are no longer there.
+
+**Change.** They name the tag `patch-3060`. The scripts still check every file against its SHA-256, so a tag that points elsewhere cannot slip other bytes in. World of Surf's side of this patch takes out the off-ramp measuring tools (`tools/offramp_*`, 64 files): they hooked into the movement that left with Patch 3054 and refused every engine after patch-3053.
+
+**Verified.** The scripts' own tests (5 and 6). The six files named in them have the wanted SHA-256 at this commit. After the push both download addresses are fetched and compared.
+
+## Patch 3059 — The CMake build works again (CMakeLists.txt, engine/Makefile, plugins/Makefile, quakedef.h, sys.h, common.c, fs.c, fs_zip.c, shader.h, vk_fsr4.cpp, iwebiface.c, iqm/util.h)
+
+**Problem.** `cmake` could not build the engine: it stopped in all but a few targets. d3lm2 reported it with a fix in pull request #1. Three `make` rules also failed in a fresh checkout, because the folder they unpack into did not exist.
+
+**Change.** By d3lm2 (Jon Daniel), pull request #1, brought to today's files:
+- The file lists in CMakeLists.txt name the files that were added since (AG movement, updater, held-run files, receipt, sound decoders, LZMA, BLAKE2b, Ed25519). `pr_cmds.c` and `sv_user.c` are in the common list, for a client without a server.
+- `ctype.h` in quakedef.h; the placement operators that C++ has itself are out of iqm/util.h; the SDL2 and OpenXR rules make their folder first.
+
+Added to it:
+- `FTE_TLS` was only known to files built with `MULTITHREAD`, but pmove.h and com_bih_ts.h use it everywhere. It is defined once in sys.h, for all. (The pull request defined it again in both headers.)
+- The HL2 plugin's list names `mod_phy.c`, `img_ccraw.c` and its LZMA reader.
+- With zlib-ng in place of zlib, `fs_zip.c` took its table for the wrong type.
+- The master server and the small web server link again: they leave out the updater and two debug commands, and answer the file guard of recordings themselves.
+- `vk_fsr4.cpp` asked for Vulkan's headers even in a build without Vulkan. `iqm.cpp` could not read shader.h.
+
+Not taken from the pull request: a line in engine/Makefile that deletes the folder of ready-built libraries at every call of `make`.
+
+**Verified.**
+- CMake on Linux with GCC, all targets, with and without Vulkan's headers: before, 66 files did not compile and 4 of 20 targets were built; now all 20 are, without an error. The server that comes out of it starts and reads its settings; the client was not run.
+- `make`, as a release is built (client, server, HL2 plugin and run graphs, Linux), before and after with the same stamp: the client's and the server's 435 object files compared function by function. Two functions have other machine code, `FSZIP_UpdateKeys` (this PC has zlib-ng, so that is the fix above) and `Key_BindListCompare` (`tolower` from ctype.h). The rest is the same but for line numbers, and the two plugins but for the time they were packed.
+- Not tested: CMake with Bullet, Qt or in Debug (the project's own test on GitHub does that after the push), the SDL2 and OpenXR rules (they download), Windows and macOS. The 32-bit Windows build on GitHub fails for other reasons, as before.
+
+## Patch 3058 — Maps converted from other games: textures and light in the right places (plugins/hl2/mod_vbsp.c)
+
+**Problem.** Some maps were converted from another game: 33 of the 315 here, such as df_dfwc2021-2, df_kool_frost and df_skate12. Their walls and floors were a jumble of wrong pieces of texture, light and shadow, and curved surfaces were flat. In such a map every face is a list of triangles over points of its own (lumps 37 to 39, one primitive a face), and the game lump `pmti` holds four floats for each of these points: its place in the texture and its place in the face's light. The loader did not know `pmti`. It drew the face's rough outline and worked both places out from the texinfo's axes, which do not fit these faces.
+
+**Change.** Where a map has the record and it fits, a face is drawn from its own triangles with the record's coordinates. The website's viewer (P3057) reads them the same way.
+- Texture coordinates are used as they are. Light coordinates run from 0 to 1 over the face's samples, which start half a sample in. The half was measured: along the edges that two faces share, the light of both agrees best with it (median difference on df_dfwc2021-2 0.05 instead of 1.76, on df_dfwc2019-3 0.03 instead of 3.68).
+- Everything that looks at a face afterwards reads the mesh the loader builds: both renderers, light pages, decals, sun shadows, ray tracing, `getsurface*`. So only the plugin changes.
+- Two places do not read the mesh. The light a model takes from the floor (`LightPointLightmap`) now looks for the triangle under it on such faces. The repair of missing light samples (Patch 2162) leaves them alone, because it cannot tell where their samples lie.
+- **A map is a stranger's file.** The four lumps must lie inside the file and have whole entries. The record must be of version 0 and hold exactly 16 bytes for each point; a packed one is not unpacked unless its header names that size. A face must have one primitive, a triangle list, whose points and indices exist. All faces together may use no more points and indices than the map has. Numbers that are not numbers or far too large are replaced. What fails is drawn as before, and a record that does not fit is named in the console once.
+- A server skips the record. It used to unpack it, find no use for it and print "Unsupported gamelump".
+- No new setting. A face keeps one flat normal, so reflections and moving lamps treat a curved surface as flat, as before.
+
+**Verified.**
+- All 36 maps with the record on this PC (33 of 315 in the game's folder, 3 of 222 elsewhere): the record fits, and position, texture and light of every point are the same as in a second reading written apart from the engine. Every face with a primitive is drawn from it. No map here has primitive points without the record.
+- Other maps: built meshes (positions, texture and light coordinates, indices, directions, colours), light data and the light from the floor of the 281 maps without the record, old against new: the same bits. On the 33 the light data are the same.
+- Light from the floor on five converted maps against rays cast by a separate program: 1,469 places. 1,458 agree within half a step of 255. In 9 the ray starts inside solid rock, in one it crosses a face without light first, and one is not found by that program.
+- 20,000 damaged copies of four maps, packed and unpacked (50,336 changes to the record, its header, the lumps and faces), under the address and undefined-behaviour sanitizers: all load, the slowest in 0.14 s, no finding in the new code. What the sanitizers do name is older: two empty copies from NULL in the loader, with ordinary maps too. Each of six checks removed by hand makes the test fail.
+- Hidden client, old against new against the website's viewer: six converted maps, 26 places, the same textures and shadows as in the viewer. Vulkan on all six, OpenGL on df_kool_frost and df_dfwc2021-2 (nine places; Vulkan and OpenGL differ by more than 8 of 255 in at most 1.6 % of the pixels). A mark on such a floor or wall takes its light.
+- surf_utopia, surf_beginner and bhop_canals look as before, with one exception: in one of six runs of the new plugin on bhop_canals two props (a cabinet and a crate) were darker and the rag dolls hung in the air. The dolls do that with the old plugin too when the processor is busy (one of four such runs). The darker props were not seen in eleven runs of the old one. They get their light from `LightPointSource`, which this patch does not touch, and part of it is made against the clock while the map loads; that this is the reason was not shown.
+- The dedicated server loads df_dfwc2021-2, df_kool_frost and surf_utopia, without the "Unsupported gamelump" line. The loader alone, without a renderer: df_dfwc2021-2 takes 0.31 instead of 0.34 s, df_vp-100 0.17 instead of 0.23 s, others as before. The client takes up to 0.02 s and 33 MB more on the largest of these maps.
+- Linux and Windows build of the plugin, no new warning.
+- **Not the same as the viewer:** very bright light. On a map without HDR light the game cuts it off per colour (`hl2_ldrlight`, Patch 2883), so the wall round a torch on df_dfwc2019-3 turns yellow-green where the viewer shows orange. With `hl2_ldrlight 0` both agree.
+- Not tested: ray traced reflections on such a face (`r_raytrace 1` ran on df_kool_frost, where nothing reflects), a mark across a curved surface, playing by hand, the Windows plugin in a running game.
+
+## Patch 3056 — AG and CS 1.6: crouching, ladders, getting out of the water and tiredness written anew (pm_ag_body.h, pm_ag_tired.h new; pm_ag.c, pm_ag.h, pm_ag_world.c, sv_ccmds.c; comments in cl_pred.c, sv_user.c; tools/test_pm_ag.py, test_pm_ag_state.py, test_ag_predict_velocity.py)
+
+**Problem.** Five parts of the AG and CS 1.6 styles followed code that is not free: crouching and standing up, ladders, getting out of the water onto a bank, the tiredness after a jump in CS 1.6 and its limit for fast jumps.
+
+**Change.** They are written anew, in `pm_ag_body.h` and `pm_ag_tired.h`. The writer was given only a description of what a player notices and the names of our own functions, no code of these parts. The files went in as they came. A second reader checked every description first.
+- Everything else in `pm_ag.c` and `pm_ag_world.c` is as before: running, air control, friction, walls, steps, swimming, the clock.
+- **Where the numbers come from:** out of our own two files, each checked by running them at 10, 4 and 1 ms. None was measured in AG or CS 1.6 for this patch. The first version of CS 1.6 (Patch 1589) says its values come from public code. The first version of AG (Patch 1542) names no source for them.
+- `cs16-v1`, `ag-250-v1` and the others keep their names, because nobody's time depends on the difference below. Counted on the server on 30 December 2026, 20:45 UTC: no finished run and no recording in these styles, one saved position.
+- `pm_stepsim` names the right numbers when it refuses one (25 to 30, not 3 to 30).
+- Three tests of these styles did not compile any more: two since the movement runs in several threads, one since Patch 2972. They do again.
+
+**What is different.** Not the same bits. The new code rounds the last digit of a speed differently here and there. Where somebody touches a wall so exactly that the last digit decides, one of the two slides on and the other stops. A TAS project in these styles can end a little differently.
+
+**Verified.** Today's code against the new one, everything below in CS 1.6 and in AG at 100, 250 and 1000 ticks unless it says otherwise.
+- 60,000 made-up cases, 16.3 million ticks, both from the same start in every tick: 258 ticks differ by more than 0.002. All 258 are rounding: today's code does the same as the new one when the last digits of its start are changed (257), or the speeds before the contact agree but for the last digit (1). 11 of 12 mistakes planted on purpose were noticed; the twelfth changes nothing one could see.
+- 18,000 whole courses without starting over: 16,620 end on the same bits, 1,342 less than 0.001 apart, 38 further. All 38 begin with such a contact.
+- A real Linux server on 107 maps (93 of Half-Life with water or ladders, 14 Source maps), a player of the server's own in `cs16-v1` and `ag-250-v1`: 14,338 visits to ladders, water and other places, 2.1 million ticks, 235 times out of the water onto a bank. 10,505 visits are the same to the last digit, 3,832 less than 0.01 apart, one is further (2.8 units, boot_camp in `cs16-v1`, such a contact: today's server does the same there, by the same 2.8 units, when the tiredness is off by three or four in the last digit).
+- The same in `ag-100-v1` and `ag-1000-v1`: 5,564 visits, 5,355 the same to the last digit, 208 less than 0.01 apart, one further (2.6 units, c1a4e at 1000 ticks, falling after a ladder; today's server tips in the same tick there when the speed on a ladder is off in the last digits).
+- The first of these runs found a mistake in a description: on Half-Life maps the low and the tall box have walls of their own, and somebody whose low box is stuck stays low, even if the tall one had room. It was corrected and written again.
+- The lobbies' ARM build on 10 of these maps: 540 visits, 453 the same to the last digit, 87 less than 0.01 apart, none further. The PC and ARM print the same digits, with today's code and with the new one (20 of 20 logs each), so the game still foresees what a lobby does.
+- `test_pm_ag.py`, `test_pm_ag_state.py`, `test_ag_predict_velocity.py`, `test_sourcepractice_ground.py --ag-isolation`. Linux and Windows build (client and server), no warning in these files.
+- An older game on a newer server, and the other way round, were not tried; by the numbers above they disagree only at such a contact, and then the server is right, as always.
+- Not tested: by hand in the game, a real Windows PC.
+
+## Patch 3055 — A map's own particle effects are made when the map loads (plugins/hl2/mapfx.c, mapfx.h, mapfx_plug.c, tests/mapfx_fuzz.c new; hl2.c, plugins/Makefile, CMakeLists.txt, p_script.c, particles.h, render.h, plugin.c, pr_bgcmd.c, pr_csqc.c; game cl_emit.qc, tools/test_mapfx.py new, tools/pcf.py, release.ps1, tools/shipguard.py)
+
+**Problem.** Many Source maps bring particle effects of their own: .pcf files in the pak inside the map. `tools/pcf.py` turned them into our format on our PC, and a release carried the result, 125 files in `particles/` and a table. Those are copies of the map makers' work. A map nobody had converted showed none of its effects.
+
+**Change.** The HL2 plugin converts them on the player's PC, from the map the player has. Nothing is written to disk and nothing of a map ships any more.
+- `mapfx.c` is `tools/pcf.py` in C: the same rules, the same text. It knows nothing of the engine, so the tests can compile it alone. `mapfx_plug.c` gives it the files: the .pcf only out of the map's own pak, materials in the order in which the renderer finds them, so an effect and its picture always fit.
+- The game code asks: `mapfx_load()` converts and returns the number of rows, `mapfx_row(i)` gives them, `mapfx_looks()` hands the `r_part` blocks to the particle parser (extension `FTESURF_MAPEFFECTS`, there only when the plugin is). No cache file: the slowest map takes 66 ms.
+- **A map is a stranger's file.** Every offset, count, length and depth has a limit, and so have the text that comes out, the files opened and the bytes read. A path has to stay below `materials/` or `particles/`. Names with a quote, a backslash or a control character are refused, others reach the game code in quotes, and a block is only called by letters, digits, `_` and `-`. The blocks do not pass the console at all: they wait in memory as since Patch 1972, and the parser takes `r_part` and nothing else. The old way wrote a name as it was into a file that is executed; none of the 125 shipped files had anything in it that would have been a command.
+- Text that waits for no set survives the reset of the particle system during a map load when `r_part_keepuser` is on, like the blocks it holds. Before, a conversion that ended at the wrong moment would have been thrown away.
+- `mapfx_dump` writes what was made of the current map to `data/mapfx.txt`. `developer 1` prints counts, time and what was left out.
+- **Old and new together.** With an older engine or plugin the new game code reads the files of older releases, as before. A new engine with older game code does the same. With both new the files are never opened, so what an update leaves in a player's folder does no harm.
+
+**What looks different.**
+- Maps that were never converted have their effects now. On this PC: surf_ambiguous, surf_boreas_css, surf_hallow, surf_monolith_css.
+- surf_boreas: a burst of 500 flakes fills the snow column at the start. The map asks for it; the shipped file was older than one-shot bursts (Patch 1416).
+- Effects with a space or a dot in their name, or with none, got a block name in the old files that the particle parser most likely never matched. They have a name of ours now and are drawn if the map uses them (not compared one by one).
+- A material that the map's pak and Counter-Strike: Source lack, but another installed game has, is used now (surf_sidelines, one system nothing on the map starts).
+
+**Verified.**
+- Text against `tools/pcf.py`: 726 of 726 the same (30 maps with a .pcf on this PC, 696 different .pcf files out of maps and games), plus 91 checks with made-up files (`tools/test_mapfx.py`). Out of the running client (`mapfx_dump`) 29 of 30 maps the same; surf_sidelines is the material above.
+- 420,000 damaged files under the address and undefined-behaviour sanitizers: no finding, no hang, the slowest about 30 ms. 30,000 of them through the Windows and the Linux build of the converter: same output.
+- Hidden client, Vulkan, old against new on surf_boreas, surf_sidelines, surf_tensor2, surf_despair, surf_ferros, surf_dune, surf_ace, surf_monolith, surf_sofia and surf_doomsday: same number of emitters, same effects, rates and speeds, except surf_boreas (22 instead of 21). surf_utopia, which has none: same picture.
+- Older and newer engine, plugin and game code mixed on surf_boreas, seven ways: the right effects or none, nothing new in the console but three developer lines.
+- Time on the loading path 0 to 66 ms, peak memory within the noise.
+- Linux and Windows build (client, server, plugin), no new warning. The Windows client under Wine on surf_monolith and surf_tensor2: same text, same pictures as Linux.
+- `vid_restart`, and a switch from Vulkan to OpenGL, on surf_tensor2: converted again, the same 64 emitters, the splashes are back (three pictures).
+- Not tested: about 100 of the maps whose files used to ship (not on this PC), bhop_badges2 (not here either), a real Windows PC, a player without Counter-Strike: Source.
+
+## Patch 3054 — The old player movement is gone (pm_source.c deleted; Makefile, pm_player.c, pm_player.h, pm_player_test.c, pmove.h, cl_main.c, server.h, sv_init.c, sv_phys.c, sv_user.c, sv_ccmds.c, sv_det_new.inc, sv_moverbox.inc, tools/test_pm_ag.py, tools/test_saveload_duck.py; game sv_lobby.qc, lobby.cfg, mode_ahop.cfg, mode_bhop.cfg, tools)
+
+**Problem.** Since Patch 3046 every kind of play runs the movement written anew, numbers 25 to 30. The movement before it, numbers up to 24, was still in every program: 7,396 lines that nobody plays on any more, and they followed code that is not free.
+
+**Change.** `pm_source.c` is deleted, with everything that only served it.
+- **Playing is the same.** Not one instruction of the movement written anew, or of the collision under it, is different.
+- **`sv_newmovement` is always 1** and cannot be set. A `0` saved by hand is ignored. `pm_mover_trial` knows only 0 and 1 (the trial of numbers from 1000 on); 2, one of the two by chance, went with the old movement.
+- `sv_newahop_hold`, `pm_sourcebounce`, `pm_jumpaddrise`, `pm_jumpzoffset`, `pm_fixedges` and `pm_rampretrace` do nothing any more and say so. They stay because lobbies set them or recordings contain their values.
+- **A recording up to number 24** can be watched as before. Checking it again answers "needs the older build", in `pm_verify`, `pm_recsim` and the website's checker, never "failed".
+- **A server or a client with an old number** is refused with a sentence, in both directions. A game from 0.2.22 on plays on a server from here and the other way round, because both have 25 to 30.
+- `pm_dettest` has no lines for the old movement any more. `new25` to `new30` compare with the results recorded in Patch 3045.
+- A lobby no longer asks the website whether it knows the new ahop board: there is nothing to go back to.
+- About 60 comments that explained something by the old file say it without it.
+
+**Verified.**
+- It builds on Linux, for Windows (both programs and the HL2 plugin) and on ARM. Compared function by function with the same source built without the old movement by its former switch: in the Linux server and client only ten functions differ, those that chose, counted, reported or refused the old movement or stand around them (pm_player.c, sv_ccmds.c, sv_init.c, sv_phys.c, sv_user.c). The rest is byte for byte the same.
+- `pm_selftest` on Linux, on ARM and on Windows under Wine: 377 checks, all passed. `pm_dettest` on 8 maps on Linux: every line as before, 36 of 36 recorded results met. On ARM the same 36 numbers on 6 maps, on Windows under Wine the same 24 on 4.
+- `tools/test_newmovement_default.py` with real servers: a fresh install and a lobby start with 26 (Surf), 25 (bhop), 27 (ahop), 28 (Trick), 29 (HL2) and 30 (the rest), and still do after `sv_newmovement 0`, typed or saved by an older version.
+- Stored runs through the ARM server as the website's checker calls it: 31 finished runs with number 26 on 11 maps, all PASS, word for word the answers of the 0.2.22 server. 46 runs with older numbers: 43 answer "needs the older build", 3 are refused for a rewind they contain, none is called failed.
+- Runs made here with every number from 25 to 30, one each on a 0.2.22 server and on a server from here, by a test player in a hidden client who runs, hops, turns, crouches and finishes on zones of our own: the ten with 25, 26, 27, 28 and 30 pass both checkers. All 572 lines of both checkers' answers are the same.
+- Client and server, Linux: new with new, new with 0.2.22 and 0.2.22 with new play together. A client from here on a server that runs number 18, and a 0.2.21 client on a server from here, are each refused with a sentence.
+- `tools/test_tas_strafe.py`, `test_tas_controller.py`, `test_tas_step.py`, `test_portal_collision.py`, `test_portal_landing.py` and the engine's `test_saveload_duck.py` compiled or read the deleted file and now drive the movement written anew: all pass. The crouch test and the two portal tests also notice mistakes put in on purpose.
+- A TAS project and a practice save made with number 18, in a hidden client: the save loads, the project opens as a new one beside the old, which stays as it is, with the same words as in 0.2.22.
+- The game code: client and menu programs are byte for byte as before, the server program differs by the lobby's question alone.
+
+**Limits.**
+- **`sv_newmovement 0` is no way back** in builds from here on. Who needs the old movement needs the 0.2.22 programs. The lobbies still run those, and get a build with this patch only after real finished runs of bhop, Trick and ahop have passed the check, or when Lex says so.
+- Only Surf (26) has finished runs of real players so far. Bhop, ahop, Trick, HL2 and the rest were only tested by programs.
+- An HL2 run (29) cannot be replayed by the checker, before this patch or after it. For 29 there are `pm_dettest` and `pm_selftest` only.
+- Runs up to number 24 can be checked again only with a server kept from before this patch.
+
+## Patch 3053 — Presses, pushes, relays, control panels, look triggers, makers and sinking doors, written anew (QC sv_sixparts.qc new, sv_entities.qc, sv_gameui.qc, sv_template.qc)
+
+**Problem.** Six small places in the logic of Source maps still followed code that is not free: what an order, a hand or a shot does to a button, what a push area gives a player, when a relay passes an order on, which keys a control panel announces, how long a thing has to be looked at, and when a maker makes its next copy. So did the clock that says when a sinking bhop door has had enough of a player.
+
+**Change.** One file, sv_sixparts.qc, written anew by a writer who had only a description of what happens when. What stands around it, reading the map, moving the button, telling the recorder about a push, is ours and stayed. It is meant to be the same in every tick, because pushes and sinking doors decide about ranked runs.
+
+**Verified.** Old against new:
+- 15,090 cases in a small world of our own that runs the compiled QuakeC, 227,875 lines, the same. 37 mistakes put in on purpose were all noticed.
+- The real 0.2.22 server with the old and the new game code, a clock that only moves when the server waits, and a log of every signal, order, moved thing and the player in every tick: a test player who visits, uses, shoots and gives orders, 387 runs on 133 maps, and 74 stored runs of players on 28 maps, put back on their path tick by tick: 3,571,476 lines, the same. In the runs aimed at them: 2,469 times at a panel, 759 copies by makers, 2,478 relays, 108 looks, 81 lifts by a push, 70 returns by a sinking door.
+- 9 mistakes put in on purpose (a push 1 u/s too strong, a sinking door 0.04 s late, and so on) were noticed there too.
+
+**Limits.** No map here has an area that waits for a look, and only surf_rebel_resistance_final11's makers have a flag; these ran with entity files of our own on surf_ballzilla, ahop_coast and bhop_uncanny. No bhop map here has a sinking door: surf_japan_ptad has 14, and ran with bhop mode switched on. Nobody has played with it yet.
+
+## Patch 3052 — Doors, buttons, trains and signals of maps from Half-Life and Counter-Strike 1.6, written anew (QC sv_signal.qc, sv_slab.qc, sv_leaf.qc, sv_knob.qc, sv_wagon.qc, sv_thing.qc new, sv_goldsrc.qc)
+
+**Problem.** Patch 1655 brought these maps, and its doors, buttons and trains followed code that is not free, function by function.
+
+**Change.** Six files written anew, by writers who had only a description of what a mapper sets and what happens when, with times and distances: names, gates and timed lists (sv_signal.qc), a brush on its way (sv_slab.qc), doors (sv_leaf.qc), buttons (sv_knob.qc), trains (sv_wagon.qc), and walls, breakables, areas and the use key (sv_thing.qc). sv_goldsrc.qc reads a map's entities and hands signals on, as before; ladders, water, sprites, studio models and the knock from a door were ours and stayed. It is meant to be the same to the tick, because runs on these maps are ranked.
+
+**Verified.** Old against new in a small world of our own that runs the compiled QuakeC and moves brushes as the engine does, at 100 and 67 ticks a second; every signal with who, by, how and when, and every place and angle in every tick, to 0.001 units:
+- 1,400 scenes and runs of random doors, buttons, trains and names: the same.
+- 2,000 more random ones with odd speeds, waits, angles and corners, at both rates: 2,828,879 lines, the same.
+- The entities of all 245 maps of this format from an install of Half-Life and its mods, with somebody who touches, uses, shoots, blocks and fires at random, six times each: 3,899,523 lines, the same.
+- The last one found what the made-up scenes had missed: after a long ride a train is a little short of its goal when its time is up, and today's takes one more tick for the rest. The new one does too.
+- The whole server compiles with the same warnings as before.
+- The real 0.2.22 server with the old and the new game code and the test player of Patch 3053, on 22 maps of Half-Life and Condition Zero: 48 runs, 1,124,302 lines, the same. 4 mistakes put in on purpose (a door, a button and a train 0.05 s late, a train that skips its last tick) were noticed.
+
+**Limits.**
+- The small world is not the engine: who touches or blocks a brush is decided by a script there. The 48 runs on the real server are fewer and touch fewer kinds.
+- Not tested: a ranked map of this format, and a person playing.
+
+## Patch 3051 — How the weapon in the hands moves while walking, written anew (QC cl_weaponwalk.qc new, cl_weapon.qc)
+
+**Problem.** The swing of the weapon while walking followed code that is not free.
+
+**Change.** A file of its own, written from a description of the look: a soft swing to the side and back in a little under a second, two small dips in that time, nothing while standing, and never faster than at running speed. Only what is seen is given, so it is alike and not the same. The setting for its strength is the same.
+
+**Verified.** A program walks, runs, stops and surfs with it at 60 and 1,000 frames a second, once for ten simulated hours: every range of the description is kept, nothing jumps, it comes to rest within 0.3 seconds, and the middle stays where it was. At 10 frames a second it is at most 0.03 units or degrees off. In a hidden client that walks with a pistol, old and new side by side look alike and come to rest in the same place.
+
+## Patch 3050 — Rain, snow, explosions, fish, lightning and the glow, written anew (source_bloom_blur.glsl for OpenGL and Vulkan, r_bishaders.h; QC cl_precip.qc, cl_blast.qc, cl_shoal.qc, cl_bolts.qc new, cl_emit.qc, cl_explode.qc, cl_fish.qc, cl_fx.qc, cl_shooter.qc, cl_sprites.qc, tools/p668precip.py)
+
+**Problem.** Things one only looks at that still followed code that is not free: where rain and snow appear, how an explosion looks, how fish swim, where the arcs of a coil or a loose cable strike, which way a shooter throws its pieces, and how the glow of bright things is spread.
+
+**Change.** Written anew from descriptions of the look, by writers who were given nothing else. What reads the map, draws and cleans up is ours and stayed. Alike, not the same: single drops, sparks and fish take other ways.
+
+**Verified.** The same scenes with the old and the new files side by side: rain, snow and explosions look alike. 
+- Rain costs 0.17 to 0.31 ms a frame, before 0.27 to 0.32 ms.
+- Lightning on surf_vertigo: 380 strikes with 11.0 arcs each, before 387 with 11.0 in the same time, and alike to look at.
+- Fish on surf_summit, two clients each for two and a half minutes: as fast as before (95 % under 18 units a second, half of them resting), all level, none outside the pond. They are further apart (the next one usually 70 to 80 units away, before 17 to 26) and use the whole pond, where the old ones stayed near the middle.
+- Glow on ahop_coast and surf_lovetunnel, OpenGL and Vulkan: at the map's strength the new picture is on average less than 0.1 of 255 steps from the old one, and at four times the strength less than 0.9.
+
+## Patch 3049 — Grass, labels, catapults and light texts, written anew (plugin mod_vbsp_grass.h new, mod_vbsp.c, Makefile, tools/test_grass.py, tools/grass_cases.tsv new; QC sv_labels.qc, sv_throw.qc, cl_lighttext.qc new, sv_entities.qc, cl_sun.qc)
+
+**Problem.** Four small places followed code that is not free: where the corners of a map's detail sprites are, whether a player carries the labels a gate asks for (filter_activator_context), which velocity a trigger_catapult gives and to whom, and how a light's text of three to five numbers becomes a colour.
+
+**Change.** Each is a file of its own now, written from a description of what goes in and what comes out, with tables of examples. What stands around them, reading the map, finding the target, drawing, is ours and stayed.
+- `mod_vbsp_grass.h`: `Grass_Quads` gives the corners of a flat, a crossed and a three-sided sprite, upright or turned to the eye.
+- `sv_labels.qc`: `Label_Pass`, called by `SV_CtxFilter`.
+- `sv_throw.qc`: `Throw_Velocity` and `Throw_Allowed`, called by `SV_CatapultAim` and the catapult's touch.
+- `cl_lighttext.qc`: `Sun_LightText`, in place of `Sun_VradLight`.
+
+**Verified.** Old against new:
+- Grass: `tools/test_grass.py`, 290 cases, and all 129,074 sprites of 414 maps, no corner elsewhere.
+- Labels: 826 cases, and 184 questions asked while a map with such gates ran, the same answers.
+- Catapults: within 0.00013 u/s.
+- Light texts: 700 texts, the same colours.
+- In the game: grass on ahop_coast, surf_mesa_revo and surf_lovetunnel, OpenGL and Vulkan: the new engine's pictures differ from the old one's no more than two runs of the old engine do (grass and water move).
+
+## Patch 3048 — Explosions on maps are seen and heard again (QC cl_explode.qc, tools/test_globals.py new)
+
+**Problem.** Since Patch 2287 (12 December, version 0.1.91) no explosion that a map sets off was drawn or heard. cl_explode.qc and cl_xmas.qc both had a global `xp_n`, and fteqcc makes one variable of two. Clearing the Christmas decorations after a map loads set the count of the map's explosions to 0.
+
+**Change.** The count in cl_explode.qc is `xp_total`. `tools/test_globals.py` compares the globals of all files of a program and fails when two files share one that neither says is shared.
+
+**Verified.** A hidden client on bhop_monster_jam and surf_machine5 with the old and the new file. Before: the list of explosions was empty although the map had loaded 13, and none was drawn. After: they are drawn. `tools/test_globals.py` fails on the old files and passes on the new ones.
+
+**Limits.** Nobody has listened to the sound yet; the test clients had none.
+
+## Patch 3047 — How bright a map's lamp is at a distance, written anew (gl_lampfade.h new; gl_rlight.c, tools)
+
+**Problem.** Patch 2189 gives a map's realtime lamps (light_rt, light_rt_spot) the brightness curve their light was baked with. The two functions that made the curve's three numbers followed code that is not free. They were the last piece of that kind among the lights.
+
+**Change.** `gl_lampfade.h` is new and replaces both. Its writer had no access to our code or to any other: only a description of what goes in and what comes out, and the numbers of our test. The importer calls `LampFade_Curve` where it called the old function; nothing else changed.
+- Lamps in maps look as before. The curve is the same within 0.004 % at every distance.
+- One difference, wanted: when the 50% distance is more than about 95 % of the 0% distance, the old functions lost their digits and gave a wrong curve or none. Now it is the right one. The highest share in the 414 maps here is 75 %.
+- It lives in a header because only the importer needs it, and so that the test can compile it alone.
+
+**Verified.** New `tools/test_lampfade.py`: 313 cases (`tools/lampfade_cases.tsv`), among them the distances of real maps, limits, tiny and absurd sizes; at most 0.0036 % off, no warning as gnu89 with gcc and MinGW, no undefined behaviour.
+Linux and Windows clients build. Pictures before and after at 28 lamps of bhop_naissancee_act1ab, bhop_naissancee_act1a, ahop_plastic and ahop_suitless_sauntering, two directions each, OpenGL and Vulkan, exposure fixed: 56 views each, at most 0.3 % of the pixels off by more than 2 of 255. That is shadows and clouds that move with the clock: with the curve switched off, where the new file has no part, two runs differ as much. The curve itself is visible in 37 of the 56 views.
+`r_source_falloff 2` for the last three maps, whose lights only shine; by default the curve is for lamps that light walls. No message from the Vulkan validation layer.
+
+## Patch 3046 — The new movement is on (sv_phys.c, sv_user.c; QC: sv_resume.qc, lobby.cfg, mode_ahop.cfg, tools/tasverify.py, tools/test_newmovement_default.py new)
+
+**Problem.** Patches 3042 and 3045 brought the movement written anew, but nobody got it without typing `sv_newmovement 1`. Lex, 30 Dec 2026: switch it over as fast as possible, without the days of notice planned before.
+
+**Change.**
+- **`sv_newmovement` is 1 by default**, in the engine itself, so a fresh install, an own game and a server without a word about it run 25 to 30. lobby.cfg says 1 too. No other file has to name it.
+- **It is saved with the settings now.** Whoever sets 0 by hand for their own games keeps it over a restart. No released version had this setting, so nobody has an old value of it. It counts from the next map start on, as before.
+- **Back** goes without another program: 0 in lobby.cfg and a restart, or 0 in the console and a map change.
+- **A paused run from before** cannot go on. Its player is told why on the map, in words for somebody who hears of it there for the first time, that finished times stay and that `!discard` removes it. If the server goes back to 0, the run goes on. `run_resume_notice` stays empty.
+- **A game that is too old** (up to 0.2.21) is refused in SV_New_f as before, with a text that says what to do.
+- `tools/tasverify.py` starts its server with the movement the project was made with. It relied on the old default.
+
+**Verified.** On Linux, a server and a headless or software-drawn client in a closed box:
+- `tools/test_newmovement_default.py` with real servers: a fresh install and a lobby run Surf 26, bhop 25, ahop 27, Trick 28, HL2 29, kz 30, and Battle 30 in the lobby; 0 and a map change give 24 and 18, 1 and a map change the new numbers again; nothing changes before the map does; 0 set by hand is written and holds in the next start.
+- Paused runs in Surf, bhop and ahop, left with the old movement and met with the new one, and in Surf the other way round: the text comes on the map and after `!resume`, and the run is not lost.
+- 125 recordings through the website's own checker, which does not name the setting: the same answers as from P3045.
+- `pm_dettest`: 25 of 25 lines as from P3045 on surf_ace. On bhop_eazy seven differ, because the map starts with 25; with 0 there all 25 are the same, and P3045 with 1 gives the new ones.
+- `pm_selftest` on Linux, in the build without pm_source.c and on Windows under Wine, where surf_ace starts with 26 as well.
+- The released 0.2.21 against a switched server: refused on Surf, bhop, ahop and kz maps; with 0 it plays as before.
+
+**Limits.**
+- **A refused 0.2.21 game does not show the text.** It goes back to its title screen, and the reason stands in its console only. Whoever is on the server while it changes over may not get even that. The server cannot change it, so the release has to be out for a while before a lobby changes over (qc/tools/backend-pending.md). That this game then finds and installs the update was read in its code, not tried: there is no newer release to find yet.
+- Not run on a Windows PC or on ARM.
+
+## Patch 3045 — The new movement for ahop, with a number and a leaderboard of its own, and then for every other kind of play (mover_keys.c, mover_fly.c, mover_eye.c, pm_player.c, pm_player.h, pm_player_test.c, box_sweep.h new; mover.h, mover_crouch.c, mover_jump.c, mover_tick.c, mover_travel.c, pm_mover.c, pm_mover.h, com_bih.c, com_bih.h, com_bih_ts.h, plugins/hl2/mod_vbsp.c, mod_phy.c, com_mesh.h, gl_model.h, pmove.c, pmovetst.c, client.h, cl_input.c, cl_main.c, view.c, server.h, sv_ccmds.c, sv_main.c, Makefile, CMakeLists.txt, pm_mover_test.c, pm_mover_results.h, pm_source.c, pm_stamina.h, pmove.h, protocol.h, cl_parse.c, cl_pred.c, sv_det_new.inc, sv_held_closed_test.inc, sv_held_replay.c, sv_moverbox.inc, sv_phys.c, sv_pm_snapshot.h, .inc, sv_send.c, sv_tas_control.h, sv_tas_input.h, sv_tas_plan.inc, sv_tas_rewind.inc, sv_tas_rollout.inc, sv_user.c, pr_csqc.c, tools/pm_mover_record.py; game sh_defs.qc, sh_keycfg.qc, sh_streamfile.qc, sh_tasinput.qc, sh_tasplan.qc, sv_archive.qc, sv_archive_stream.qc, sv_lobby.qc, sv_player.qc, sv_pose.qc, sv_resume.qc, sv_saveloc.qc, sv_tasinput.qc, sv_taslegal.qc, sv_tasproject.qc, sv_timer.qc, sv_zones.qc, cl_body.qc, cl_hud.qc, cl_keys.qc, cl_lobbytime.qc, cl_raceghost.qc, cl_replay.qc, cl_results.qc, cl_scores.qc, cl_scores_native.qc, cl_spectate.qc, cl_tasinput.qc, cl_tastimeline.qc, cl_trainer.qc, cl_watch.qc, m_board.qc, m_main.qc, default.cfg, defaultuser.cfg, lobby.cfg, mode_ahop.cfg, tools/reccheck.py; website surfd/moverboard.py new, surfd.py, admin.py, sweep.py, lobbyrace.py, tasupd.py, tasindex.py, web/board.js; off by default with `sv_newmovement`)
+
+**Problem.** Patch 3042 moved Surf and bhop to the movement written anew. Ahop in Momentum Mod does things that neither has: a jump takes the movement keys away until they are pressed again, S has a short memory, the legs stay up for half a second after a jump, the sprint key counts from a new press.
+
+**Change.** `sv_newmovement 1` covers ahop maps too. The movement files are from the writers, unchanged; `mover_keys.c` is new.
+- **Number 27** (`PMSRC_NEWAHOP`, `FS_MoverAhop`), where the ruleset that is really loaded at map start is ahop, by the map's own mode or by an ahop lobby. ahop_coast is 25 in an ordinary lobby (its zone file says bhop) and 27 in an ahop lobby.
+- **Five rules, only for ahop:** keys are dropped at a jump from 50 u/s on, S is remembered for 2 ticks, legs up for 510 ms, sprint needs a new press, and the grip of the tick before counts in the air. For every other kind of play they are 0.
+- **Six values more in the state of a player**, packed into two: `mvkeys` and `mvlegs`. They go through prediction, recordings, the check of a run, practice saves, rewind, TAS projects and waiting runs. A new map, a respawn and other kinds of play have 0, and nothing is sent or written for them. Old data without them reads as 0.
+- **What helps outside a tick** (TAS help, strafe bar) asks which keys count, on a copy (`PMMover_KeysThatAct`). The key display shows what is pressed.
+- **Everybody who stands still is brought down onto the floor**, in Surf and bhop too. They keep their numbers: neither was on any server.
+- **A leaderboard of its own.** Old and new ahop times are never on one board. The movement number that made the run decides (surfd/moverboard.py), not a date and not a hand. Until the first run with number 27 arrives nothing changes; with it the old times step aside to "WOS, before the new ahop". TAS uploads are kept apart the same way, and so are a player's own recordings on their PC (marked "old ahop", without a place). **Only ahop is split.** Surf, bhop, the Trick maps and every kind of play with number 30 keep one board for old and new times: 25, 26, 28, 29 and 30 are filed exactly like the numbers before them. The game (`FS_MoverAhop`) and the website (`AHOP_NEW`) both name 27 alone, and test_moverboard fails if that changes.
+- **A lobby goes back by itself while the website has no such board.** The website says in each answer to the lobby's report whether it has it ("ok ahop-27"). If not, the lobby sets `sv_newahop_hold` and starts the map again with today's movement; if a run is sent all the same, the old website refuses it instead of mixing it in, and its recording stays with the lobby.
+
+**Then the rest of the game**, each part a commit of its own:
+- **Free flight** (`Mover_Fly`): practice noclip, flying watchers and the flying kind, wherever the number is new. A crouch that was under way goes on by its own clock, nobody is still on a ladder after flying.
+- **The height of the eye** (`Mover_Eye`): after every tick, at the end of a command and on the client between two.
+- **TAS help and the floor question of the client** (`CSQC_PredictGroundInfo`) ask the new files (`PMMover_Foresee`, `PMMover_GroundEnt`).
+- **28, the three Trick maps** (`PMSRC_NEWTRICK`): bhop's rules with their own settings and a landing that keeps the boost of a wedge. They keep their board, see the wedges below.
+- **29, both HL2 profiles** (`PMSRC_NEWHL2`): a plain landing, no help at edges, a jump that pushes. Never ranked, not replayed, both as before.
+- **30, everything else** (`PMSRC_NEWREST`): climb, kz, climb-16, rj, sj, conc, df, Battle, Bomb and Source maps without a mode. The rules come from the settings alone. It is bhop's movement with the ordinary 3,500 u/s on each axis. Old and new times share one board.
+- With `sv_newmovement 1` a map of ours no longer runs the old movement, except ahop while a lobby holds it back. GoldSrc movement (pm_ag.c) is not part of this. A run that waits is told about the change day in every mode.
+- **The command loop is a file of its own** (`pm_player.c`, `.h`, `_test.c`): the clock of the ticks, the stored state, the player's box, what other code asks about a command (the HUD, the TAS help, the crash sound), the self-tests. `pm_source.c` holds only the old tick. `make OLDMOVER=0` builds without it; such a build knows 25 to 30 only and refuses older recordings and servers with a message. A normal build contains both. `pm_fixrampbugs` stays 2 for every new number except 29, which has 0 as HL2 always had, and `pm_selftest` fails if not.
+- **The player's box sweep against map brushes** is a file of our own (`box_sweep.h`), called by `com_bih.c`. Numbers 18 and above get the same answers as before, to the bit. Numbers below 18 get the answers of 18, so **recordings with a number below 18 no longer replay exactly** (56 of 85 differ). `pm_verify`, `pm_recsim` and the website's checker say "needs the older build" for them, never "wrong", and a verdict a run already has stays. Watching such a run works as before: its places come from the recording, nothing is stepped anew. Patch 3044 (8938d4bab) is the last build that replays every number exactly.
+- Two switches of the old sweep (`bih_phypick`, `bih_vbspgeopick`) that changed nothing any more are gone, and `pm_dettest`'s picktrace line no longer counts a changed pick; its hash is the same. In the map loader (`mod_vbsp.c`, `mod_phy.c`) only comments and the names of eight constants changed, the machine code is the same.
+
+**Coming out of a map's door without room** (linked_portal_door, `PM_DoorExitRoom`), numbers 25 to 30 only. At one door of surf_kitsune (stage 7 to 8) a solid brush hangs in front of the upper 40 u of the opening. Since number 22 a door cuts only the map and no longer the brush entities around it, so whoever came through with the head in that part hung there for good, with today's 24 too. Now the player is moved in the plane of the opening, the middle of the box straight towards the middle of the opening, only until the box fits, where the tick ends. The speed stays. This is what Momentum does.
+- The server now looks at what stands behind a door the player can reach (`AddDoorExitsToPmove`); before, it saw it only with the next command. The client leaves out near a door what the server does not list (Patch 2972), so it now asks the same question (`PM_DoorExitBox`).
+- With room nothing changes. If not even the middle of the opening has room, the door stops the player as before. 18 to 24 are untouched, so this place still catches players until the new movement is on.
+
+**The walk key of the new ahop** (`+walk`, `pm_walkkeyspeed`), as Momentum has it: while it is held the top speed is 150 u/s instead of 190, so the push at a jump is 75 instead of 95 and the keys pull less in the air. It needs no new press. It does not act while the sprint does, nor on a floor while going down or crouched. Who was first goes on: a sprint pressed while walking is used up and needs a new press; both in one tick is the sprint.
+- `pm_walkkeyspeed` is a share of sv_maxspeed, set in mode_ahop.cfg (0.789473684); 0 means no such key. It is one of the settings a recording carries, for 27 only. A client sends the key only where the server names the setting, and a recording, a TAS row and the key display have a fourth bit for it (8), in 27 only. Everywhere else the bytes are as before.
+- One value more in the state, in `mvkeys` (1024); it goes where the sprint's value goes.
+- `pmove_topspeed` tells the game code the top speed the player has now, so that the strafe help is right while walking or sprinting.
+- No key is set by default: the row "Slow walk (ahop)" stands under Movement in the settings.
+
+**With `sv_newmovement 0` nothing changes for anybody who plays.** Only the replay of recordings below number 18 does, see above.
+
+**Verified.**
+- *Setting at 0:* the older lines of `pm_dettest` are the same as from the P3042 build on six maps. Real recordings run step by step through both builds give equal rows (surf_kitsune, bhop_g3, ahop_rainbow and others), with today's movement and with 25 and 26.
+- *The new movement itself:* 59 key sequences of `pm_selftest` and three lines of `pm_dettest` hold on six maps, and are the same from the Windows program.
+- *Against the writers' files alone:* 167,071 steps of ahop inputs. With the engine's own answers about the map, every value is the same to the last bit. With a map rebuilt by the test bench 188 steps differ, all at a brush edge, in the ramp entity or at a start inside a brush; none for another reason.
+- *Recordings:* 11 of 11 runs recorded with 60 and 150 ms of delay pass `pm_verify` as an exact replay, and `reccheck.py` finds no fault.
+- *Delay with a drawn client that predicts:* no more corrections than with today's movement, in ahop, bhop and Surf.
+- *Saves:* a practice save in the air with the legs up and a dropped key, rewind and a TAS project come back exactly. A waiting run goes on only on the movement that made it, in all four combinations; the player is told, and nothing is lost.
+- *Leaderboard:* a lobby with today's website goes back to today's ahop once and says so; with the new website it stays on 27. Tests: test_moverboard, test_tasupd (463), test_tasindex (106), test_surfd_deploy, test_board, test_boardarchive, test_web_frontend.
+- *Old client, new server:* refused with a message on an ahop map, and only there.
+- *28, 29, 30 against today's game:* the recorded key inputs of the test bench, most of them single ticks right at a limit, with the old and the new number: 91,236, 124,324 and 158,103 plays, average flat speed -0.035%, -0.017% and -0.037%. 483, 1,954 and 2,366 of them end more than 1 u apart. Nearly all start inside a wall or floor, are brought down onto the floor, land on a slope where the new movement follows Momentum, or let the crouch key go before the box is low. Not explained: 12, 19 and 16, at the edge of a pool, up to 2 u above a sloping floor, and single ones. 52 real recordings of Surf, bhop and ahop with the settings of the Trick maps: 334,118 ticks, none in another state, average flat speed after a second -0.004%.
+- *The wedges of the Trick maps:* 13,433 made-up runs over 248 slopes. 13,317 end within 1 u of today, 54 further than 8 u. The average launch speed is -0.027% off (standard error 0.013), and nearly all of that comes from about five runs on one slope, touched with not a hair of room before it; without that slope it is 0.000% (0.002). Left are landings on a slope, where the new movement follows Momentum, and the upper edge of a slope. The survey was then done again with every start shifted at random: 11,891 launches, average +0.0012% (standard error 0.0055). That is within the 0.02% a shared board allows, so the board stays shared. No real recording of these three maps was at hand.
+- *The command loop and the box sweep:* the same inputs give the same files to the byte before and after, in numbers 18 and 24 to 30. A build without pm_source.c runs 25 to 30 and refuses the rest with the message.
+- *The doors:* 40 runs through the door of surf_kitsune played in Momentum too: the 36 that pass there end within 0.013 u of it, and of the other four ours pass none either. Every door of surf_kitsune and surf_kitsune2 at every height, standing and crouched: 24 hangs at 11 heights of that one door, 26 at none, with one and with three ticks in a command, and no door costs more speed than with 24 (two heights at the loop door of surf_kitsune2 aside, where the made-up start is inside a brush). A drawn client with 60 ms of delay goes through ten times without a correction. Five runs recorded that way with the passage in them pass `pm_verify`. Real recordings of 67 maps, 2,547 teleports replayed: hangs only at this door, one of 155 with 24 and with 26 before this rule, none with it.
+- *Free flight:* 400 random flights out of every posture, 25 to 30 against 24: at most 0.001 u apart. 400 more with noclip switched on and off at a ladder and in water: nobody stays on a ladder or on the floor, at most 0.003 u apart; 11 end the flight inside a wall, where today hangs and the new movement frees the player.
+- *Recordings below 18:* 29 runs on eight maps. What passed with 18 or more still passes; what passed below 18 now says "needs the older build".
+- *The walk key:* its order with sprint, crouch and jump step by step in the game; jump and pull of the keys in the air at 190, 150 and 320; four recordings with 60 and 150 ms of delay and random keys pass `pm_verify`; rewind and a TAS project with the key held come back to the same state.
+
+**Limits.** Not released, and the switch is off everywhere. Not run on a Windows PC or on ARM. `mover.h` and `pm_stamina.h` carry the GPL note like the other files of the new movement. The website must be changed before a lobby (qc/tools/backend-pending.md).
+
+## Patch 3044 — The looks of Source materials, from three new files (shaders emissive, lightmapped, transition, vertexlit, refract, refractflat, uwoverlay, unlitreflect, water, waterbudget and the ray tracer; new sys/surf_surfaces.h, surf_layers.h, surf_water.h, tools/surf_shader_text.py)
+
+**Change.** Several steps of the material shaders closely followed Valve's published shader files: the glowing signs, the blur behind glass and under water, the ripples and the flow of water, its fog and shore, the reflection's colour, the edge between two ground layers, the picture laid on from three sides and the light of bumped walls. They are now functions in three files, written from descriptions of the wanted picture, by a separate writer that was given nothing else. Two of the files are WOS-Next's, unchanged. The Vulkan shaders include them, the OpenGL shaders and the ray tracer carry copies. How the materials are read, what is passed to the functions and everything else in the shaders is as before.
+
+**For players.** The same picture on walls, ground, signs and models. Small differences:
+- Moving ripples (`$scroll1`) have other wave shapes: the broad layer is 3.2 times as long as the picture says, not 7, and the middle one 1.7 times, not 2.2.
+- Shallow water is up to 5% denser.
+- Blurred glass and the view under water blur with another pattern. The tint of blurred glass no longer colours the first layer of fog behind it.
+- A reflection with `$envmapsaturation` below 1 turns grey with today's brightness shares (BT.709): green parts brighter, red and blue parts darker.
+- Water in the cheap mode always mirrors at least 2%, as real water does.
+
+**For the next change.** Change the functions in `sys/surf_*.h`, run `tools/surf_shader_text.py`, then regenerate `mat_vmt_progs.h`, `r_vmtvulkan.h` and the ray tracer's entry in `r_bishaders.h`. In the copies each function has a guard, because `Shader_BeginPermutation` puts the ray tracer's text in front of a material's. The blur of glass needs GLSL 130: an OpenGL driver below that shows it sharp.
+
+**Verified.** New `tools/test_surf_shader_text.py`: the 12 copies are equal and guarded, known values, the three files compile. `test_vk_source_lightmap.py` follows the new text. The 51 engine tests about shaders, maps and materials give the same results as before (32 pass; 19 fail on the old tree too, for missing arguments or old anchors). OpenGL: 16,002 variants of the shaders, each switch alone and random mixes, and 9,002 with the ray tracer in front; every one that compiled before compiles now. The 28 Vulkan programs pass spirv-val. Linux client and plugin build with the same warnings; the Windows client and plugin build. Pictures of the old and the new build from the same 55 places on seven maps (surf_elysium5, surf_demise, surf_board_this_fix, surf_affliction, surf_tensor2, surf_boreas, bhop_uncanny), OpenGL and Vulkan, exposure fixed, bloom off, Vulkan with the validation layer: no message, no shader error, and what differs is moving water, glass, smoke and scrolling signs. The same with `r_raytrace 1` at six places. Speed on Vulkan at 4K with 4x antialiasing, six views, an RTX 2080 SUPER: between 0.3% faster and 3% slower, with 4 to 11% between two runs of the same build.
+
+**Limits.** Not run on Windows, AMD or Intel. Speed was not measured on OpenGL, and the picture under water was compiled but not compared by eye.
+
+## Patch 3042 — The player movement written anew, beside the old one, with a switch (mover.h, mover_*.c, pm_mover.c, pm_mover.h, pm_mover_test.c, pm_mover_results.h, sv_det_new.inc, tools/pm_mover_record.py new; pm_source.c, pmove.h, pr_bgcmd.c, pr_q1qvm.c, cl_receipt.c, cl_main.c, server.h, sv_phys.c, sv_init.c, sv_user.c, sv_ccmds.c, sv_moverbox.inc, sv_pm_snapshot.inc, sv_tas_plan.inc; game sv_timer.qc, sv_tasshare.qc, sh_tasdirectory.qc, cl_tasupload.qc, sh_defs.qc, cl_hud.qc, sv_main.qc, sv_resume.qc, sv_saveloc.qc, sv_tasproject.qc, sv_monolith.qc, lobby.cfg, mode_bhop.cfg, tools/reccheck.py, tools/tasplaus.py, surfd/sweep.py; `sv_newmovement` and `pm_mover_trial`, both off by default)
+
+**Problem.** The movement for Source maps is to be replaced by one written from descriptions and measurements alone, by sessions that were never shown the old code. Lex, 30 Dec: it shall match Momentum Mod itself, one to one. Before any switch both have to run in one build, so that they can be measured and played one against the other.
+
+**Change.** The eight `mover_*.c` files and `mover.h` are the new movement, copied unchanged. They know nothing of the engine. `pm_mover.c` stands between: it turns the map's settings into rules, a command and the triggers into input and the stored player into a state and back, answers the questions about the map with the engine's own traces, and tells touches, boards, the crash sound and the TAS notes what happened.
+- **`pm_mover_trial`** (server, never saved, read when a map starts): 0 today's movement, 1 the new one, 2 one of the two by chance, told when the map ends.
+- **Numbers.** A trial runs as 1000 plus today's mover number for the same map (1018, 1024), sent to the clients, so both sides predict with the same movement. A client without the mark is refused with a message. A recording of the old movement on such a map carries 2000 plus its number.
+- **Slopes, on purpose not as today.** A landing on a slope counts no gravity that is not due yet: 1 to 3 u/s less downhill. In Surf (1024) a touch on an uphill slope in flight costs speed. In Surf and ahop nobody lands on a slope that would throw him up faster than 140 u/s. In ahop a landing on a gentler uphill slope keeps the speed.
+- **A trial never counts and never leaves the PC.** On such a map no game code reaches the web, no run is signed or queued, `*ruleset` stays "not locked", local bests are left alone, a TAS file with such a number is refused before anything is asked for, and pm_verify and reccheck.py refuse the number.
+- **Did a changed gravity matter?** The new movement answers with a second tick on a copy with the usual gravity.
+- **Checks.** `pm_selftest` also runs 52 fixed key sequences through the new movement in a small world of its own (floor, stairs, ramp, seam, hills, ladder, water, crouch, slides, booster, door, tired legs) and compares every tick with a recorded result; `pm_dettest` has two more lines, new1018 and new1024, on the loaded map. Both do so whatever the setting says. `tools/pm_mover_record.py` writes all recorded values from the logs of `pm_selftest record` and `pm_dettest`.
+- pm_moverbox, pm_recsim and pm_stepsim take the trial numbers. pm_selftest sets its own keys in the water jump check: it used to run with those of the last command.
+
+**For real: `sv_newmovement` (server, never saved, read when a map starts, 0 by default).** 1 runs Surf and bhop maps with the new movement. Such runs count, are recorded, checked and predicted like any other. A lobby goes over and back with it, without a release.
+- **Two numbers.** 25 is bhop, 26 is Surf (`PMSRC_NEWBHOP`, `PMSRC_NEWSURF`). Both are higher than every old number, so the tests for "this number or higher" that are about collisions, doors and props hold. The few that mean "Surf rules" ask for the kind of play instead (`PMSRC_PLAY`; `FS_MoverSurf` in the game). One bhop number serves the maps that had 18, 19 (scaled props) and 23 (linked doors): those rules do nothing on a map without such things.
+- **Who gets them** (`SV_NewMoverFor`): Surf where the old movement has 24, so not Trick Surf and not a map listed for Battle or Bomb; bhop where the map's own mode is bhop or bhop-hl1, with Source physics and no movement profile. Climb, KZ, conc, defrag, ahop, HL2, CS 1.6 and maps without a mode stay on the old movement.
+- **The speed cap in bhop** is Momentum's 100,000 on each axis with number 25 (`SV_NewBhopSpeedCap`); the old movement keeps 3,500. A cap named by `cfg/maps`, the zone file or the player's map settings stands. Five maps have one, the same as in Momentum: bhop_icetrap, bhop_sandtrap, bhop_sandtrap2 and bhop_sandtrap3 10,000, bhop_restricted 5,000.
+- **A client that does not know the number** is sent away with a message and leaves by itself with one, whichever side is the older.
+- **Runs that wait** (`sv_resume.qc`): the slot names its movement. On the other one the player is told, the run is refused and kept, and goes on once the server is back on its movement. `run_resume_notice "yyyymmdd"` in lobby.cfg tells players with a waiting run, once a visit, until which day they can finish it.
+- **Practice saves** from the other movement open with position and speed only, as practice, with a message. The file stays as it is.
+- **TAS projects** from the other movement open as a new project, `<name>-new`, with a warning; the old file is not touched. On a server that went back the copy is `<name>-old`.
+- **surf_monolith, bonus 4** (`sv_monolith.qc`): the start pad's correction for two losses of the old movement (Patch 2454) is left out on the new one, which does not have them. The launch rises 139 units with either (KSF 140); with the correction the new one rose 157.
+- **Checkers.** `reccheck.py` takes 17 to 26. `tasplaus.py` holds a TAS upload on number 25 past 100,000 instead of 3,500. `sweep.py`: `SURFD_VERIFIER_OLD` names a second server program that judges recordings with a number up to 24, so the old code can leave the game one day; empty means one program for all, which is right as long as the build has both.
+
+**With both settings at 0 nothing changes.** The older checks of pm_selftest and pm_dettest print the same lines on six maps as an unchanged build of main, and the web requests are the same bytes.
+
+**Verified (30 Dec, Linux, Windows builds under Wine).** The new checks pass on both, with the same values, on six maps; three deliberate mistakes in a private copy (0.01% at a face, 0.01 u/s at a jump, 0.1% at a crouch) make each of them fail. Linux and Windows agree to the last bit in 215,600 ticks of landings, walking and mixed keys in Surf, bhop and ahop, in both movements. 32 moving players on the ramps of surf_beyond2: 2,311 us a server tick, 2,442 with today's movement. 273 recordings of real play, new against today: average flat speed after a second -0.004% in Surf (251 runs), -0.005% in bhop (15 runs, without two that hang at a wall of bhop_canals today; with them +0.089%). The game was started with both movements without a window and changed between them with the keys' commands.
+
+**Verified, the switch (30 Dec).** Real play on 23 maps, 234 step files (744,850 steps) give the same bytes with 26 and 25 as the tried build gave with 1024 and 1018. 104 old runs with 15 different mover numbers from the lobbies' backup: a build of main from before this patch and this one give the same verdicts and the same free replays, with the switch off and on. Linux and Windows (Wine) agree in 65,037 steps with the new numbers, pm_selftest and pm_dettest pass on both. Client and server of different ages in one closed network: both messages, and with the switch off the old client plays on. Waiting runs, saves and TAS projects went over and back on a Surf and a bhop map in the headless client. Bhop at 10,310, 18,684, 50,510 and 95,735 u/s: hosted, and the last two also over the network, recorded without a cut, reccheck without a fault, pm_verify passes, the replay opens. All six linked doors of bhop_canals, walking and jumping, lead along the same path with both.
+
+**Above 32,768 u/s** a practice save, a rewind and a save sync refuse the row (`sv_moveprep.qc`, `sv_player.qc`, `sv_savesync.qc`), and the shown body of another player counts at most 32,767 (`sv_pose.qc`). Clients without the wide velocity extension see at most 4,096. Runs do not depend on any of it.
+
+**Limits.** Not released, and the switch is off everywhere. Not run on a Windows PC or on ARM. One real ahop recording, none of Trick or HL2; ladders and water rest on made-up inputs. Surf on the Battle and Bomb Surf maps has number 1018 and lands as in bhop, because nothing in the number or the stored settings tells the two apart. A water-jump time set by game code is unknown to the new movement; the player's box must be square and centred; `pm_snaptoground` and `pm_groundquadrants` act as one switch and `pm_fixedges` does nothing.
+
+## Patch 3043 — The host of a local game may share TAS projects again (server QC only: sv_tasshare.qc, sv_tasoptimize.qc)
+
+**Problem.** `tas project share` and `tas project open` told the player who hosts the game "host this game locally first". The check looked for the address `loopback`, but the engine names the hosting player `QLoopBack` (NET_BaseAdrToString), so only a client that joined over 127.0.0.1 got through. The optimiser's preview had the same wrong name: with `tas_viz_rate` above 4 the host got the slower byte rate meant for remote players.
+
+**Change.** Both places compare with `qloopback`, in lower case. The two 127.0.0.1 forms still count for sharing. The engine commit is these notes.
+
+**Verified (29 Dec, Linux).** The real client hosting surf_beyond2 on a hidden desktop: refused before, let through now; a second client that joined over another address is refused before and after. A real upload was not made. A search with `tas_viz_rate 1000`, 23 seconds from the same start: 428 preview lines before, 664 now at 60 fps and 727 at 25 fps, nobody dropped. With the default rate of 4 nothing changes. Server QC compiles without warnings.
+
+## Patch 3041 — The input log names the mice of a Linux PC (engine in_generic.c; game tools/hidcheck.py)
+
+**Problem.** On Windows the input log names each mouse by its model. Wayland and X11 hand over one merged pointer, and Wine shows a virtual mouse of its own (`VID_845E`), so a log from Linux never said what kind of mouse was used.
+
+**Change.** `IN_JournalBegin_f` writes one more header line beside the `dev` table: `kmice 0003:046D:C08B,0005:046D:B034`, the bus, vendor and product of every device in `/proc/bus/input/devices` with relative X and Y motion and keys, sorted, each once, 16 at most; `none` without one, `?` when the list cannot be read. Under Wine the same file is read through Wine's own path to it. A Windows PC writes nothing new.
+- The model only: no name, serial number or port. It says what is plugged in, not which one moved.
+- `hidcheck.py` knows the line. An older one notes an unknown header key and nothing else.
+
+**Verified (29 Dec, Linux).** The built Linux client on a hidden desktop writes the line and both checkers read the log. The function alone gives the same three models natively, under Wine and under two Protons, 0.1 to 0.3 ms a call; odd, long, cut and missing lists pass under the address sanitizer. The Windows client builds; it was not run on a Windows PC. test_hidcheck 1764 checks, its stops, cmdjoin and kmice suites and test_rcptcheck pass.
+
+## Patch 3040 — The light of lamps on models, from two new files (plugin mod_vbsp.c, mod_hl2.c, mat_vmt.c, glsl/vmt/vertexlit.glsl, new vbsp_model_lamps.h; engine vmt/vertexlit.glsl, ftesurf_raytrace.glsl, render.h, new sys/model_lamps.h)
+
+**Change.** How the lamps of a Source map and its stored ambient light fall on a model stood in several places: the plugin, the OpenGL shader, the Vulkan shader and the ray tracer. It is now in two files. `plugins/hl2/vbsp_model_lamps.h` (C) says how much of a lamp arrives at a point, keeps the four strongest, puts the rest into the six sides of the ambient light and mixes the stored samples. `engine/shaders/vulkan/sys/model_lamps.h` (GLSL) lights a surface with the result. Both files were written from a description of measured behaviour. `mod_vbsp.c` goes through the lamps of the map as before (light bits, styles, visibility, one line of sight per lamp that gives light) and asks the first file.
+
+**For players.** The same picture almost everywhere. What changes:
+- A lamp whose three distance numbers give a sum not above 0 is dark. It was practically white. 111 lamps on 32 of 1,340 installed map files can never get above 0.
+- A part of a model that lies outside a cone, or behind a glowing face, gets nothing from that lamp. It used to get a rest of it. For most cones that was a faint trace, seen only close to a strong lamp. Cones with a power below 1 gave more: 1% of the lamp at a power of 0.5, 10% at 0.25, 16% at 0.2. Of the 216 surf, bhop and similar maps compared, three have such cones: bhop_canals (30, down to 0.2), ahop_coast (5) and ahop_follow_freeman (1). On bhop_canals a crate and a pallet that stand together get darker on their shaded sides, the crate's from about 21 to 13 of 255. By the numbers no prop of the other two maps changes by more than 2 levels.
+- Models lit by the six sides alone (the held weapon, and all models with `r_srclight 0`): cones without a width between their edges, or with a power below 1, light them as they light other models. The first kind was brighter before, the second dimmer.
+- OpenGL: corners without a tangent, next paragraph.
+
+**Corners without a tangent (OpenGL).** Some models have corners without a usable tangent. With a normal map such a corner was black under this light in OpenGL, and the new shader text would have made it far too bright. `VMT_UnbumpedFrame` (Patch 1843) now repairs the frame for these models too, in the vertex stage and only where the lamps light them (`e_srclight[0].w`); usable frames stay as they are. OpenGL then shows what Vulkan shows. 29% of the model files of the installed games have such a corner; how many of them have a normal map was not counted.
+
+**Kept.** The point of the model at which its light is taken, the sun rule, the fill light's place in the sum, exposure, the caches, and the layout of the 22 entries (`entity_t::srclight`). `r_srclight`, `r_worldlights`, `hl2_lt_blend` and `hl2_lightprobe` work as before.
+
+**Strata's fill light, where the plugin bakes it.** That is not the default: the renderer draws these lights itself, from the map's entities, unless it is OpenGL below 3.3, `r_gl_rt_fill` is 0 or the map's lamps are off. The baked fill does not fade with distance. It never did, and `hl2_lt_strata_fill` was tuned that way, so `VBSP_LoadStrataFill` keeps only the constant distance number of these lights and sets the other two to 0. Two of them (bhop_naissancee_act1ab) are cones without a width between their edges; the loader raises the inner edge by 0.0001, which keeps their edge hard. Only bhop_naissancee_act1a and act1ab have fill lights among the installed maps, all with a constant above 0. The map's own lamps are not touched by this.
+
+**For the next change.** OpenGL shaders are not given `sys/` files, so `vertexlit.glsl` and `ftesurf_raytrace.glsl` carry the text of `sys/model_lamps.h` between two marker lines. Change `sys/model_lamps.h`, copy it to both, then regenerate `mat_vmt_progs.h`, `r_vmtvulkan.h` and the ray tracer's entry in `r_bishaders.h`.
+
+**Verified.** New `tools/test_model_lamps.py`: the three copies are equal, the C file compiles as gnu89 without a warning (gcc and MinGW), known values, the fill light as the loader takes it, and C and shader give the same light for a million random lamps and 200,000 ambient cases (at most 0.034% apart). `test_vbsp_lightwalls.py` follows the new names (one of its anchors had been stale already) and `test_vertexlit_tangent_frame.py` the new call. Linux client and plugin and the Windows plugin build with the same warnings as before. Every variant of the OpenGL shader and the ray tracer that compiled before compiles now, and the Vulkan programs pass spirv-val. The light of both builds worked out up to the screen level for the lamps of 1,045 installed map files, 60 places a map close to the lamps, walls ignored: more than 2 levels apart at 1.1% of the places (0.2% on surf, bhop and similar maps), and all of it is the first three points above; with those set aside no more than 0.01%. Filling the light of one model is 6 to 10% faster on four maps, with the same number of traces. Pictures of the old and the new build from the same places, Vulkan and OpenGL, exposure fixed: plates at 28 places each on surf_fiellu2, bhop_zeus, surf_gigapede2 and sj_mom_training, about 8,270 tiles a renderer, largest difference 1 level, typical 0; six test rooms with cones, normal maps and half-Lambert, 3,552 tiles a renderer, 0 but for the corners without a tangent. With `r_srclight 0` 2,960 tiles on the same maps, OpenGL: 1 level. Real props and the held gun and knife on bhop_canals and surf_dune, both renderers, at the places where the numbers change most: the crate and pallet above get darker; gun and knife get brighter on bhop_canals (median 14 to 17, 20 to 27) and a little darker at one of surf_dune's three places (15 to 12); nothing turns black. The traced picture (`r_raytrace 1` with fog and lamps, OpenGL, five views on two maps) is the same too, while its lamps change 12 to 51% of the picture. What else differs in the wide views is moving water, late loading and fading text.
+
+**Limits.** Not run on Windows, AMD or Intel.
+
+## Patch 3039 — Christmas ends early (game QC only: new sh_xmasseason.qc; cl_winter.qc, m_home.qc, m_settings.qc)
+
+**Problem.** Lex, 29 Dec: "Can you turn off the christmas effect early for all users, people don't want the christmas anymore." r_christmas is 2 (auto) for nearly everyone, and auto meant 1 December to 8 January by the player's own clock.
+
+**Change.** The date rule stood three times (ClientQC, Settings, the snow on the main menu); it is one function now, Xmas_InSeason. It answers no before December 2027, so auto is off at once and comes back by itself next December. r_christmas 1 still turns everything on, and Settings, General, Christmas picks 1 when it is clicked out of season, as before (Patch 2597). r_christmas_date still pretends a date for tests.
+
+**Not changed.** Santa hats: they are items people own, and can take off. The sign-in gift of one runs on the server until 8 January (SURFD_CHRISTMAS_EVENT).
+
+**Verified.** tools/test_xmas_season.py: eleven dates, and it fails with the old rule. In the game on Vulkan, today's date: bhop_canals with auto has snow with the old game code and none with the new, with r_christmas 1 it has snow; the main menu has no flakes, Settings shows Off, On picks 1, Off picks 0. The older winter tests pass.
+
+## Patch 3038 — Settings in pages, and grey for what a PC cannot have (game QC only: sh_gfx.qc, cl_gfx.qc, m_setgfx.qc, m_settings.qc, m_setsearch.qc, m_setkeys.qc, m_main.qc, m_loading.qc)
+
+**Problem.** Settings had 20 rows on General and 29 on Graphics (20 more behind More settings), so everything needed scrolling and a search. What a PC could not have was shown four ways: Smooth Motion as a line of text with no control, DLSS 5 NR as live choices that did nothing on Linux, FSR 4 not at all unless the card could run it, DLSS as live choices with a status under the name. In the Graphics panel (X) every row could be clicked whatever it said. Three rows were on General and in another section.
+
+**Change.**
+- `sh_gfx.qc` has one answer for both menus: `Gfx_Needs(row)` names what a whole row lacks (card, driver, system, renderer, NVIDIA's files), `Gfx_OptionNeeds(row, value)` what one value lacks, `Gfx_Dead` turns both into a bit for each value. The engine's `vk_*_status` words decide; `vk_gpu_active`'s name is only used where they cannot (RTX 20 against 40 or 50, no RTX, AMD, Intel). A setting that waits for another setting stays a hint and stays live.
+- `MSet_Seg` takes the bits: such a choice is grey and has no action element, and the narrow stepper goes past it. The reason stands beside the choices, or under the name where there is no room; the tooltip adds the card, the system and the renderer.
+- Off stays live while something else is saved: `vk_dlss_nr` left at 3 keeps the scene at 16-bit even where NR cannot run (P2959).
+- FSR lists all four upscalers on every PC. DLSS files are offered only while they are what is missing.
+- In the panel, `Gfx_SetIndex` refuses those values, so the arrows, the list and `gfx_menu cycle` agree. Its layout is as it was.
+- General has two pages, Graphics five (Display, Quality, Upscaling and AI, Effects, Advanced). The shoulder buttons go through the pages. `ui_settings <section> <page>` opens one, `ui_settings probe` prints each row's grey bits and reason. The lines under the names are short enough to be read whole.
+
+**Verified (29 Dec, Linux, RTX 2080 SUPER, hidden desktop, engine 0.2.19).** Menu and client QC 0 warnings, qcframes clean. `cfg/test/p3038-settings.cfg`: clicks on grey FSR 4, NR, frame generation and HDR change nothing, FSR 3.1 and DLSS can be picked, `vk_dlss_nr 3` can only be set Off; pages by mouse and shoulder buttons. Panel on ahop_coast: `gfx_menu cycle` refuses 53 and 54, 43 goes 1, 3, 0, 1. p2440, p2597, p2607 updated and pass (p2607 found no control on the old menu either: its rows were below the fold; it needs 1920x1080). All pages at 1280x720, 1920x1080, 2560x1600; OpenGL and Vulkan. Ten other PCs with stand-in status words (RTX 20/40/50, GTX, Radeon, Intel, Windows, an old engine) in a test build.
+
+**Residuals.** No Radeon, RTX 40/50, Intel card or Windows PC has run it: those rest on the engine's words and the stand-ins. The panel's arrows and list were tested through `gfx_menu cycle`, which shares Gfx_SetIndex, not with a mouse.
+
+## Patch 3037 — No sun shadows on a sealed map (engine gl_shadow.c, vk_backend.c)
+
+**Problem.** Lex, 29 Dec, about surf_anubis: "those prop shadows are not actually native to anubis". A jackal statue threw a sharp shadow with ears across the floor and up a wall, on OpenGL and Vulkan alike (r_shadows 2, or the default where shadow maps are on).
+
+**Root cause.** surf_anubis has 33,147 faces and none of them is sky, but Momentum's port gave it an env_cascade_light, 23 degrees above the horizon. Source draws the walls into that cascade too, so they keep the sun out of every room and no shadow shows. Patch 1898 stopped our world from casting there (it would have darkened the lamps' light), but models still cast, with nothing in between to block their sun.
+
+**Change.** Sh_SunSealed (gl_shadow.c): the map has a cascade sun (r_shadows_cascade_authored, or r_shadows_sunfloor from an older game) and not one sky face. Then OpenGL's sun pass admits no caster (Sh_FakeShadowFilter) and Vulkan draws no sun pass (VKBE_RecordSourceSun). Props, doors and players cast nothing from that sun. Baked light and lamp light are untouched.
+
+**Not chosen.** Dropping only the env_cascade_light, so that props fall back to the default direction: that gave a hard, dark shadow beside the statue instead, which Momentum does not show either.
+
+**Verified.** Momentum's own screenshot of the map (27 Dec): statues beside lit torches, no shadow on the walls. Nine views of a surf_anubis run, before and after, on both renderers: the statue shadow is gone, the rest is the same but for flames. Four views of bhop_canals, which has a real sun: the same (its first view differs as much between two runs of the old build). Of 307 installed Source maps, 40 have no sky face and surf_anubis is the only one of them with an env_cascade_light.
+
+**Limits.** The other 39 sealed maps keep the default model shadows, as before. Not run on Windows, AMD or Intel.
+
+## Patch 3035 — A swarm coming into view is lit over a few frames (engine gl_alias.c)
+
+**Problem.** surf_centipedes: the frame in which the view jumps to 0:58 of a replay took 7.4 to 13 ms, with no shader built and no slow driver call. It lit 45 of the map's 105 flying skulls at once (5.9 ms, of which 4.8 for Patch 1919's exact state), although a wall hides them there. Patch 2817's 0.2 ms a frame only holds back models that can still use their last sample; a mover that nobody saw for a while is more than 64 units from it (Patch 1398), so each took a new one.
+
+**Change.** Once a frame has spent 1 ms on model light samples (`MODELLIGHT_FARTIME`), a moving model with a sample of its own keeps that light however far it has moved, and its turn comes in one of the next frames. Models without one (first seen, light state changed) are sampled as before. Source maps only, both renderers.
+
+**Verified.** RTX 2080 SUPER, i9-9900K, Linux, Vulkan, 2560x1600, 4x, cap 340, two quiet runs of each in mirrored order, ten jumps a run: the slowest frame of a jump 9.2 ms before and 3.7 after (medians), the worst 13.0 and 4.5; the average frame is the same. A build with counters: 5.9 ms in one frame before, at most 1.2 ms a frame after, all 45 lit after 7 frames (about 30 ms). At normal speed the same stretch never took more than 1.2 ms, so this is for jumps: seeking and fast replays were tested, teleports and loaded saves were not. Pictures of the skulls and the centipedes right after a jump and 0.6 s later look the same as before. One OpenGL run without errors. At low fps the old light stays longer (45 skulls at 60 fps: about 0.1 s). `tools/test_model_lighting_point.py` has a case for it and fails without it; that test and `test_source_light_warm.py` had not compiled since later patches and do again.
+## Patch 3036 — The player movement as a black box: a state goes in, the state after every tick comes out (sv_moverbox.inc new; sv_ccmds.c; the command `pm_moverbox`)
+
+**Problem.** `pm_stepsim` runs single ticks, but sets only 19 numbers, prints four decimals and leaves out most of what a tick reads and writes. The movement could not be tested from outside, nor two versions of it held against each other bit by bit.
+
+**Change.** `pm_moverbox <in> momstep/<out>.txt [bits] [contacts]`, for developers, on a running map (`pm_moverbox names` lists every field). The input is a text file: `set` for any of 69 settings by name, with the server's own as defaults, `case` and `state` for a state, `do 40 forward=450 buttons=jump` for ticks with a command, or one case a line with `fields` and `row`. It takes every Source mover from 1 to 24, the HL2, AG and CS 1.6 profiles and QuakeWorld. The output has one line a tick with the whole state after it, floats as nine digits and their bits, and is an input file itself: any line of it can be fed in again. What the engine never runs with is refused, with the line's number, instead of ending the server. `contacts` adds the plane and fraction of each surface that a trace met; without the word they never appear.
+
+`pm_moverbox record <file.rec> momstep/<in>.txt momstep/<want>.txt [first] [count]` replays a recording as `pm_recsim` does and writes what the mover was given, and what it gave back. The first file run through the box must give the second. No movement code changed: the command calls `PM_PlayerMove` as the server does, and `contacts` wraps the models' trace functions for the length of one tick. `pm_recsim` got a few lines, which do nothing unless `record` runs.
+
+**Verified.** Linux. All 194 local recordings that `pm_recsim` can replay (movers 8, 10 to 19 and 24, 92 maps), whole: 873,821 commands through the box, every bit of every line as the replay had it. Taken apart, every tick on its own from the line printed before it and in shuffled order: 184,669 ticks of the same recordings and 3,958 on a test map, all the same bits, so the printed line held all that these ticks read. 59 cases on that map (floor, walls, corners, slopes, stairs, low ceilings, ladders, water, surf ramps, entity brushes) do what they should. `contacts` changes no bit of the state (98,000 ticks). 100,000 random ticks with every field given take 2.1 seconds. 57,900 ticks with absurd numbers (1e30, denormals, infinite speeds) end neither in a crash nor in an endless loop. `pm_selftest` 2,094 checks pass; `pm_dettest` on three maps, `pm_recsim` on 103 maps and `pm_verify` on 24 print what they printed before. `pm_source.c` is the same file as before. No new warnings, Linux and Windows. Not tested: the command on Windows. No local recording was made with movers 1 to 7, 9 or 20 to 23 in a form that can be replayed; those were only run.
+
+## Patch 3034 — Tiredness from jumping written again from measurements in CS:S (pm_stamina.h new; pm_source.c, pmove.h, protocol.h, sv_phys.c, cl_main.c, sv_tas_plan.inc; `pm_stamina`, off by default)
+
+**Problem.** `pm_stamina 1` (Patch 128 and those that built on it) was meant to be CS:S's stamina, and nobody had measured CS:S. It was also wrong: it lowered a tired player's top speed and made a landing tire, and CS:S does neither.
+
+**Change.** Valve's free CS:S server (version 11345315, de_dust2) was measured from outside on 28 and 29 December 2026: a bot was given a place, a speed and a pool, and speed and pool were read from the game's own networked values after each tick. The measurements became a description, and `pm_stamina.h` was written from that description by a separate AI session that was given only that description. The mover, the server and the client call it; the old helpers, constants and comments are gone.
+
+| With `pm_stamina 1` | CS:S | Tested |
+|---|---|---|
+| The pool, in milliseconds | falls by 1000 a second everywhere, first thing in a tick, not below 0 | 556 ticks |
+| A jump sets it to | 1315.789, whatever it was: 25% weaker, 19 points come back a second | 39 jumps |
+| A jump's upward speed | times 1 - 0.00019 × pool; flat speed stays | 39 jumps, pool 0 to 6000 |
+| A tick on the ground | flat speed times (1 - 0.00019 × pool) ^ (70 × tick), after the friction and before the push of the keys | 300 ticks, pool 35 to 6000, tick 0.00375 to 0.03 |
+| Top speed and push of a held key | the same with every pool | pool 0 to 1300 |
+| A landing | changes nothing | 18 landings |
+| Air, and under water | no effect, only the pool falls | pool 0 to 1300 |
+
+The ground factor sits in `PMSrc_FullWalkMove`, right after the only call of the friction (`PMSrc_TiredGround`): a jump, the air, swimming, a ladder and a slide without ground never get there. The gravity observer models a jump with the same function as the jump. `pm_staminalandcost` does nothing now. Its name, place and value stay, because recordings contain it and a saved TAS project with another value would be refused. `pm_staminajumpcost 0` means that a jump does not tire; it used to mean 25. A bad recovery counts as 19 on server and client alike. Two choices are ours: a player too tired to jump stays down (CS:S pushes them into the floor at pool 6000, which play cannot reach), and an empty or bad pool counts as rested. The mover's version stays, because with `pm_stamina 0` nothing changes. A recording made with it on would now replay differently; there is none among the local ones. Client and server need the same engine when it is on.
+
+**Verified.** Linux, final build. `pm_stamina 1`, hand-made recordings through `pm_recsim`: 107 measured ticks of slides from 250 units/s (pools 600 to 4000, five tick lengths, rounding carried along from the first tick) all within 0.0001 units/s; the old code was up to 210 off. Take-offs in a duck with `pm_normalizejump 0` are as exact. With `pm_normalizejump 1` a tired take-off is 0.32 units/s lower than CS:S at pool 300, 0.78 at 700 and at most 1.5 in play, because our mover takes half a tick of gravity off before the jump is weakened; rested it is exact. A standing jump with `pm_normalizejump 0` is 6 units/s lower than CS:S also when rested, as before. `pm_stamina 0`: `pm_dettest` on surf_beyond2, bhop_eazy and bhop_canals gives the same hashes as before, `pm_verify` on 220 recordings of 103 maps the same verdicts and lines (36 pass, 6 hold, 178 it cannot judge), and `pm_recsim` on the same maps replays 858,584 packets of movers 8 to 24 with the same output. The pool falls bit for bit as before (219 million values). `pm_selftest`: 2,094 checks pass, 246 of them new and taken from the measured numbers; each of 14 builds with one wrong change (factor missing, twice, before the friction or in the air, a landing that tires, a lower top speed, other constants) fails between 2 and 63 of the new ones. No new warnings, Linux and Windows. Not measured in CS:S: ladders, moving platforms, water to the knees. Not tested: play on Windows, and online with it on.
+
+## Patch 3027 — Even frame times with NVIDIA Reflex on, while the FPS cap is met (vk_lowlatency.inc, vk_init.c, cl_main.c, sys_linux.c)
+
+**Problem.** With `vk_reflex` on, `sys_framepacing 5` stood aside on Vulkan (Patch 2853). Reflex starts a frame as soon as the queue is empty, which says nothing about when it is shown: at a cap of 340 fps the presents came up to 1.5 ms off their rhythm.
+
+**Change.** `vk_reflex_pace` (default 1): when the frames of the last 128 took the cap's time on average (within 1.5%), the engine starts them and holds each present to its slot. When they take 3% longer, the driver does it again, and the engine waits 2 seconds before the next try, twice as long each time it fails within 20 seconds, up to a minute. Reflex stays on and is told everything meanwhile; only its semaphore is not waited for. Told to be off, it held up one present in 200 for a millisecond. Late frames alone do not hand it back: Reflex has more of them when frames get longer. On Linux and Vulkan a frame starts 0.2 ms before it has to instead of 0.5. AMD Anti-Lag times its frames as before.
+
+**Measured and not built.** Planning with the second slowest of the last 64 frames instead of the slowest: 0.2 to 0.3 ms less lag, but the slowest 0.1% go from about 3.9 to 5.0 ms on surf_whiteout. Telling the driver the cap (`minimumIntervalUs`): no gain. The smaller margin on OpenGL: no clear gain, so 0.5 ms stays there. Where the graphics card cannot hold the cap (4K, about 290 fps under a cap of 340) nothing changes: Reflex keeps the frames.
+
+**Verified.** RTX 2080 SUPER, i9-9900K, Linux, a test desktop without a real monitor, 2560x1600, 4x, cap 340, Reflex + Boost, two quiet runs of each and both ways in mirrored order. Late presents of about 1,700: 0 to 4 instead of 8 to 43, and 0 to 4 instead of 213 to 393 on bhop_canals in live play. The slowest 1%: 3.06 to 3.37 ms instead of 3.48 to 4.12. The slowest 0.1%: 3.52 to 4.11 instead of 3.85 to 5.86 on three rides and surf_whiteout live; bhop_canals live 5.78 for 5.48, with the first seconds after loading in it, which only the new way had, and 4.17 without them. The picture is 0.5 to 0.7 ms older in rides and 0.9 to 1.0 ms in live play. It stands aside for vsync, LateWarp, no cap and `sys_framepacing` 1, and takes over again after each, after `vid_reload` and on another map. Core and synchronisation validation at a cap of 100: nothing. Not tested: a real monitor, Windows (where the margin stays 0.5 ms), other NVIDIA cards.
+
+## Patch 3032 — One piece of glass bends the scene once (engine client/r_blendtree.h)
+
+**Problem (Lex, 29 Dec):** surf_calzone's glass flickers with every small turn of the view, on both renderers. Its glass is `Refract` with `$nocull`: a pane is a box whose far side is drawn too. Since Patch 2856 the near side took a new screen copy with the far side in it, so it bent what was already bent. With this map's normal map (a weave of threads one texel wide, as steep as the texture allows, 4 texels a unit, `$refractamount` .05) that is noise, and the tint counted twice: the glass was far too green. Source copies the screen once for all of a brush model (Patch 895), and the near side covers the far one.
+
+**Change.** At load `BT_Solids` finds which flat glass faces bound one brush: a trace from just inside one face to just inside the other that never leaves a solid (`allsolid`). Neither shared edges nor names would do, as the sides between are mostly nodraw. Faces of one solid share a screen copy, and so do panes side by side in one plane, or meeting at a bend of less than 45 degrees: at their joint one's near side is before the other's far side. Glass that stands behind other glass is still seen through it. Such faces overlap, so a draw may no longer collect a later face of its batch past one it covers (`BT_JoinPast`). `r_blendtree_solids` 0 is the old way.
+
+Also: `away`, the way a face looks in its plane, was turned round for every Source face with its side flag set (a third of surf_calzone's). A Source face's plane is its own; the side only names the node's. It decided the order of two faces in one plane.
+
+**Verified.** RTX 2080 SUPER, Linux, 1920x1114, 4x, at Lex's save. Pixels of the floor that a turn of 0.05 degrees changes by more than 24 of 255, beyond moving them: Vulkan 3.8 to 5.0% before, 0.01% now; OpenGL 5.4 to 10.9% before (it varies from run to run), 0.00% now; one copy for the whole view gives the same 0.01% and 0.00%. Frame time there, five pairs in turn: Vulkan 1.61 to 1.32 ms, OpenGL 1.57 to 1.39. 42 maps (the 36 with the most such glass and six of Patch 2856's), four views each on Vulkan: 775,533 overlapping pairs, none in the wrong order; 474 screen copies before, 386 now. Pictures of 13 views on 9 maps, both renderers: glass behind glass as before; surf_thesteve's red floor also gets clearer. The load is a few ms longer, 33 at most (surf_fantasy_css).
+
+**Limits.** A glass face that is not quite flat belongs to no solid and still takes its own copy (one was seen on surf_calzone, far from the start). Something drawn inside the glass, between its two sides, makes the near side take a new copy. The noise that one bend gives with such a normal map stays: Source has it too. The Windows client is only compiled, not run; no AMD or Intel card.
+
+## Patch 3030 — find() by name asks one word per entity (pr_bgcmd.c, qclib: initlib.c, pr_edict.c, progsint.h, progslib.h)
+
+**Problem.** `find()` compared the text of every entity. surf_funhouse_v1 fires about 400 outputs in one tick every 2.5 seconds, and the game code looks for each target twice (the first one, then whether there is another): 830 searches among 1,044 entities, 6.5 to 7.7 ms in one server frame.
+
+**Change.** `PR_FindStringField` keeps, for the eight text fields asked for last, where each entity has the field, the string it held and that string's hash. A search reads the field; while it still holds the same string, a different hash settles it without a look at the entity or its text. Everything else goes the old way: another string is read and hashed again, equal hashes are compared as text, and strings that can change unseen (the engine's own, the progs' memory) are compared every time. Nobody who writes a field has to say so. What can give a string's number another text starts all of it again: a collection, freed strings, and a write into a string that was hashed. Entities are asked in the same order, so the answer is the same. `pr_find_index` 0 is the old way, 2 does both and reports a difference. Client, menu and server code; lobbies get it when their engine changes.
+
+**Verified.** i9-9900K, Linux. surf_funhouse_v1, 15 bursts each way in two runs, in mirrored order: as many searches and entities looked at as before, 7.6 to 8.7 ms for the searches of a burst the old way and 1.3 to 3.0 with this. The server frame that holds one takes 4.4 to 6.6 ms instead of 10.8 to 12.4; one with a string collection starting in it took 8.5. What is left is the outputs themselves. `pr_find_index 2` in play on seven maps: no difference; a build whose hashes are wrong for every 97th entity is reported 10 times on two of them. The dedicated server runs surf_funhouse_v1 for 24 seconds in the same mode without a difference, with nobody on it. Not tested: Windows, and a full lobby.
+
+## Patches 3028, 3029 — The frame graph counts presents on Vulkan; five savings of processor time (cl_screen.c, vk_init.c, vk_backend.c, pr_csqc.c, pr_menu.c, cl_ents.c, HL2 plugin mod_vbsp.c)
+
+**Problem.** (3028) `r_frametime` took its clock while the HUD was drawn. With `sys_framepacing 5` on Vulkan (Patch 2853) a frame starts at a time that moves on purpose and another thread shows it on time, so the graph drew 1% lows of 3.4 to 3.5 ms at a cap of 340 where the presents came every 2.95 to 3.0. OpenGL has counted its swaps since Patch 1413. (3029) A profile of live play had work in it that nobody needs: a 2.3 KB struct cleared for every sun page in every frame, five string compares before each `cvar()` (about a thousand a frame), a search from the start of the extension list for every `checkextension`, the same texts measured again in every frame, and large records of ramp marks, detail props and displacements read only to be turned down.
+
+**Change.** (3028) `VK_DoPresent` notes the end of each present and the graph takes those (`VK_PresentTimes`). Where the presents are not made there, as before. (3029) The struct is cleared when a page has changed. `cvar()` looks at the first letters before the special names. `checkextension` tries the place where it found the name last time. `stringwidth` keeps 512 answers for a quarter of a second. Ramp marks have their boxes in one compact list. A detail cell's distance is asked before its model, and a displacement known to be out of the PVS is not read.
+
+**Verified.** RTX 2080 SUPER, i9-9900K, Linux, two quiet runs a side. (3028) The graph's numbers and a trace of the presents agree. (3029) Limited by the processor (1280x720, no anti-aliasing), a frame takes 10.8% less time on ahop_coast, 7.7% on bhop_canals, 6.8% on surf_whiteout and 5.9% on surf_rookie. At 1920x1200 and 4x only bhop_canals gained (7.1%); on the others the graphics card sets the pace. With the clock stopped, each of the five switched on and off gives the same picture. Not tested: Windows.
+
+## Patch 3033 — More quoted comments in our own words (no compiled code changes: comments in pm_source.c, gl_warp.c, img_vtf.c, mat_vmt.c, mod_vbsp.c, game QC, test cfgs and tools/mapmeta.py)
+
+**Problem.** Patch 3031 reworded the quoted comments that were known and said that nobody had searched for the rest.
+
+**Change.** A search did: 187,010 comments in 3,895 of our files, compared with Valve's Source SDK 2013, Momentum Mod's and Half-Life's public code by runs of equal words, and by patterns such as quotation marks beside a source file's name. 103 places were real quotes or pasted lines. The 61 clearest say the same in our own words; where one names its source, that stays.
+
+**Verified.** `pm_source.o` (client and server) and the objects of the other four files (Linux) are byte for byte the same, and so are the three QuakeC programs with their line tables; a changed constant shows up in the same comparison. No file changes its number of lines. The search and the wording are one AI session's; another compared the code without its comments. Left: 42 short labels and fragments without a whole sentence, quotes in shader files and in the shader text built into the plugin, and older entries in this file.
+
+## Patch 3031 — SUI's licence, comments and a light table's names in our own words (no compiled code changes: comments in pm_source.c, mod_vbsp.c and game QC, release notices)
+
+**Problem.** The menus' UI library SUI (`src/sui_sys.qc`, from shpuld/sui-qc) is MIT, and its licence text was neither in the source nor in the release. Some comments quoted outside sources word for word, and the light table's structs in `mod_vbsp.c` used outside names for their fields.
+
+**Change.** The licence stands at the head of `sui_sys.qc` and ships as `notices/sui.txt`. About 35 comments say the same in our own words; where one names its source, that stays. 19 names in the light table's two layouts are our own; the file layout is the same.
+
+**Verified.** `pm_source.o` (client and server), `mod_vbsp.o` (Linux), and the three QuakeC programs are byte for byte the same as before (line numbers for SUI's own file move by 24); a changed constant or two swapped fields show up in the same comparison. The names and comments were changed by one AI session and checked by another that compares the code without its comments. Not done: a search for every quotation in the code; a few are known to be left.
+
+## Patch 3026 — The soft barrier written again from measurements; the teleport default measured (game QC only: sh_softbarrier.qc, a comment in sv_entities.qc)
+
+**Problem.** `trigger_softbarrier` (Patch 2305) and the default of `snapvelocitytodestangles` (Patch 2224) had no measurement behind them. A barrier that stands at an angle to the map's axes was also wrong: up to 72 units/s off on CS:GO's de_canals.
+
+**Change.** `sh_softbarrier.qc` is a new file. Valve's free CS:GO server was measured from outside (players moved into barriers, position and speed read before and after), the measurements became a description, and the file was written from that description by a separate AI session that was given neither the old file nor any game source. Same interface, so no caller changes. The comment at `trigger_teleport`'s default names a measurement in Momentum Mod Playtest: 96 flights, the key left out works like 1. The value stays. No engine change.
+
+**Verified.** Server and client code at 0 warnings, qcframes clean. Against CS:GO: 1,138 of 1,140 points on de_canals within 0.005 units/s; the other two push exactly between two faces, which none of 306 maps looked at does. surf_beyond2 (441 points) and bhop_cooksassistant (294) all match the rule, and are within 0.001 units/s of the old file. The client gives exactly the server's numbers on all 1,875 points. A barrier that does nothing fails the same test. In the game, a player dropped into one of surf_beyond2's barriers is slowed the same with the old and the new file on 351 touches, to the last logged digit; with one that does nothing the player falls through. `pm_verify` on 54 recordings of the two maps, 17 of them with speed changes stored while barriers were on: the same verdict and reason with the old and the new file (8 pass, 42 end without a finish, 4 it cannot judge). It takes a barrier's speeds from the recording, so it does not test the new file itself; one stored speed changed by 5 units/s is reported at its row. Not checked by a person in play.
+
+## Patch 3025 — Vulkan: half-rate shading only for the map's own surfaces (gl_shader.c, vk_backend.c, vk_rigid_props.h)
+
+**Problem.** `r_halfrate 1` shades once for every 2x2 pixels. Upstream it applied to everything but text: menu pictures, HUD boxes and lines, bloom, the final colour pass and the upscaler, so the whole picture went coarse. A texture without mipmaps (13 of the 17 in surf_boreas_css's own files) turned into blocks: half rate goes soft by reading the next smaller mipmap, and there is none.
+
+**Change.** `Shader_HalfRatePass` names what may be coarse: `vmt/lightmapped`, `vmt/transition`, `vmt/vertexlit`, `vmt/water` and `vmt/wateranim`, never 2D, alpha-tested or `#MASK` materials. Everything else is always at the full rate, so the loading screen's explicit keys no longer look at `r_halfrate`. `VKBE_FullRateUnmipped` puts a material whose base texture has one level back to the full rate, before its shaders are prepared and when it is first drawn. With `r_halfrate 0` (default) every shader is what it was. The game's settings recognise this engine by "Source maps" in the cvar's description.
+
+**Result.** RTX 2080 SUPER, 2560x1600, 4x MSAA, two quiet runs, off to on: surf_demise 2.22 to 1.33 ms a frame, surf_olivia 1.58 to 1.27 and 1.80 to 1.54, bhop_canals 2.28 to 1.93, surf_exonic 1.13 to 1.03, surf_garden 1.93 to 1.85 (its cost is leaves, which stay sharp). Seven maps compared by eye and HUD pixels unchanged; no shader built on the main thread in a first ride of surf_garden and surf_boreas_css with it on; validation clean. Not tested: AMD, Intel, Steam Deck, a card without fragment shading rate.
+
+## Patches 3021, 3022, 3023, 3024 — Vulkan: fog that comes up does not stop the game, a 3D sky is shaded only where it shows, one colour sheet a frame, portal views prepared at load (vk_backend.c, vk_sky_mask.h, vk_init.c)
+
+**Problem.** (3021) Every wall shader is another one with fog. The loading screen prepares those only on a map that starts fogged, and P2815 never builds the world's own walls beside the game. surf_ambiguous turns its fog on along the way: on a first visit the main thread built nine wall and water shaders in play, 79 to 116 ms each. (3022) The 3D sky is drawn first, whole, and the map over it. surf_garden's sky room holds trees: six of the nine screens it shaded were covered afterwards. (3023) A brush surface of one colour reserved room for every vertex of the map's buffer and filled in its own (P2767). surf_anomaly's ten waterfalls took 3 MB of vertex blocks in a usual frame and 14 in the worst; the blocks were made in play, 19 in one ride, up to 4 ms each. (3024) The view behind a `linked_portal_door` is drawn into a single-sample picture like water's refraction, but only water had its shaders prepared: surf_kitsune built a wall's in 76 ms as the run began.
+
+**Change.** (3021) A map with an `env_fog_controller` that starts clear gets the fog variants at the end of the warm-up queue. When a fogged shader is missing in play, the same shader without fog draws until a helper has built it (`BE_BindPipeline`). (3022) Before a Source map's 3D sky, the map's plain opaque walls go into the depth buffer at depth 0; the sky fails the depth test behind them, and the depth is cleared before the map as it always was. Walls that share a vertex buffer and a facing are one draw. Left out: cut-outs, blends, glass, water, own depth programs, surfaces of more than 32 triangles. A sky room with glass or screen water, which sample the picture around them, is drawn whole. `vk_sky_mask` 0 is the old way. (3023) Draws of one colour in a frame write into one shared sheet, as long as the longest seen on the map; not where the memory has to be flushed or copied. (3024) A map with a `linked_portal_door` counts as one with refraction.
+
+**Measured and not built.** Skipping sides and layers of `$seamless_scale` rock that add nothing: with `textureGrad` 18 to 23% slower on surf_demise, with quads that skip together no gain. A depth-only pass for the whole view: surf_garden 6 to 15% faster, surf_olivia 6% slower. Without `r_envcubemap` or `r_shadows` surf_demise gains 0 to 7%: its cost is the number of pixels. `r_halfrate 1` (one shade for 2x2 pixels) takes it from 2.21 to 1.24 ms.
+
+**Verified.** RTX 2080 SUPER, Linux, 2560x1600, 4x. (3021) surf_ambiguous, first visit with empty caches: no shader built by the main thread after the map was up, no frame over 8 ms in three views, the fog is there in the pictures. (3022) Two quiet runs, both ways in one client: surf_garden 2.09 to 1.47 ms and 1.76 to 1.44, ahop_coast 1.09 to 0.86, bhop_canals 1.71 to 1.63 in one view and 2.33 to 2.37 in the other, surf_olivia 1.82 to 1.77. Pictures without, with and without the mask, two views each on 25 maps with a 3D sky: only things that move by themselves differ. Validation layer: nothing. (3023) Blocks in the deepest frame, before and after: surf_anomaly 14 and 1, surf_runewords2_lod 10 and 1, surf_undergrowth 8 and 3, surf_kvas 6 and 2; made in play 19 with sixteen spares, and 0 with the usual six. Same pictures in seven views of these four maps. (3024) surf_kitsune, first visit: no wall built in play. Not tested: AMD, Intel, Steam Deck, Windows.
+
+## Patches 3011, 3013, 3016, 3017, 3018 — Vulkan: saved shaders on AMD, uploads in groups, Anti-Lag, a lost card says why, one depth buffer (vk_backend.c, vk_init.c, vk_lowlatency.inc, vk_cardlost.inc, vk_latewarp2.inc, vk_fsr.inc, vk_speedblur.h, vkrenderer.h, log.c, common.h)
+
+**Problem.** (3011) `BE_CreatePipeline` handed the driver 656 bytes of shader constants of which a program names about 400; the rest was whatever the stack held. Mesa's AMD driver makes its cache key of all of them, so a saved shader was found only by luck. (3013) Each texture, mesh and block of streamed data had a command buffer, a fence and a `vkQueueSubmit` of its own. (3016) `vk_reflex` did nothing on a Radeon. (3017) "Vulkan stopped working" named the call that noticed, not what the card was doing. (3018) Each full-screen pass and each picture of the window had a depth buffer of its own that nothing read. LateWarp's depth copy named a layout its source was not in.
+
+**Change.** (3011) The constants start at zero. (3013) Uploads share one open command buffer. It goes off before anything else that is submitted, at 64 uploads or 16 MB, and before anybody asks whether one is done (`vk_upload_groups` 0: one at a time). (3016) `VK_AMD_anti_lag` behind `vk_reflex` where the card has it and has no Reflex. (3017) `VK_AMD_buffer_marker`, which NVIDIA and AMD both have, notes the last pass begun and the last finished; `VK_EXT_device_fault` adds the driver's own words. Both go to the console, the log and the crash record. (3018) `RT_IMAGEFLAGS` targets without a scene share one depth picture, grown to the largest, and the swapchain has one.
+
+**Verified.** RTX 2080 SUPER, Linux. (3011) Two launches with a layer that hashes the constants: before, 526 of 573 pipelines handed over other leftover bytes the second time; now none of 567, and all 567 come from the cache. In Mesa's RADV without a card other leftover bytes are a cache miss (2.6 ms), the same ones a hit (0.01 ms). (3013) Three maps loaded one after the other: 6,441 uploads in 150 submissions. Repeated loads of four maps take as long as with `vk_upload_groups` 0 on this card (ahop_coast 0.48 to 0.54 s for 0.50 and 0.53, surf_nyx 0.55 to 0.62 for 0.57 and 0.59); a driver where a submission costs more was not tried. `vk_upload_groups` 0 and 1 draw the same picture. (3016) A layer that plays an AMD driver with Anti-Lag: the calls come in pairs, once a frame each, and one "off" at the end. (3017) A layer that loses the card in a given frame: the pass is named, the video restarts and the map goes on. (3018) 20 MB less at the highest point, three maps loaded at 1920x1200 (774 for 794 MB). All: three maps at 4x anti-aliasing against 0.2.17: the same pixels but for the text, whose edges come from another FreeType; core and synchronisation validation over the whole post chain, LateWarp, film and `vid_restart`: none but the old message about LateWarp's fence. Frame times at 1920x1200 and 4x, three maps, nine views, two quiet runs a side: 10.3 and 10.7 ms in sum for 10.9 and 10.6, so no change that shows; only bhop_canals' heaviest view is quicker in both runs (2.40 and 2.48 ms for 2.67). `vk_amd_buffer_marker` 0 is no quicker. (Timed before the last part of Patch 3015 and the merge with 2999 to 3005.) Not run on a real AMD or Intel card, or on Windows (it compiles there).
+
+## Patch 3015 — Decals in the sun do not stop the game; no pipeline library (Vulkan vk_backend.c, vk_late_pipelines.h)
+
+**Problem.** Patch 2845 gave decals on walls the live sun and its shadows. The loading screen went on preparing only their plain shader, so the first look at one in the sun stopped the game for about 150 ms, once for each view (the scene, water's mirror).
+
+**Change.** `VKBE_WarmSourceMaterial` queues the sun variant of wall materials and decals too, as it does for models. What it cannot foresee is built beside the game: a decal is left out until its shader is ready, a few frames, and a wall that waits for its sun variant is drawn with the plain one (`VKBE_SunPipelineReady`).
+
+**Measured and not built.** `VK_EXT_graphics_pipeline_library`, with a layer that builds every pipeline from cached parts: 1,177 pipelines of ahop_coast and bhop_canals still need 800 different fragment shaders, 82% of the work, so loading does not get shorter (54 s of compiling in all, 49 s in parts, and 12 s more to link them well). A quick link takes 0.008 ms, but of the 11 pipelines the main thread still built in play on four maps the five that took time all lacked their fragment part. Nothing to gain.
+
+**Verified.** RTX 2080 SUPER, Linux, first visit with empty caches, shaders built by the main thread in play: bhop_canals 350 ms in all (longest stop 225) before, 42 (24) now; surf_tensor2 425 (375) before, 17 (17) now. What is left on surf_tensor2 is the map's colour grade.
+
+## Patch 3012 — HDR monitors (Vulkan vk_hdr.inc, vk_init.c, vk_latewarp2.inc, ftesurf_hdrout.glsl, ccorrect.template, ftesurf_xmasgrade.glsl)
+
+**Problem.** The scene of a map with HDR light holds lamps and a sun brighter than white. The window cut them off, on an HDR monitor too.
+
+**Change.** `vk_hdr` 1 opens an HDR10 window (10 bits, PQ, BT.2020) where the desktop offers one. The frame is drawn as before into a half-float picture that stands in for the window, and one pass at the end turns it into light: white is `vk_hdr_white` nits (203), what is above goes on up to `vk_hdr_peak` (1000) with its hue kept. Everything up to white looks as it does without HDR. The colour grades keep what is above white. Screenshots, films and the exposure meter see the picture cut at white. `vk_hdr_status` says whether it is on, or why not. The scene is in half floats while it is on, and LateWarp's Presenter acts as "Late look". Off by default.
+
+**Verified.** RTX 2080 SUPER, Linux, hidden desktop, with a layer that offers HDR10 and shows its codes: the codes turned back into light match the game's own screenshot below white to a mean of 0.7 to 1.2 of 255 (the codes were read in 8 bits), and bhop_canals has 14% of a view above white, up to 708 nits. A desktop without HDR, a driver that refuses it, changes in play, `vid_restart`, no anti-aliasing, both LateWarp modes; no validation message. Two views of bhop_canals at 1920x1200 and 4x, two quiet runs: HDR costs 0.08 and 0.15 ms a frame (1.09 to 1.17, 1.20 to 1.35). Not seen on a real HDR monitor.
+
+## Patch 3014 — FSR 3.1, FSR 4 and DLSS know what moves (Vulkan vk_object_motion.h, vk_backend.c, vk_init.c, ftesurf_object_motion.glsl, fsr3/)
+
+**Problem.** The motion picture they get was made from the depth and the camera, so it was right for the map only. Another player, a train or a thrown thing got the motion of a wall in its place, and smeared. Also: AMD's FSR 3.1 code puts a table that needs 32-byte alignment wherever the one before it ends, which crashes when GCC 16 builds it, and declares the brightness history as `rgba8` while its texture is `rgba16f`, which is undefined.
+
+**Change.** The main view notes where each entity's model matrix stood in the last frame. What moved is drawn once more into the motion picture, where the scene's depth is its own. A pose counts as standing still: arms and legs get the body's motion. A jump of more than 512 units is no motion. `vk_object_motion` 0 is the old way; nothing runs unless an upscaler or Neural Rendering does. The two FSR faults are fixed.
+
+**Verified.** RTX 2080 SUPER, Linux. `vk_motion_preview` in a third-person replay: the player at rest on the screen has no motion, where it had the ramp's, and in turns only its own. surf_funhouse_v1's turning ring, a brush entity: its own turn with the camera still, turning, and after `vid_restart`; seen moving in each of 26 frames looked at. (A `screenshot` draws one more frame at the same game time, so nothing moves in the picture it saves outside a recorded run: photograph the window instead.) FSR 3.1 from 960x600: the player's edges are smooth as at full size, where they were jagged. Validation with synchronisation checks: none, where 0.2.17 has the format message. With FSR 3.1 in first person, where little moves, on and off take the same time on two maps (two quiet runs). DLSS gets the same picture but was not run with it. FSR 4 not run.
+
+## Patch 3005 — Neural Rendering's model and network can be chosen (Vulkan vk_dlss.inc, vk_dlss_api.h, vk_init.c; tools/dlss)
+
+**Problem.** An RTX 50 player on Full, with P3004's setup script, saw nothing change. Their two surf_anubis pictures were lined up with a plain 0.2.17 render of the same views (the wall is flat, so one homography does it): the picture without NR has the brightness of the plain one (ratio 1.00), the one with NR differs from both in the same way. 1.1% on average on the wall with the torch, the torch's light 14 to 16% weaker in red and green, the dark joints lighter, the texture's contrast about 15% up; 0.4% on the wall behind. So NR ran, and Model A does very little there. Intensity, tone and structure are at NVIDIA's maximum already.
+
+**Change.** `vk_dlss_nr_model` 0/1/2 sets `DLSSNR.Style` with every evaluation: Model A, B, C in RTX Remix, whose own text says that their look depends on the content. `vk_dlss_nr_network` 0/1/2 sets `DLSSNR.Hint.Render.Preset` at creation: the SDK's default, preset A, preset B. These are two separate things; Remix pins preset B, "the lightweight network", for all three models, and we had never set either. A new style resets the history; a new network retires the feature and makes another, as a new size does. The companion has ABI 5: ABI 4's table with `choose()` behind it. It still answers 4 and 2, so 0.2.17 works with the new library, and this engine works with the old one: Model A only, `vk_dlss_nr_models` 1 instead of 3, and a line in the console if another was asked for. Both setup scripts build from the new source.
+
+**Not known.** What B and C look like on our maps, whether network 2 is faster than the default or the same, and what either costs: NGX refuses NR on the RTX 2080 here.
+
+**Verified.** Stand-in companion with a different picture for each style, RTX 2080 SUPER, Linux: Model A, B, C and A again give 5.5, 29.0, 0.0 and 5.5% in `vk_dlss_nr_change`, each with one history reset and no new feature; network 2, 1 and 0 each make one new feature with that number. A companion without ABI 5: Model A, `vk_dlss_nr_models` 1, the console line. Windows build under Proton-CachyOS 11: Model B and network 2 from the command line arrive at the stand-in; the library made by `setup-proton-nr.py` from this source loads NVIDIA's real files, SR is ready and NR answers "needs an RTX 50 card" as before. The released 0.2.17 with the new stand-in and with the new real library does what it did. Clicking A, B and C in Settings switches at once. `test-nr-params.c` checks the names and values at NVIDIA's helper for style and preset, and that ABI 4 and 2 give the same table. Both setup scripts' tests pass; the Proton script sees a library from older source as missing and replaces only that file.
+
+## Patch 3004 — Neural Rendering says what it does to the picture (Vulkan vk_dlss.inc, vk_init.c, ftesurf_nr_signal.glsl; renderer.c; tools/dlss)
+
+**Problem.** A player with an RTX 50 card had DLSS 5 NR on, the Windows game under Proton from Steam, 190 fps instead of about 1000, and no visible change. Nothing in the game could tell why. "Active" only says that NGX returned success. The setup script and its guide started on Subtle, which asks NVIDIA for a third of the effect. On that route the launcher's download refuses to run, so the companion library had to come from somewhere else, and an empty `vid_renderer` is OpenGL on Windows, where NR cannot run. Error codes were shown as numbers.
+
+**Change.** (1) Every two seconds the engine compares the scene before and after NR, as shown on the screen, at 576 spots of 64 pixels, and puts the average in `vk_dlss_nr_change` (percent). The first result after a start or a change of setting goes to the console and the log, with a warning when it is under 0.4%. The result is read after the frame's fence; nothing waits for it. (2) `vk_dlss_nr_split 0.5` shows the scene without NR left of a line and with it on the right. (3) On Windows, an empty `vid_renderer` means Vulkan when `dlss/nvngx_dlssnr.dll` is there; `WOS_OPENGL=1` and a chosen renderer still win. (4) Four NGX codes have words in the settings row; the console has both. (5) `setup-proton-nr.py` starts on Full, and `--files GAME` adds only the DLSS files to a Windows copy that the player starts from Steam. The companion's source and interface are as before: nobody has to build it again.
+
+**What was not wrong.** Read against NVIDIA's headers and their own use of NR in RTX Remix: inputs, formats, motion scale, jitter, depth direction and the 0 to 1 range of the intensity match. Exposure is in the light before NR (`R_UpdateHDR`, `VKBE_ModelExposure`), so NR sees the picture as exposed. Remix differs in three choices: tone 0.3 and structure 0.7 (1.0 and 1.0 here), and the lighter preset B.
+
+**Verified.** RTX 2080 SUPER, which NGX refuses for NR, so with a stand-in companion that returns a known change of light. Linux: 90 to 93% of the change it was asked for is in the screenshot on surf_beginner (the HUD covers the rest), the same with DLSS SR or FSR 1 at 0.67, TAA, late warp, bloom off and `vid_multisample 4`; the engine's figures there are 1.9, 3.7 and 5.5% for Subtle, Medium and Full. A stand-in that returns its input gives 0.00% and the warning. History was reset 10 times in 4271 calls, only at changes. The Vulkan validation layer with synchronization checks has no message while NR runs; the 70 objects it names at exit are the same with NR off. Windows build, Proton-CachyOS 11 through umu: Vulkan by itself with the NR file, OpenGL without it, and the stand-in, the split and the figures as on Linux. The real NVIDIA files there load and answer "not supported" on this card; no companion, no runtime, a damaged runtime, NVAPI off and a hidden NVIDIA card each give their own text. With NR switched on but the companion missing or the runtime damaged, the frame rate stays above 2000. Not run: NVIDIA's network itself, Steam's own start, a real Windows PC.
+
+## Patch 3002 — No blob under the real shadow on Vulkan (vk_backend.c)
+
+**Problem.** With `r_shadows 2` saved, a player on Vulkan had the shadow map's shadow and the round blob. `Sh_ShadowModeChanged` picks one of the two when the config is read, and `qrenderer` is not Vulkan yet at that moment. OpenGL picks again in `Sh_CheckSettings` when its backend starts; Vulkan never did. Writing another value and 2 again cured it until the next start.
+
+**Change.** `VKBE_Init` picks again.
+
+**Verified.** RTX 2080 SUPER, Linux, the first picture after a start with `r_shadows 2`: surf_ambiguous, surf_beginner and surf_greatriver_xtreme_v4 had both shadows on Vulkan before; surf_beginner has the one now. OpenGL never had two. Value 1 still draws the blob.
+
+## Patch 3001 — A console window that works like any other (console.c, keys.c, console.h)
+
+**Problem.** The console window could only be resized by its left side and by two bars along the right and the bottom. The completion list hung from the window's bottom edge instead of the line it completes, and the window's place was lost on every start. `con_openclean 1` emptied the window with the typing line; Lex wanted only the line.
+
+**Change.** `con_window_clean 2` (the game sets it): every edge and corner resizes, `con_gripsize` wide and mostly outside the window, and lights up under the mouse. No bars; the scrollbar shows only when there is something to scroll. The typing line is a box and the list hangs 3 pixels under it, as wide as the box, or above it where there is no room. A double-click on the title fills the screen and goes back; dragging a full window gives it its size back. `con_window_rect` keeps the place when a drag ends. A window stops at its smallest size with the other edge in place. `con_openclean` 1 is the typing line alone, 2 what 1 was. `con_window_clean` 0 and 1 are as before.
+
+**Verified.** Real pointer events in a headless compositor, both renderers: right edge, bottom right corner, top edge, left edge and title each move the window by exactly the distance dragged, the opposite edge in place; double-click 1280x720 and back; pulled far too small it stops at 240x142. The place is there again after a restart, and in a 960x540 window it is moved and cut to fit. A line printed before the console was closed is still there when it opens again. `con_selftest`: 43 checks pass. `con_window_clean 1` looks as in 0.2.17.
+
+## Patch 2999 — The first knockout's replay does not stop the game (Vulkan vk_backend.c, vk_late_pipelines.h)
+
+**Problem.** With shadow maps on, a wall's shader with the sun in it exists once for each kind of view. Battle Surf's replay inset is a view of its own (`r_refdef.rt_destcolour`), so the first knockout built them all inside one frame. Water did the same when it first came into view: the map's load prepared those shaders only for water that is part of the world, and surf_courtyard's is a brush entity.
+
+**Change.** (1) A wall in a script's camera is drawn with its plain shader, without the live sun, until a helper thread has built the other; models have done that since Patch 2845. (2) A wall in a water view may be left out for those frames (`VKBE_LateWanted`). (3) The load's scan for water reads brush entities too.
+
+**Verified.** RTX 2080 SUPER, Linux, a Battle round on surf_courtyard with bots, the owner's settings and `r_shadows 2`, an empty shader cache. Before: 938 ms in one frame at the join, 807 ms right after the first knockout. After: no frame over 40 ms at either (the map's second frame takes 83 ms, as before); the wall shaders are there after 12 to 28 ms, in 1 to 16 draws without the sun. The load's own long frame went from 2.5 to 1.8 s. OpenGL has no such stop, before or after. With `vk_late_pipelines 0` everything is built on the spot as before.
+
+## Patch 2962 — pm_dettest gives one answer in a client too (sv_ccmds.c)
+
+**Problem.** The passes that touch the world (`pickmover`, `surf24`, `ride11`, `ride12`) read eight movement settings that `SV_DetPinMover` did not set: `edgefriction`, `slidefix`, `stepdown`, `slidyslopes`, `flags`, `fixslopes`, `fixedges`, `ladders`. They kept what the last move of the running game had left, the client's prediction or the server's. So one build gave two answers on surf_tensor2, bhop_canals, surf_boreas and surf_sandtrap2, by chance, and a comparison of two builds in a client could report a physics change that was none. A dedicated server always gave the same one.
+
+**Change.** Those passes pin the eight to the values a dedicated server has, so its recorded results stay valid. A test command only: no player's move goes through this function.
+
+**Verified.** Before: bhop_canals loaded four times in one client gave ride11 `197be9..` once and `f29bd1..` three times. After: surf_tensor2 and bhop_canals, four loads each, one answer for every line, equal to the dedicated server's. The dedicated server on surf_tensor2, bhop_canals, surf_boreas and surf_sandtrap2: all 80 lines as before the change. Two client builds with different compilers, 19 map loads: 323 lines, none different. Not run on the lobbies' ARM server.
+
+## Patches 2993, 2994, 2995 — VSync that does not tear, driver errors in the log, no rebuild after a lost race (Vulkan vk_init.c, vk_backend.c, vkrenderer.h)
+
+**Problem.** (2993) Any `vid_vsync` took `FIFO_RELAXED`, which shows a late frame at once and tears. OpenGL does that only for negative values. (2994) `VkAssert` and `VkWarnAssert` threw the result away in a released build: 67 driver calls could fail without a word, and the results of eleven more, which begin, end or wait for work, were not looked at at all. Four error codes had another error's name. (2995) After a poll for the next image found none, the ring was read again to see whether it had been the last one. An image the main thread took during the poll looked the same, and the whole swapchain was made anew. Patch 2611 had cured that for NVIDIA on Wayland without vsync only.
+
+**Change.** (2993) `FIFO_RELAXED` only for `vid_vsync` below 0, else `FIFO`. (2994) `VK_CallFailed` writes the error and the call to the console and the log, once for each place in the code; a lost device goes to `VK_DeviceLost` as elsewhere. The begin, end and wait calls are checked too. Nothing else changes: the game goes on as before. (2995) Without P2611's count, only a wait that ran out asks for a new swapchain. A poll is made only while an image is left in the ring, so it never has to.
+
+**Verified.** RTX 2080 SUPER, Linux, a test layer between the game and the driver. The surface also offering `FIFO_RELAXED`: `vid_vsync 1` asked for it before and asks for `FIFO` now, -1 for `FIFO_RELAXED`, 0 for `IMMEDIATE`. Every 700th `vkEndCommandBuffer` failing: 104 failures, each of the three places in the log once, the map plays on. The race forced at every 40th poll, the others served as by a driver with an image to spare, vsync on: 12 races and 12 new swapchains in 11 seconds before; now one race and none (an image fewer is kept from then on, so nothing polls again), and the map plays on. On this PC a run makes 2 to 4 such polls by itself, after a swapchain is made, so the fault was rare here. Linux and Windows build. Not run on AMD, Intel or Windows.
+
+## Patches 2973, 2976 — A save's unfinished tick, and crashes that leave a record (pmove.h, pr_common.h, pr_csqc.c, log.c, common.h, cl_main.c, sys_linux.c, sys_win.c)
+
+**Problem.** (2973) The mover runs whole ticks and keeps the rest of a command in `msec_carry`. A loaded save's native snapshot puts that rest back on the server, but the client went on from its own. While every command is exactly one tick long the two run the same ticks; at 30 to 40 fps, with commands of 21 to 35 ms, the first command after a load or a release could run one tick more or fewer than the lobby's (3 of 32 reports of 25-28 Dec, 40 units on surf_kitsune). (2976) A crash (a bad address, an abort) left nothing the next start could report: `crash.log` on Linux and `crashaddr.txt` on Windows stay on the player's disk, and `data/crash/error.txt` was written by `Sys_Error` only.
+
+**Change.** (2973) `predinput_carry`, preloaded with `pmove.msec_carry`, and `PMPI_CARRY` (64) to set it for the piece, from 0 up to one tick; `predinput_version` is 2973. Game code that does not ask is unaffected. (2976) `Log_Crash` makes the record `Log_Fatal` makes (the engine's version, the renderer, the map, the console's last lines) in static memory, and the crash handler writes it itself to the path `Log_CrashPath` found at the end of `Host_Init`. It is written twice, first without the stack, because walking a broken stack can crash too. Linux: SIGABRT and SIGFPE are handled as well, on a stack of the handler's own, and the game ends with `_exit` (a driver's exit code, run from another thread's crash, waited for itself and left the window frozen); an alarm ends whatever still hangs. Windows release builds: a top-level exception filter with 64 KB of stack kept back, so faults a driver handles itself are not reported. Files are named without their folders, which hold the player's name.
+
+**Verified.** (2973) surf_kitsune, 150 and 300 ms, `cl_tickinput 0` with 31 to 44 fps (commands of 22 to 35 ms), 12 releases of a held save: 6 were 42 units off before (917 commands), none after (926 commands); with `cl_tickinput` on, where every command is one tick, neither shows it. (2976) Linux: SIGSEGV in the main thread, SIGSEGV in another, SIGABRT: a record of 4.9 to 5.0 KB each and the next start picks it up; the engine before leaves none and hangs 15 s on the second. Windows (Wine 64-bit, OpenGL): a read of address 0 inside `PeekMessage` on the main thread and a thread started at address 0x10: both recorded, the first with the whole call path; the engine before leaves none. Not run on a real Windows PC. Compiles with the release's GCC 10.2 (Debian bullseye).
+
+## Patches 2970, 2971, 2972 — The client predicts what the server does (net_chan.c, protocol.h, sv_ents.c, cl_ents.c, cl_pred.c, pr_csqc.c)
+
+**Problem.** Three causes of prediction errors on the lobbies. (1) A snapshot carried the player's velocity in steps of 1/8 u/s. After any correction the client went on from the truncated value and stayed up to 0.03 units off (`cl_predict_keep_origin` keeps such a difference on purpose), so a fall or a step that ends on a trigger's face fired it one command early or late: a teleport's distance for one frame. In 286,818 compared commands of old reports 64% of the positions were equal. (2) A burst of stats (`!r`, a load) can fill a datagram up to `SV_ReplacementEntityReserve`, which has room for one entity. Entities go out in number order, so a player in an earlier slot took it. The packet still acknowledged the recipient's commands, without their body: the client went back to the state before the restart for one command. (3) The server lists only the solids within 256 units of where a command starts, so it tests a linked door's exit without the brush entities there. The client knows them all. On `surf_kitsune` an invisible roof (`*37`) hangs 16 units into the exit of stage 4's door: whoever entered high was refused by their own client, stopped dead at the door, then found themselves 5,800 units away.
+
+**Change.** (2970) `PEXT2_EXACTVELOCITY` (0x8000): the same 32 bits per component carry the velocity as a float (`entity_state_t.u.q1.exactvelocity`). Without the bit, on either side, the wire is as before, and `exactvelocity` is the 1/8 field divided by 8. Server-side recordings do not use it. With it and float coordinates the client keeps its own prediction only within 0.002 units and 0.01 u/s. (2971) The reserve has room for an entity for each local seat and for the player a spectator watches, and an entity before one of those waits for the next packet rather than take that room. (2972) `cl_predict_doorlist` 1: within reach of a linked door (256 units and twice the command's travel) the client leaves out the solids that the server leaves out. The server's movement, and so ranked runs, are untouched.
+
+**Verified.** `tools/test_replacement_origin.py`: a full packet to a player in slots 1 to 4 with 0, 40 and 90 bytes to spare, to a spectator in front of and behind the player they watch, and the velocity with and without the bit; on the code before it (`--rev 103b63a45`) the own body is missing in slots 2, 3 and 4. In the game, a server and a client, three falls after a server-only placement at each of 5, 150 and 300 ms: before, position equal in 51 to 60% of the commands and at most 0.03 off; now equal in all of them, velocity too. New with old, both ways: as before the change. `surf_kitsune`'s door at 15, 150 and 300 ms, the list off and on in one run: refused in 6 of 12 crossings and 5,772 to 5,795 units of correction, against 0 of 12.
+
+## Patch 2960 — A full PC and a full card, and a flat cube map (Vulkan vk_init.c, vk_backend.c)
+
+**Problem.** (1) Patch 2927 keeps the last of the video memory for the frame: a texture first asks the computer's memory, then the card's. When both refused, the retry started over, for good: the game froze at the map's start. Not in a release yet. (2) A material whose `$envmap` is a flat picture had it bound to a cube sampler, which Vulkan does not allow: `surf_citypop` packs a 64x64 picture as `environment maps/metal_generic_001`. Older than this release.
+
+**Change.** (1) The second round runs once, then the texture is left out. (2) What is not a cube reflects nothing: the black cube, where a program's cube is bound and for a plain `$reflectcube` pass. A cube render target now says it is one.
+
+**Verified.** RTX 2080 SUPER, Linux. A test layer with 750 MB of video memory and a computer's memory that refuses textures: before, 175 million refused requests for one texture in a minute and no way out; now `surf_tensor2` and `bhop_canals` load and play on, at such a size without a screenshot. `surf_citypop` under the validation layer with synchronisation checks: 11 messages before, none now; 18 other maps in a row have none. Windows build. Not run on AMD, Intel or Windows.
+
+## Patch 2959 — The 10-bit scene on maps with HDR light too (Vulkan vk_init.c)
+
+**Problem.** Patch 2946 left maps with HDR light in 16-bit floats, because their picture changes: a sample is cut at white before the four of a pixel are averaged, so the edges of bright light glow less, and the auto-exposure settles elsewhere.
+
+**Change.** Lex takes that for the speed. `vk_scene_10bit` 1 (default) draws every map in 10 bits a colour, 0 in 16-bit floats; the middle setting is gone. The game's settings have a row for it, so it is no longer `CVAR_NOTFROMSERVER`, which also stops the client's own game code. What needs floats still gets them: TAA, DLSS, FSR 3 and 4, the old bloom, `r_hdr_framebuffer`, linear light and a brightness setting that darkens.
+
+**Verified.** RTX 2080 SUPER, 4x anti-aliasing, paused replays, settings in mirrored order inside one run, two readings each, the frame's median in ms (8 bits is a private trial of the screen's own format):
+
+| View | 16-bit | 10-bit | 8-bit |
+|---|---|---|---|
+| surf_garden, 3840x2160 | 4.27 | 3.32 | 3.17 |
+| surf_mesa, 3840x2160 | 2.28 | 1.94 | 1.89 |
+| surf_boreas_css, 3840x2160 | 2.70 | 2.33 | 2.28 |
+| surf_olivia, 3840x2160 | 3.33 | 2.86 | 2.66 |
+| bhop_canals, 3840x2160 | 2.38 | 2.25 | 2.16 |
+| bhop_canals, 1920x1200 | 1.04 | 0.98 | 0.95 |
+| surf_whiteout, 1920x1200 | 0.90 | 0.83 | 0.84 |
+| surf_olivia, 1920x1200 | 1.12 | 1.09 | 1.14 |
+| surf_garden, 1920x1200 | 1.69 | 1.37 | 1.37 |
+| surf_mesa, 1920x1200 | 0.94 | 0.87 | 0.81 |
+
+surf_whiteout at 3840x2160 read 2.32 and 2.84 with 8 bits: too far apart to use.
+
+8 bits is not offered: 0 to 7% over 10 bits, for smooth dark areas that break into flat patches (surf_garden: neighbouring pixels of one colour 18% to 45%), because the dither comes after the scene. With the exposure held still, 10 and 16 bits differ by less than a tenth of a step of 255 on average on surf_garden and three maps without HDR light; the glow and the exposure are as Patch 2946 says. The row was clicked in Settings and stepped in `gfx_menu`, and the scene changed at once; with FSR 3 it says 16-bit. Not run on AMD, Intel or Windows.
+
+## Patch 2953 — A map's baselines keep the whole model number (server sv_init.c)
+
+**Problem.** `SVQ1_CreateBaseline` kept the low byte of an entity's model index, with a FIXME from Quake. On a map with more than 255 models (75 of the 305 Source maps on the test PC: surf_olivia, surf_monolith, surf_tensor2, bhop_uncanny) prop 341's baseline named model 85. The picture was right, because the first update sends the real number, but what the client prepares from baselines while loading was prepared for the wrong model: `r_srclight_warm` said 0 of 0 samples on surf_olivia. Each prop then traced its light, about 0.1 ms, in the frame that first showed it.
+
+**Change.** The whole index. `SV_SendClientPrespawnInfo` already writes what each protocol can hold and leaves out what a client cannot take; every World of Surf client reads 16 bits.
+
+**Verified.** surf_olivia, the first look at 39 props lit by the map's lamps, two runs each, worst frame: Vulkan 13.5 and 13.6 ms before, 7.4 and 9.3 after (later looks 6 to 7); OpenGL 34.0 and 23.9 before, 15.7 and 16.3 after (later looks about 8; the rest is the driver's). Loading prepares 282 of 285 samples and takes some 40 ms more. 0.2.15 and this build joined servers of both kinds, all four pairs: every prop is there, the pictures differ only in the water and the text on the screen when just the server changes, and a 0.2.15 client on the new server prepares the 282 samples too. The lobbies have it once their engine is next changed; until then only that first look is slower there.
+
+## Patch 2952 — The unpacked lighting of big maps is kept on disk (HL2 plugin mod_vbsp.c)
+
+**Problem.** The largest lighting tables are one LZMA stream each, so one core's work however many there are: after P2944 still half of the map step on bhop_canals and more on surf_affliction, on every load.
+
+**Change.** A lighting table over 12 MB is written to `lightcache/` beside the game while the rest of the map loads, and read back on the next load. The name and the header hold a sum of the packed bytes and both sizes, and the data has a sum of its own: a damaged, short or foreign file is unpacked again and replaced. Lighting only, never anything a map plays by. `hl2_lightcache` (1000) is how many MB the copies may take, the oldest go first; 0 keeps none and deletes them at the next big map.
+
+**Verified.** Second and later loads, main against this with P2943 and P2944, the same maps in the same order, two runs of each: bhop_canals 3.5 to 4.6 s against 2.7 to 2.8, surf_affliction 3.7 to 4.0 against 3.4 to 3.5 (one disturbed load of 6.0 on main left out). What is left there is mostly its textures. The read is 0.12 s for 167 MB, also from a cold SSD. Copies with a changed byte and cut short were unpacked again and replaced, and 200 MB and 0 MB limits kept to. Not tested: a hard disk, Windows.
+
+## Patch 2951 — Less repeated work for every draw (Vulkan vk_backend.c, vk_opaque_list.h; models on both renderers gl_alias.c)
+
+**Problem.** In heavy views a third of the main thread goes into draws, and much of that told the driver what it knew. A map's solid surfaces came in file order, so nearly every second draw changed the pipeline: 331 times a frame between 34 of them on ahop_coast. Every draw set its vertex and index buffers again, every prop the same empty bone block too, and every draw compared its program's name with about ten others.
+
+**Change.** Solid world surfaces are drawn grouped by what picks a pipeline (`vk_opaque_sort`, 1). The places are worked out once per map and never from the view, so nothing is sorted per frame and two faces in one plane resolve the same way every frame. Water, and what blends or writes no depth, comes last in the order it had. The list is now used on every Source map: it was only for sparse ones, and one water surface in view switched it off. Models are grouped by program and state before material, on OpenGL too. Buffers already bound are not bound again, and an index list's place goes into the draw's first index, so lists packed one after another share one bind (`vk_draw_reuse`, 1). `vk_partial_push` is on (1): of a draw's textures and values only the changed ones are sent. That gained nothing before, because it works between neighbours with one program. What a program's name means is read once (`VKBE_DrawFact`). A new place that starts a command buffer or binds a buffer itself must call `VKBE_ForgetBound` or clear `vk_bound`'s flags.
+
+**Verified.** Paused replays at 1920x1200 with 4x anti-aliasing and no frame cap, warm shader cache, old and new switched three times inside one run, medians (the names and the model grouping are in both, so the whole gain is a little larger):
+
+| View | Frame, old | Frame, new | Instructions, main thread |
+|---|---|---|---|
+| ahop_coast 0.7 | 1.28 ms | 1.14 ms | -10% |
+| surf_olivia 0.7 | 1.49 ms | 1.37 ms | -8% |
+| bhop_canals 0.3 | 1.18 ms | 1.09 ms | -8% |
+| surf_olivia 0.3 | 1.08 ms | 1.07 ms | -9% |
+| surf_whiteout 0.3 | 0.98 ms | 0.97 ms | -5% |
+| bhop_canals 0.7 (waits for the card) | 1.33 ms | 1.35 ms | -7% |
+
+ahop_coast 0.7, before `vk_partial_push`: pipeline changes 228 to 123, vertex buffer binds 531 to 202, index buffer binds 423 to 138. OpenGL, models only: 0 to 2% shorter. Exact pictures with the clock stopped, old against new on 17 maps at two places each: the same but for up to about 50 single pixels where two faces meet at the same depth. The Vulkan validation layer with synchronisation checks reported nothing on four maps. `tools/test_vk_opaque_list.py` checks the grouped order. Linux and Windows build. Not tested: a Radeon, Intel graphics, a real Windows PC.
+
+## Patch 2950 — A frame limit for the title menu (engine cl_main.c, menu QC)
+
+**Change.** `fps_max_menu` (120; also `fps_max_ui`) while not in a game, connecting, loading or watching a demo. 0: `cl_maxfps`, as before. Settings finds it under "menu".
+
+**Verified.** The real title menu at 120 frames a second takes 10% of a core where 340 took 25%, and 6% at 60; in a map it is 340 again, and back in the menu 120. Loads take the same time, and map downloads have threads of their own.
+
+## Patch 2945 — Vulkan's loading card waits half a second for shaders, not four (engine vk_backend.c, vk_init.c)
+
+**Problem.** A map's first load waited up to `r_mapready_predict` (4 s) for its shaders, though what is left is built beside the game anyway (P2479, P2815). Up to seven threads did that, on all the cores the game needs.
+
+**Change.** `vk_source_world_warm_wait` (0.5 seconds) is Vulkan's limit, and `vk_source_world_warm_latethreads` (3) how many threads go on in play. OpenGL keeps its own wait: it cannot build beside the game.
+
+**Verified.** First visits on an empty shader cache, main against this with P2943 and P2944: bhop_canals 8.1 and 8.2 s against 4.0 to 4.4, surf_affliction 8.0 and 9.1 against 4.2 to 4.5. Going on to another map at once, the shaders still to build go with you: surf_kitsune 0.3 s after surf_affliction takes 1.2 s in place of 0.6, the two together 5.3 to 5.7 in place of 9.7. Timed from the first frame on, waits of 0.3, 1 and 2 seconds, two runs each on both maps and once on four cores of bhop_canals: no fewer slow frames with the longer ones (one or two over 16 ms as bhop_canals starts). What a short wait costs: some props, glass and people come up to half a second late the first time a map is ever loaded, compared in pictures. Not tested: a processor with two cores.
+
+## Patch 2944 — LZMA is unpacked a quarter faster (engine common/LzmaDec*, HL2 plugin)
+
+**Problem.** Nearly all Source maps are packed with LZMA, and the decoder was the C one of 2018.
+
+**Change.** LZMA SDK 26.01, and on x86-64 its assembly decoder, on Linux too: `LzmaDecOpt.h` is 7-Zip's LzmaDecOpt.asm written out for GCC and clang, the same 1,437 instructions. The plugin uses the engine's copy. Other processors use the SDK's C.
+
+**Verified.** The lighting of surf_affliction 1.83 to 1.36 s and of bhop_canals 1.38 to 0.98 s on one core, the same bytes. 777,600 streams, three quarters of them damaged, against the old decoder on Linux and as Windows code under Wine, with pages that may not be touched round every buffer: no difference. `tools/test_lzma_decoder.py` is a short form of it. Built with GCC 10, GCC 15 and MinGW.
+
+## Patch 2943 — The look at csprogs is kept between maps (engine pr_jit64.c)
+
+**Problem.** Before P2936 compiles anything it looks through all of csprogs, 35 ms of every load.
+
+**Change.** What it finds is kept for the next load. All it read is compared byte for byte first, never by a checksum, because a server can send its own csprogs.
+
+**Verified.** 35 ms to 0.8 from the second load on. 4,800 loads with one word of the program changed in most of them: what was kept was right every time it was used.
+
+## Patch 2949 — An empty sun shadow map is not drawn (engine vk_backend.c)
+
+**Problem.** A map with sun shadows cleared its 4096x4096 shadow map every frame, and sent it to the card in a command buffer of its own, also where nothing in view cast a shadow. No receiver reads it then.
+
+**Change.** The commands are thrown away when no cell was drawn and no kept world map used or redrawn. The first map is always sent, because a receiver binds it whatever is in it. `vk_source_sun_skipempty 0` is the old way.
+
+**Verified.** With the clock stopped, pictures with and without are the same on 8 maps. A replay's player whose shadow is switched off leaves no trace, five views in which it shows. Card time: 0.017 ms a frame where nothing casts (surf_whiteout, surf_rookie, surf_boreas_css), nothing where something does. Standing in the sun your own body casts, so there it saves nothing.
+
+## Patch 2948 — Glass between see-through models copies only its part (client r_blendtree.h)
+
+**Problem.** A pane that bends the view needs a copy of what is behind it, for which the renderer ends the pass, resolves and starts again. The order (P2856) knows where map faces are, but called every model "anywhere on screen", so one vine between two waterfalls made that the whole screen.
+
+**Change.** A rigid model with one surface gets the rectangle round its real vertices (`R_AliasScreenRect`, P2765). Skinned, morphing, deformed and mirrored models and those that reach the eye still count as everywhere. Panes with only such models between them can share a copy too. `r_blendtree_models 0` is the old way. Both renderers read the same order.
+
+**Verified.** surf_olivia: 0.77 to 0.20 ms of card time for the restarts (six of eight were the whole screen), surf_boreas_css 0.29 to 0.24. Pictures with the clock stopped are the same with it on and off, 12 maps on Vulkan and 3 on OpenGL. OpenGL is not faster for it. On this PC surf_olivia waits for the processor, so its frame gains little.
+
+## Patch 2947 — Sun shadow filter reads four texels at a time (shaders source_propsun.h)
+
+**Problem.** The 3x3 filter over the sun shadow map took 16 single texel reads a pixel, and faces the baked sun does not reach took them as well, to multiply the result by nothing.
+
+**Change.** `textureGather` reads the same texels four at a time and compares them before they are filtered, with the same weights. A face without baked sun returns first. `r_vmtvulkan.h` is built again for the six `_propsun` programs.
+
+**Verified.** Card time of the scene pass on bhop_canals: 0.98 to 0.62, 0.53 to 0.47 and 0.50 to 0.45 ms; the frame there waits for the processor. Old, new and old build on three maps: the new one differs from the old no more than the old from itself, but for 0.02% of the pixels in one view of ahop_coast.
+
+## Patch 2946 — The scene in 10-bit colour on maps without HDR light (engine vk_init.c, vk_backend.c)
+
+**Problem.** The 3D view is drawn in 16-bit floats, 8 bytes a sample and four samples a pixel, on every map. The floats are for light above full white, which a map without HDR light has no use for.
+
+**Change.** `vk_scene_10bit` 1 (default) draws those maps in `A2B10G10R10_UNORM`. A brightness setting that darkens or lifts the dark a lot, the old bloom, TAA, DLSS, FSR 3 and 4, `r_hdr_framebuffer` and linear light keep floats. 2 takes maps with HDR light too, 0 none. A new pass flag, `RP_RGB10`, goes with the scene through bloom, FSR 1 and the speed blur. Chosen once a map, because pipelines depend on it.
+
+**Verified.** RTX 2080 SUPER, 1920x1200, 4x, old and new in turn, P2946 to P2949 together: surf_whiteout 0.95 to 0.86 ms a frame, surf_boreas_css 1.12 to 1.07, surf_olivia 1.52 to 1.46, surf_rookie the same; card time 10 to 15% less on all four. Pictures differ by one step of 255. As many pipelines are built as before, none in play. With HDR light (2): surf_garden 1.33 to 1.15, surf_mesa 0.92 to 0.82, bhop_canals nothing, and one view of bhop_canals is a tenth brighter. Not run on AMD, Intel or Windows.
+
+## Patch 2942 — Curved glass and water share a screen copy (engine r_blendtree.h)
+
+**Problem.** Since P2856 a pane of bending glass or water takes a fresh copy of the screen when something behind it was drawn since the last one. Only flat panes knew how much of the screen they cover: each part of a curved sheet (displacements) copied all of it, and the parts of one waterfall counted as behind each other. surf_rookie copied the screen seven times a frame and ran about 45% slower than 0.2.15.
+
+**Change.** A part that is not flat has the rectangle round its corners, with the same off-screen test as a flat one, and parts of one material that meet edge to edge are one sheet with one copy. `r_blendtree_sheets` 0: as before.
+
+**Verified.** surf_rookie: 7 copies to 1, a walk 1.31 to 0.72 ms on OpenGL and 1.40 to 0.80 ms on Vulkan. Pictures with the switch on and off, both renderers, 14 maps at the spawn and 32 close views on 16 maps: alike but for the seams of surf_rookie's waterfall.
+
+## Patch 2941 — The graphics card moves eyes and mouths too (engine gl_alias.c; `unlit` shaders of both renderers)
+
+**Problem.** The unlit parts of models (eyes, mouths, visors) had no skeletal path in their shader, so the processor posed them, for the picture and again for every layer of the shadow maps.
+
+**Change.** `vmt/unlit` takes bones on OpenGL and Vulkan. `r_gpuskin_unlit` 0: the processor does it, as before.
+
+**Verified.** Near people: up to 16% less frame time on Vulkan and 34% on OpenGL. Pictures alike.
+
+## Patch 2940 — Live sun shadows on Vulkan stop working out the same things (engine vk_backend.c, vk_source_sun_world.h, vk_sun_prop_bounds.h)
+
+**Problem.** For every cell of the sun's shadow maps the engine looked up each program's variant by name, posed bodies on the processor, and searched the selected surfaces for every batch in view.
+
+**Change.** What a program's name says is read once and kept with it, a body's bones go to the card once a frame for all cells, the casters of a view are listed once, and a cell's surfaces are one bit a batch. `vk_source_sun_reuse` adds up 1, 2 and 4 for these; 0: as before.
+
+**Verified.** With P2936 and P2937, bhop_canals went from 2.33 to 1.52 ms (median) on Vulkan. Shadow pictures alike. Four of the sun tests were extended and pass.
+
+## Patch 2938 — OpenGL may take longer over a map's shaders on the first visit (engine gl_shader.c, cl_main.c)
+
+**Problem.** `r_mapready_predict` gave the shaders a map will need 4 seconds behind the loading card. A slow processor ran out of time there, and the rest compiled in the run.
+
+**Change.** 10 seconds at most, and only as long as there is something to build. A saved 4 (the old default) becomes 10 once (`cl_prepare_default_migrated`); any other value stays. Vulkan does not change: Patch 2945's half second ends its wait first.
+
+**Verified.** OpenGL, bhop_canals, a first visit with an empty shader cache, the game held to two cores of an i9-9900K (four threads), a replay at six times its speed:
+
+| Limit | Average | Slowest 0.1% | Worst frame | Frames over 8 ms |
+|---|---|---|---|---|
+| 4 s, two runs | 2.35, 2.28 ms | 87.3, 82.9 ms | 90.2, 84.5 ms | 12, 12 |
+| 10 s, three runs | 1.76, 1.85, 1.84 ms | 5.1, 5.4, 5.9 ms | 5.2, 5.6, 6.5 ms | 0, 0, 0 |
+
+That first load takes about 6 seconds longer; the next ones do not. Not run on Windows or on a real slow PC.
+
+## Patch 2937 — Your body moves 100 times a second while it casts a shadow (client QC)
+
+**Problem.** `cl_body_rate` limits how often your own body is posed, but was ignored under live shadows: there it was posed every frame.
+
+**Change.** `cl_body_shadowrate` (100) is the limit while it casts a shadow. 0: every frame, as before.
+
+**Verified.** About 20% less frame time on bhop_canals and 3 to 8% elsewhere.
+
+## Patch 2936 — The client's game code runs as machine code on 64-bit PCs (engine pr_jit64.c, pr_exec.c)
+
+**Problem.** The QuakeC interpreter was a fifth of a frame and more on light maps, spread over all of it. The engine's old compiler makes 32-bit x86 code only.
+
+**Change.** `pr_jit64.c` compiles a function of csprogs when it is first called. The interpreter stays the reference: anything not handled and every failed check leaves the machine code at that statement and the interpreter repeats it, so errors and warnings are its own. Calls never nest on the C stack. Server and menu code are interpreted as before. `pr_csqc_jit` 0 turns it off, at once. `OP_ADDRESS` on an invalid entity now gives ~0 in the interpreter too, not what the slot last held.
+
+**Verified.** 5 to 22% less frame time on Vulkan. Random programs run both ways, on Linux and on Windows code under Wine: no difference in results. Recorded runs replay with identical movement on every map that could be compared. GCC 10, the Windows client and the engine tests build and pass. Not run on a real Windows PC. It adds about 35 ms to a map load.
+
+## Patch 2935 — Ray traced shadows build the map once (engine vk_backend.c, rq_rtlight)
+
+**Problem.** `r_shadow_raytrace` (off by default) built the whole map's ray tracing structure again every frame, in the screen's command buffer, which is submitted after the scene that asks it, and the barrier behind it did not name the fragment shader. Its built-in shader was also older than its source.
+
+**Change.** Built once a map and asked from the next frame on, with the buffers and barriers of `vk_material_rays.h`. The shader is built from today's source.
+
+**Verified.** Shadow maps against ray traced ones on the RTX 2080 SUPER at 1280x720: the frame times are the old build's (1.18 and 1.12 ms), the pictures alike, the validation layer (core and synchronisation) silent. Never run on a Radeon.
+
+## Patch 2934 — More doorways with live sun shadows of their own, a setting (engine vk_backend.c)
+
+**Problem.** Every view but the main one draws its sun shadow maps into the same place, so of two doorways (portals) in sight only the first has its own. The other is lit with the main view's, which cover the player's surroundings: right for a portal that leads close by, no live shadows behind one that leads far away.
+
+**Change.** `vk_source_sun_doorways` 2 or 3 gives as many their own, while the graphics card has room; one that leads close by never takes one. Unused for 30 seconds, their memory is given back. The default is 1, as it was.
+
+**Verified.** Off by default because it costs and nothing was seen for it: two portals and a far doorway on bhop_canals went from 6.4 to 7.8 ms, and in none of the scenes tried (portals on bhop_canals and bhop_2006isback, a portal beside two far doorways, two doorways on ahop_velocity) did the old picture lack a shadow. With it on the maps are made and the validation layer (core and synchronisation) is silent.
+
+## Patch 2933 — Intel's oldest graphics go to OpenGL (engine vk_init.c)
+
+**Problem.** Vulkan is the default on Linux. Mesa has a Vulkan driver for Ivy Bridge, Haswell and Bay Trail (2012 to 2014) that calls itself incomplete, and the game took it.
+
+**Change.** An Intel driver with conformance version 0 is passed over, as a software one is, and OpenGL draws. `vid_renderer "vulkan GPU0"` uses it all the same.
+
+**Verified.** Mesa's source (`hasvk`, `is_alpha`) sets version 0 for exactly these and nothing else. With a layer that makes the card answer as an HD 4400 with that version, the game says "incomplete, not used" and starts in OpenGL. Never run on such a computer.
+
+## Patch 2932 — Which graphics card (engine vk_init.c; menu)
+
+**Problem.** On a computer with two graphics cards only `vid_renderer "vulkan GPU1"` chose the other one.
+
+**Change.** `vk_gpu` holds a card's name, empty is automatic (the fastest kind). `vk_gpu_list` and `vk_gpu_active` are read-only and tell the menu, which shows a Graphics card row when there are two. A card that is not there any more counts as automatic.
+
+**Verified.** Two cards, one of them Mesa's software one under a layer: the list, a switch either way, a name that is not there (automatic) and the menu row. Not run on a computer with two real cards.
+
+## Patch 2931 — Every pass puts a vertex in the same place on Vulkan (shaders)
+
+**Problem.** Two shaders that work a position out in the same way may still differ in its last bit unless it is declared `invariant`. A second pass over a wall tests for equal depth, so on a driver that optimises the two differently it would speckle. OpenGL's shaders have had it all along.
+
+**Change.** `invariant gl_Position` in `sys/defs.h`. All 111 map and model programs and all 40 built-in ones are built again; `build-vmt-vulkan.py --builtin all` does the second kind, which had no tool.
+
+**Verified.** All 151 pass spirv-val. Twelve views on three maps look as before. No card here ever showed the speckle.
+
+## Patch 2930 — Built shaders survive a crash (engine vk_init.c, vk_backend.c)
+
+**Problem.** `vulkan.pcache` was only written by a clean exit, straight over the old file. After a crash, a power cut or a killed game everything built since the start was lost. A file cut short was worse: NVIDIA's driver crashes on it, so the game closed at every start until somebody deleted it.
+
+**Change.** Written behind the loading screen too when the maps before built any, on a thread of its own, as `vulkan.pcache.new`, which then takes the old one's place. A checksum stands in front, and the driver only gets a file that is whole. A file from an older game is not read: the shaders changed with this patch anyway.
+
+**Verified.** The game killed with SIGKILL in its second map: the next start, with the driver's own cache empty, takes all 14.3 MB. The file cut to 1 MB, with one byte changed, or from an older game: refused, and the game starts. The old way the cut file crashed it (SIGSEGV in the driver).
+
+## Patch 2929 — No shader reload at a map change for water and bloom (engine vk_backend.c, shaders)
+
+**Problem.** A map's cheap water distances and bloom size were compiled into the shaders, so going to a map with other values built all of them again: 846 ms from ahop_coast to Surf_Shimmer.
+
+**Change.** They are values the shaders read (`w_mapsettings`, at the end of the entity block).
+
+**Verified.** The same map changes: shaders are no longer built again for the water and bloom values. The validation layer is silent over five map changes.
+
+## Patch 2928 — Props' light made ready behind the loading screen is the light that is used (engine gl_alias.c, gl_shadow.c, vk_backend.c)
+
+**Problem.** Where the live sun lights the props, their own light is worked out without it. The loading screen worked it out with it, as OpenGL's rule said, so on Vulkan the props that came into view were lit again in play.
+
+**Change.** `Sh_LiveSunPredicted` asks the renderer that draws. When the rule does change in play (shadows turned on or off) the props change over within the frame's time budget, and one that waits keeps its old light whole.
+
+**Verified.** bhop_canals, two visits, default shadows: on the second, with the shaders built, 3 props were worked out in play, 60 before. On the very first visit there is no gain: until the sun's shaders are ready props need their light with the sun in it. OpenGL: the same counts and pictures as before.
+
+## Patch 2927 — A full graphics card (engine vk_init.c, vk_backend.c; client QC)
+
+**Problem.** Vulkan asks for memory and may be told no; OpenGL never is. A texture without memory was drawn from all the same: white props and walls, no message. A picture to draw into without memory faulted the card and closed the game. Seen with the card's memory capped: 950 MB and less at 1280x720. On a real 2 or 3 GB card with a browser open, or 4K on 4 GB, the same happens.
+
+**Change.** What the graphics card has no room for goes to the computer's memory, slower but right. Before that, the driver's own budget (`VK_EXT_memory_budget`) is watched: while the rest would not hold the frame's own pictures and the sun's shadow maps (280 MB at any resolution), a map's big textures load at half or a quarter of their size, none below 256. `vk_memory_saver 0` turns that off. The game tells the player once a map (`vk_memory_status`). Graphics built into the processor share the computer's memory and are left alone.
+
+**Verified.** The RTX 2080 SUPER under a layer that caps its memory and its budget, bhop_canals and then surf_kitsune, 1280x720. 2000 and 1200 MB: nothing changes. 950 MB: 18 textures of surf_kitsune at a smaller size and 144 MB in the computer's memory, none refused. 750 MB: 87 smaller and 103 MB on bhop_canals, 18 and 160 MB on surf_kitsune, the note on screen. 750 MB with a driver that does not tell its budget: 108 and 160 MB in the computer's memory. All pictures are right, no device was lost, the validation layer is silent. On the old build 950 MB gave white props and 700 MB closed the game. Not measured: how slow it gets on a real small card.
+
+## Patch 2926 — A frozen or crashed desktop does not take the game with it (engine vk_init.c, renderer.c, gl_vidwayland.c)
+
+**Problem.** Vulkan waited for the next picture without an end. When the Linux desktop crashed or froze, the game kept a whole processor core busy, ignored being told to quit, and saved no settings.
+
+**Change.** The wait goes in short pieces and ends when the game wants to go on without. After 2 seconds without a picture the game runs on and looks again each frame. When the desktop is gone for good it saves the settings and closes; it used to start a renderer without a window (`dedicated`, or `egl_headless`, where it played on unseen). Told to quit while the desktop is frozen, it waits for it 1 second for the goodbye (`WL_BriefRoundtrip`) and 3 for a picture vsync holds.
+
+**Verified.** A nested desktop killed, crashed (SIGSEGV), frozen (SIGSTOP), and frozen and woken, with and without vsync. Killed or crashed: the game saves and closes within 1 to 3.5 seconds. Frozen: 2 to 3% of one core instead of all of it, quits within 1.8 seconds, 3.5 with vsync; woken, the picture moves on. OpenGL closes as before when the desktop dies, but told to quit while it is frozen it still waits in the driver's `eglSwapBuffers`; a second request ends it. Not tried on KDE, GNOME or a Steam Deck.
+
+## Patch 2924 — A file written on a thread no longer slows every lookup (engine fs.c)
+
+**Problem.** P2930 writes `vulkan.pcache` on a thread of its own after a map load. A file made by its system path off the main thread marked the whole table of file names out of date (P2748 left that case), and nothing builds it again before the next map. On Vulkan every sound, model and picture asked for while playing then went through every name of every pack: about 3.5 ms a lookup, 14 of the 19 ms of the frame a gun came out in. Not in any release.
+
+**Change.** The thread hands the name to the main thread, which works out what changed, as `FS_RebuildFSHash_Update` does.
+
+**Verified.** 1 ms wall-clock stacks on surf_beginner: before, 14 of the 19 ms of each gun's frame were lookups; after, those frames are under 7 ms. The Vulkan knife went from 49 to 9 ms with P2921 in both; 5 of the 9 are still lookups, of names that are searched in one pack only.
+
+## Patch 2923 — Everyone has the rocket launcher (plugin fs_vpk.c; server and client QC)
+
+**Problem.** Lex: "give every player the rocket item". It was a gift for linked accounts, and a player without Quake or Team Fortress 2 saw and heard nothing of it.
+
+**Change.** Everybody owns it, on lobbies and in local games, except in Battle and Bomb Surf. `sv_rocket_open 0` on a server goes back to the gift. Without either game it is Half-Life 2's launcher: the shared material mount (P2193's `fs_hl2_fallback`) lets the models `v_rpg`, `w_rocket_launcher` and `w_missile_launch` through as well, by exact name; its sounds were mounted already. With no Source game at all the trail, the blast and their light stay, with sounds of ours.
+
+**Verified.** The filter test (`tools/test_hl2_visual_fallback.py`): the nine files are found, six neighbours (collision, other names, other folders) are not, and 0.2.15's plugin finds none. In the game with only Counter-Strike: Source installed: in the hand, in flight, the blast, on the shoulder. With no game at all: trail, blast and light. A guest without an account takes it out in a lobby and jumps with it. Not run on Windows.
+
+## Patch 2922 — A weapon's first use does not stop the game (client QC)
+
+**Problem.** `setmodel` waits for a model that is still loading. A weapon that was not loaded with the map stopped the game when it was taken out, or when another player first came by with one.
+
+**Change.** The weapon's models are asked for on the loader's threads and it comes out when they are there, at most 3 seconds later. The same for the weapon in a player's hand, which also asked for a second game's models while the first ones were on their way.
+
+**Verified.** A knife this player never had out before (not preloaded, its pack open): slowest frame 37 ms on Vulkan and 194 on OpenGL, once; its skin and shaders are still built in that frame. Another player's knife with preloading off: 27 ms, with it on 14, which is frame pacing. The first map of a session loads longer with all five weapons, by 0.8 (Vulkan) to 1.2 seconds (OpenGL) with empty shader caches; the next map takes 0.4 to 0.5 seconds in all.
+
+## Patch 2921 — Your weapons load behind the loading screen (client QC)
+
+**Problem.** A user reported a stutter when he spawns with his knife. The first knife of a map mounted its pack, waited for the knife, gloves and sleeve, built their skins and shaders and sent the pictures to the graphics card, all in one frame: 343 ms on OpenGL, 805 ms on Vulkan.
+
+**Change.** `CSQC_WorldLoaded` opens the weapon packs that are installed, once a session, asks for all the models at once and sets their skins up, before the loading screen waits for models, pictures and shaders. The first frame, still behind it, draws each once, too small to see. `cl_weapon_used` remembers which of knife, USP, Scout, Glock and launcher this player has taken out; those are the ones. On a server the ones in other players' hands are loaded too. `cl_weapon_preload 0` turns it off.
+
+**Verified.** surf_beginner, a Butterfly with a finish, gloves and a sleeve, the slowest frame when it comes out: OpenGL 343 ms before, 10 now; Vulkan 805 before, 9 now (with P2924). USP, Glock, Scout and launcher after it: at most 7 ms on both (59 and 369 before). A second map: at most 6. A second player who joins a lobby and sees the first one take out each weapon: nothing but frame pacing.
+
+## Patch 2920 — Your own rocket is predicted exactly (engine pr_csqc.c, pr_common.h; client QC)
+
+**Problem.** After a rocket jump the position was corrected by 5 to 9 units. Three causes. In a local game the server's rocket could arrive before the client had decided its own shot, and the push was then applied twice. The push was worked out with the hull of an older command, so in the middle of a crouch it had the wrong strength, and on a map without triggers there was no hull at all. The eye the rocket leaves from came from the last server message, wrong during a crouch.
+
+**Change.** One shot is one rocket. The hull and the eye height are kept for each command and the blast reads the ones of the command before it, as the server does. The engine hands the game the predicted eye height (`predmove_viewheight`).
+
+**Verified.** surf_beginner, random shots with random movement keys, jumps and crouches, every correction over 0.25 units counted. OpenGL: 40 blasts at 0 ms and 30 at 100 ms ping, none corrected; Vulkan: 30 at 100 ms, none. With only the double push fixed 7 of 40 and 5 of 30 were, by 2.2 to 4.9 units, all in a crouch. jump_beef, with Team Fortress 2's push: 31 at 60 ms, none. Not tried on a real lobby.
+
+## Patch 2919 — Ducking makes a rocket jump higher on every map (QuakeC sh_rocket.qc, sv_rocket.qc, cl_rocket.qc)
+
+**Problem.** Lex asked whether ducking adds to a rocket jump "like source". It did on jump_ and rj_ maps (P2916), not elsewhere: Quake's launcher pushes a crouched body no harder.
+
+**Change.** Lex, on adding it everywhere: "yes". Your own blast pushes 82/55 (1.49) as hard while you are ducked, on every map. Other players' blasts and direct hits stay Quake's. The server and the client's prediction read the same function.
+
+**Verified.** surf_beginner, the old and the new game code: a jump, then a rocket at the feet. Standing: 174 to 181 units up on both. Ducked: 180 before, 243 now (push 315 before, 470 now); crouched without a jump 113 before, 243 now. The predicted push equals the server's each time. jump_beef is unchanged (322 up, over the first wall).
+
 ## Patch 2918 — The Terrorist hands have skin on their fingers (QuakeC cl_knife_catalog.qc, cl_paintkit.qc)
 
 **Problem.** Lex: "fingers on the CS:GO view model are black on some of the models". One of the 31 arm models does it, "Terrorist (complete)" (t_arms.mdl): its fingers and forearms name a texture that is in the old CS:GO content, which is not on the search path. Black on OpenGL and Vulkan alike.
@@ -267,7 +1437,7 @@ Also found by those runs: a client reports which tick of the players near it its
 
 **Problem.** surf_anubis looked darker than in Momentum. Its automatic exposure is not the reason: `mat_dynamic_tonemapping` 0 and 1 look the same there. Lex's pictures of two spots show why: dark parts are 10 to 20% brighter in Momentum, bright parts the same, and a bumped floor is 20 to 30% brighter.
 
-**Change.** Source keeps LDR light as half its 1/2.2 power in a byte, reads that back through the sRGB curve, scales it by 2^2.2 and multiplies in linear light. The surface shaders do the same on a map with no HDR light (`#LDRLIGHT`). For a bumped face Source also scales the three directional lightmaps until they average to the flat one; `VBSP_LDRBasis` does. `hl2_ldrlight 0` is the old look, once another map has been loaded in between: a map loaded twice in a row keeps what it read the first time, as with every load-time setting. The stored light, `light_here` and the map list keep their numbers.
+**Change.** Source multiplies LDR light in linear light, with a curve of its own between the stored byte and the light. The surface shaders do the same on a map with no HDR light (`#LDRLIGHT`). For a bumped face Source also scales the three directional lightmaps until they average to the flat one; `VBSP_LDRBasis` does. `hl2_ldrlight 0` is the old look, once another map has been loaded in between: a map loaded twice in a row keeps what it read the first time, as with every load-time setting. The stored light, `light_here` and the map list keep their numbers.
 
 **Verified.** surf_anubis from the same two spots as Lex's pictures, blocks of 5x5 pixels without edges: the mean difference falls from 3.3 and 4.8 (of 255) to 0.7 and 1.3, Momentum's brightness over ours from 1.13 and 1.07 to 1.00 and 0.99, the same on OpenGL and Vulkan and with the live sun on. The darker the light, the more it adds: in both spots, the parts it raises by 25 to 40% also match within 2%, and the start of surf_driftless goes from 20 to 38 (not compared with Momentum). surf_weirdcore, which has HDR light, is as before, also when loaded after a map without it. surf_shady and bhop_2hrs change by 1%. Of the 301 maps on this PC 145 have no HDR light. Props and players keep their light: Source treats theirs another way.
 
@@ -1397,9 +2567,9 @@ These players send 66 packets a second. A client sends 100 on bhop and trick map
 
 ## Patch 2716 — Trick Surf: trick.surf's acceleration, and wedge pads that boost (engine common/pm_source.c, cfg/maps)
 
-**Problem.** Players reported that a ground strafe on the Trick Surf maps stops near 290 u/s where trick.surf gives about 405. Patch 2618 set 100 Hz there and left surf's `sv_accelerate 5` and `sv_airaccelerate 150`. The maps' booster pads are wedges you run up and leave without a jump; `pm_fixslopes 2` (Patch 1709) takes that boost away in two places: StepMove keeps one attempt whole, and the uphill rule lands the launch back on the wedge a tick later.
+**Problem.** Players reported that a ground strafe on the Trick Surf maps stops near 290 u/s where trick.surf gives about 405. Patch 2618 set 100 Hz there and left surf's `sv_accelerate 5` and `sv_airaccelerate 150`. The maps' booster pads are wedges you run up and leave without a jump; `pm_fixslopes 2` (Patch 1709) takes that boost away in two places: the step over an edge keeps one attempt whole, and the uphill rule lands the launch back on the wedge a tick later.
 
-**Change.** The three `cfg/maps/map_surf_trick_*.cfg`: `sv_accelerate 10`, `sv_airaccelerate 1000`, `sv_stopspeed 100`, `pm_fixslopes 2.5`. New value 2.5: 2, with Source's StepMove, and with the uphill rule only while an autohop jump is held (PMSrc_WedgeBoost). Landings, the takeoff pin and jumps are 2's. An engine from before reads 2.5 as 2, so an older client only mispredicts such a launch. No new mover number: the pin records fixslopes, and Trick Surf has no ranked runs. At friction 4, maxspeed 260 and 100 Hz the best ground strafe is 404.76 u/s at 293.953 degrees a second. The values and both slope rules are those of another surf game's Tricksurf mode; its stopspeed of 100 is its default in every mode, not a trick.surf measurement.
+**Change.** The three `cfg/maps/map_surf_trick_*.cfg`: `sv_accelerate 10`, `sv_airaccelerate 1000`, `sv_stopspeed 100`, `pm_fixslopes 2.5`. New value 2.5: 2, with the ordinary step over an edge, and with the uphill rule only while an autohop jump is held (PMSrc_WedgeBoost). Landings, the takeoff pin and jumps are 2's. An engine from before reads 2.5 as 2, so an older client only mispredicts such a launch. No new mover number: the pin records fixslopes, and Trick Surf has no ranked runs. At friction 4, maxspeed 260 and 100 Hz the best ground strafe is 404.76 u/s at 293.953 degrees a second. The values and both slope rules are those of another surf game's Tricksurf mode; its stopspeed of 100 is its default in every mode, not a trick.surf measurement.
 
 **Verified.** Linux server, no network, `pm_stepsim` in chain mode. Ground strafe, old cfgs against new, all three maps: 289.94 at 118.4 degrees a second and 202.38 at 293.95 before; 289.95 and 404.74 after. Back held in the air at 1000 u/s: 610 after one tick before, -30 now. Slopes: 298 of the maps' own walkable faces, run up at 405, 700 and 1200 u/s and with jump held at 405 and 1200 (89400 ticks a setting). 0.2.13 against this build at 0, 2 and 3: no tick differs. 0.2.13 at 2.5 equals 2. Here 2.5 equals Source's step and collision in all 894 runs without jump, and 2 in all 596 with it. Mean forward speed at launch, 2 then 2.5: Compact at 1200 945 and 1130, Christmas Jungle at 700 384 and 580, Appreciation at 1200 836 and 1047. pm_selftest passes; the lock restores the new values; surf_broomstick loaded next runs 5, 150, 75, 2 and 66.67 Hz. The ARM server, built on the lobby host, equals x86 on 30 run-ups (3900 ticks) and passes pm_selftest. Real client over a socket at 60 ms, run-ups at 450 u/s (a test sv_maxspeed) off a 22 degree wedge on Compact, four launches each: this server and client, no correction; a 0.2.13 client on this server, 3 to 4 of 4 to 7 units a launch; this client on the 0.2.13 server, 9 to 10. So a release swaps the lobby engine first, then the client. The Linux and Windows clients and servers build. The cfgs are on the lobbies since 2026-12-25T16:39Z, on the 0.2.11 engine, which reads 2.5 as 2. Not verified: played by hand.
 
@@ -2053,7 +3223,7 @@ On xdre4m, all six dispenser switches drop one ball each by F, swing and basebal
 
 **Problem.** Lex asked for TF2's rocket launcher too, "following the TF2 particles and effects". P2635 mounted TF2's packs (fs_rocket_tf2_mount) but drew Quake whatever the style. P2635 also had two faults of its own: the remaster's square particles drew as diamonds (p_script.c's R_AddTexturedParticle puts an unrotated quad's corners on the axes), and another player's rocket started its trail at '0 0 0' (RL_Net never set rl_last), a streak from the map's origin on the first frame.
 
-**Change.** cl_rocket.qc only. Style 2 asks for fs_rocket_tf2_mount once (only for this look) and draws from the player's own TF2 packs: v_models/v_rocketlauncher_soldier.mdl with its own draw, fire and idle sequences at TF2's viewmodel_fov 54 (no Quake bob or kick), w_models/w_rocket.mdl (hidden for its first 0.2 s as C_TFProjectile_Rocket does, and drawn from TF2's muzzle offset 23.5/12/-3 on a straight line to where the real flight ends), Weapon_RPG.Single (weapons/rocket_shoot.wav) and BaseExplosionEffect.Sound's explode1-3, no dynamic light. Particles: rockettrail, ExplosionCore_Wall and ExplosionCore_MidAir (a direct hit) are converted from TF2's particles/rockettrail.pcf and explosion.pcf into r_part blocks (RL_TFDefs, generated by a converter: each emitter's own TF2 material, colour/alpha/radius ramps sampled at 16 steps, lifetimes, counts, emission rate as step, gravity, drag, spin, the first sheet sequence). The flight, damage and push stay Quake's in every style. Without TF2 it draws Quake and the TAB note can say so (RL_MissingNote). Quake/remaster particles start at 45 degrees; RL_Net sets a new rocket's rl_last where it is first seen.
+**Change.** cl_rocket.qc only. Style 2 asks for fs_rocket_tf2_mount once (only for this look) and draws from the player's own TF2 packs: v_models/v_rocketlauncher_soldier.mdl with its own draw, fire and idle sequences at TF2's viewmodel_fov 54 (no Quake bob or kick), w_models/w_rocket.mdl (hidden for its first 0.2 s as in TF2, and drawn from TF2's muzzle offset 23.5/12/-3 on a straight line to where the real flight ends), Weapon_RPG.Single (weapons/rocket_shoot.wav) and BaseExplosionEffect.Sound's explode1-3, no dynamic light. Particles: rockettrail, ExplosionCore_Wall and ExplosionCore_MidAir (a direct hit) are converted from TF2's particles/rockettrail.pcf and explosion.pcf into r_part blocks (RL_TFDefs, generated by a converter: each emitter's own TF2 material, colour/alpha/radius ramps sampled at 16 steps, lifetimes, counts, emission rate as step, gravity, drag, spin, the first sheet sequence). The flight, damage and push stay Quake's in every style. Without TF2 it draws Quake and the TAB note can say so (RL_MissingNote). Quake/remaster particles start at 45 degrees; RL_Net sets a new rocket's rl_last where it is first seen.
 
 **Not the same as TF2.** Source's particle operators are richer than r_part: only the first sprite-sheet sequence is used, nothing is oriented to the hit surface's normal, and no noise or turbulence operators; the rocket's own flight is Quake's (1000 u/s from the eye), only drawn from TF2's muzzle. No backblast or muzzle particle.
 
@@ -2718,7 +3888,7 @@ Once the world is loaded on an FTE Source-physics QW server, allow up to 50 Hz d
 
 **Problem.** Peer ea57b0's NanoPi profile of a 64-slot Battle Surf: the top bar ran off screen past ~16 a side, and the stick/ball pickup loops called Battle_Player/Battle_Alive per item per slot every frame. Lex, 21 Dec: greatriver's Topdoor2 never opened (func_door state-only off its map rules); the swinger and thrower heard their own wall impacts a round trip late; no player shadows on greatriver.
 
-**Change.** P2551: one player list a frame (Battle_Count); a resting ball skips its pickup tests until the nearest player could reach it at 4000 u/s, at most 0.25 s; the top bar's faces shrink to fit, then "+N". P2552: on Battle/Bomb Surf maps a door no rule admits moves with Source's travel (movedir, size less lip; rotating by distance) from its first Open/Close, SF_DOOR_PTOUCH opens it, a block reverses it (wait -1 keeps pushing). P2553: the client plays its own swing's wall touch (the server's shaft samples on its predicted body) and its whacked ball's bounces (on the drawn path); the server leaves the thrower out. P2554: no shadow_control = shadow colour 0.3 (cl_sun.qc); 3 x sky ambient + 0.3 had made it white on 14 of 23 installed sunlit maps.
+**Change.** P2551: one player list a frame (Battle_Count); a resting ball skips its pickup tests until the nearest player could reach it at 4000 u/s, at most 0.25 s; the top bar's faces shrink to fit, then "+N". P2552: on Battle/Bomb Surf maps a door no rule admits moves with the travel its keys give (movedir, size less lip; rotating by distance) from its first Open/Close, a touch opens it where its spawnflags say so, a block reverses it (wait -1 keeps pushing). P2553: the client plays its own swing's wall touch (the server's shaft samples on its predicted body) and its whacked ball's bounces (on the drawn path); the server leaves the thrower out. P2554: no shadow_control = shadow colour 0.3 (cl_sun.qc); 3 x sky ambient + 0.3 had made it white on 14 of 23 installed sunlit maps.
 
 **Verified.** Linux GL rigs on greatriver: Topdoor2 opens from its pad (walk-through reached y 1620 against 1391 on the old progs), blocked closing reverses; own impact sounds all client-side at 200 ms (no server echo); shadows on vs off changed 4 pixels under the player before, 26819 after; 95 resting balls 6365 full pickup loops a second -> 190-380 distance checks, pickups confirmed; 15 a side on the top bar. WOS c91c4a21.
 
@@ -2794,7 +3964,7 @@ Once the world is loaded on an FTE Source-physics QW server, allow up to 50 Hz d
 
 **Problem.** Lex, 21 Dec: in CS a landing in even a foot of water takes all the fall damage, so a hard landing in water should not dizzy.
 
-**Change.** Any water level (feet in water, as CS:S `CheckFalling`'s `GetWaterLevel() > 0`) clears the fall's latched speed (`btl_airvz`). greatriver's water is `func_water_analog` (SOLID_BSP, `skin` CONTENT_WATER), which the mover's water level reads.
+**Change.** Any water level (feet in water) clears the fall's latched speed (`btl_airvz`). greatriver's water is `func_water_analog` (SOLID_BSP, `skin` CONTENT_WATER), which the mover's water level reads.
 
 **Verified.** Rig: falls at 1444 and 1456 u/s into greatriver's 8 to 15 unit deep water (models 31 and 85) land at water level 1 with no dizzy; the same falls with the check compiled out dizzy.
 
@@ -3293,7 +4463,7 @@ Client (cl_battledefs.qc early, cl_battle.qc before cl_describe.qc): top bar (wi
 
 **Problem.** Lex, 19 Dec: "surf_prosurf b4 booster needs to be audited against the CS:S replays like we did for surf_monolith b4, ensure the booster is the same as the players get on KSF and accurate."
 - The pad: the B4 start box (`zone_rulldar_start`, *700) has a 128 x 128 cut-out at its +X edge holding a 2-unit floor slab, *744. On KSF's CS:S BSP (surf_prosurf_css here) it is `OnStartTouch !activator,AddOutput,basevelocity 2000 0 0`. Our surf_prosurf is Momentum's port: the same slab with `OnJump ... basevelocity 2000.000000 0 0` and `_ported_by_tools 2`.
-- KSF's five B4 record replays with a file (hunter 33.178, megacutechicken 33.180, ay. 33.255, Liquidator 33.300, Nate 33.360; Pi ksfruns): every one lands on the slab, jumps the next tick and gains exactly +2015.0000 to +2015.0002 in X on one tick, with Y and Z untouched: 348-353 in, 2362.85-2367.81 out. That is CS:S's CheckMovingGround cash-out, (1 + tick/2) x 2000. The boost tick after landing varies: +1 (hunter, with the jump), +2 (ay.), +5, +5, +6. That fits Source's event queue firing at the server's clock while the touch ran at the player's tickbase (a clock lead delays it); not measured.
+- KSF's five B4 record replays with a file (hunter 33.178, megacutechicken 33.180, ay. 33.255, Liquidator 33.300, Nate 33.360; Pi ksfruns): every one lands on the slab, jumps the next tick and gains exactly +2015.0000 to +2015.0002 in X on one tick, with Y and Z untouched: 348-353 in, 2362.85-2367.81 out. That is (1 + tick/2) x 2000, paid out in one go when the push ends. The boost tick after landing varies: +1 (hunter, with the jump), +2 (ay.), +5, +5, +6. That would fit an event queue on the server's clock and a touch on the player's (a clock lead delays it); not measured.
 - WoS (main 7c5f7197, engine 88f30e4c5, listen server and Lex's own r91489): +2000.00 at landing + 2, the tick after the jump (P414 sees OnJump one command late). surf_prosurf_css: +2000.00 at landing + 1. So the timing sits inside KSF's spread; the pay is 15 u/s short.
 - The cause is general. P1025 divides every AddOutput basevelocity by the cash-out's (1 + tick/2), because Momentum pays the authored number. The same map's bonus 3 shows both games side by side: *618 (0 -1000 0) KSF -1007.49 to -1007.50 x5, Momentum -1000.000 x2; *620 (0 -1500 0) KSF -1511.25 x5, Momentum -1500.00 x2; *623 (0 0 -2500) KSF -2530.75 (-2518.75 less 12 of gravity) x5, Momentum -2512.00 x2.
 - Library check (Pi, read only; at most 2 replays per track folder and 8 per map; outputs of 300 u/s or more; steps near the owner trigger, scale = step along the authored vector, gravity added back): on 70 Momentum-ported maps with KSF replays, KSF paid 1.0075 on ported entities 70 times and 1.0 never (6 unclassified, 27 maps); Momentum paid 1.0 on them 104 times (33 maps; 6 small 300-400 u/s pads near 1.0075 with 14-40 u/s of air accel beside them, 7 unclassified). On 63 unmarked maps with KSF replays (mostly *_css copies) KSF paid 1.0075 187 times; its 9 steps at 1.0 are 3500-4000 u/s pads, at least surf_polonia's clipped by a 3500 speed cap. In the Pi's library (2,412 BSPs) 3,199 AddOutput basevelocity outputs on 332 maps belong to `_ported_by_tools` entities; 391 maps have only unmarked ones (2,949 outputs).
@@ -4151,7 +5321,7 @@ With matching programs and IQMs `FTESURF_SNOW_TIERS` lets each layer submit 16k,
 
 **Problem.** Adding three thresholded blur levels after grading erased detail on bright surfaces. LDR-only maps glowed too, and the load-time scan missed relay-driven scales such as surf_pantheon's 0.1.
 
-**Change.** Based on Valve's public Source SDK 2013 viewpostprocess.cpp and the CSTRIKE path of Downsample_nohdr_ps2x.fxc: four linear-light, luminance-weighted samples per quarter-size pixel, one separable 13-tap blur (both steps use inverse width, as in BlurFilterY.cpp), then add before the grade. The meter still samples before bloom. Require HDR lighting in the map, scale by 0.3 when drawing its LDR bake, ease map strength 5% per frame. Server I/O handles SetBloomScale, SetBloomScaleRange and UseDefaultBloomScale through stat 216; older servers retain the lump fallback. Graphics > Bloom scales this independently. r_bloom_source 0 restores the old renderer; non-Source maps retain it.
+**Change.** This bloom follows the one in Valve's public Source SDK 2013: a quarter-size picture weighted by brightness, one blur in two directions, added before the grade. The meter still samples before bloom. Require HDR lighting in the map, scale by 0.3 when drawing its LDR bake, ease map strength 5% per frame. Server I/O handles SetBloomScale, SetBloomScaleRange and UseDefaultBloomScale through stat 216; older servers retain the lump fallback. Graphics > Bloom scales this independently. r_bloom_source 0 restores the old renderer; non-Source maps retain it.
 
 **Verified.** Linux software OpenGL and Vulkan, 640x360, paused bhop_canals at 60 s with snow, fixed exposure, shadows and Christmas grade off: pure-white pixels fell from 22.0% to 3.6% GL and 22.2% to 5.0% Vulkan. At 20 s the change was smaller (12.8% to 11.6%, 13.1% to 12.0%); snow can still clip. Checked Half, Off, post order on surf_tensor2, no Source pass on surf_beginner, surf_pantheon start relay, reset, range and LDR attenuation. See cfg/test/p2403bloom.cfg. Not a retail CS:S frame match or a hardware timing test.
 
@@ -4850,35 +6020,34 @@ This is a material lookup, not a general gameinfo interpreter: no arbitrary app 
 
 ## Patch 2305 — trigger_softbarrier as CS:GO plays it (surf_beyond2's tubes) (game QC + client exe predmove_ticks)
 
+Added 29 Dec 2026: Patch 3026 replaced `sh_softbarrier.qc`. What follows about how the barrier's speed is worked out describes the old file.
+
 **Problem.** surf_beyond2's three tube sections are trigger_softbarrier volumes with pushdir "-90 0 0" and no floor
 under them. The class was inert except P2138's bhop_cooksassistant special case (a guessed 0.8-per-tick brake,
 no client mirror), so a player fell straight through the tube into the fail teleport (Akatosh: "tube preserving
 speed thingy on beyond2"). 21 entities on 4 library maps.
 
-**Change.** CTriggerSoftBarrier decoded from CS:GO's csgo/bin/server.so (Spawn/plane setup at 0x8ace30/0x8ac9a0,
-Touch at 0x8a8560, Bias at 0xef2480; Momentum's server.so carries the same class and warnings verbatim). Front =
-the face most along pushdir, back = the face most against it (inward normal + point); t = depth from the front
-over front-to-back, f = Bias(t, 0.2) = t^2.321936, n = normalize((fn + bn) * f - fn), and if vel.n < 0 the share
-f of vel along n is removed: never adds speed, velocity across n untouched. Once per mover tick per barrier, as
-CS:GO's per-tick Touch: a piece shorter than the tick left runs no mover tick but still touches triggers, so
-PlayerPreThink latches run_movetick (sb_premt) and a barrier brakes only when the piece advanced it -- no limit
-on overlapping barriers. The client mirror reads the new engine global predmove_ticks (pmove.ticksrun) and skips
-0-tick pieces; an older engine leaves its -1 and brakes per command. shared/sh_softbarrier.qc serves
-sv_entities.qc's touch and cl_triggers.qc's mirror (TG_BARRIER). Planes come from the model's box shrunk by the
-loader's one-unit spread (mod_vbsp.c "spread the mins / maxs by a pixel"): a box's back normal is minus its
-front, so n is a fixed axis for any pushdir and the box matches the faces for an unrotated entity
-(surf_beyond2's arcs: the only horizontal faces are the box's top and bottom at +-448, raw face planes checked in
-the BSP); a rotated one gets a dprint at spawn. Physics follow a per-run latch, run_sbon (momtrig on when the run
-started), written as the additive header `softbarrier` and carried in saves, rewind state, parks and the retry
-slot: a save without the key restores barriers inert, so a run keeps one rule (P869). A named barrier stays
-inert with entity I/O off. SV_TrigStateSend reports that per client (SV_SbGateFrame re-sends when the latch
-flips), so the client predicts what the server applies; an older server sends no gate and keeps barriers its
-own. The touch writes .velocity and records a `speed` warp, as an EveryTick setspeed (pm_verify re-seeds from
-it); SB_Vel only shrinks an axial component, so velocity_z never rises (no run_pushed). run_softbarrier 2 prints
-a line per touch (debug only). reccheck knows `softbarrier` (additive, the bhopdoors precedent); pm_verify reads
-only the header keys it knows, and tasverify replays on a live server (speed warps are world warps there), so
-neither changes. bhop_cooksassistant now uses the real rule; its "stoppers" filter keeps it server-only. Lobbies
-run run_momtriggers at its registered default 1 (cfg/lobby/*.cfg do not set it; the live Pi config was not read).
+**Change.** The barrier's rule follows CS:GO's, which was read from that game's server binary (Momentum's has the
+same one). It brakes only what moves against the barrier, along one axis and more the deeper the player is in it:
+it never adds speed and leaves the velocity across that axis alone. Once per mover tick per barrier: a piece
+shorter than the tick left runs no mover tick but still touches triggers, so PlayerPreThink latches run_movetick
+(sb_premt) and a barrier brakes only when the piece advanced it -- no limit on overlapping barriers. The client
+mirror reads the new engine global predmove_ticks (pmove.ticksrun) and skips 0-tick pieces; an older engine
+leaves its -1 and brakes per command. shared/sh_softbarrier.qc serves sv_entities.qc's touch and cl_triggers.qc's
+mirror (TG_BARRIER). The planes come from the model's box, less the one unit our loader adds to it; that box
+matches the faces for an unrotated entity (surf_beyond2's arcs: the only horizontal faces are the box's top and
+bottom at +-448, raw face planes checked in the BSP); a rotated one gets a dprint at spawn. Physics follow a
+per-run latch, run_sbon (momtrig on when the run started), written as the additive header `softbarrier` and
+carried in saves, rewind state, parks and the retry slot: a save without the key restores barriers inert, so a
+run keeps one rule (P869). A named barrier stays inert with entity I/O off. SV_TrigStateSend reports that per
+client (SV_SbGateFrame re-sends when the latch flips), so the client predicts what the server applies; an older
+server sends no gate and keeps barriers its own. The touch writes .velocity and records a `speed` warp, as an
+EveryTick setspeed (pm_verify re-seeds from it); SB_Vel only shrinks an axial component, so velocity_z never
+rises (no run_pushed). run_softbarrier 2 prints a line per touch (debug only). reccheck knows `softbarrier`
+(additive, the bhopdoors precedent); pm_verify reads only the header keys it knows, and tasverify replays on a
+live server (speed warps are world warps there), so neither changes. bhop_cooksassistant now uses the real rule;
+its "stoppers" filter keeps it server-only. Lobbies run run_momtriggers at its registered default 1
+(cfg/lobby/*.cfg do not set it; the live Pi config was not read).
 
 **Verified.** surf_beyond2 barrier *53. Local arms (this engine): from rest 14 u under the top the fall is caught
 and sinks ever slower (z -3151 -> ~-3715 in 6 s; t starts 0.0157 = 14/896, the loader's spread undone); entering
@@ -5788,7 +6957,7 @@ Verified on Linux: fresh 4× map smoke on Canals and Pantheon, a live Vulkan por
 
 **Problem.** The strafe cue starts a little late for some players, and both cues use a single sound.
 
-**Change.** Lower the default AirAccelerate loss threshold from 0.04 to 0.015 units/s per tick and expose it as `sfx_strafe_threshold`. Keep the stock sounds as defaults; add Deep and Open wind, plus Smooth and Metal slide. The cvars and Audio settings select mounted clips on the client, falling back to the stock clip when an alternate is absent. The old sound fades before a live switch; lobby slides use the listener's selection. No native, mover, protocol or qcbuild change.
+**Change.** Lower the default air-strafe loss threshold from 0.04 to 0.015 units/s per tick and expose it as `sfx_strafe_threshold`. Keep the stock sounds as defaults; add Deep and Open wind, plus Smooth and Metal slide. The cvars and Audio settings select mounted clips on the client, falling back to the stock clip when an alternate is absent. The old sound fades before a live switch; lobby slides use the listener's selection. No native, mover, protocol or qcbuild change.
 
 **Verified.** All three VMs built without warnings; qcframes passed. A Linux nested Wayland run played all six clips on actual jumps and ramps, confirmed in the mixer cache. A scratch-only probe verified the old and new thresholds against the same small loss, silence at zero and negative loss, phase continuity within each loop, fade-and-swap, and missing-mount fallback. A two-client loopback lobby used the listener's Metal slide only when opted in. Physical listening remains an owner check.
 
@@ -5804,7 +6973,7 @@ Verified on Linux: fresh 4× map smoke on Canals and Pantheon, a live Vulkan por
 
 **Problem.** The strafe bar was the only continuous feedback for speed lost to oversteering, and surfing contact had no sustained sound.
 
-**Change.** The air-strafe cue projects Source AirAccelerate's horizontal loss, independently of HUD visibility or sensitivity. A separate ramp-contact loop fades and changes pitch with speed. Play both loops from existing Source mounts. Optional spatial lobby slide audio uses a spare bit in the existing avatar pose header, without extra payload or changes to old-client decoding. No native change, engine pin or qcbuild bump.
+**Change.** The air-strafe cue works out how much horizontal speed the strafe loses, independently of HUD visibility or sensitivity. A separate ramp-contact loop fades and changes pitch with speed. Play both loops from existing Source mounts. Optional spatial lobby slide audio uses a spare bit in the existing avatar pose header, without extra payload or changes to old-client decoding. No native change, engine pin or qcbuild bump.
 
 **Verified.** All three VMs built with zero warnings; qcframes passed. Linux nested Wayland OpenGL: real opposing input after a jump raised the wind and then fell silent; a real slow ramp ride raised the slide cue, and a private two-client lobby played a remote slide only with opt-in. An ALSA null mixer probe verified mounted loop phase across changes, the speed-to-gain/pitch curve, fade-out and the four-voice cap. Physical audio mix and Windows listening remain owner checks.
 
@@ -5953,7 +7122,8 @@ Verified on Linux: fresh 4× map smoke on Canals and Pantheon, a live Vulkan por
 
 **Change.**
 - P2223 (`cl_gameaudio.qc`): jump and landing edges from the prediction hook (after the trigger mirror, once per command number, split parts included), predicted velocity and ground; a hosted game, which runs no hook, keeps the server stats.
-- P2224 (`trigger_teleport`, server and `cl_triggers.qc` mirror): an absent `snapvelocitytodestangles` is 1, as the playtest's `CTriggerTeleport` constructor sets it (server.so: `m_bSnapVelocityToDestinationAngles` = 1, `UseLandmarkAngles` -1); 211,849 of 212,693 library teleports write no key. Momentum 0.8's `mode` 1-3 folds into VelocityMode at spawn when none is written (3,746 teleports; the playtest reads neither `mode` nor `stop`); KSF's surf_beyond runs reach each stage at rest.
+- P2224 (`trigger_teleport`, server and `cl_triggers.qc` mirror): an absent `snapvelocitytodestangles` is 1, the default of Momentum's playtest build (read from its server binary); 211,849 of 212,693 library teleports write no key. Momentum 0.8's `mode` 1-3 folds into VelocityMode at spawn when none is written (3,746 teleports; the playtest reads neither `mode` nor `stop`); KSF's surf_beyond runs reach each stage at rest.
+  - Added 29 Dec 2026 (Patch 3026): this default no longer rests on server.so. Measured in Momentum Mod Playtest, 28 Dec 2026, from outside with test maps: `snapvelocitytodestangles` left out works like 1, for `trigger_teleport` and `trigger_momentum_teleport`; `uselandmarkangles` left out works like 1 without a landmark and leaves view and speed alone with one. Not measured: `mode` and `stop`.
 - P2225 (`sv_timer.qc`): `SV_ZoneOwnArm` keeps the live arm zone to the running track's own START/STAGE (TryArm, the `!r` leg, the bhop launch zone, the ghost path; latched again after the start step). `SV_ZoneScan`, shared with `SV_VerifyStep`, is unchanged; the verifier already read only its own track's START.
 - P2226 (`trigger_setspeed`, server and mirror): the shipped-FGD dialect is applied every command while touching. Momentum's replay of surf_forgotten bonus 1 holds 2160 u/s and vz -6 across the pad; we applied it once and ground friction slowed you across it (the rig's old build 35 u behind two commands later).
 - P2227: each noclip speed notch rides one usercmd as a warp op (WOP_NCUP 193 / WOP_NCDOWN 192, serverinfo `fs_wopnc`): the server steps the player's `ncspeed` with forceinfokey in that command's PlayerPreThink, before `SV_SetQWClientMoveVars` reads it (P1383), and the prediction hook rescales noclip moves from that command (the mover is exact) until the echo agrees. A setinfo's arrival is the reliable stream's: measured from one command early to seven late. 16 notches a second per player (burst 32), mirrored client-side; the speed is written back into the client's userinfo on leaving noclip. The setinfo path stays for older servers, hosted games and TAS.
@@ -6260,14 +7430,13 @@ P2193's `fs_hl2_fallback` now defaults to 1. Stock HL2 or Momentum still wins wh
 (saturated walls with bloom on the arches, small bright pools at slot 2) where ours drew broad flat patches. Lex: "continue on
 the performance and visuals"; this is the only map with Strata realtime lights.
 
-**What Strata does.** Momentum's light_rt keeps Source's falloff keys (momentum.fgd BaseLightFalloff). Its engine.so carries
-Source's LightDesc_t::SetupNewStyleAttenuation (SolveInverseQuadraticMonotonic through 1, 2, 256 at 0, d50, d0, scaled to 2 at
-d50) and its server sets the light's radius to d0 when d50 is set. Ported, this reproduces the c/l/q VRAD compiled into
-NaissanceE's worldlights for all 12 of its 50%/0% pairs. For its 300/800 lamps: 20x the light's brightness at the lamp, 50%
-at 300 units, 8% at 800.
+**What Strata does.** Momentum's light_rt keeps Source's two falloff keys, the distances of 50% and 0% brightness. How
+Source makes a falloff curve of them was read from the engine's binary, and our conversion follows it. It reproduces the
+c/l/q VRAD compiled into NaissanceE's worldlights for all 12 of its 50%/0% pairs. For its 300/800 lamps: 20x the light's
+brightness at the lamp, 50% at 300 units, 8% at 800.
 
 **Change.**
-- **Importer** (gl_rlight.c R_SourceFalloff): a light with a 50% distance gets c/l/q in `dlight_t.sourceattn`; a curve that
+- **Importer** (gl_rlight.c; since Patch 3047 gl_lampfade.h): a light with a 50% distance gets c/l/q in `dlight_t.sourceattn`; a curve that
   is not positive out to the radius (tiny lights, d0 past 255 d50) keeps 1-d^2/r^2. GLBE_LampFalloff checks it again
   against the light's current radius.
 - **Shaders**: 1/(c + l*d + q*d^2), faded out over the last quarter of the radius, in rtlight.glsl's #SOURCERT pass
@@ -6535,7 +7704,7 @@ Screenshots are identical to Patch 2173's at all four views, apart from save loa
 
 ## Patch 2173 — Source fog blended as Source blends it
 
-**Problem.** On Source maps with linear fog our GLSL fog mixed by the fog factor in display values. Source mixes by the factor squared, in linear light (common_ps_fxc.h BlendPixelFog). Half way to the fog end ours was 50% fog colour against Source's 25% in linear light, so mid-range scenery washed into the fog colour. On bhop_naissancee_act1ab (fog colour 20,0,0 looking level) everything past a few thousand units turned murky red-brown, where Lex's Momentum shots stay clear.
+**Problem.** On Source maps with linear fog our GLSL fog mixed by the fog factor in display values. Source mixes by the factor squared, in linear light. Half way to the fog end ours was 50% fog colour against Source's 25% in linear light, so mid-range scenery washed into the fog colour. On bhop_naissancee_act1ab (fog colour 20,0,0 looking level) everything past a few thousand units turned murky red-brown, where Lex's Momentum shots stay clear.
 
 **Change.** `sys/fog.h`'s fog3 blends by f² in linear light when `w_fog[1].z` is set. fog3additive, fog4additive and fog4blend keep (1 - f²)^(1/2.2) of their light, which is fog3's blend over black. `GLBE_FogSource` sets the flag on a Source map with `r_fog_linear 1` and `r_fog_source 1` (default; 0 restores the old blend). OpenGL GLSL only: passes with no program keep GL fog, and Vulkan, which P2169 matched to the old OpenGL blend, still blends the old way.
 
@@ -6761,7 +7930,7 @@ Runs in a non-default mode stay unranked. On lobbies they are not recorded eithe
 
 ## Patch 2162 — NaissanceE's huge fill lights baked at load instead of drawn every frame
 
-**Problem.** bhop_naissancee_act1ab has 909 Strata `light_rt`. 722 are small lamps; 187 are huge lights (50% falloff 30,000+ units) whose modes are `_directmode 0`, `_specularmode 2`: specular only (momentum.fgd BaseClusteredLight). The map's own baked lighting is entirely black (lightmap and ambient cubes are all zero). P2103 imported all 909 as realtime lights. The 187 cost a light pass over nearly every prop in view (shaft view: 37.7 ms GPU light passes, 40 ms CPU submission, 60.5 ms frames) but rendered almost nothing on its matte grey materials, while Momentum shows an even, warm fill. Strata's worldlights lump is version 2, which our loader skipped, so props had no lighting state at all.
+**Problem.** bhop_naissancee_act1ab has 909 Strata `light_rt`. 722 are small lamps; 187 are huge lights (50% falloff 30,000+ units) whose modes are `_directmode 0`, `_specularmode 2`: specular only. The map's own baked lighting is entirely black (lightmap and ambient cubes are all zero). P2103 imported all 909 as realtime lights. The 187 cost a light pass over nearly every prop in view (shaft view: 37.7 ms GPU light passes, 40 ms CPU submission, 60.5 ms frames) but rendered almost nothing on its matte grey materials, while Momentum shows an even, warm fill. Strata's worldlights lump is version 2, which our loader skipped, so props had no lighting state at all.
 
 **Change.** Strata worldlights v2 are v1's record with the light's modes packed above the emit type (`type = emit | specular<<8 | direct<<16 | indirect<<24`; NaissanceE's lamps are 0x01020201, its huge lights 0x201). The plugin keeps the specular-only lights (`VBSP_LoadStrataFill`) and bakes them at load, unoccluded as Strata draws them: Lambert into models' ambient cubes (both lighting paths) and into world faces' first-style luxels (evaluated every 4 luxels and interpolated). The summed fill is desaturated (`hl2_lt_strata_fillsat`, 0.3) and levelled off as `cap*x/(cap+x)` (`hl2_lt_strata_fillmax`, 0.25), because the lights are hundreds of times brighter near their origins than across the level. A neutral `hl2_lt_strata_ambient` (0.02) is added where the map's own lightmap is black. `hl2_lt_strata_fill` (0.0001) scales it, and 0 restores realtime drawing. The plugin reports the count in `hl2_lt_strata_baked`, and the engine's light_rt import leaves those lights out. Other v2 worldlights stay skipped as before: turning them on changes prop lighting on 14+ maps and wants its own visual pass.
 
@@ -7375,10 +8544,10 @@ confirmed here and the look awaits Lex. Vulkan compiled but was not run; D3D was
 The live refraction pass copied its parent view's water fog and then the water surface pass applied its own fog at the interface.
 
 **Change.** When the primary Source view selected authored linear water fog, an upward world Water refraction with depth
-blends the existing air fog for that capture only. This matches Source's `CUnderWaterView::CRefractionView::Draw` calling
-`EnableWorldFog` before drawing above-water geometry. Use the existing refraction-depth Water marker so shared batches are
-covered. The outer view keeps its authored water fog and its normal restore path. Above-water refraction, glass, reflections,
-non-level surfaces, portals, nested/other backends, and fallback fog are not changed.
+blends the existing air fog for that capture only. In Source, too, what is seen above the water from below has the fog
+of the air. Use the existing refraction-depth Water marker so shared batches are covered. The outer view keeps its
+authored water fog and its normal restore path. Above-water refraction, glass, reflections, non-level surfaces, portals,
+nested/other backends, and fallback fog are not changed.
 
 **Verified.** Focused C selector test, Linux release build, matched real NVIDIA OpenGL air/entry/exit and raw refraction
 captures. Captured dry geometry regained detail with authored submerged geometry unchanged. A separate supported coastal
@@ -7728,19 +8897,16 @@ function that makes that visuals work".
 lamps from different sides blur into one soft light and a barrel's sides came out lit (save 47: right barrel flat
 48-65 against Momentum's 23-113).
 
-**Change.** Valve's SDK 2013 shaders are public (github.com/ValveSoftware/source-sdk-2013, materialsystem/stdshaders), and
-the lighting is ported from them: common_vs_fxc.h DoLighting / AmbientLight / VertexAttenInternal (1/(c + l d + q d^2),
-spot pow(saturate((cos - stopdot2)/(stopdot - stopdot2)), exponent), directional 1) / CosineTermInternal, and
-common_vertexlitgeneric_dx9.h PixelShaderDoLightingLinear / DiffuseTerm (lambert; half-lambert squared on $halflambert),
-in linear light, encoded after. Unbumped: per vertex. Bumped: attenuation per vertex, the rest per pixel from the bumped
-world normal. The plugin's VBSP_LightPointSource (model_t.LightPointSource, ABI tail plugmodeltail1919) builds the state
-at the model's $illumposition: the leaf ambient cube, the four brightest lights reaching it (r_worldlights 4, Momentum's
-value), the rest added to the cube as Patch 302 adds them. The candidates are the fold's: PVS, VBSP_WorldLightRatio's
-radius and cone, a clear world trace; the sun by VBSP_SunVisible, or left to the live cascades
-(Sh_LiveSunCascades). LightDesc_t gives the spot terms; emit_surface becomes the spot VRAD's surface falloff is;
-exponent 0 means 1, as in VRAD. The state is cached beside the fold's sample (modelsrclight[]), uploaded as
-e_srclight (entity_t.srclight) with the exposure applied linearly, and kept out of instanced runs. r_srclight 0 = the
-fold. hl2_lightprobe prints the state ([srclight]).
+**Change.** Valve's SDK 2013 shaders are public, and this lighting is ported from them: distance, spot cone,
+half-lambert on $halflambert and the leaf's ambient cube, in linear light, encoded after. Unbumped: per vertex. Bumped:
+attenuation per vertex, the rest per pixel from the bumped world normal. The plugin's VBSP_LightPointSource
+(model_t.LightPointSource, ABI tail plugmodeltail1919) builds the state at the model's $illumposition: the leaf ambient
+cube, the four brightest lights reaching it (r_worldlights 4, Momentum's value), the rest added to the cube as Patch 302
+adds them. The candidates are the fold's: PVS, VBSP_WorldLightRatio's radius and cone, a clear world trace; the sun by
+VBSP_SunVisible, or left to the live cascades (Sh_LiveSunCascades). A light that is a glowing surface becomes a spot;
+exponent 0 means 1. The state is cached beside the fold's sample (modelsrclight[]), uploaded as e_srclight
+(entity_t.srclight) with the exposure applied linearly, and kept out of instanced runs. r_srclight 0 = the fold.
+hl2_lightprobe prints the state ([srclight]).
 
 **Not from the SDK.** Source picks a model's lights in closed engine code, so the rank (attenuation x brightest channel)
 is ours. Momentum leaves the warm constant-falloff light_spot (40884 14732 242) off save 47's left barrel. Nothing blocks
@@ -8590,7 +9756,7 @@ alternated A-B-B-A, warm caches:
 
 **Problem.** The `knife`, `usp` and `glock` viewmodels come from Counter-Strike: Source, but nothing mounted it unless the player had typed `fs_load "steam:Counter-Strike Source/cstrike"` (which also saves the mount forever); otherwise they stayed invisible. The CS:GO finish presets were not CS:GO paint kits: "Marble" used `hydrographic/marbleized.vtf` with a hard-coded palette (CS:GO Marble Fade is `anodized_multi/smoke2.vtf`, wear 0.00-0.08), every finish wore through generated noise instead of the authored wear/grunge maps, gloves had only neutral previews, the CS:GO USP-S/Glock and 13 faction arm rigs were missing, and the seed had no CS:GO meaning.
 
-**Change.** Engine: `fs_css_weapon_mount` (no arguments) mounts the installed Steam CS:S pack for the session only: no `fs_addons.txt` write, no `_downloads`, no search-order or model purge; server-issued calls are rate-limited to one per 30 s; `fs_css_weapon_assets` reports 1/-1. Scoped read-only aliases keep the cosmetic assets out of the normal VFS: `models/ftesurf/css/v_pist_glock18.*` reads only `cstrike_pak_dir.vpk`, `models/ftesurf/legacy/{v_pist_223,v_pist_glock18}.*` and `materials/ftesurf/legacy/{customization,v_models}/*.vtf` read only the Legacy `pak01_dir.vpk`; all uncached, refused when `fs_puremode` >= 2; `fs_legacy_viewmodels` reports readiness. The hl2 plugin opens a scoped pistol's `.ani` beside its MDL and refuses a scoped model without a mesh, so CSQC falls back to CS:S. `r_viewmodel_fov_csgo` also covers the scoped pistols. A searchpath rebuild (`fs_restart`, a finished download) closes the session packs, so it now also clears their readiness and CSQC mounts them again; a missing Legacy install reports `fs_legacy_viewmodels -1` so CSQC stops asking (a workshop click still retries); a pure server refuses the CS:S mount with its own message; the plugin's scoped-name tests ignore case like the alias. The scoped Legacy guns' animations are CS:GO frame animations (every clip flag 0x40): the plugin now decodes them with the knife decoder in `mod_hl2_weapon.h` (previously knives only) and reads each gun's `.ani` beside its MDL, so the USP-S, Glock and SSG 08 play their draw/idle/fire/inspect clips with the hands posed from their skeleton; the old RLE decoder gives 0x40 clips the base pose instead of walking them. A scoped gun whose frame clips fail to import is refused, so CSQC keeps the CS:S gun rather than a rest-pose mesh. `models/ftesurf/legacy/v_snip_ssg08.*` joins the aliases (the scout). Client QC: equipping a CS:S weapon whose model is missing issues the mount; `weapon_workshop` (also `knife_menu`, and an optional Keys bind) has Knives / Pistols / Gloves tabs, Stock or Custom kit, a model-filtered picker over 156 weapon and 72 glove kits generated from the player's Legacy `items_game.txt` (`tools/scan_paintkit_catalog.py`; labels, ids and parameters only, no art), wear limited to each kit's range, seed, random seed and inspect; Custom adds scale, rotation, X/Y offset and tint. `weapon_catalog.glsl` / `glove_catalog.glsl` composite the kit's pattern and palette with the model's masks, AO, position, surface, grunge and wear maps. Pattern offset X, offset Y and rotation come from Valve's `CUniformRandomStream` (Numerical Recipes ran1) seeded with the paint seed, in that order, applied as Source's texture transform. Cosmetic cvars are local only; nothing is networked, except that the synced viewmodel setup's hands range (shared `VM_Range`, and `surfd/viewmodel.py` in the next generation) now covers rows 32-63 for the new faction rigs.
+**Change.** Engine: `fs_css_weapon_mount` (no arguments) mounts the installed Steam CS:S pack for the session only: no `fs_addons.txt` write, no `_downloads`, no search-order or model purge; server-issued calls are rate-limited to one per 30 s; `fs_css_weapon_assets` reports 1/-1. Scoped read-only aliases keep the cosmetic assets out of the normal VFS: `models/ftesurf/css/v_pist_glock18.*` reads only `cstrike_pak_dir.vpk`, `models/ftesurf/legacy/{v_pist_223,v_pist_glock18}.*` and `materials/ftesurf/legacy/{customization,v_models}/*.vtf` read only the Legacy `pak01_dir.vpk`; all uncached, refused when `fs_puremode` >= 2; `fs_legacy_viewmodels` reports readiness. The hl2 plugin opens a scoped pistol's `.ani` beside its MDL and refuses a scoped model without a mesh, so CSQC falls back to CS:S. `r_viewmodel_fov_csgo` also covers the scoped pistols. A searchpath rebuild (`fs_restart`, a finished download) closes the session packs, so it now also clears their readiness and CSQC mounts them again; a missing Legacy install reports `fs_legacy_viewmodels -1` so CSQC stops asking (a workshop click still retries); a pure server refuses the CS:S mount with its own message; the plugin's scoped-name tests ignore case like the alias. The scoped Legacy guns' animations are CS:GO frame animations (every clip flag 0x40): the plugin now decodes them with the knife decoder in `mod_hl2_weapon.h` (previously knives only) and reads each gun's `.ani` beside its MDL, so the USP-S, Glock and SSG 08 play their draw/idle/fire/inspect clips with the hands posed from their skeleton; the old RLE decoder gives 0x40 clips the base pose instead of walking them. A scoped gun whose frame clips fail to import is refused, so CSQC keeps the CS:S gun rather than a rest-pose mesh. `models/ftesurf/legacy/v_snip_ssg08.*` joins the aliases (the scout). Client QC: equipping a CS:S weapon whose model is missing issues the mount; `weapon_workshop` (also `knife_menu`, and an optional Keys bind) has Knives / Pistols / Gloves tabs, Stock or Custom kit, a model-filtered picker over 156 weapon and 72 glove kits generated from the player's Legacy `items_game.txt` (`tools/scan_paintkit_catalog.py`; labels, ids and parameters only, no art), wear limited to each kit's range, seed, random seed and inspect; Custom adds scale, rotation, X/Y offset and tint. `weapon_catalog.glsl` / `glove_catalog.glsl` composite the kit's pattern and palette with the model's masks, AO, position, surface, grunge and wear maps. Pattern offset X, offset Y and rotation come from Valve's random number generator (Numerical Recipes ran1) seeded with the paint seed, in that order, applied as Source's texture transform. Cosmetic cvars are local only; nothing is networked, except that the synced viewmodel setup's hands range (shared `VM_Range`, and `surfd/viewmodel.py` in the next generation) now covers rows 32-63 for the new faction rigs.
 
 **Verified.** Isolated software-EGL client, `surf_pantheon_css` (SageWolf's `smoke.py` arms plus `seed`/`mainglove`): cold USP equip mounts CS:S with `fs_addons.txt` unchanged; a mount path argument is refused; no CS:S install leaves the gun hidden (`ready 0`) without a crash; Legacy-first then CS:S Glock gets the CS:S model. Catalog arm (release and ASan): 4 knife kits, a refused pistol kit on a knife, 13 faction rigs, 9 glove kits, both Legacy pistols with kits, pickers, back to the CS:S Glock: 37 screenshots, clean exit. Seed arm: 13 placements (Case Hardened, Marble Fade, a glove kit; seeds 0/1/387/661/1000) equal a C-semantics reference of the generator to the printed digits. Review round (engine lens, client lens) fixes: reload arm, pre-fix engine keeps `fs_legacy_viewmodels 1` after `fs_restart` and the scoped texture is Not found; fixed engine reads 0, CSQC remounts, the texture resolves. Round 2: the Default T knife keeps its isolated texture with a kit mode on (round-1 csprogs `painted 0`, fixed `painted 1`); `tools/test_viewmodel_ranges.py` holds surfd's limits to `VM_Range`. Guns (owner report: CS:GO pistols drew in front of the hands, unanimated): the plugin now imports the USP-S's 8, the Glock's 6 and the SSG 08's 7 frame-animation clips; screenshots show each gun held by the hands through draw, idle, fire and inspect, and the SSG 08 scope glass no longer draws white. Silencer arm: right click plays `@detach` then `@attach`, and the muzzle region changes by 418 px and back to 0. Lighting/skins round (owner report: finishes unlit by the map, SSG 08 scopes wrong, Acid Fade grey): finishes are lit like defaultskin (the bot's clamp hid a NaN from a zero viewmodel light_dir), reflect the batch's nearest env_cubemap (`$reflectcube` on a samplerCube), and take each material's weapon UV / wear scale, exponent map and `$envmaptint` from its customization VMT; `only_first_material` kits leave the SSG 08 scope stock, normal-map kits use their map. A 157-finish audit (USP-S 35, Glock 45, SSG 08 32, Butterfly 34, Sporty 11) beside CS:GO's own econ icons matched colour families except patina, fixed after it (Blue Steel, Stained, Stainless now steel; Case Hardened keeps its hues). Not compared side by side with CS:GO itself; wear/grunge placement and lighting are approximations; no desktop GPU or Windows run. Known limit, as with `fs_knife_mount`: a server (stuffcmd or its CSQC) can trigger the CS:S mount, which then stays for the session and can answer later maps' lookups.
 
@@ -8977,7 +10143,7 @@ retained separately from the corrected passing smoke. Full UI/replay interaction
 
 **Problem.** The canals entity audit found two otherwise ordinary props using `lightingoriginhack` and an `info_lighting_relative` frame. Ignoring it samples the wrong place; moving the rendered entity to that place would corrupt its pose, collision relationship and shadows.
 
-**Contract and scope.** Valve's released `C_InfoLightingRelative::GetLightingOffset` supplies `H_world * inverse(L_world)`, including rotation; a missing landmark supplies identity. The released draw hook supplies separate optional lighting inputs, but does not establish the closed renderer's final sampling centre, combined absolute/relative precedence or attenuation policy. This implementation explicitly transforms this engine's existing `origin + 24Z` world-light sample. It is not a claim of exact Source renderer parity. Baked-prop lookup, physical pose and dynamic-light attenuation keep their existing inputs. Static unparented, unanimated/body-zero consumers and reference frames are supported; authored incoming I/O, unsafe frames and ambiguous bindings retain the prior drawing path. Simultaneous absolute and relative inputs conservatively fall back because their precedence is unverified. No private/proprietary map or model assets are included.
+**Contract and scope.** The sample moves by the difference between the lighting's landmark and the entity, including rotation; without a landmark it does not move. This follows Valve's public code. That code does not show the closed renderer's final sampling centre, combined absolute/relative precedence or attenuation policy. This implementation explicitly transforms this engine's existing `origin + 24Z` world-light sample. It is not a claim of exact Source renderer parity. Baked-prop lookup, physical pose and dynamic-light attenuation keep their existing inputs. Static unparented, unanimated/body-zero consumers and reference frames are supported; authored incoming I/O, unsafe frames and ambiguous bindings retain the prior drawing path. Simultaneous absolute and relative inputs conservatively fall back because their precedence is unverified. No private/proprietary map or model assets are included.
 
 **Native API.** Optional named float-returning `addentity_lightingorigin(entity, vector)` and `addentity_lightingoffset(entity, translation, axisX, axisY, axisZ)` submit a model with a separate sample point. Success means accepted submission; failure leaves no partial entity/shadow submission and callers retain ordinary drawing. Weapons, invalid inputs/results and a full entity list refuse. Sampling is NOT done during submission: one internal render-entity vector plus pending state 4 carries it to ordinary late `R_CalcModelLighting`, after normal style/dlight setup. Existing memo states 0/1/2 remain unchanged and ordinary constructors never read the new vector. Explicit cache entries match mode, point AND physical origin and cannot borrow/blend ordinary moverate entries. Platform export includes both signatures. Internal renderer layout changed: rebuild the full engine and matching plugins; no entity-state protocol or fixed standard QC-edict layout changed.
 
@@ -9146,10 +10312,9 @@ b80a84f5, REF 281b7417; Lex's root install 05:07:55Z, swap 05:24:15-05:27:19Z, P
 **Problem.** Lex, 24 Nov, save 36 (canals barn window): "Window/reflections are to reflective, and the white mark is a
 bit to visable?" -- ours shows the barn interior sharply through the pane, Momentum's pane is milky (upper pane 53 vs
 113, middle 52 vs 101). The material is plain LightmappedGeneric $translucent with a masked envmap; Source's blend is
-the ordinary SRC_ALPHA/ONE_MINUS_SRC_ALPHA (lightmappedgeneric_dx9_helper.cpp SetDefaultBlendingShadowState, alpha =
-base alpha). Forcing the pane opaque here gave Momentum's milk, so the layers matched and the blend did not: Source's
-HDR writes an sRGB target, which DX10+ hardware blends in linear light. Re-blending our own layers in linear light gave
-114 against Momentum's 107.
+the ordinary one by the base texture's alpha. Forcing the pane opaque here gave Momentum's milk, so the layers matched
+and the blend did not: Source's HDR writes an sRGB target, which DX10+ hardware blends in linear light. Re-blending our
+own layers in linear light gave 114 against Momentum's 107.
 
 **Change.** A program that reads the new e_linearout uniform gets 1 there on its alpha-blended passes (GLBE_LinearBlend,
 beside P1262's alpha coverage; cached per permutation; off in 2D and under r_linearblend 0). vmt/lightmapped and
@@ -9256,14 +10421,13 @@ model whose .vvd carries fixups at LOD 0, on the premise that each level's strip
 **Change.** With the root LOD at 0 Source fixes the .vvd up once and every level's strips index that one array (each
 level uses a prefix of each mesh: oak_tree01's highest origMeshVertID per mesh 2573/1865/979/486), so level 0's fixup
 table serves every level. Each level's surfaces carry the VTX switch points and the model MDLF_SOURCELOD; the engine
-picks by Source's metric, 100 / the pixel width of a unit-diameter sphere at the model (LODMetric,
-ComputePixelWidthOfSphere(origin, 0.5)); a negative last switch point (Source's shadow LOD) is never drawn in view;
-every pass takes the level from the camera's depth, fov and the view's pixel width (shadow faces and the orthographic
-cascades cast the level drawn); viewmodels level 0. Switch points follow Source's GetLODForMetric order (a running
-maximum; a level whose range is empty never draws; an empty level 0 keeps mindist 0 for BIH_BuildAlias's LOD-0 key).
-Models without fixups (P201's) switch at their switch points too, not by coverage. Surfaces whose vertex arrays are
-pointer-identical share one vertex buffer (com_mesh.c Mod_MeshVBOTwin): every mesh of every level of a fixup model holds
-the whole array, which had multiplied its VRAM by the level count.
+picks by Source's metric, 100 / the pixel width of a unit-diameter sphere at the model; a negative last switch point
+(Source's shadow LOD) is never drawn in view; every pass takes the level from the camera's depth, fov and the view's
+pixel width (shadow faces and the orthographic cascades cast the level drawn); viewmodels level 0. Switch points are
+taken in Source's order (a running maximum; a level whose range is empty never draws; an empty level 0 keeps mindist 0
+for BIH_BuildAlias's LOD-0 key). Models without fixups (P201's) switch at their switch points too, not by coverage.
+Surfaces whose vertex arrays are pointer-identical share one vertex buffer (com_mesh.c Mod_MeshVBOTwin): every mesh of
+every level of a fixup model holds the whole array, which had multiplied its VRAM by the level count.
 
 **Verified.** Rig: oak_tree01 at save 41 (1171 units: metric ~166) draws level 1, close by level 0, nothing garbled;
 save 13's distant trees at their lower levels; canals saves 6-32 otherwise as 0.1.68; timing saves 8/6/5 GPU -0.1/0/0 ms.
@@ -9381,11 +10545,11 @@ the frame after the switch.
 
 ## Patch 1800 - A static prop whose fade distances are inverted draws (plugin hl2/mod_vbsp.c)
 
-**Problem.** Lex, 25 Nov, save 33: "Missing log props, not rendering" -- driftwood static props with FadeMinDist 2500 >
-FadeMaxDist 2000 (STATIC_PROP_FLAG_FADES set). The fade fraction (d - min) / (max - min) went past 1 and the prop drew
-at alpha < 0 at every distance: 64 of bhop_canals' 3,126 (driftwood, rebar, dock cleats, canal caps, ladders, fences).
+**Problem.** Lex, 25 Nov, save 33: "Missing log props, not rendering" -- driftwood static props marked as fading, whose
+fade starts at 2500 units and ends at 2000. The fade fraction went past 1 and the prop drew at alpha < 0 at every
+distance: 64 of bhop_canals' 3,126 (driftwood, rebar, dock cleats, canal caps, ladders, fences).
 
-**Change.** An inverted pair is swapped at load, as Source's UTIL_ComputeEntityFade does.
+**Change.** An inverted pair is swapped at load, as Source does.
 
 **Verified.** Rig save 33: the three logs drawn where Momentum 0018 draws them.
 
@@ -9910,26 +11074,26 @@ cell no longer matches gl_shader.c's FAKESHADOWS_PERSP_FIRST off Source maps; no
 
 **Problem.** Lex, 24 Nov, bhop_canals save 8 beside Momentum: "shadowmaps in my game are much lower quality then
 momentum mod? and props don't cast shadows?". Three causes. (1) The Source receivers (plugins/hl2 vmt/lightmapped,
-transition, vertexlit.glsl) read only the single sun map (l_cubematrix); nothing they compile reads the slot, prop-shadow
-or cascade atlases. The default r_shadows_propshadows 1 renders its atlas whenever the map has point lights (bhop_canals
-295), so on such a Source map no shadow landed at all, and its lamp classification cost 2.67 ms a frame (r_budget,
-save 8: shadows 3.39 ms, "classify" 2.67). (2) Every static prop was RF_NOSHADOW, but Strata draws static props into its
-cascades unless FlagsEx says DISABLE_SHADOW_DEPTH (1) or DISABLE_CSM (2), and its VRAD bakes no prop shadows on such a
-map (canals' pipe03 shadows the ground in Momentum and nowhere in our lightmap). (3) P1724 made a prop's disableshadows
-stop it casting; on a cascade map Strata skips only disableshadowdepth (disableshadows is the RTT blob's), and 308 of
-canals' props write disableshadows 1 (its dock planks shadow the mound in Momentum's shot).
+transition, vertexlit.glsl) read only the single sun map (l_cubematrix); nothing they compile reads the slot,
+prop-shadow or cascade atlases. The default r_shadows_propshadows 1 renders its atlas whenever the map has point lights
+(bhop_canals 295), so on such a Source map no shadow landed at all, and its lamp classification cost 2.67 ms a frame
+(r_budget, save 8: shadows 3.39 ms, "classify" 2.67). (2) Every static prop was RF_NOSHADOW, but Strata draws static
+props into its cascades unless FlagsEx has bit 1 (no depth shadow) or 2 (no cascade shadow), and its VRAD bakes no prop
+shadows on such a map (canals' pipe03 shadows the ground in Momentum and nowhere in our lightmap). (3) P1724 made a
+prop's disableshadows stop it casting; on a cascade map Strata skips only disableshadowdepth (disableshadows is the RTT
+blob's), and 308 of canals' props write disableshadows 1 (its dock planks shadow the mound in Momentum's shot).
 
 **Change.** Sh_GenerateFakeShadows: on a VBSP world (fromgame fg_new, gl_warp.c's test) the atlases are skipped and the
 single sun map renders (fs_slotcount 1). Plugin: VBSP_LoadDetailKeys marks env_cascade_light (prv->csm, loaded before
-the game lump); a v10+ static prop there casts unless FlagsEx & 3; an off-screen static caster within r_shadows 2's reach
-(r_shadows_distance, or r_shadows_cascade_dist at cascades > 1) skips the frustum cull so its shadow does not pop at the
-screen edge (gl_alias.c culls it again in the main pass; the reach is 4/3 of r_shadows_distance about the eye, covering
-the sun map's cube a third ahead). FlagsEx is the inserted field where the lump has one (CS:GO's lineage, whose own
-dword there is DisableX360), else the canonical v11+ dword; an SDK 2013 v10 (LightmapRes there) never casts.
-The gate tests MDLF_SOURCEBSP (fg_new also covers Doom 3 and CoD). Game: env_cascade_light marks the map (vbsp_csm, reset per
-map); SV_PropCascadeCasters, after the lump, sets EF_NOSHADOW on a prop from disableshadowdepth instead of disableshadows,
-and a prop spawned later (a template copy) takes the same rule in SV_SpawnProp; the props line counts the props that cast
-because of it.
+the game lump); a v10+ static prop there casts unless FlagsEx & 3; an off-screen static caster within r_shadows 2's
+reach (r_shadows_distance, or r_shadows_cascade_dist at cascades > 1) skips the frustum cull so its shadow does not pop
+at the screen edge (gl_alias.c culls it again in the main pass; the reach is 4/3 of r_shadows_distance about the eye,
+covering the sun map's cube a third ahead). FlagsEx is the inserted field where the lump has one (CS:GO's lineage, which
+keeps another number there), else the canonical v11+ dword; a Source 2013 v10 lump (a lightmap size there) never casts.
+The gate tests MDLF_SOURCEBSP (fg_new also covers Doom 3 and CoD). Game: env_cascade_light marks the map (vbsp_csm,
+reset per map); SV_PropCascadeCasters, after the lump, sets EF_NOSHADOW on a prop from disableshadowdepth instead of
+disableshadows, and a prop spawned later (a template copy) takes the same rule in SV_SpawnProp; the props line counts
+the props that cast because of it.
 
 **Verified.** Rig (headless client, Lex's saves, installed build vs this): save 8's pipe shadow on the ground as in
 Momentum (none before); canals' 3126 v13 records hold 0 in both FlagsEx candidates; the props line "308 cast cascades despite disableshadows". Uncapped frame, local game, two runs
@@ -10231,11 +11395,11 @@ cl_predict_memo 2 re-ran ~1 M reused moves across both maps, 0 differed. bhop_ca
 **Problem.** The ahop_coast/bhop_canals BACKLOG (22 Nov): mat_vmt.c skipped every block whose name starts with > < = as
 "never real material blocks" (VMT_IsKnownIgnoredBlock). Source's material system evaluates them against the dxlevel and
 merges a true one into the material -- HL2's canal water keeps $reflecttexture, $reflectentities 1 and $refractamount .2
-there (Valve: "This *cannot* exist in the root level, because the presence of this is used to determine whether to do the
-reflection"), so bhop_canals' water refracted at the shader default and reflected the world only (P868). Census of HL2,
-EP1, EP2 (Momentum mounts the same): 33 key lines in >=dx90 (3 Water, 2 LightmappedGeneric toxic slime: DX9 bump maps),
-20 in >=dx90_20b (10 Combine soldier VertexLitGeneric sheets), 45 in <dx90 / <dx90_20b (DX8 fallbacks: Refract, Water,
-LMG, WVT); none in ahop_coast's or bhop_canals' pakfiles.
+there (keys that may stand only in such a block, since being there turns the reflection on), so bhop_canals' water
+refracted at the shader default and reflected the world only (P868). Census of HL2, EP1, EP2 (Momentum mounts the same):
+33 key lines in >=dx90 (3 Water, 2 LightmappedGeneric toxic slime: DX9 bump maps), 20 in >=dx90_20b (10 Combine soldier
+VertexLitGeneric sheets), 45 in <dx90 / <dx90_20b (DX8 fallbacks: Refract, Water, LMG, WVT); none in ahop_coast's or
+bhop_canals' pakfiles.
 
 **Change.** VMT_DXBlock parses [op]dx<N>[_20b] (op >=, <=, >, <, =) and evaluates it at dxlevel 98 with ps2.0b. A true
 block's text is parsed with the material's state after its own keys, so its keys win over the material's as in Source; a
@@ -10272,11 +11436,11 @@ shadows (env_cascade_light), the multiply darkened baked shade a second time.
 - r_exposure (default 1, a test): R_UpdateHDR multiplies hdr_value by r_exposure^(1/2.2) -- lightmaps, dlights, scripted
   particles and sprites (e_vlscale), as Source's tonemap scale reaches them -- and model light (SP_E_L_AMBIENT/MUL,
   instance texels 8 and 10) takes the same factor. Not the sky (Source scales its HDR sky), not classic particles.
-- Game (P1732, cl_sun.qc Sun_MapLight): r_shadows_color from shadow_control's color (absent key = CShadowControl's 64 64
-  64; no shadow_control = CClientShadowMgr::LevelInitPreEntity's min(1, 3 x sky ambient + 0.3)); r_shadows_sunfloor =
-  sRGB of light_environment's sky ambient (VRAD ParseLightEnvironment: a legal _ambientHDR on HDR, else _ambient, else
-  half the sun; x _AmbientScaleHDR on HDR) on maps with an env_cascade_light; vbsp_exposure 1 (archived, default 0) sets
-  r_exposure = clamp(1, SetAutoExposureMin, Max) on HDR-lit maps (1 on LDR), and 0 hands r_exposure back.
+- Game (P1732, cl_sun.qc Sun_MapLight): r_shadows_color from shadow_control's color (absent key = 64 64 64; no
+  shadow_control = min(1, 3 x sky ambient + 0.3); both follow Valve's public code); r_shadows_sunfloor = sRGB of
+  light_environment's sky ambient (a legal _ambientHDR on HDR, else _ambient, else half the sun; x _AmbientScaleHDR on
+  HDR) on maps with an env_cascade_light; vbsp_exposure 1 (archived, default 0) sets r_exposure = clamp(1,
+  SetAutoExposureMin, Max) on HDR-lit maps (1 on LDR), and 0 hands r_exposure back.
 
 **Evidence.** Headless client (visual/vprobe.py).
 - Instancing under r_shadows 2 (r_budget_dump, two fence views on surf_fantasy_css, 673 copies of one fence): entity
@@ -10311,15 +11475,13 @@ disableallshadows and distance are still ignored.
 
 ## Patch 1729 - hl2_water_lod: an opt-in distance cutoff for water at hl2_water 1 from the map's water_lod_control (or the material's own $cheapwater* distances), with Source's cheap pass fading in and no capture for water wholly past them -- not Source's rule for reflecting water (engine gl/gl_backend.c, gl/gl_shader.c, gl/shader.h, client/renderer.c; plugin hl2/mat_vmt.c, hl2/mod_vbsp.c, hl2/glsl/vmt/water.glsl)
 
-**Problem.** Lex, 22 Nov: "I don't mind trying the distance water effect". Source SDK 2013: viewrender.cpp
-DetermineWaterRenderInfo renders no refraction once the eye is cheapwaterend from water WITHOUT a local reflection, and
-water.cpp DrawCheapWater blends its cheap pass (fog colour to the cubemap by (1-n.e)^5, $nofresnel: $reflectblendfactor)
-over the refraction from $cheapwaterstartdistance to $cheapwaterenddistance; a WaterLOD proxy takes those from the view
-(water_lod_control). But on PC an absent $forceexpensive is set to 1 (water.cpp:102-109, "NO WE DON'T!!!!"), so any water
-whose (>=dx90) block has $reflecttexture has a local reflection and never takes the LOD: ahop_coast's water_coast02 and
-bhop_canals' water_canals_water_clear both reflect at every distance in Momentum. Source's LOD reaches only refract-only
-water. (The 22 Nov BACKLOG note said the opposite for hl2_water 1; corrected there.) So copying Source changes nothing on
-those maps; Lex asked to try the effect, so this is the mechanics as an opt-in cutoff, labelled as not Source's.
+**Problem.** Lex, 22 Nov: "I don't mind trying the distance water effect". By Valve's public code Source fades far water
+to a cheap look ($cheapwaterstartdistance to $cheapwaterenddistance, or water_lod_control's distances) only where the
+water has no local reflection, and on PC any water whose (>=dx90) block has $reflecttexture has one and never takes the
+LOD: ahop_coast's water_coast02 and bhop_canals' water_canals_water_clear both reflect at every distance in Momentum.
+Source's LOD reaches only refract-only water. (The 22 Nov BACKLOG note said the opposite for hl2_water 1; corrected
+there.) So copying Source changes nothing on those maps; Lex asked to try the effect, so this is the mechanics as an
+opt-in cutoff, labelled as not Source's.
 
 **Change.** hl2_water_lod (plugin, CVAR_SHADERSYSTEM, default 0). Map load: the last water_lod_control -> r_cheapwaterstart/
 end (engine cvars, Source's names; 0/0 without one = no cutoff). At hl2_water 1 and hl2_water_lod 1, Water with an $envmap
@@ -10377,12 +11539,12 @@ built-in r_bishaders.h entry that is compiled; both now carry it. Vulkan's blob 
 "does this point see sky" trace, so no movable prop, player or unbaked static prop ever received the sun (ahop_coast's
 1.92 1.74 1.29 linear, 20 degrees up from the NE).
 
-**Change.** The first unstyled emit_skylight not already in the cube is kept at load; VBSP_SunVisible traces 65536 toward
-it through the world-only occluder tree (now also built for a map whose only light is the sun) and admits it only when
-the trace ENDS on a SURF_SKY/SKY2D face -- Source's light-cache rule; a miss is not sky. VBSP_AddSunCube adds it into
-the cube like Patch 302's lights, on the flat path and the bump-cube path, for every caller except baked static props
-(their bake has it), under hl2_lt_worldlight (its pre-302 control) and hl2_lt_sun; both are in the model-light cache
-hash and the static-prop relight list.
+**Change.** The first unstyled emit_skylight not already in the cube is kept at load; VBSP_SunVisible traces 65536
+toward it through the world-only occluder tree (now also built for a map whose only light is the sun) and admits it only
+when the trace ENDS on a sky face, as in Source; a miss is not sky. VBSP_AddSunCube adds it into the cube like Patch
+302's lights, on the flat path and the bump-cube path, for every caller except baked static props (their bake has it),
+under hl2_lt_worldlight (its pre-302 control) and hl2_lt_sun; both are in the model-light cache hash and the static-prop
+relight list.
 
 **Evidence.** ahop_coast at the save-7 vantage: the fence (shaded by the cliff, as in Momentum) unchanged; the crate's
 top and edges catch the sun (2999 pixels > 6 levels, all on it, after review 1's sky-hit rule). Review 1: the tree was
@@ -10579,28 +11741,22 @@ movement and run verification are unchanged; the cvar is client-only and not par
 fix"; then "do whatever you need to make it correct ... proper across all map fixes". Held against Momentum's ten
 ahop_coast bhop demos with pm_stepsim (P1709's harness, game tools/momstep.py), the 25 ground-flag disagreements P1709
 left on its five 2026 demos had two causes, neither geometry. (1) The three spots are teleport exits (34b1f4d9 ticks
-6380/10784, 987b7fe0 15983): the teleport moves the player after that tick's CategorizePosition, so Momentum records
-them airborne 1.5-1.8 up, falling 218-298 u/s; next tick it re-grounds them at the top (a game-moved body) and jumps at
-293.99, a from-rest jump. Ours re-grounded too, but Source's SetGroundEntity zeroes vertical speed (SDK 2013
-gamemovement.cpp:3649; Momentum's override calls it) and ours did not, so CheckJumpButton added the jump to the fall
-(-302 + 302 = -0.01) and the jump went a tick late. (2) Twenty-two, every hop up the climb at x 11400-12700, are
-func_brush *134: 16 player-clip wedges over the ramp, `solidbsp 0`, so SOLID_VPHYSICS. Source sweeps a BOX against
-such an entity's vcollide, not its brushes (CEngineTrace::ClipRayToVPhysics: "do ray traces with normal code, but use
-vphysics to do box traces"), and VBSP builds that vcollide from the brushes without their bevel sides (utils/vbsp/
-ivp.cpp BuildConvexForBrush). Seven of the wedges carry a compile bevel 22-34 units inside their own top; our brush
-trace honours it, so we stood on a cut-down ramp 2.2-4.3 units under Momentum's floor and landed a tick or more late.
-Against the stored hull (IVP ledges, decoded and checked equal to the brushes minus bevels): Momentum lands from up to
-2.44 above it with a 2-unit ground trace and takes off (sv_jump_z_offset 0's trace down) 0.53-0.57 above it -- the
-half unit of vphysics' 0.25 separation radius on each shape (ivp.cpp:31-37) plus the trace's 1/32.
+6380/10784, 987b7fe0 15983): the teleport moves the player after that tick's ground check, so Momentum records them
+airborne 1.5-1.8 up, falling 218-298 u/s; next tick it re-grounds them at the top (a game-moved body) and jumps at
+293.99, a from-rest jump. Ours re-grounded too, but kept the speed of the fall, so the jump was added to it (-302 + 302
+= -0.01) and went a tick late. (2) Twenty-two, every hop up the climb at x 11400-12700, are func_brush *134: 16
+player-clip wedges over the ramp, `solidbsp 0`, so it collides by its physics hull: a player's box meets the hull
+stored in the map, not the brushes, and that hull has no bevel sides. Seven of the wedges carry a compile bevel 22-34
+units inside their own top; our brush trace honours it, so we stood on a cut-down ramp 2.2-4.3 units under Momentum's
+floor and landed a tick or more late. Against the stored hull (decoded and checked equal to the brushes minus bevels):
+Momentum lands from up to 2.44 above it with a 2-unit ground trace and takes off (sv_jump_z_offset 0's trace down)
+0.53-0.57 above it -- half a unit plus the trace's 1/32.
 
-**Change.** PMSRC_VERSION 15 (SV_PMSrcVer accepts it at any fixslopes). (1) CategorizePosition zeroes velocity[2]
+**Change.** PMSRC_VERSION 15 (SV_PMSrcVer accepts it at any fixslopes). (1) The ground check clears the vertical speed
 whenever it sets a ground, except in PM_NONE/PM_FREEZE (our frozen holds). (2) The hl2 plugin decides at load, from the
-entity lump and Source's Spawn()s (SDK 2013 server/), which submodels Source collides as VPHYSICS: func_brush,
-func_door_rotating, func_rotating, momentary_rot_button unless solidbsp 1; func_door/func_water unless under a SOLID_BSP
-root parent; func_rot_button, func_movelinear, momentary_door, func_water_analog, func_physbox(_multiplayer),
-simple_physics_brush; func_pushable without SF_PUSH_BREAKABLE; func_tracktrain without SF_TRACKTRAIN_HL1TRAIN. For each
-it decodes the vcollide's solid 0 from LUMP_PHYSCOLLIDE (Mod_PHY_SolidPieces: the .phy parser, plus each ledge's
-client_data -- VBSP's brush number -- for its contents), builds it as Patch 764 builds a prop's hull with every side
+entity lump, which submodels collide by their physics hull; its table of entity classes and keys follows Valve's public
+code. For each it decodes the hull from the map's physics lump (Mod_PHY_SolidPieces: the .phy parser, plus the number of
+the brush each piece came from, for its contents), builds it as Patch 764 builds a prop's hull with every side
 VBSP_VPHYS_MARGIN (0.5) out, into the submodel's new `vphysalt` tree (model_t, appended; freed with the model).
 BIH_TraceUncached sweeps a BOX against vphysalt while bih_vphys (Source movers from 15) is set; rays keep the brushes.
 PM_TransformedHullCheck's early-out reads vphysalt's bounds.
@@ -10624,10 +11780,10 @@ the buffer -- VBSP_DecompressLumps now reports its size; the plugin wrote model_
 one answering `FTESurfModelTail/1713` (Patch 1440's probe; an old exe beside a new plugin would have taken the write
 in the next model's slot); the twin's bounds started as the world's (no early-out ever fired); the copied vcollides
 leaked on a later failed load -- now in the model's group; vphysalt pieces now take Patch 1248's crease rule as a
-prop's do (7367486c tick 5811 snagged: |dv| 1447 -> 49, mover 14 had 71); func_reflective_glass (CFuncBrush) and
-func_tanktrain (CFuncTrackTrain) join the class list. Rebased on Patch 1714: vphysalt joins PM_PhysentOutOfReach's
-reach union (pm_physentcull 2 over a 16887-tick ahop_coast chain: 2381 skipped-but-checked, 0 touched). Regrade after
-the fixes: identical to the reviewed build on every graded tick.
+prop's do (7367486c tick 5811 snagged: |dv| 1447 -> 49, mover 14 had 71); func_reflective_glass and func_tanktrain
+join the class list. Rebased on Patch 1714: vphysalt joins PM_PhysentOutOfReach's reach union (pm_physentcull 2 over a
+16887-tick ahop_coast chain: 2381 skipped-but-checked, 0 touched). Regrade after the fixes: identical to the reviewed
+build on every graded tick.
 
 **Not shown.** No mover-15 RECORDING has been verified end to end: a TAS run Jargon recorded at pin 15 (surf_sandtrap2
 bonus 4, 0:07.815) is refused by pm_verify as a save-state run on any build, and its project's last saved revision
@@ -10671,27 +11827,25 @@ returns "" for -7 (its range check), and the game then says F6 sends it.
 up them". ahop_coast plays as bhop here (its published zone says gamemode 2). New dev command `pm_stepsim` seeds the
 mover from each recorded tick of a Momentum demo (game tools/momstep.py) and grades the next tick, so a difference is
 that tick's physics. Ten Momentum bhop demos of ahop_coast (top 10, 0.10, 2025-10 .. 2026-11) and 15 2026 surf demos:
-air, ramp and ground ticks matched (|dv| p95 0.2), landings and jumps did not. Three causes, each measured:
-(1) Momentum grounds within 2 units in every demo, never past it (airborne ticks' floor distance >= 1.97, landings'
-<= 2.0); our default.cfg had 1 from the public source. (2) Momentum lands a fast uphill landing whose next-tick clip
-would still rise past 140 u/s -- only its sv_rngfix_enable arm (mom_gamemovement.cpp:1806-1838) does; Patch 176
-ported the RNGFix-off arm. (3) 2026 demos take off from the floor itself (the jump-z pin at 0), 2025's 1.5 above it;
-2026 jumps are normalized (standing 293.99 = ducked), 2025's stock (289.99). Momentum's ahop (gamemode 9): the HL2
-jump boost (ABH) on every jump, which our ahop mode lacked (WR jump ticks: +1500 u/s there, 0 here).
+air, ramp and ground ticks matched (|dv| p95 0.2), landings and jumps did not. Three causes, each measured: (1)
+Momentum grounds within 2 units in every demo, never past it (airborne ticks' floor distance >= 1.97, landings' <=
+2.0); our default.cfg had 1, the value in Valve's public code. (2) Momentum lands a fast uphill landing whose
+next-tick clip would still rise past 140 u/s -- only with sv_rngfix_enable on; Patch 176 had followed what Momentum's
+code does with it off. (3) 2026 demos take off from the floor itself (the jump-z pin at 0), 2025's 1.5 above it; 2026
+jumps are normalized (standing 293.99 = ducked), 2025's stock (289.99). Momentum's ahop (gamemode 9): the HL2 jump
+boost (ABH) on every jump, which our ahop mode lacked (WR jump ticks: +1500 u/s there, 0 here).
 
-**Change.** PMSRC_VERSION 14 (SV_PMSrcVer knows it). pm_fixslopes 2 (RNGFix, PMSrc_RNGFix): every standable landing
-lands, adopting the next tick's clip only if it gains 2D speed; an airborne trace hitting a standable face we move
-into, whose clip would not gain 2D speed, is not taken (pm.fraction = 1 at the contact, cpp:2578-2614; not while
-wedged: a fraction-0 hit after a ground or air interaction this tick); StepMove keeps one attempt whole and returns
-after a rising flat attempt (cpp:404-483); the top-of-tick CategorizePosition does not land an airborne player
-(Source's sv_optimizedmovement never categorizes there; ours jumped a tick early from up to 2 units above an
-upslope; only a body still rising past 140 u/s at the last tick's end, so a QC teleport or load is still re-grounded
-there); the jump-z pin runs at any offset. Both 2 and 3 count leaving the ground as an interaction; a mover-14 pin
-below fixslopes 2 is stamped 13 (it moves as 13, so an older verifier replays it). pm_fixslopes 3 (Momentum ahop): the RNGFix landing only, the clamped HL2
-boost (PMSrc_HL2JumpBoost's post formula, cpp:1463-1486), no jump in the unduck transition with duck released (cpp:1390;
-our FinishDuck keeps `ducking` on a re-press, Momentum's clears it), no takeoff pin. The uphill rule skips ladders. Both read as 1
-below mover 14. `pm_stepsim <in> <out> [chain]`: one tick a line from the stated state under this server's movevars
-(chain: open loop), output with contact and floor probes.
+**Change.** PMSRC_VERSION 14 (SV_PMSrcVer knows it). These rules follow Momentum's code with sv_rngfix_enable on.
+pm_fixslopes 2 (PMSrc_RNGFix): every standable landing lands, adopting the next tick's clip only if it gains 2D speed;
+an airborne trace hitting a standable face we move into, whose clip would not gain 2D speed, is not taken (unless the
+player is wedged); the step over an edge keeps one attempt whole; the ground check at the top of the tick does not land
+an airborne player (ours jumped a tick early from up to 2 units above an upslope; only a body still rising past 140 u/s
+at the last tick's end, so a QC teleport or load is still re-grounded there); the jump-z pin runs at any offset. Both 2
+and 3 count leaving the ground as an interaction; a mover-14 pin below fixslopes 2 is stamped 13 (it moves as 13, so an
+older verifier replays it). pm_fixslopes 3 (Momentum ahop): the landing rule only, the clamped HL2 boost
+(PMSrc_HL2JumpBoost), no jump while standing up with duck released, no takeoff pin. The uphill rule skips ladders. Both
+read as 1 below mover 14. `pm_stepsim <in> <out> [chain]`: one tick a line from the stated state under this server's
+movevars (chain: open loop), output with contact and floor probes.
 
 **Evidence.** game tools/momstep.py over pm_stepsim, task root FTESurf-worktrees/ahopcoast-20261122-5a. Five 2026 bhop
 demos, current settings -> mover 14 with pm_groundtracedist 2, pm_fixslopes 2, pm_jumpzoffset 0: ground-flag
@@ -10708,10 +11862,10 @@ duck; ladders; un-grounding as an interaction; ahop pinned the takeoff when jump
 old-buttons column as engine bits and wrote anywhere (now momstep/*.txt); an old verifier refused every mover-14 pin
 (fixslopes < 2 now pins 13). Deploy order (review): the configs, the lobby engine, surfd's verifier and the client
 release go together -- an older client predicts fixslopes 2/3 as 1 and an older engine with the new configs runs a
-third ruleset; TAS projects refuse an identity load across the change (the pin moved). Delta round (one reviewer):
-no blocking; PMSrc_RNGFix reads a NaN fixslopes as SV_PMSrcVer does, and ahop's FinishDuck ends the transition when
+third ruleset; TAS projects refuse an identity load across the change (the pin moved). Delta round (one reviewer): no
+blocking; PMSrc_RNGFix reads a NaN fixslopes as SV_PMSrcVer does, and ahop's end of a crouch ends the transition when
 already ducked. Left (BACKLOG): with pm_fixedges on, the top-of-tick landing re-decides an edge-fix refusal with the
-next tick's buttons (Source re-grounds only a game-moved body); a teleport left rising at 134-140 u/s is not
+next tick's buttons (it should re-ground only a body the game moved); a teleport left rising at 134-140 u/s is not
 re-grounded at the top.
 
 **Not changed.** +walk (Momentum ahop's 150 u/s: its boost limit and air accel use it; a walked jump here is ~60 u/s
@@ -11762,19 +12916,18 @@ box), Windows.
 
 **Cause.** Lex, 21 Nov 2026, on bkz_goldbhop_gs's "healers" (five invisible func_doors over the start, dmg -10000,
 speed 10000, lip -32, triggered by trigger_multiples under them): "in AG mode I would prefer the knockback, in CS mode,
-nothing". GS_DoorBlocked ignored dmg, so they did nothing. Half-Life's CBaseDoor::Blocked calls TakeDamage(dmg), whose
-CBaseMonster::TakeDamage adds `dir * -DamageForce(dmg)` to the player (dir from the player's centre to the inflictor's
-minus 10 z; DamageForce = dmg * 5 * 73728 / volume, capped at +1000 only), so a negative dmg throws the player toward
-the door at sv_maxvelocity: the Half-Life ports' booster (HL kz files a run that used it as "pro", not "pure").
+nothing". GS_DoorBlocked ignored dmg, so they did nothing. In Half-Life damage also pushes, away from what dealt it, so
+a door with a negative dmg throws the player toward itself at sv_maxvelocity: the Half-Life ports' booster (HL kz files
+a run that used it as "pro", not "pure").
 
 **Change.** game src/server/sv_goldsrc.qc: GS_DamageKnock, called first in GS_DoorBlocked, under an ag-* profile only
-(serverkey *movementprofile; cs16 and Source modes push nothing), for a walking player; dmg truncated as
-CBasePlayer::TakeDamage's (int). A sliding door is moved back and the player restored before .blocked (WPhys_Push), so
-it applies at once, as HL does; a rotating door calls .blocked before either (WPhys_PushAngles), so it aims at its
-origin (HL's Center() for a rotated brush) and queues the knock for GS_KnockPost in PlayerPreThink (beside
-SV_VsVelPost; dropped across !r, skipped while held). GS_KnockApply records it as trigger_setspeed does: run_pushed for a
-lift, SV_RecWarp "speed"; GS_DoorActivate keeps the activator's bank_attempt and SV_BankSourceTaint, and the knock calls
-SV_BankCauseAffect, so a door another player opened makes the run practice.
+(serverkey *movementprofile; cs16 and Source modes push nothing), for a walking player; dmg is cut to a whole number.
+The size and direction of the push follow the code Valve has published for Half-Life. A sliding door is moved back and
+the player restored before .blocked (WPhys_Push), so it applies at once, as HL does; a rotating door calls .blocked
+before either (WPhys_PushAngles), so it aims at its origin and queues the knock for GS_KnockPost in PlayerPreThink
+(beside SV_VsVelPost; dropped across !r, skipped while held). GS_KnockApply records it as trigger_setspeed does:
+run_pushed for a lift, SV_RecWarp "speed"; GS_DoorActivate keeps the activator's bank_attempt and SV_BankSourceTaint,
+and the knock calls SV_BankCauseAffect, so a door another player opened makes the run practice.
 
 **Review.** Round 1 (control flow; evidence): the first cut wrote the warp from inside a rotating door's .blocked,
 where the player's origin is the engine's 1/8-unit nudge (a replay would start off and fail every sample after it), aimed
@@ -12187,7 +13340,7 @@ via MoveFileExW and keeps the old copy, the refreshed launcher repairs ftesurf64
 
 **Cause.** Lex on bkz_goldbhop_gs, 20 Nov 2026: "my view height was to high". Patch 1659 runs every BSP-30 map under
 an AG profile (ag-250 by default), and the AG mover's standing eye was the profile's: 28 above the body's centre
-(Half-Life's VEC_VIEW) for every AG profile, 17 only under cs16. bkz_goldbhop is a Counter-Strike 1.6 map, and so are
+(Half-Life's eye height) for every AG profile, 17 only under cs16. bkz_goldbhop is a Counter-Strike 1.6 map, and so are
 most of the published kz and bhop maps; their ledges, windows and crates are built around CS's lower eye. At Lex's
 save the ledge top is 59 above the feet: Half-Life's eye (64 above the feet) looked over it, CS's (53) does not.
 
@@ -13217,16 +14370,15 @@ library. The warning claimed every game was found and printed a paragraph per st
 printed `Error: empty directory name (materials\models\props_wasteland\\bridge_railing.vmt)`.
 
 **Change.** fs_vpk.c: files in an archive that did not open are not installed (FLocate and BuildHash skip them), with
-one line naming the count and first missing part; `0x7fff` (inside the _dir.vpk, P181) no longer counts as an
-archive index, so packs with inline entries stop probing 32768 sibling names at mount. fs.c: a steam: line first asks
-each library for the game's gameinfo.txt (Source) or liblist.gam (GoldSrc); the bare folder is the fallback.
-mod_hl2.c: MDL material paths are slash-fixed as Source's V_FixSlashes/V_FixDoubleSlashes. mod_vbsp.c: the load
-warning lists at most ten, visible first, as "<game>: <name>", then "type hl2_missing"; the per-state essays went to
-developer and hl2_missing; `hl2_unresolved_list` publishes the ten for the banner. The game comes from
-scripts/assetgames.txt (tools/assetgames.py: every game with a file under that materials/ or models/ folder, longest
-prefix, generic top folders skipped). gl_model.c: `mod_unresolved` lists models/ files that failed since the map
-began loading (Quake's maps/b_ item bsps do not restart it). QC cl_gfx.qc: the banner lists models and materials that
-way, ten at most.
+one line naming the count and first missing part; `0x7fff` (inside the _dir.vpk, P181) no longer counts as an archive
+index, so packs with inline entries stop probing 32768 sibling names at mount. fs.c: a steam: line first asks each
+library for the game's gameinfo.txt (Source) or liblist.gam (GoldSrc); the bare folder is the fallback. mod_hl2.c:
+MDL material paths are slash-fixed as Source's are. mod_vbsp.c: the load warning lists at most ten, visible first, as
+"<game>: <name>", then "type hl2_missing"; the per-state essays went to developer and hl2_missing;
+`hl2_unresolved_list` publishes the ten for the banner. The game comes from scripts/assetgames.txt
+(tools/assetgames.py: every game with a file under that materials/ or models/ folder, longest prefix, generic top
+folders skipped). gl_model.c: `mod_unresolved` lists models/ files that failed since the map began loading (Quake's
+maps/b_ item bsps do not restart it). QC cl_gfx.qc: the banner lists models and materials that way, ten at most.
 
 **Verified.** Hidden rig, disposable install, fake Steam libraries listed first. CS:S with cstrike_pak_011.vpk missing:
 installed exe `2 material(s) did not resolve`; this build `1 archive part(s) missing or unreadable (first: _011.vpk),
@@ -13940,8 +15092,9 @@ read it: PMAg_JumpEdge jumped only on a fresh press.
   while `pm_autobunny` is on ("needs a newer client (autohop)"): its AG mover would predict a landing where the
   server jumps, every hop. That includes 0.1.48 on ag-100/ag-250. HL2 needs no gate: P1589 clients already predict
   PMSrc's autobunny from serverinfo.
-- CS 1.6 under autohop is ReGameDLL's `sv_autobunnyhopping 1`: the jump leaves on the landing tick, so PM_WalkMove's
-  fuser2 slowdown never runs, but each jump still pays the stamina impulse cut and PreventMegaBunnyJumping.
+- CS 1.6 under autohop is as ReGameDLL plays it with its setting `sv_autobunnyhopping 1`: the jump leaves on the landing
+  tick, so the slowdown of a tired player on the ground never comes, but each jump is still weaker while he is tired and
+  the speed limit at a jump still holds.
 
 **Verified.** test_pm_ag.c's autobunny block passes and test_pm_ag.py rejects 7/7 mutants (the new
 `wrong-no-autohop` at line 124). World solver: 2 s held = 3 jumps at 100 Hz and 4 at 1000 Hz, longest ground 1 tick;
@@ -14007,23 +15160,22 @@ moved HL2's whole player state over a new wire format and never got a client to 
 SV_ApplyMovementProfile, the held-file roots (sv_held_file.c), the held recorder (pr_cmds.c) and the client's
 context (cl_main.c) read it instead of naming ag-100/ag-250. movevars.profilekind (appended) carries the kind to
 both movers on both sides; SV_PMPinApply, SV_DetPinMover and pm_selftest clear it (a recording's pin names none).
-- `hl2-pre`, `hl2-post`: PMSrc with HL2's values (gravity 600, jump 160 = SDK movement optimisations,
-  sv_maxspeed 190, +speed sprints at maxspeed*320/190 unless fully ducked, hull 72/36, eyes 64/28, duck crop
-  0.333, full-delta air duck, no autobunny/stamina/normalised jump, Momentum's surf fixes off, 0.015 s ticks)
-  plus PMSrc_HL2JumpBoost, gamemovement.cpp's single-player boost along the flat view axis: fmove * 0.5 (0.1
-  sprinting or ducked). Pre adds it unclamped; post clamps the total to 1.5x maxspeed and takes the sign from
-  fmove after the clamp, so facing away from the travel direction gains speed (ABH).
+- `hl2-pre`, `hl2-post`: PMSrc with HL2's values (gravity 600, jump 160, sv_maxspeed 190, +speed sprints at
+  maxspeed*320/190 unless fully ducked, hull 72/36, eyes 64/28, duck crop 0.333, full-delta air duck, no
+  autobunny/stamina/normalised jump, Momentum's surf fixes off, 0.015 s ticks) plus PMSrc_HL2JumpBoost, HL2's
+  push along the view at a jump, which follows Valve's public code. Pre adds it without a limit; post limits
+  the total, so that facing away from the travel direction gains speed (ABH).
 - `ag-1000`: 1 ms ticks; PMAg_TickBudget allows 32 ticks per command there (8 at 100/250, unchanged);
   CL_MaxFPSFloor stops at 250 for AG so the frame cap is not forced to 1000.
-- `cs16`: PMAg with accelerate 5, stopspeed 75, maxspeed 250 (knife), eyes 17 (VEC_VIEW), the 0.333 crop from
-  the first ducking tick, CS 1.6's fuser2 in pmove.stamina (a jump scales its impulse by (100 - fuser2*0.019)/100,
-  then recharges 1315.789 ms; ground ticks inside it scale horizontal speed by the same ratio) and
-  PreventMegaBunnyJumping (a jump above 1.2x maxspeed leaves 0.8 of that). pmsrc is not networked, so the
+- `cs16`: PMAg with accelerate 5, stopspeed 75, maxspeed 250 (knife), eyes 17, the 0.333 crop from
+  the first ducking tick, CS 1.6's tiredness after a jump in pmove.stamina (it lasts 1315.789 ms; a jump right after
+  another is 25% weaker, later ones less, and speed on the ground suffers by the same share) and its speed limit
+  (a jump above 1.2x maxspeed leaves 0.8 of that). pmsrc is not networked, so the
   server publishes run_movestamina and cs16's phase stat appends it ("owner:lo:hi:carry:stamina");
   CL_PredictSourcePhase seeds the replay with it.
 - Clients advertise `*pmprofile 1589`; SV_New_f drops an older client from a profile newer than it (it would
   refuse the identity or predict without the rules); ag-100/250 keep the `*agmove` gate.
-- When the duck crop applies, PMAg clamps forward/side to maxspeed first (PM_CheckParamters order; not upmove, which
+- When the duck crop applies, PMAg clamps forward/side to maxspeed first (as GoldSrc does; not upmove, which
   this client sets to 200 while jump is held), so a ducked 450 forward wishes 106.6 under AG (was 149.9) and 83.3
   under cs16. Uncropped moves are P1542's exactly.
 - pm_dettest's census arm clears the live profile, and pm_recsim refuses an unpinned recording on a profile server
@@ -14037,7 +15189,7 @@ flag. pm_verify already abstains on any `movementprofile` header.
 **Verified.** pm_selftest: all checks passed (1841 ok), P1589 cases: boost pre 300->395; post 200->285, 300->285; post
 facing away at 400 u/s, no input -> 515; holding back -> 285; pre facing away -> 400; default -> 300; sprint
 320, fully ducked 190. tools/test_pm_ag_world.c (gnu99 -Wall -Wextra -Werror): 1000 Hz free fall z 600.000 over
-1000 commands; 32-tick stalled command; CS16 jump 260.33 fresh, 0.905x after 500 ms of fuser2; landing
+1000 commands; 32-tick stalled command; CS16 jump 260.33 fresh, 0.905x when 500 ms of the tiredness are left; landing
 192 -> 173.76 (plain AG 192); bhop 400 -> 239.99 (AG 400); cs16 first ducking tick 4.16 (AG 12.5); AG ducked 450 -> 10.66 u/s (the previous
 mover fails both); old 100/250 fixtures unchanged. tools/test_pm_ag.py: 6 mutants still rejected. Rendered dedicated+client runs
 (tools/test_ag_profile_runtime.py --rendered, rig.lock): every profile's airborne commands predicted within one
@@ -14049,11 +15201,11 @@ Profile runs saved/restored in their namespace, recorded only under data/experim
 submission. One server process default -> hl2-post -> cs16 -> default: the last step's movement cvars equal the
 first's. A 0.1.47 client is dropped from cs16 ("needs a newer client"). reccheck 979/0, test_reccheck_ag 7/7.
 
-**Limits.** Values come from SDK 2013/ReGameDLL as known, not a reference recording. HL2's duck-jump timers
-(m_flJumpTime/m_flDuckJumpTime), +walk and suit-power sprint drain are not modelled (sprint is unlimited); CS 1.6
-runs at knife speed only; ag-1000 samples input once per command (8-13 ms) and its run_movetick float stops
-counting exactly after ~4.7 h on one map. QC traces using PM_HULL (zone_goto, teleports) keep the 62-unit hull.
-TAS projects under hl2-pre/hl2-post share one pin (BACKLOG). Human feel check pending (lextest.md).
+**Limits.** Values come from Valve's public code and ReGameDLL as known, not from a reference recording. HL2's
+duck-jump timers, +walk and suit-power sprint drain are not modelled (sprint is unlimited); CS 1.6 runs at knife
+speed only; ag-1000 samples input once per command (8-13 ms) and its run_movetick float stops counting exactly
+after ~4.7 h on one map. QC traces using PM_HULL (zone_goto, teleports) keep the 62-unit hull. TAS projects under
+hl2-pre/hl2-post share one pin (BACKLOG). Human feel check pending (lextest.md).
 
 ## Patch 1588 - A game this PC hosts predicts save loads and holds, as a remote one does
 
@@ -15181,7 +16333,7 @@ before movement, requiring it only for the new ordinary-landing arm. Retain
 existing airborne/water-jump admission, endpoint and ground proofs, observation
 lifetime and all movement state. No new traces, fields, thresholds or QC Build.
 
-**Verified.** Actual native Windows FullWalkMove control with the final expanded
+**Verified.** Actual native Windows walk-move control with the final expanded
 fixture:1814checks/exactly3unsupported-positive failures; same fixture with repair:
 1814/0. Complete playermove/movevars bytes and finite landing/older airborne
 controls preserved. Dedicated build has zero new warnings against same-target
@@ -16788,7 +17940,7 @@ pixels, 1 again restored the frame exactly (0 px); the shipped exe ("Unknown com
 
 Problem: surf_beginner2's stage 7 was a white screen. Its env_lightglow (1500 x 1500, MinDist 150, MaxDist 75)
 was drawn at full strength from anywhere: the distance ramp treated MaxDist < MinDist like Source's equal-endpoint
-case ("on beyond MaxDist"), but RemapValClamped (mathlib.h) remaps it backwards -- full at MaxDist and nearer, off
+case ("on beyond MaxDist"), but Source then runs the ramp backwards -- full at MaxDist and nearer, off
 from MinDist out. And env_lightglow had no gfx row (vbsp_lightglow), so turning Sprites off left the flares on, and
 the live reload made them fade back in.
 
@@ -16835,14 +17987,14 @@ direction's dot with the horizontal velocity is 30 - |q|); PITCHV sets the pitch
 the words back, so the tape replays exactly what was rolled. AIM rows, after 3 ticks without a ramp or ground
 contact, steer toward an aim point (6-argument form) and, given a face normal (7-argument form), toward a lead
 point on the heading that meets that face parallel. pm_source.c notes a wall or ceiling clipped in a command
-(outside the ramp band, not a floor; saved and restored with the contact across StepMove's attempts) and
+(outside the ramp band, not a floor; saved and restored with the contact across the step's attempts) and
 tas_rollout reports such a tick, with no ramp contact, as contact kind 4.
 
 Measured (FTESurf rigs, tools/p1449_chain3.py): every played search's landing bit-equal to its rollout (21 of 21
 plays in a surf_null chain, 27 of 27 on surf_monolith); with FOLLOW one rollout a candidate, 638 candidates in
 6-8 s; a surf_null flight that lost 10 u/s to a brush 20 u off the demo's line (one tick of 228 u/s velocity
 change) now reports kind 4 there. Two review rounds: round 1 found AIM steering during non-world or ambiguous
-ramp rides, the wall note surviving StepMove's discarded attempt, and an unchecked decode after the write-back;
+ramp rides, the wall note surviving the step's discarded attempt, and an unchecked decode after the write-back;
 round 2 nothing.
 
 ## Patch 1453 -- the loading screen names each game it mounts and where its textures come from (fs.c, cl_screen.c, image.c, screen.h)
@@ -17028,12 +18180,12 @@ whole shatter around the box, and the map's SetBodyGroup 1..14 over 0.43 s had n
 
 Fix: mod_hl2.c tags a bodypart with more than one model (the first 32) as a geomset, each model its id, and writes
 the bodypart's base and the .mdl's model count into two arrays appended to model_t. GL_ChooseSkin draws such a
-surface while (entity body / base) % count is its id -- Source's packed m_nBody (studio.cpp R_StudioSetupModel);
-single-model bodyparts stay always drawn, other formats keep id 0 only. body is the existing networked field
-(PEXT2_BODYGROUP); FTESurf QC sets it from the SetBodyGroup keyfield and input. The exe answers the interface
-"FTESurfModelTail/1440" and the plugin writes the tail only then: on an older exe those writes would land in the
-next mod_known slot (its name and load state), so there the plugin leaves every alternative drawn, as before. The
-plugin's prop-opacity walk skips alternatives a prop does not draw.
+surface while (entity body / base) % count is its id -- one number holds the choice for every bodypart, as the
+.mdl format has it; single-model bodyparts stay always drawn, other formats keep id 0 only. body is the existing
+networked field (PEXT2_BODYGROUP); FTESurf QC sets it from the SetBodyGroup keyfield and input. The exe answers
+the interface "FTESurfModelTail/1440" and the plugin writes the tail only then: on an older exe those writes would
+land in the next mod_known slot (its name and load state), so there the plugin leaves every alternative drawn, as
+before. The plugin's prop-opacity walk skips alternatives a prop does not draw.
 
 Left: collision is unchanged -- a prop whose collision is its render mesh (no usable .phy) still collides with its
 hidden alternatives, as it did before. Client prediction and the server must build the same prop trees and the
@@ -17714,23 +18866,23 @@ water resets, its doors) never passed, nor did `*` filters (29 maps) or case-onl
 (4) The lobbies have no data/mapmeta.txt, so ahop_coast ran the base ruleset where Momentum and the
 installs run bhop. (5) Owner request: one goto command.
 
-Change: Watch_ViewLag (cl_watch.qc), own online views only: 64 probe knots, shifts -2 ticks ..
-1.2 s scored by yaw+pitch error against the .rec's samples; a shift beating none by 0.5 deg comes
-out of every knot offset, printed and shown by `replay status`. sv_lobby.qc skips slots clienttype()
-does not call REAL/BOT. SV_FilterPassesD: "!player" = any player, else SV_NamesMatch (Source's
-CFilterName/NamesMatch); cl_triggers predicts "!player" statically. cfg/maps/map_ahop_coast.cfg =
-mode_bhop.cfg's lines. `goto [spawn|start|main|sN|bN]` in cl_warpop.qc; goto_spawn kept.
-New recordings carry the additive header key `filtermatch 1` (grammar in sv_timer.qc, reccheck).
+Change: Watch_ViewLag (cl_watch.qc), own online views only: 64 probe knots, shifts -2 ticks .. 1.2 s
+scored by yaw+pitch error against the .rec's samples; a shift beating none by 0.5 deg comes out of
+every knot offset, printed and shown by `replay status`. sv_lobby.qc skips slots clienttype() does
+not call REAL/BOT. SV_FilterPassesD: "!player" = any player, else SV_NamesMatch (Source's rule for
+names); cl_triggers predicts "!player" statically. cfg/maps/map_ahop_coast.cfg = mode_bhop.cfg's
+lines. `goto [spawn|start|main|sN|bN]` in cl_warpop.qc; goto_spawn kept. New recordings carry the
+additive header key `filtermatch 1` (grammar in sv_timer.qc, reccheck).
 
 Verified: isolated rig, subject vs control at the same base (FTESurf tools/p1367-lexlist.md).
 Akatosh surf_ace own replay: subject 375 ms taken out, trace vs .rec mean 0.08 deg; control 28.75
-(p95 89). LAN control: 0 ms taken out. Two clients, one disconnects: control shows
-"name=unnamed" and 120 refused writes in 8 s, subject neither. ahop_coast C0103_teleport: subject
-lands landmark-relative (-895 -15319 -12655.09), control does not move. Rig without mapmeta:
-100 Hz, airaccelerate 1000. goto: every form answered by the server's own warp line. 0 warnings.
-Not covered: the slope-fix half of Momentum's ClipVelocity and the other nine lobby/install
-ruleset splits (BACKLOG); the lobby still publishes gamemode ahop, so ahop_coast's timer starts
-on leaving the box there (on the jump on installs); a view shift is one constant per file.
+(p95 89). LAN control: 0 ms taken out. Two clients, one disconnects: control shows "name=unnamed"
+and 120 refused writes in 8 s, subject neither. ahop_coast C0103_teleport: subject lands
+landmark-relative (-895 -15319 -12655.09), control does not move. Rig without mapmeta: 100 Hz,
+airaccelerate 1000. goto: every form answered by the server's own warp line. 0 warnings. Not
+covered: the slope-fix half of Momentum's velocity clip and the other nine lobby/install ruleset
+splits (BACKLOG); the lobby still publishes gamemode ahop, so ahop_coast's timer starts on
+leaving the box there (on the jump on installs); a view shift is one constant per file.
 
 ## Patch 1366 -- comparison bars and held-save visual travel (QC only)
 
@@ -19278,15 +20430,15 @@ contribution in Surf_BuildLightMap. Real lights are marked only after
 R_PushDlights advances the counter. No lightmap math, quality, settings, shader,
 lightstyle, movement, recorder or protocol change.
 
-**Verified.** Acted frame sampler/census: control647false dlight rebuilds,
-subject0; the same two-pass Boreas route's subject rendered-frame worst6.64/
-7.64ms, versus control's roughly40-50ms first reflection. A36-case marker matrix
-changes only0/0. Real Source GPU light visibly acts and expires: world ROI
-before/live mean absolute RGB change54.23, before/removed0.00071. Source's CPU
-MarkLights callback is absent, so its zero CPU-light census is NOT a positive
-CPU-light test. Nonzero-marker predicate behavior is unchanged. Clean two-map
-candidate passed; collision renumber changes no executable source semantics.
-Final build/route/deployment provenance: FTESurf tools/p1318-lightmap-first-view.md.
+**Verified.** Acted frame sampler/census: control647false dlight rebuilds, subject0;
+the same two-pass Boreas route's subject rendered-frame worst6.64/ 7.64ms, versus
+control's roughly40-50ms first reflection. A36-case marker matrix changes only0/0.
+Real Source GPU light visibly acts and expires: world ROI before/live mean absolute
+RGB change54.23, before/removed0.00071. Source's CPU pass for such lights is absent,
+so its zero CPU-light census is NOT a positive CPU-light test. Nonzero-marker
+predicate behavior is unchanged. Clean two-map candidate passed; collision renumber
+changes no executable source semantics. Final build/route/deployment provenance:
+FTESurf tools/p1318-lightmap-first-view.md.
 
 ## Patch 1317 -- authored Colin Christmas terrain and environment (5 Nov 2026)
 
@@ -19560,7 +20712,7 @@ exactly2predicted missing-use failures, all actual native movement/category/debi
 body/config controls otherwise pass. Extended identical full-player controls:
 8,266checks; reversing only the2product guards gives exactly7predicted admission/
 use failures, all physical controls still pass; subject8,266/8,266. The21actual
-fixed-tick PlayerMove arms include ground/air, shallow/dry transitions, default
+fixed-tick player-move arms include ground/air, shallow/dry transitions, default
 native alternatives, converged tails, no-value/cap erasure and a blocked
 alternative; whole observer OFF/ON body and config identity hold. Private hooks
 removed; final public1,571/1,571. Two independent whole-feature source reviews
@@ -19570,13 +20722,13 @@ Clean combined sourcef09/tagpatch-1310 preserves published TAS1308 and winter
 journals. Both Windows/ARM repeat8,266 expanded and1,571 final controls;90six-map
 rows and4historical verdicts exact. Reader949PASS; exact current RUNS544inputs
 have identical old/current-reader findings (344faultedREC,7faultedVIEW), not a
-clean-corpus or SAVES claim. BOTH actual Windows primary client/server/plugin
-sets installed00:21:06UTC5Nov:14destinations/.prev exact,18,273protected paths
+clean-corpus or SAVES claim. BOTH actual Windows primary client/server/plugin sets
+installed00:21:06UTC5Nov:14destinations/.prev exact,18,273protected paths
 unchanged, installed dedicated1,571each. Secondary primary isfteqw64.exe; the
 optionalftesurf64.exe alias stays protected. Pi build qualified but promotion
-pending a peer preservation reconciliation; no P1310 lobby restart yet.
-No live/ranked/full-bank or general native-writer audit claim. Raw fixture
-values, private vectors and native/failed logs remain private.
+pending a peer preservation reconciliation; no P1310 lobby restart yet. No
+live/ranked/full-bank or general native-writer audit claim. Raw fixture values,
+private vectors and native/failed logs remain private.
 
 ## Patch 1309 — bounded winter weather / liquid frost preview (QC/assets only)
 
@@ -20109,11 +21261,9 @@ ways, so it is lighting, not reflection. At that pose our walls read (18, 15, 17
 unchanged with hl2_bumpmap 0, hl2_rnm 0 or hl2_envmap 0; the faces carry style 0 only and healthy baked light
 (int_p_building_02a's luxels mean linear 0.50 0.26 0.37). That material sets $color [.103 .106 .115].
 
-**Cause.** lightmappedgeneric_dx9_helper.cpp hands $color to the pixel shader raw (ComputeModulationColor times the
-lightmap scale), between an sRGB read of the base texture and an sRGB write, so it multiplies in linear light;
-VertexLitGeneric converts it with GammaToLinear first (SetModulationPixelShaderDynamicState_LinearColorSpace).
-WorldVertexTransition draws through the same DrawLightmappedGeneric_DX9. Our vmt programs work on gamma values
-and multiplied by the raw value, the same as $color^2.2 in linear: 0.103 drew as 0.0067.
+**Cause.** by Valve's public code $color on LightmappedGeneric and WorldVertexTransition is a plain factor in
+linear light, while VertexLitGeneric takes it as a display value and converts it first. Our vmt programs work on
+gamma values and multiplied by the raw value, the same as $color^2.2 in linear: 0.103 drew as 0.0067.
 
 **Change.** vmt/lightmapped, vmt/transition and vmt/animated's lightmapped variant multiply by $color^(1/2.2).
 Unlit, two-texture, vertex-lit (model) and imposter programs keep the raw value, which matches their Source shaders.
@@ -20252,8 +21402,9 @@ Shipped: tag patch-1271 (d32bc2d3e, on patch-1277), both installs exe 2151546b
 ## Patch 1270 — Modulate reads vertex colour only under $vertexcolor/$vertexalpha (hl2 plugin)
 
 **Problem.** Lex (3 Nov), surf_voyager save 2: "blackness isn't masked". The combine balls' comball_glow1 ($mod2x)
-drew black squares: the generated Modulate pass always took rgbGen vertex, and a model's vertex colours are
-its lighting, dark in space. Source's modulate_dx9.cpp:133 reads vertex colour only under those two flags.
+drew black squares: the generated Modulate pass always took rgbGen vertex, and a model's vertex colours are its
+lighting, dark in space. In Source the material reads vertex colour only when $vertexcolor or $vertexalpha asks
+for it.
 
 **Change.** mat_vmt.c: rgbGen vertex only when $vertexcolor or $vertexalpha is set to a non-zero value
 (vertexcolor_on, read by value as vertexalpha_on is), otherwise rgbGen identity.
@@ -20279,9 +21430,8 @@ little).
 ## Patch 1268 — a model's translucent meshes after its Refract mesh draw after the pane (client exe)
 
 **Problem.** Lex (3 Nov), surf_starvald save 7: the start platform's ice differs from Source. Source draws a
-translucent model whole after its own screen copy, meshes in model order (viewrender.cpp:4339-4380); FTE drew
-every refraction pane in the NEAREST sort after all blend batches, so the model's later translucent meshes drew
-under their own pane.
+translucent model whole after its own screen copy, meshes in model order; FTE drew every refraction pane in the
+NEAREST sort after all blend batches, so the model's later translucent meshes drew under their own pane.
 
 **Change.** gl_backend.c: GLBE_DeferPaneLayers unlinks a pane model's later alias batches from the blend sorts,
 GLBE_SubmitNearest draws them after their pane, GLBE_RestorePaneLayers draws leftovers and relinks; a stack keeps
@@ -20343,8 +21493,8 @@ built from the census maps would cover it. Other stalls found, not changed here:
 
 **Problem.** Lex (4 Nov), passing on a chatter: "would it be cheaper to still do the low res but msaa the
 reflection?" Reflection captures draw at r_refractreflect_scale (0.5) of the view, capped at r_watertargetsize:
-960x600 at Lex's 1920x1200, single-sampled, so reflected edges stair-step. Source's own is a fixed
-1024x1024 render target, without MSAA (baseclientrendertargets.cpp:14-22).
+960x600 at Lex's 1920x1200, single-sampled, so reflected edges stair-step. Source's own is a fixed 1024x1024
+render target, without MSAA.
 
 **Change.** gl_backend.c: Patch 1260's scene-MSAA code takes a target (bemsaa_t): the scene's, and a second
 bound only while a recurse-0 reflection capture draws, resolved into tex_reflection before the pop.
@@ -20400,7 +21550,8 @@ ranks are positions (14,592 of 14,592 rows on 32 boards), so a rank gap is a hid
 surf_voyager surfed hands-free, client prediction replays the unacknowledged commands every frame
 (CL_PredictUsercmdPart: 2.5 player moves for 3.9 Source ticks a frame, ~145 world traces, 96.5% from
 PM_TransformedHullCheck), and 13.5% of those traces repeat exactly within the frame. A whole-tick memo is not
-exact: CSQC_PredictPlayerPreMove/PlayerMove run inside each tick on state that changes between frames.
+exact: CSQC_PredictPlayerPreMove and our player move run inside each tick on state that changes between
+frames.
 
 **Change.** Engine com_bih.c, com_bih.h, gl_model.c, common.c, sv_ccmds.c. No plugin change.
 - BIH_Trace becomes a 256-entry direct-mapped cache (~60 KB; 2048 entries measured no better) over the
@@ -20484,15 +21635,15 @@ written, so no bumped world face in any map showed its relief.
 VBSP_ProbeLightmapStride. For each face D1 tagged as bumped, on the 4-byte grid: each style's flat set
 becomes the mean of its three basis maps (what Source shows with a flat normal; VRAD's sum/flat runs
 1.8-3.8, median 2.1-3.1 over 1/4 and 2/5 maps), read in linear RGBE from the raw lump and converted by
-VBSP_ConvertLuxel. The model's deluxemap gets one tangent-space direction a luxel, sum(lum_i *
-bumpBasis[i]) (common_fxc.h:36, orthonormal); everything else is the zero vector, read as "no data". No
+VBSP_ConvertLuxel. The model's deluxemap gets one tangent-space direction a luxel, the three maps'
+directions weighted by their brightness; everything else is the zero vector, read as "no data". No
 deluxemap is built on a map with no such face. glsl/vmt/lightmapped.glsl (DELUXE+BUMP) turns the direction
-back into the three maps' shares and applies Source's weights (lightmappedgeneric_ps2_3_x.h:433-466): a
-normal map by its squared clamped basis dots, normalized; an $ssbump (mat_vmt.c #SSBUMP) by its channels.
-The factor is linear light on an sRGB-encoded lightmap, so it is applied as F^(1/2.2). $ssbump also sets
-the reflection normal (the basis-weighted sum). Engine r_surf.c Surf_BuildDeluxMap: the E5BGR9 style walk
-skips D1's extra sets, as Surf_BuildLightMap does. Per-direction colour is not kept (the mean colour is);
-vmt/transition and vmt/animated faces get the mean brightness but no relief.
+back into the three maps' shares and weighs them by the normal map, or by the channels of an $ssbump
+(mat_vmt.c #SSBUMP). The directions and the weights follow Valve's public shaders. The factor is linear
+light on an sRGB-encoded lightmap, so it is applied as F^(1/2.2). $ssbump also sets the reflection normal
+(the basis-weighted sum). Engine r_surf.c Surf_BuildDeluxMap: the E5BGR9 style walk skips D1's extra sets,
+as Surf_BuildLightMap does. Per-direction colour is not kept (the mean colour is); vmt/transition and
+vmt/animated faces get the mean brightness but no relief.
 
 **Verified (rig; one review, its findings fixed and measured).** bhop_ceaseless save 34: wall crop 48.9 ->
 53.7 with the cracked-rock relief at 1:1 (hl2_rnm 0 matches the previous build); surf_sedona's sand shows
@@ -20615,7 +21766,7 @@ imposter forward instead); the near plane at 1 spends most of a 24-bit depth buf
 **Change.** Tag patch-1257 = c355068d9 (on patch-1251 with patch-1260 merged). client/renderer.c:
 gl_mindist defaults to 2 (twice the precision of 1; Source's 3D-sky near plane, its main view uses 7).
 gl/gl_rmain.c: m_projection_view (RF_DEPTHHACK/RF_XFLIP, the viewmodels) is built with min(mindist, 1),
-Source's zNearViewmodel. Review 1 measured 4 first: the rewind chase camera (4 units off its trace hit)
+Source's value for them. Review 1 measured 4 first: the rewind chase camera (4 units off its trace hit)
 and replay eyes in low tunnels put walls through the near plane, the water-surface strip at the eye grew
 4x, and a sky-room clamp did nothing (R_DrawSkyroom reuses the outer projection matrices).
 
@@ -20775,8 +21926,9 @@ server half), or surf_orbion's 84 would stay black.
 
 ## Patch 1249 — static props' flags read where SDK 2013 stores them (hl2 plugin)
 
-**Problem.** Lex (3 Nov, surf_pantheon save 14): yellow pillars. sprp v10 at 72 bytes (SDK 2013) keeps
-m_Flags as a uint at offset 64; byte 31 is padding, read as flags, so USE_LIGHTING_ORIGIN came from junk.
+**Problem.** Lex (3 Nov, surf_pantheon save 14): yellow pillars. A prop in sprp v10 at 72 bytes has its
+flags as a 32-bit number at offset 64; byte 31 is padding, which we read as flags, so "use the lighting
+origin" came from junk.
 
 **Change.** VBSP_LoadStaticProps reads flags at offset 64 for v10 without the 80/76-byte extras, and skips
 the v7 tint read there (offsets 64-67 are not a colour).
@@ -20789,10 +21941,10 @@ their mapper set.
 ## Patch 1248 — mover 12: a prop hull's pieces report the plane the hull really meets
 
 **Problem.** Lex (3 Nov): surf_sedona ramp 3's end "buggy af" (save 2), surf_pantheon "bad ramp winding"
-(save 13). Source sweeps props with VPhysics; we clip their convex pieces with P492's Source rule, which
-picks the plane by epsilon-adjusted entry. At a crease the hull meets the next piece's top face at a
-grazing angle and an edge plane VBSP_PhyBrushes added head-on; the adjusted entries tie inside float
-noise and the edge plane could win (sedona: (2169,718,-1175) -> (2169,-279,-334) in Lex's session).
+(save 13). We clip a prop's convex pieces with P492's brush rule. At a crease the hull meets the next
+piece's top face at a grazing angle and an edge plane VBSP_PhyBrushes added head-on; the two tie inside
+float noise and the edge plane could win (sedona: (2169,718,-1175) -> (2169,-279,-334) in Lex's
+session).
 
 **Change.** PMSRC_VERSION 12. BIH_ClipBoxToBrush, for .phy pieces at mover 12 only (bih_phypick from
 pm_source.c; the piece flag on struct bihtrace_s): the reported plane is the entering plane with the
@@ -21148,7 +22300,7 @@ the start's teleport location, and reset should use it.
   "grey bar" in Lex's shot sits at the same screen spot in four of Lex's shots (a HUD element).
 
 **Change.**
-- P1217 plugin: vmt/lmreflect, Momentum's lightmappedreflective_ps20b without the $basetexture combo:
+- P1217 plugin: vmt/lmreflect, what Momentum shows for LightmappedReflective without a $basetexture:
   refraction*(1-F) + reflection*F, F = R + (1-R)(1-N.V)^5, R = $minreflectivity, else $reflectance
   (0.25). hl2_water 2 renders both captures; 1 and 5 reflect the nearest baked cubemap; 0, 3, 4 blend
   that cubemap over the framebuffer by F.
@@ -21220,9 +22372,9 @@ is not runtime-tested (Q1/HL maps under r_temporalscenecache, cheat cvar).
 **Audit, no change made (FTESurf BACKLOG has the table).** At Lex's settings demise 294-668 fps, boreas
 308-496, garden 333-399, eternity 372-753. Water at hl2_water 2 costs garden s1 1.2 ms CPU and boreas s10
 1.6 ms (hl2_water 5: 333 -> 521 and 314 -> 428 fps); Source's water_lod_control would not cut it at
-reflect-all detail (viewrender.cpp: no LOD with a local reflection). r_renderscale 2 makes demise
-GPU-bound (3D sky 1.2 ms). CSQC is 0.5 ms with no hotspot. Lex's 11 fps on eternity's stair room is
-419 fps there steadily; one 2 s window of 6 fps on demise (163 ms in present, props 28 ms GPU) after a
+reflect-all detail (it does not act on water with a local reflection). r_renderscale 2 makes demise
+GPU-bound (3D sky 1.2 ms). CSQC is 0.5 ms with no hotspot. Lex's 11 fps on eternity's stair room is 419
+fps there steadily; one 2 s window of 6 fps on demise (163 ms in present, props 28 ms GPU) after a
 teleport, not repeated, is the only stall the rig saw.
 
 ## Patch 1229 — surfd: a new board row's cap count walks runs_live; momboards commits 500 rows at a time
@@ -21435,13 +22587,12 @@ still lags a send frame; a replay restart is missed when the ack passes every pr
 
 ## Patch 1213 — fog by distance from the eye on Source maps; UnlitGeneric on vmt/unlit
 
-**Problem.** Lex (2 Nov), with CS:S screenshots of surf_shape: the horizon over the 3D-sky dunes
-is orange-brown haze in CS:S and a white band here. The band is the sky room's blend-to-sky ring,
+**Problem.** Lex (2 Nov), with CS:S screenshots of surf_shape: the horizon over the 3D-sky dunes is
+orange-brown haze in CS:S and a white band here. The band is the sky room's blend-to-sky ring,
 func_brush *13, stained/blendsky: UnlitGeneric $translucent, a white texture with an alpha ramp,
-550 units from the sky camera. Source fogs by eye-to-pixel distance (common_ps_fxc.h
-CalcPixelFogFactor -> common_fxc.h CalcRangeFogFactorNonFixedFunction, distance(eye, worldPos)).
-FTE used view depth. The two agree at the screen centre, but at the edges, where the ring shows,
-CS:S fogs it 60-85% and we fogged it about 53%. The ring was also a program-less pass, so it got GL
+550 units from the sky camera. Source fogs by the distance from the eye to the pixel. FTE used view
+depth. The two agree at the screen centre, but at the edges, where the ring shows, CS:S fogs it
+60-85% and we fogged it about 53%. The ring was also a program-less pass, so it got GL
 fixed-function fog (Patch 266), and that path declines maps with a fogmaxdensity cap altogether.
 
 **Change.** Tag patch-1213 = 6043414d6 on patch-1212 (3 commits).
@@ -21678,10 +22829,10 @@ issues (qchook 0 suppressed real reports; a predicting flag always 1); both fixe
 
 ## Patch 1202 — the 3D skybox's entities are sent; sky props animate (surf_shape)
 
-**Problem.** Lex (2 Nov): surf_shape's moving 3D-sky background never showed. It is one prop_dynamic in
-the sky room (skybox_mdl, sand_dunes.mdl, anim "@move", 361 frames at 5 fps). The server sends a client
-only what its PVS sees and a sky room is sealed off from it; Source always sends the sky camera's area
-(gameinterface.cpp CheckTransmit, "Always send entities in the player's 3d skybox"). Props were also static.
+**Problem.** Lex (2 Nov): surf_shape's moving 3D-sky background never showed. It is one prop_dynamic in the
+sky room (skybox_mdl, sand_dunes.mdl, anim "@move", 361 frames at 5 fps). The server sends a client only
+what its PVS sees and a sky room is sealed off from it; Source always sends what stands in the sky camera's
+area. Props were also static.
 
 **Change.** SSQC only (deploy/p1202-skyroom 90821a52; FTESurf main 5b93ccbe..0f175292). sky_camera's
 origin is kept (the edict still removed at spawn: entity numbers feed the physent digest). On the first
@@ -21765,8 +22916,8 @@ edges, splits snapped, search-rate traps, probes tainting saves -- fixed as revi
 
 **Problem.** Lex (2 Nov): surf_sirena's barriercollision is never disabled. Its three barriers are
 faceless func_brushes that scripts/vscripts/barriercollision.nut (map pak) opens per player:
-SetPlayerNoCollideBarrier sets the player's m_hOwnerEntity to the barrier, which Source's collision
-filter skips; ClearPlayerNoCollideBarrier clears it. Triggers call it as
+SetPlayerNoCollideBarrier makes the barrier the player's owner, and things do not collide with
+their owner; ClearPlayerNoCollideBarrier takes that back. Triggers call it as
 `alpha_script,RunScriptCode,...`. logic_script had no spawn function and nothing ran RunScriptCode,
 so the barriers were solid for everyone.
 
@@ -21817,12 +22968,12 @@ an area holding the lower box; the sky ceiling is another area of the same clust
 the sky faces that pass kept (R_CalcSkyChainBounds before GL_DrawSkyBox), so the hub showed the
 clear colour, with HUD trails smeared through it.
 
-**Change.** gl_warp.c only. Inside a Source map's 3D-sky view (r_skyroomlevel, fg_new), the
-first sky batch draws all six faces whole (GL_DrawSkyBoxFull), as Source's R_DrawSkyBox does: the
-face images for a six-image sky, or the forced sky's own shader for a cubemap or equirect one.
-Once per sky-room view; the sky depth mask still runs per batch. `r_skyroom_fullbox 0` restores
-the old bounds. The main view and water captures are unchanged. Reaches players with the next
-client release (exe only).
+**Change.** gl_warp.c only. Inside a Source map's 3D-sky view (r_skyroomlevel, fg_new), the first
+sky batch draws all six faces whole (GL_DrawSkyBoxFull), as Source does: the face images for a
+six-image sky, or the forced sky's own shader for a cubemap or equirect one. Once per sky-room
+view; the sky depth mask still runs per batch. `r_skyroom_fullbox 0` restores the old bounds. The
+main view and water captures are unchanged. Reaches players with the next client release (exe
+only).
 
 **Verified.** Owned rig, 1280x720 window, one build with the cvar as the switch, matched poses
 (map_start looking up, then level). surf_olivia: `r_skyroom_fullbox 0` and the installed exe draw
@@ -22314,7 +23465,7 @@ fields, formats and eligibility are unchanged. Backported onto the installed
 native 520ba3ca (P1162); main's pending TAS/lease work is not part of it.
 
 **Verified.** `tools/test_saveload_duck.py` compiles the real restore blocks with
-`PMSrc_Duck`/`FinishDuck` and the header's bit values: held-before equals
+`PMSrc_Duck`, what it calls and the header's bit values: held-before equals
 pressed-after on ground and in air, other latches kept, absent field and
 unselected payload inert. It fails at `pmove.ducked` against 520's `sv_user.c`
 alone and its `pmove.c` alone. The 8.5-unit figure came from a private native
@@ -22674,6 +23825,8 @@ scope/failure history: FTESurf `tools/tas-cold-p1161.md`.
 
 ## Patch 1158 — retain gravity-use status through finite-stamina takeoff
 
+*Replaced by Patch 3034, as far as the stamina calculation goes; the observer's rule stays.*
+
 **Problem.** The existing default-jump counterfactual accepted only fully
 recovered stamina. Admitting finite fatigue also requires the native pre-cost
 vertical scale; evaluating that model after the real jump debits the pool would
@@ -22868,6 +24021,8 @@ installation and owner feel are separate checks, not claimed by these controls.
 
 ## Patch 1152 - retain recovered-stamina stock standing takeoff status
 
+*Replaced by Patch 3034, as far as the stamina calculation goes; the observer's rule stays.*
+
 **Problem.** The ordinary standing-jump gravity-carry observer refused any enabled
 stamina mode, including a fully recovered jump whose actual multiplier is one.
 Testing the pool after the jump is too late because the accepted jump spends it.
@@ -22950,6 +24105,8 @@ coverage. Human feel/first-jump acceptance remains in lextest.md. Delivery is
 recorded separately; these checks do not claim installation.
 
 ## Patch 1148 - retain neutral-stamina normalized takeoff coverage
+
+*Replaced by Patch 3034, as far as the stamina calculation goes; the observer's rule stays.*
 
 **Problem:** The normalized ground-takeoff status gate refused stamina even when
 its actual jump multiplier was exactly one. The later helper sees the pool after
@@ -24210,14 +25367,13 @@ CSQC sent by a dedicated server: this build refused each route and kept data/map
 
 ## Patch 1096 -- A static prop's VRAD bake made for another model is dropped (hl2 plugin)
 
-**Problem:** Lex, 29 Oct: surf_pantheon's identical columns drew brown, grey and black, striped
-down the flutes. VRAD stamps each sp_N.vhv with its model's studiohdr checksum
-(vradstaticprops.cpp:1570); a map whose prop list or models changed after VRAD ran ships bakes for
-other models, and the plugin painted them anyway. On surf_pantheon 791 of its 820 bakes carry a
-checksum that is not their model's (props 319/321 one model's 1050-vertex bake, 320/322 another's
-168-vertex, two-mesh bake, all four awningpillar.mdl); demise's 2350 and garden's 381 all match. Library census (Momentum's folder, models packed in
-the map only): 668 maps carry bakes, 47 have mismatched ones (5,259 props), 13 mostly so --
-surf_kitsune2 1361/1389, bhop_vagabond 574/575, surf_milkyway 191/191, surf_valpect 156/156.
+**Problem:** Lex, 29 Oct: surf_pantheon's identical columns drew brown, grey and black, striped down the flutes. each
+sp_N.vhv carries the checksum of the model it was made for; a map whose prop list or models changed after VRAD ran ships
+bakes for other models, and the plugin painted them anyway. On surf_pantheon 791 of its 820 bakes carry a checksum that
+is not their model's (props 319/321 one model's 1050-vertex bake, 320/322 another's 168-vertex, two-mesh bake, all four
+awningpillar.mdl); demise's 2350 and garden's 381 all match. Library census (Momentum's folder, models packed in the map
+only): 668 maps carry bakes, 47 have mismatched ones (5,259 props), 13 mostly so -- surf_kitsune2 1361/1389,
+bhop_vagabond 574/575, surf_milkyway 191/191, surf_valpect 156/156.
 
 **Change:** the hl2 loader keeps studiohdr_t::checksum on the model's first surface (two fields
 APPENDED to galiasinfo_t, read only by the plugin, so the shipped exe is unchanged); the prop
@@ -24709,6 +25865,8 @@ used, not a new attempt name. Human clean-run acceptance remains pending; not
 new recording/rank proof or full Rule8. Public qualification: tools/p1075-command-fence.md.
 
 ## Patch 1074 -- Author the next TAS ticks in a workshop
+
+*Replaced by Patch 3034, as far as stamina goes: the workshop's speed limit does not depend on it any more.*
 
 **Problem:** Paused TAS still used live controls and free mouse look. There was
 no window to choose upcoming inputs or hold a direction for repeated air help.
@@ -25416,22 +26574,22 @@ Problem: Lex, 26 Oct: bhop_tealbox's and bhop_whitebox's fail triggers do not te
 maps (and greenbox, greybox, peribox: 298 teleports on 5 maps) give their fail teleports no target;
 checkpoints set it at runtime with trigger_teleport's SetRemoteDestination, directly or through a
 logic_relay's TriggerWithParameter -> OnTriggerParameter whose rows carry an empty parameter that takes
-the relay's value. Momentum's shipped server.dll has all three names (the game-develop source snapshot
-predates them). This server had none of them and no value passthrough, so every touch printed
-"trigger_teleport: no destination ''" and the player stayed on the fail floor.
+the relay's value. Momentum's shipped server binary has all three names (the source snapshot we had is
+older). This server had none of them and no value passthrough, so every touch printed "trigger_teleport:
+no destination ''" and the player stayed on the fail floor.
 
 Change (FTESurf main 528c5ebe; sv_entities.qc, sv_player.qc, sv_zones.qc, cl_triggers.qc): output rows
-with no parameter deliver the value they were fired with (COutputEvent::FireOutput), handed down
-SV_FireOutput -> SV_IODeliver (re-armed per target) -> SV_ApplyInput (consumed, cleared) and kept in a
-delayed row's timer. logic_relay TriggerWithParameter fires OnTriggerParameter behind Trigger's gates
-(SV_IORelayFire; the refire wait is OnTrigger's max delay, as logicrelay.cpp has it). trigger_teleport
-SetRemoteDestination sets the destination: from a player, that player's own (vbsp_tpdest, keyed by
-teleport name, read at the touch), so one player's checkpoint does not move another's fail teleport on a
-lobby; otherwise the map's .target. SV_TpDestReset on respawn and on the !r/!m/!s/!b warps that move,
-once the map has used SetRemoteDestination: the entries go and SV_TouchRelocate ends the player's
-touches, so the checkpoint they stand in writes its entry again, and an entry from an earlier run cannot
-send a fresh one forward (greenbox disables its checkpoints map-wide). The client records
-SetRemoteDestination as stateful, so a predicted teleport it aims at is left to the server.
+with no parameter deliver the value they were fired with, handed down SV_FireOutput -> SV_IODeliver
+(re-armed per target) -> SV_ApplyInput (consumed, cleared) and kept in a delayed row's timer.
+logic_relay TriggerWithParameter fires OnTriggerParameter behind Trigger's gates (SV_IORelayFire; the
+refire wait is OnTrigger's max delay, as in Source). trigger_teleport SetRemoteDestination sets the
+destination: from a player, that player's own (vbsp_tpdest, keyed by teleport name, read at the touch),
+so one player's checkpoint does not move another's fail teleport on a lobby; otherwise the map's
+.target. SV_TpDestReset on respawn and on the !r/!m/!s/!b warps that move, once the map has used
+SetRemoteDestination: the entries go and SV_TouchRelocate ends the player's touches, so the checkpoint
+they stand in writes its entry again, and an entry from an earlier run cannot send a fresh one forward
+(greenbox disables its checkpoints map-wide). The client records SetRemoteDestination as stateful, so a
+predicted teleport it aims at is left to the server.
 
 Verified (rig, exe e28907a1, developer 1): spawn, checkpoint 1's setter, drop onto a fail floor, then
 respawn and drop again. whitebox lands at cp1 (-672 -1088 65), after the respawn at the spawn; tealbox
@@ -25446,9 +26604,9 @@ destination; the client does not predict these teleports.
 
 ## Patch 1049 - func_conveyor and func_illusionary ignore their angles, as Source (qwprogs, csprogs)
 
-From Patch 1048's review: CFuncConveyor's base is CFuncWall, whose Spawn zeroes the angles (direction is
-movedir, converted first), and CFuncIllusionary::Spawn zeroes them too (bmodels.cpp:308). 18 rotated solid
-conveyors on 6 maps (deathrun_forest 10) and 25 rotated illusionaries on 2 (bhop_shust_extension 21, surf_me
+From Patch 1048's review: a func_conveyor and a func_illusionary also lose their angles when they spawn (a
+conveyor's become its direction first). 18 rotated solid conveyors on 6 maps (deathrun_forest 10) and 25
+rotated illusionaries on 2 (bhop_shust_extension 21, surf_me
 4) now face as Source has them; our conveyor speed already came from movedir. ent_view's hull overlay draws
 func_wall, func_wall_toggle, func_conveyor and func_illusionary unrotated. Verified: both maps load with no QC
 error; lobby smoke 0 failures. The browser run viewer still applies map angles (BACKLOG).
@@ -25456,9 +26614,9 @@ error; lobby smoke 0 failures. The browser run viewer still applies map angles (
 ## Patch 1048 - func_wall ignores its angles, as Source (qwprogs)
 
 Problem: Lex, 26 Oct, bhop_goldsrc2: the sparking object on the wall is missing. It is func_wall *80, a
-14x16x22 panel with angles 0 90 0. CFuncWall::Spawn sets its angles to zero (bmodels.cpp:49), and
-CFuncWallToggle's is CFuncWall's first; ours kept them, so the brush model's absolute coordinates turned 90
-degrees about the world origin -- drawn and solid somewhere else.
+14x16x22 panel with angles 0 90 0. In Source a func_wall and a func_wall_toggle lose their angles when they
+spawn; ours kept them, so the brush model's absolute coordinates turned 90 degrees about the world origin
+-- drawn and solid somewhere else.
 
 Fix (src/server/sv_entities.qc): func_wall (not the aliases that call it: func_lod, the button stand-ins)
 and func_wall_toggle zero their angles before setmodel. Library: 9 func_walls with non-zero angles on 2 maps
@@ -25499,9 +26657,8 @@ Untested: SKELETAL|INSTANCED on a GPU other than this PC's RTX 2080 SUPER (a fai
 Problem: Lex, 26 Oct, bhop_goldsrc2: "spark is much lesser than momentum mod". cl_emit.qc read MaxDelay 0 as
 one burst every 3 s and any other value as one every MaxDelay, 4 + 3 x Magnitude particles a burst.
 
-Change (src/client/cl_emit.qc): CEnvSpark::SparkThink re-arms at 0.1 + random(0, MaxDelay) (EnvSpark.cpp:119),
-so the rate is 1 / (0.1 + MaxDelay/2) -- ten a second at 0 -- and a burst is FX_ElectricSpark's 2-4 x
-Magnitude^2 big and 16-32 x Magnitude small sparks (fx_sparks.cpp:332, 383), mean 3 M^2 + 24 M. Sparks have
+Change (src/client/cl_emit.qc): the rate and the number of sparks follow Valve's public code: 1 / (0.1 +
+MaxDelay/2) bursts a second -- ten at 0 -- of 3 M^2 + 24 M sparks on average for Magnitude M. Sparks have
 their own budget (EM_SPARK_BUDGET 1500 a second, all sparks in range, reported by emit_list): charged per
 spawn against the shared 2000, one Magnitude 5 spark (surf_nightmare) took 1950 of it.
 
@@ -25533,11 +26690,11 @@ smokestack drew a colour-bucket block normalised to full brightness, 1.2-1.8 s, 
 rendercolor 42 42 42, renderamt 100, 6 s columns came out as short white dots.
 
 Change (src/client/cl_emit.qc): a stack in particle/SmokeStack.vmt with EndSize > StartSize (651 of the
-library's 727 growing stacks) gets an r_part block per look (60 in the library, 5 at most on one map), from
-c_smokestack.cpp: life JetLength/Speed, StartSize to EndSize (each lerp ramp entry carries the size: the ramp
-sets it every frame), renderamt/255 times the cosine rise and squared fall, rendercolor scaled for the
-fallback texture's mid grey; QC places each puff on the ring of BaseSpread with +-SpreadSpeed along the jet's
-right and forward. emit_list reports the looks. Not drawn: env_particlelight (8 in the library).
+library's 727 growing stacks) gets an r_part block per look (60 in the library, 5 at most on one map). Life,
+size and fading follow Valve's public code (each lerp ramp entry carries the size: the ramp sets it every
+frame), rendercolor is scaled for the fallback texture's mid grey; QC places each puff on the ring of
+BaseSpread with +-SpreadSpeed along the jet's right and forward. emit_list reports the looks. Not drawn:
+env_particlelight (8 in the library).
 
 Verified (rig, orgrimmar near Lex's save 3, csprogs swapped): emit_list "1 smoke looks of its own, 1
 answering"; a grey column billows up from each brazier where the deployed build shows dots. Two review rounds
@@ -25599,9 +26756,9 @@ Only brushes had a render-state adapter (P844); a prop honoured "Don't Render" a
 at a prop was dropped. Library: 278 props on 24 maps carry mode 1, 2, 4 or 5, 57 of them at 0.
 
 Change (src/server/sv_entities.qc): SV_PropRenderState applies SV_BrushRenderMode to a prop at spawn, on
-Alpha, and through SV_BrushRenderState on Enable/TurnOn (alpha from renderamt, EF_NODRAW at 0, as
-C_BaseEntity::ShouldDraw), taking back only the EF_NODRAW it set; TurnOff and Disable clear vbsp_rmhide so
-the hide is I/O's. Collision is untouched.
+Alpha, and through SV_BrushRenderState on Enable/TurnOn (alpha from renderamt, EF_NODRAW at 0, as in
+Source), taking back only the EF_NODRAW it set; TurnOff and Disable clear vbsp_rmhide so the hide is
+I/O's. Collision is untouched.
 
 Verified (rig, surf_hourglass at Lex's save 2, qwprogs swapped): near-white pixels 15,103 -> 273, the
 vortex drawn without the square. One review round (control flow, consequences): no defect; nothing but
@@ -25628,7 +26785,7 @@ remote lobby is untested (BACKLOG, P1029).
 
 Problem: Lex, 26 Oct: surf_bossfight's window frame, lamp and radiator draw the missing checker. They are
 VertexLitGeneric { $color2 } with no $basetexture; the plugin took the material's own name as the texture,
-where Source binds TEXTURE_WHITE (vertexlitgeneric_dx9_helper.cpp, lightmappedgeneric_dx9_helper.cpp).
+where Source draws them white.
 
 Fix (plugins/hl2/mat_vmt.c): nobasetex also covers a material with no $basetexture whose own name the
 engine's image search would not find (VMT_OwnImageExists: as named, textures/, override/, dds/, every
@@ -25646,17 +26803,16 @@ material with no $basetexture but a same-named texture still uses it, where Sour
 Problem: Lex, 26 Oct: bhop_monster_jam has no grass. The BSP's detail objects (game lump dprp) were never
 read: 66 library maps carry 864,045 of them.
 
-Change (plugins/hl2/mod_vbsp.c, mat_vmt.c, glsl/vmt/detail.glsl), written from detailobjectsystem.cpp:
+Change (plugins/hl2/mod_vbsp.c, mat_vmt.c, glsl/vmt/detail.glsl), which follows Valve's public code:
 sprites, crosses and tris; the lump is built on the first frame that draws it into 1024-unit cells of at
 most 16,000 vertices, each a rigid alias model named *detail/<n>. The names are shared by every map
 (model-table entries are never freed before vid_restart, MAX_MOD_KNOWN 8192: three dense maps with per-map
 names hit Sys_Error); the surface name carries a content tag (lump, material, distances) that decides
 reuse, and an entry is only built while unloaded. fromgame is fg_new (gl_shader.c consults no plugin
-material loader for fg_quake). vmt/detail turns billboards to the viewer, Source's fast-sprite centring,
-bFlipped alternating by lump index, colour pow(c*2^exp/255, 1/2.2), alpha test 0.5 and a dithered fade in
-squared distance; cl_detaildist 1200 / cl_detailfade 400 lowered by env_detail_controller (keys default 0,
-as Source). Cells cull by distance, PVS and frustum. hl2_detail 0 turns it off; detail_census prints the
-main view's counts.
+material loader for fg_quake). vmt/detail turns billboards to the viewer, every second one mirrored,
+colour pow(c*2^exp/255, 1/2.2), alpha test 0.5 and a dithered fade in squared distance; cl_detaildist 1200
+/ cl_detailfade 400 lowered by env_detail_controller (keys default 0, as Source). Cells cull by distance,
+PVS and frustum. hl2_detail 0 turns it off; detail_census prints the main view's counts.
 
 Verified (rig): monster_jam 7,700 objects, 62 cells in 6 ms, drawn at Lex's save; monster_jam -> blacktop
 -> monster_jam in one session 62 / 186 / 62 cells, drawn on return; vid_restart rebuilds and draws; surf_castle
@@ -25671,16 +26827,14 @@ the filter was freed at spawn and the inputs censused, so every one failed open.
 failing open: bhop_2shiny2shuckle's stage-2 door opens without flint and iron; bhop_tealbox teleports a
 player every tick at spawn (ftesurf-2c, P1037).
 
-Change (src/server/sv_entities.qc, sv_saveloc.qc, sv_rewindstate.qc, sv_timer.qc, sv_main.qc), written
-from Momentum's own source (baseentity.cpp AddContext/HasContext/InputRemoveContext, AI_Criteria.cpp
-SplitContext, filters.cpp CFilterContext, matchers.cpp): a per-entity "key:value\n" list; the inputs;
-the filter (HasContext's key-as-pattern, GetContextValue by exact name, '*'/'?' anywhere, `any`,
-Negated); the ResponseContext keyvalue (last wins, parsed on first use). The filter is SV_LateStash'ed
-so no edict renumbers (the physent digest). Contexts are map progress like targetname: cleared on
-respawn, carried by saves, rewinds, the resume park and retry (`contexts 1` + `context k v` lines,
-written only while live). Gated on vbsp_contexts (default 0 = the fail-open that shipped), latched at
-map load with vbsp_entity_io; serverinfo fs_contexts and string stat STAT_FS_CTX 184 feed the client
-mirror (P1037); .rec header `contexts 0|1`; ent_io counts.
+Change (src/server/sv_entities.qc, sv_saveloc.qc, sv_rewindstate.qc, sv_timer.qc, sv_main.qc), which
+follows Momentum's own source: a per-entity "key:value\n" list; the inputs; the filter ('*'/'?'
+anywhere, `any`, Negated); the ResponseContext keyvalue (last wins, parsed on first use). The filter
+is SV_LateStash'ed so no edict renumbers (the physent digest). Contexts are map progress like
+targetname: cleared on respawn, carried by saves, rewinds, the resume park and retry (`contexts 1` +
+`context k v` lines, written only while live). Gated on vbsp_contexts (default 0 = the fail-open that
+shipped), latched at map load with vbsp_entity_io; serverinfo fs_contexts and string stat STAT_FS_CTX
+184 feed the client mirror (P1037); .rec header `contexts 0|1`; ent_io counts.
 
 Verified (rig, bhop_2shiny2shuckle, qwprogs swapped): lump last edict #1357 on the deployed build and
 on the new one at 0 and 1; the plates add rr and rl, respawn clears, sl_load restores; the stage-2 door
@@ -25691,9 +26845,9 @@ failed. Three review rounds (fidelity; consequences): stash, saves, header key, 
 
 ## Patch 1035 - env_sprite flipbooks cycle at the entity's framerate; framerate 0 is a still frame (hl2 plugin, csprogs)
 
-Problem: Patch 1034 cycles every multi-frame Sprite at Source's env_sprite default 10, but the rate is the
-entity's (exit1 on bhop_goldsrc2 is authored at 40), and Source starts no animation at all for framerate
-0 (sprite.cpp:560). A shader is per material, so one material at two rates needs two shaders.
+Problem: Patch 1034 cycles every multi-frame Sprite at Source's env_sprite default 10, but the rate is
+the entity's (exit1 on bhop_goldsrc2 is authored at 40), and Source starts no animation at all for
+framerate 0. A shader is per material, so one material at two rates needs two shaders.
 
 Fix: cl_sprites.qc asks for "ftesurf/spranim/<rate>/<material>" when the env_sprite's rate is not 10;
 Shader_LoadVMT (plugins/hl2/mat_vmt.c) parses the real VMT, keeps the full name as the shader's identity
@@ -25717,17 +26871,17 @@ of distinct sprite materials rises. Two review rounds. Limit: hl2_spranim's list
 Problem: Lex, 26 Oct, bhop_ceaseless save 33: "a line through the func_lod which it's rendering in, it's
 not fading in the whole func_lod as one piece". Two things. (1) P1002 faded every func_lod on its
 DisappearMinDist/MaxDist when present, and all 198 here carry the editor's 2000/2200 beside the
-DisappearDist plar tuned (400-2000). Momentum's CFunc_LOD::KeyValue writes DisappearDist into min/max
-(max = D + 800) and the pair into the same fields, so the last key wins, and every library func_lod with
-both lists DisappearDist last. (2) The line itself: the map's fake sky is a never-solid func_brush (*443,
-678 faces) of WindowImposter around the play area, and the lattice func_lods reach past it. Ours draws the
-imposter opaque, writing depth, so each func_lod is cut where it crosses the fake sky; with it removed the
-line goes, and forcing every func_lod opaque or half-transparent does not move it.
+DisappearDist plar tuned (400-2000). In Momentum DisappearDist sets the same two distances as the pair
+does (the far one 800 further), so the last key wins, and every library func_lod with both lists
+DisappearDist last. (2) The line itself: the map's fake sky is a never-solid func_brush (*443, 678 faces)
+of WindowImposter around the play area, and the lattice func_lods reach past it. Ours draws the imposter
+opaque, writing depth, so each func_lod is cut where it crosses the fake sky; with it removed the line
+goes, and forcing every func_lod opaque or half-transparent does not move it.
 
 Change: csprogs: LOD_Spawn takes DisappearDist (+800) before the min/max pair (234 func_lods on 7 maps
-change: bhop_ceaseless 198, bhop_plars_hell 28). Plugin: hl2_imposter 2 emits WindowImposter blended
-with no depth writes, as windowimposter_dx90.cpp does, at sort seethrough so a fading func_lod blends over
-it whole. The default stays 1.
+change: bhop_ceaseless 198, bhop_plars_hell 28). Plugin: hl2_imposter 2 emits WindowImposter blended with
+no depth writes, as Source does, at sort seethrough so a fading func_lod blends over it whole. The default
+stays 1.
 
 Verified: rig, save 33: mode 1 cut, mode 2 none; approaching func_lod *27 at mode 2 its panels fade in
 whole. surf_monolith bonus 4 (Patch 263's fake-sky room) and nine bhop_ceaseless saves look the same in
@@ -25868,7 +27022,7 @@ across a boundary (BACKLOG); a reset on an OnEndTouch pad pays the boost at the 
 ## Patch 1024 - func_lod: no change
 
 Lex/plar: func_lod should appear whole, "not a line across the brush" (save 30). P1002 fades each whole
-by its box centre, exactly Source 2013's ComputeDistanceFade; no line reproduced in the rig. BACKLOG.
+by its box centre, as Source does; no line reproduced in the rig. BACKLOG.
 
 ## Patch 1023 - Source brush faces shade with VRAD's smoothed vertex normals (hl2 plugin)
 
@@ -25877,7 +27031,7 @@ brush vertex took its plane normal; lumps 30/31 were never read, so smoothing gr
 map smooths 3,179 of its 21,740 faces; the tube's carry normals up to 6.5 degrees off their planes.
 
 Change: VBSP_LoadVertNormals reads both lumps (16/32-bit indices by size, every index range-checked,
-faces in lump order as Mod_LoadVertNormalIndices). A vertex takes VRAD's normal when unit length and in
+faces in lump order). A vertex takes VRAD's normal when unit length and in
 front of its face; water (warp) and refract/reflect/portal surfaces keep the plane's (GLR_PortalPlane
 reads the first vertex normal).
 
@@ -25984,12 +27138,12 @@ shaders). It is a choice beside 1/2, not a default.
 Problem: bhop_ceaseless save 25, Lex's list of 25 Oct: the start-room water seen from 1900 units
 above drew horizontal lines and speckle (he called it moire) where his Momentum shot from the same
 spot is calm. Source's water offsets the refraction lookup by a constant screen fraction
-($refractamount x the normal, water_ps2x_helper.h:87-91), whatever the distance; this material has
-$refractamount 1, so at 1900 units the offset was 16+ pixels of noise, and samples landing on the
-walls and the platform read as zero water depth, losing fog and reflection in thin runs that lie
-horizontal because the depth gradient runs up the screen at pitch 89. Separately, a GLSL `!!cvarf`
-default was copied up to com_token+sizeof(body), an unrelated global, so with the stack above it
-(Linux) nothing was copied; on Windows it kept a CR ("0\r") or the blanks before a // comment.
+($refractamount x the normal), whatever the distance; this material has $refractamount 1, so at
+1900 units the offset was 16+ pixels of noise, and samples landing on the walls and the platform
+read as zero water depth, losing fog and reflection in thin runs that lie horizontal because the
+depth gradient runs up the screen at pitch 89. Separately, a GLSL `!!cvarf` default was copied up
+to com_token+sizeof(body), an unrelated global, so with the stack above it (Linux) nothing was
+copied; on Windows it kept a CR ("0\r") or the blanks before a // comment.
 
 Change: hl2_waterrefractfalloff (default 512): past that eye depth the offset is held to a fixed
 size on the plane (x min(1, falloff / w)); 0 is Source's constant offset; nearer water is
@@ -26013,9 +27167,8 @@ window, r_budget_dump): the main view's reflection is ~1.1-1.2 ms and ~265 draws
 0.2-0.4 ms, all CPU-bound; and looking down over the start room the 3D sky room's own water
 (liquids/water_ocean_blue_skybox) rendered its own reflection and refraction every frame -- the sky
 room scene twice more, 1.4 ms of GPU -- although Source renders water targets for the eye's view
-only (viewrender.cpp DetermineWaterRenderInfo) and skybox water samples those. Water captures were
-also sized from the renderscaled frame (1920x1200 at renderscale 2 on a 1920x1200 screen) where
-Source's are 1024x1024 (baseclientrendertargets.h iWaterTextureSize).
+only and skybox water samples those. Water captures were also sized from the renderscaled frame
+(1920x1200 at renderscale 2 on a 1920x1200 screen) where Source's are 1024x1024.
 
 Change: in the sky room (r_skyroomlevel, set by R_DrawSkyroom) a water batch skips its captures and
 its reflection, refraction and refraction-depth texgens bind the outer level's targets -- per kind,
@@ -26061,10 +27214,10 @@ the table sin at 0 before the sinf fix; still a ring after the review fixes. Rea
 saves 15, 17, 20: butterfly, gatelight and spiral drawn. test_pcf_resources 41/41; the library's
 209 .pcf bake byte-identical outside orbit blocks (reviewer's sweep). No new warnings.
 
-Limits: Source's spin direction is from recollection (MatrixBuildRotationAboutAxis), not read; an
-orbit on a blended sprite trail is not carried (reported; none in the library); a local-space axis
-is drawn in the world frame. Bakes with these keywords need this engine: an older one reads shell
-as a zero box and every orbiting system collapses to its emitter.
+Limits: Source's spin direction is from recollection, not read; an orbit on a blended sprite trail
+is not carried (reported; none in the library); a local-space axis is drawn in the world frame.
+Bakes with these keywords need this engine: an older one reads shell as a zero box and every
+orbiting system collapses to its emitter.
 
 ## Patch 1016 - ent_info says why a class has no server entity (qwprogs)
 
@@ -26202,10 +27355,10 @@ never shipped it, so it is missing everywhere.
 Problem: bhop_ceaseless, Lex's second list of 25 Oct, saves 19-20 and 23-24: a window pane
 (areaportal1, FadeStartDist 256, FadeDist 1024) stayed fully opaque until it stopped drawing at
 256 units, then the tunnel behind it appeared at once. cl_portal.qc (P799) sets the pane's alpha
-from Source's RemapValClamped, but vmt/imposter (WindowImposter, areaportal1's
-fakesky_colorenmap) never multiplied by the entity alpha, and a forced-transparent entity kept the
-depth write of its opaque shader, so particles and glass behind a fading pane (areaportal2, the
-tunnel door, vmt/unlitreflect, which did fade) failed the depth test until it vanished.
+from Source's fade rule, but vmt/imposter (WindowImposter, areaportal1's fakesky_colorenmap) never
+multiplied by the entity alpha, and a forced-transparent entity kept the depth write of its opaque
+shader, so particles and glass behind a fading pane (areaportal2, the tunnel door,
+vmt/unlitreflect, which did fade) failed the depth test until it vanished.
 
 Change: imposter.glsl multiplies its alpha by e_colourident.a. gl_backend.c: a BEF_FORCETRANSPARENT
 pass on a brush entity other than the world (a pane, a fading func_lod) writes no depth; models and
@@ -26275,13 +27428,12 @@ convention); emission_rate defaults to 100 and the draw distance to 100000; Posi
 Random (world-aligned, Source's default frame) and Position Within Sphere Random (shell,
 distance_bias with distance_bias_absolute_value, outward speed) go out as eight new index columns and
 the block's spawnorg is 0; every block writes rotationstart (45 + Source's angle: FTE's angle 0 is a
-diamond, its own effectinfo importer adds 45 too) and Rotation Spin Roll's rotationspeed.
-cl_emit.qc places each particle in that volume (an older 18-column line keeps the old path).
-p_script.c: a pre-aged particle's colour change stops at rgbchangetime, as the per-frame update
-does; uncapped, one born past the window kept a colour beyond its target (crystal: 37.5% of its
-particles). bhop_ceaseless and surf_boreas re-baked. A first cut also skipped info_particle_system
-out of the eye's PVS; review found Momentum transmits them always (particle_system.cpp,
-FL_EDICT_ALWAYS) and it is gone.
+diamond, its own effectinfo importer adds 45 too) and Rotation Spin Roll's rotationspeed. cl_emit.qc
+places each particle in that volume (an older 18-column line keeps the old path). p_script.c: a
+pre-aged particle's colour change stops at rgbchangetime, as the per-frame update does; uncapped, one
+born past the window kept a colour beyond its target (crystal: 37.5% of its particles).
+bhop_ceaseless and surf_boreas re-baked. A first cut also skipped info_particle_system out of the
+eye's PVS; review found Momentum transmits them always and it is gone.
 
 Verified: test_pcf_resources 36/36 (rate and draw distance defaults, box and ring columns, the index
 line's 26 columns, colour rates including a later start, the absolute bias, start angles; the
@@ -26326,48 +27478,44 @@ GL acceptance and deployment are separate; other render backends are not qualifi
 
 ## Patch 1002 - func_lod's Solid and fade, Momentum's AddSpeed inputs, filters found as Source finds them, DMX 3-5 particle files (qwprogs, csprogs, tools)
 
-Problem: bhop_ceaseless, Lex's list of 25 Oct. func_lod's "Solid" key adds FSOLID_NOT_SOLID
-when nonzero (func_lod.cpp KeyValue, FStrEq caseless); func_lod was func_wall (P257's note read
+Problem: bhop_ceaseless, Lex's list of 25 Oct. In Source a func_lod whose "Solid" key is not zero
+can be walked through (the key's case does not matter); func_lod was func_wall (P257's note read
 spawnflags, always 0), so 2,167 brushes on 44 library maps with a nonzero Solid/solid (1,680
 "Solid" 1, 462 "solid" 1, 25 "solid" 6; bhop_ceaseless all 198) were solid here and walk-through
-in Source, and none faded (c_func_lod.cpp, cdll_util.cpp
-ComputeDistanceFade). AddSpeed, AddHorizontalSpeed and AddVerticalSpeed (Momentum 0.10 player
-inputs; bhop_ceaseless 500, bhop_peribox 300) were "not implemented". A trigger's filter is
-resolved by name at its first touch: once a player had been renamed to the filter's own name
+in Source, and none faded. AddSpeed, AddHorizontalSpeed and AddVerticalSpeed (Momentum 0.10
+player inputs; bhop_ceaseless 500, bhop_peribox 300) were "not implemented". A trigger's filter
+is resolved by name at its first touch: once a player had been renamed to the filter's own name
 (bhop_ceaseless's "meow"; 110 library maps name a filter the way their outputs name players), the
 lookup found the player and, being no filter, passed everyone for the rest of the map. The map's
 .pcf is binary DMX encoding 5 and tools/dmx.py read only 2, so pcf.py refused it.
 
-Change: func_lod reads .Solid or .solid (FStrEq is caseless) before func_wall: nonzero is
-SOLID_NOT. It is hidden on the server (EF_NODRAW; collision kept, still sent) and csprogs draws
-it from the entity lump with Source's fade: DisappearMinDist/MaxDist (CS:GO and Strata keys) or
-DisappearDist to DisappearDist + 800, linear in squared eye distance to the box centre.
-SV_IOAddSpeed adds the amount along the current velocity (horizontal, vertical or all -- the
-map's own directionalbooster.nut is the same formula) through the basevelocity carrier, the
-cash-out's (1 + tick/2) divided out, so the recorder writes a ride and the verifier replays it;
-with no direction it adds nothing. cl_triggers.qc classes the three with ModifySpeed, so their
-triggers stay server-only. SV_FindFilter is Source's Activate lookup: the first entity so named,
-clients skipped (Activate runs before any rename), and a non-filter there is no filter -- for
-trigger filters, filter_multi children and the zone-tool gate. csprogs' lump signature counts
-func_lods (63 of the 80 func_lod maps have no door or window to tell a stale lump by). dmx.py reads encodings 2-5 (srctools'
-layout); pcf.py bakes 22 of bhop_ceaseless's 23 systems.
+Change: func_lod reads .Solid or .solid (Source ignores case here) before func_wall: nonzero is SOLID_NOT. It is hidden
+on the server (EF_NODRAW; collision kept, still sent) and csprogs draws it from the entity lump with Source's fade:
+DisappearMinDist/MaxDist (CS:GO and Strata keys) or DisappearDist to DisappearDist + 800, linear in squared eye distance
+to the box centre. SV_IOAddSpeed adds the amount along the current velocity (horizontal, vertical or all -- the map's
+own directionalbooster.nut is the same formula) through the basevelocity carrier, the cash-out's (1 + tick/2) divided
+out, so the recorder writes a ride and the verifier replays it; with no direction it adds nothing. cl_triggers.qc
+classes the three with ModifySpeed, so their triggers stay server-only. SV_FindFilter finds the filter as Source does at
+map start: the first entity so named, clients skipped (that is before any rename), and a non-filter there is no filter
+-- for trigger filters, filter_multi children and the zone-tool gate. csprogs' lump signature counts func_lods (63 of
+the 80 func_lod maps have no door or window to tell a stale lump by). dmx.py reads encodings 2-5 (srctools' layout);
+pcf.py bakes 22 of bhop_ceaseless's 23 systems.
 
-Verified: bhop_ceaseless arms, subject progs beside the installed ones (sv_progs,
-sv_csqc_progname): ent_info *23 `solid NOT` (control `solid BSP`); client "func_lod: 198 drawn
-here" (control none); at a viewpoint with 57 func_lods inside 1,800 units and 57 at 2,400-4,000,
-subject and control differ only by the far rings. AddHorizontalSpeed, no instrumentation: renamed on
-leaving the start volume, the player drifts at 30 u/s into *5 under *336's plate (the tunnel over
-the start pool) and the server prints `addhorizontalspeed 500 along '0 30 0'` and `paid #1 ...
-h +500.0`; viewpos 530 u/s (control 30, into the pool). surf_metalpipes' b1_pt2_tele teleport,
-which names itself (the library's one filter shadowed by an earlier non-filter, census of 1,925
-maps): standing in it teleports (the first cut of this patch skipped to the later name filter and
-refused). dmx.py lands on EOF. 0 new QC
-warnings. The physents digest moves on the 44 func_lod maps, the P790/P884 class and its owed
-rule bump (BACKLOG): a file whose body touched one HOLDs as `state`. Filter outcomes change only where a
-player already bore the filter's name at first touch, which Source's Activate never sees. pcf.py
-writes materials/<image> for a particle image with no same-named .vmt (the loader never probes
-materials/; they drew the white default or, named *glow*, the built-in ball): r_imagelist loads
-all five of bhop_ceaseless's images (one before) and the sword's particles are pink.
+Verified: bhop_ceaseless arms, subject progs beside the installed ones (sv_progs, sv_csqc_progname):
+ent_info *23 `solid NOT` (control `solid BSP`); client "func_lod: 198 drawn here" (control none); at a
+viewpoint with 57 func_lods inside 1,800 units and 57 at 2,400-4,000, subject and control differ only by
+the far rings. AddHorizontalSpeed, no instrumentation: renamed on leaving the start volume, the player
+drifts at 30 u/s into *5 under *336's plate (the tunnel over the start pool) and the server prints
+`addhorizontalspeed 500 along '0 30 0'` and `paid #1 ... h +500.0`; viewpos 530 u/s (control 30, into
+the pool). surf_metalpipes' b1_pt2_tele teleport, which names itself (the library's one filter shadowed
+by an earlier non-filter, census of 1,925 maps): standing in it teleports (the first cut of this patch
+skipped to the later name filter and refused). dmx.py lands on EOF. 0 new QC warnings. The physents
+digest moves on the 44 func_lod maps, the P790/P884 class and its owed rule bump (BACKLOG): a file whose
+body touched one HOLDs as `state`. Filter outcomes change only where a player already bore the filter's
+name at first touch, which Source, looking at map start, never sees. pcf.py writes materials/<image> for
+a particle image with no same-named .vmt (the loader never probes materials/; they drew the white
+default or, named *glow*, the built-in ball): r_imagelist loads all five of bhop_ceaseless's images (one
+before) and the sword's particles are pink.
 
 Limits: pcf's Color Fade (20), rotate-around-axis (5) and rotation are not translated;
 info_particle_system Start/Stop inputs are not mirrored. AddSpeed shares the carrier, so a push or
@@ -26377,44 +27525,39 @@ surf_boreas' installed bake predates the materials/ fix (BACKLOG).
 
 ## Patch 990 - bhop_ceaseless's colour: 6-face cubes, unlit reflections, a roof through the sky, gates, rain, flow water (hl2 plugin, client)
 
-Problem: most of bhop_ceaseless's colour is three DXT5 1024^2 VTF 7.0 cubes (colorenvmap*).
-A pre-7.5 cube was always read as 7 faces, so one saved without the spheremap (firstframe 0xffff,
-6 faces exactly) failed "truncated VTF mip level 0": wall cracks, pillar gradients, chains,
-dragon, tree, butterflies and roof crystals lost their reflection. vmt/unlitreflect multiplied
-the reflection by $color/$color2, and the map's props are `$color2 {0 0 0}` plus $envmap, which
-Source adds to base x $color (vertexlit_and_unlit_generic_ps2x.fxc:452-467; base-less is
-TEXTURE_BLACK, vertexlitgeneric_dx9_helper.cpp:938-941). UnlitGeneric with a $basetexture and an
-$envmap took the plain pass and never drew the cube (the start room's labels). The spawn roof
-(ceiling.mdl, z 16127-16444) rises 100 units past its sky ceiling (z 16344) and r_sky_forcedepth's
-mask (P296) cut it off, where Source draws a sky face as a hole. 27 gate props carry FadeMaxDist
--1 (VBSP++'s "never") and `if (fademaxdist)` culled them at every distance -- 3,100 props on 25
-library maps (surf_sanguine 842, surf_interloper 437); vbsp fades only a positive one
-(staticprop.cpp:650). The rain's second TextureScroll ($detailtexturetransform)
-took the base's scroll slot and its $detailblendmode 9 mask was ignored: large static streaks.
-$flowmap water (Momentum's liquids/water_ocean_*) drew with still normals. The start floor's
-Refract swings $refractamount 0.005-0.01 with a Sine proxy and drew at its static 0.05. The sword
-floor's ripple Refract animates 60 normal-map frames at 30 a second and drew frame 0, coplanar
-with a swirl decal and the floor at equal decal bias (flicker).
+Problem: most of bhop_ceaseless's colour is three DXT5 1024^2 VTF 7.0 cubes (colorenvmap*). A
+pre-7.5 cube was always read as 7 faces, so one saved without the spheremap (firstframe 0xffff, 6
+faces exactly) failed "truncated VTF mip level 0": wall cracks, pillar gradients, chains, dragon,
+tree, butterflies and roof crystals lost their reflection. vmt/unlitreflect multiplied the
+reflection by $color/$color2, and the map's props are `$color2 {0 0 0}` plus $envmap, which Source
+adds to base x $color (black without a base). UnlitGeneric with a $basetexture and an $envmap took
+the plain pass and never drew the cube (the start room's labels). The spawn roof (ceiling.mdl, z
+16127-16444) rises 100 units past its sky ceiling (z 16344) and r_sky_forcedepth's mask (P296) cut
+it off, where Source draws a sky face as a hole. 27 gate props carry FadeMaxDist -1 (VBSP++'s
+"never") and `if (fademaxdist)` culled them at every distance -- 3,100 props on 25 library maps
+(surf_sanguine 842, surf_interloper 437); only a positive one means a distance. The rain's second
+TextureScroll ($detailtexturetransform) took the base's scroll slot and its $detailblendmode 9
+mask was ignored: large static streaks. $flowmap water (Momentum's liquids/water_ocean_*) drew
+with still normals. The start floor's Refract swings $refractamount 0.005-0.01 with a Sine proxy
+and drew at its static 0.05. The sword floor's ripple Refract animates 60 normal-map frames at 30
+a second and drew frame 0, coplanar with a swirl decal and the floor at equal decal bias
+(flicker).
 
-Change: img_vtf.c: a pre-7.5 cube has 6 faces when firstframe is 0xffff (VTFLib's
-GetFaceCount) or its chain fills exactly 6 faces and not 7. unlitreflect: the reflection is not
-scaled by $color; #BASE (UnlitGeneric base + $envmap) is base x $color plus the reflection, with
-$basealphaenvmapmask as 1 - base alpha (which drops the alpha test, from the name too, so depth
-and rtlight passes do not discard; vertexlitgeneric_dx9_helper.cpp:328-330), $envmapmask at the
-base's scrolled coordinates, alpha test, $vertexcolor and $vertexalpha each on its own, the base
-scroll and $detailblendmode 9 (base alpha x detail alpha at $detailscale, lerped by
-$detailblendfactor, on its own scroll, which BaseVSShader.cpp:351-357 scales too). An additive
-$alpha folded into #COLOR also scales the reflection (#ADDALPHA). A $detailtexturetransform TextureScroll has its own slot.
-Sine on $refractamount is refract.glsl #REFRSINE; an AnimatedTexture on a Refract's $normalmap
-draws every frame from a 2D array (vmt/refractanim, P867's water path; a flat normal while the
-array is absent), and a $decal Refract
-takes polygonOffset 2 over other decals' 1. Water with $flowmap at hl2_water 1/2: two
-normal layers half an interval apart, each scrolled along the flow vector, from the material's
-$flow_* values (Valve's Portal 2 flow as published; SDK 2013 has no flow source); a bare #FLOW
-gates the samplers and #FLOWPARMS carries the values. mod_vbsp.c:
-only FadeMaxDist > 0 fades. gl_warp.c: r_sky_forcedepth_scale (2) writes a Source map's (MDLF_SOURCEBSP) sky
-mask that many times farther from the eye on the same pixels (R_DrawSkyMesh's scale about the eye), so a prop
-poking through a sky brush draws while the far level stays hidden; 1 is the old mask.
+Change: img_vtf.c: a pre-7.5 cube has 6 faces when firstframe is 0xffff (as VTFLib has it) or its chain fills exactly 6
+faces and not 7. unlitreflect: the reflection is not scaled by $color; #BASE (UnlitGeneric base + $envmap) is base x
+$color plus the reflection, with $basealphaenvmapmask as 1 - base alpha (which drops the alpha test, from the name too,
+so depth and rtlight passes do not discard), $envmapmask at the base's scrolled coordinates, alpha test, $vertexcolor
+and $vertexalpha each on its own, the base scroll and $detailblendmode 9 (base alpha x detail alpha at $detailscale,
+lerped by $detailblendfactor, on its own scroll, which is scaled too). An additive $alpha folded into #COLOR also scales
+the reflection (#ADDALPHA). A $detailtexturetransform TextureScroll has its own slot. Sine on $refractamount is
+refract.glsl #REFRSINE; an AnimatedTexture on a Refract's $normalmap draws every frame from a 2D array (vmt/refractanim,
+P867's water path; a flat normal while the array is absent), and a $decal Refract takes polygonOffset 2 over other
+decals' 1. Water with $flowmap at hl2_water 1/2: two normal layers half an interval apart, each scrolled along the flow
+vector, from the material's $flow_* values (it follows Valve's published talk on Portal 2's water); a bare #FLOW gates
+the samplers and #FLOWPARMS carries the values. mod_vbsp.c: only FadeMaxDist > 0 fades. gl_warp.c:
+r_sky_forcedepth_scale (2) writes a Source map's (MDLF_SOURCEBSP) sky mask that many times farther from the eye on the
+same pixels (R_DrawSkyMesh's scale about the eye), so a prop poking through a sky brush draws while the far level stays
+hidden; 1 is the old mask.
 
 Verified: library census (1,925 map paks): pre-7.5 cubes fitting 6 faces, 51 with firstframe
 0xffff and 30 without; 40,701 fit 7; none marked fits 7. bhop_ceaseless at Lex's nine screenshot
@@ -28475,7 +29618,7 @@ Details: tools/p926-rotated-triggers.md.
 
 **Problem:** func_conveyor spawned solid but never supplied ground velocity;
 surf_parc_colore and surf_classics lost their authored belt boosts. A post-move
-prediction arm also lagged the authoritative CheckMovingGround operation.
+prediction arm also lagged the server's own handling of moving ground.
 **Change:** Arm static movedir*speed before the existing basevelocity/ride
 handoff. Query actual pre-move ground contact, reacquiring a missing ground
 edict after placement; never infer carry from a nearby bbox. Mirror Source
@@ -28483,19 +29626,19 @@ command parts with a 32-part work bound, preserve EveryTick versus enter-only
 setspeed and once-only semantics, and isolate preview carrier state. An atomic
 owner/command-tagged stat seeds the native sub-tick phase. No additional mover
 version, evidence grammar or ranked-policy change. Dynamic conveyor inputs and
-material animation are not implemented.
-**Verified:** Isolated Full native/plugin build and subsequent three-prog builds
-have zero new warnings. Real dedicated parc567/classics2500 belt and step-off
-checks use normal extrapolation and .25-unit correction reporting. Three quiet
-parc actors and a restored actor contrast with seven extra corrections in the
-conveyor-only disabled control. Compiled setspeed handler proves later-part
-EveryTick, duplicate suppression and enter-only control; extracted native guard
-checks ordinary/carried inputs,32/33 boundaries and100000 float-bit cases.
-Independent two-lens review found two P1s; both fixed and rechecked OK. Jump and
-once-pad physical acceptance remain unconfirmed; a non-acting input/pad rig is
-not a pass. Published P923 integration review found no issues; its held checks
-remain first in both callbacks and no coverage/schema rule changed. The clean
-merged Full build has zero new warnings; both maps retain acting carry and no
+material animation are not implemented. **Verified:** Isolated Full
+native/plugin build and subsequent three-prog builds have zero new warnings.
+Real dedicated parc567/classics2500 belt and step-off checks use normal
+extrapolation and .25-unit correction reporting. Three quiet parc actors and a
+restored actor contrast with seven extra corrections in the conveyor-only
+disabled control. Compiled setspeed handler proves later-part EveryTick,
+duplicate suppression and enter-only control; extracted native guard checks
+ordinary/carried inputs,32/33 boundaries and100000 float-bit cases. Independent
+two-lens review found two P1s; both fixed and rechecked OK. Jump and once-pad
+physical acceptance remain unconfirmed; a non-acting input/pad rig is not a
+pass. Published P923 integration review found no issues; its held checks remain
+first in both callbacks and no coverage/schema rule changed. The clean merged
+Full build has zero new warnings; both maps retain acting carry and no
 post-placement corrections above .25. Native selftests and reader864/0 pass.
 Byte-identical P923/P924 readers retain the same diagnostics on the current
 419REC/126VIEW corpus. Deployment is recorded separately in the QC feature note.
@@ -28607,19 +29750,15 @@ normal eye below the roof and nonnegative bounds. Owner feel pending in lextest.
 **Problem:** The standing eye is above the collision hull and could enter a low
 roof. Source swimming was present, but its surface ledge-exit assist was missing.
 
-**Change:** Independently implement the public Source-derived Momentum rules:
-keep the eye 12 units below a ceiling (ground or air, no collision-hull change),
-and at waist-deep water probe 24 units forward, clear eye+8 headroom and a
-walkable landing. Reject backwards movement and descent faster than 180; apply
-Z 256 and a wall-normal XY 50 assist, carried for up to two seconds. Neither jump
-nor up is required for the lip check. The eye probe starts with a valid hull top
-so a roof between body and eye cannot hide behind a startsolid trace. Noclip is
-unchanged. Mover 11 gates both features; historical movers retain their rules.
+**Change:** Two rules that follow Momentum's public code: the eye keeps a
+distance from a ceiling (ground or air, no collision-hull change), and a player
+in waist-deep water who swims at a low edge with room above it is lifted onto it.
+Neither jump nor up is required for that. The eye probe starts with a valid hull
+top so a roof between body and eye cannot hide behind a startsolid trace. Noclip
+is unchanged. Mover 11 gates both features; historical movers retain their rules.
 Carry timer/direction through prediction and save/record state. Require complete
-assist state for an exact v11 replay; accept old seeds without it as before.
-Reference: Momentum develop a299840b8571927efa275f5110a1a0192242016d,
-`CMomentumGameMovement::PlayerMove`, `CGameMovement::CheckWaterJump/WaterJump`.
-No claim of binary-identical CS:S behaviour or new verification eligibility.
+assist state for an exact v11 replay; accept old seeds without it as before. No
+claim of binary-identical CS:S behaviour or new verification eligibility.
 
 **Verified:** Full isolated Windows client/server/all-plugin build via
 `src/build.ps1 -Engine -Full -NoDeploy`, zero new warnings versus the baseline;
@@ -28892,12 +30031,11 @@ middle and left pieces of *5 (139-406) that it covers, so the rear pane was blen
 None of these faces reached the plane refinement: it admitted world faces only, and no face drawn with
 a program.
 
-**Source:** draws every pane, back to front, but orders whole renderables: the leaf list walked backwards
-(viewrender.cpp:4323-4331), a leaf's translucent entities sorted by the centre of their render bounds
-along the view direction (clientleafsystem.cpp:1744-1795, per leaf at :1819); a brush entity is one
-`render->DrawBrushModelEx` call (c_baseentity.cpp:1953). That key is a depth along the view only, so
-Source swaps parallel panes at shallow angles too: from save 14's eye *16 (rear) is nearer than *5 by
-box centre below yaw 29, and *4/*5 swap for yaw 151-180 (review 1, from the trace's own centres).
+**Source:** draws every pane, back to front, but orders whole renderables: from the farthest part of the
+map to the nearest, and within one part by the centre of each entity's box along the view direction; a
+brush entity is drawn in one piece. That key is a depth along the view only, so Source swaps parallel
+panes at shallow angles too: from save 14's eye *16 (rear) is nearer than *5 by box centre below yaw 29,
+and *4/*5 swap for yaw 151-180 (review 1, from the trace's own centres).
 
 **Change:** GLBE_SubmitBlendedFaces gives every blend command of a brush entity (not the world, not a
 weapon/depthhack entity) its model's box-centre depth, and the comparator keeps one entity's faces
@@ -29125,20 +30263,20 @@ it to 0.3 ms and a map loaded at hl2_refract 0 to 0.8 ms. r_viewstats: 61 screen
 (9.2 Mpx each at 2x) -- the map's blurred Refract waterfalls (watersource/waterfall*_nrm_teal), brush
 entities, each copying the whole screen before it draws (P866's per-batch T_Gen_CurrentRender).
 
-**Cause:** Source copies the screen only for model renderables (c_baseanimating.cpp:799, viewrender.cpp
-4160/4374); brushes and world surfaces never copy (c_baseentity.cpp:1801-1804) and sample the last copy.
+**Cause:** Source copies the screen only for models; brushes and world surfaces never copy and sample
+the last copy.
 
 **Change:** T_Gen_CurrentRender, reached through $currentrender (not the refraction fallback): a world or
 brush batch drawn with the plugin's Refract program (vmt/refract) -- opaque in the NEAREST sort, or blended
 in the BLEND sort, as waterfallsoft is (its normal map has 8-bit alpha, P878's rule) -- copies only if this
 top-level view has not copied for one yet (be_flatcopied, reset in GLBE_DrawWorld); after that it binds the
 most recent copy -- the first flat pane's, or a model pane's if one copied since (GLBE_PickLate's flat
-panes draw after the model panes). A model pane still copies fresh each (P878's
-order), nested views still bind the last top-level copy, and every other $currentrender user -- the water
-fallback at r_refract_fbo 0, scripted shaders, particles, 2D -- keeps a copy per batch, as does
-r_nearestsort 0 (the old order and cost). The r_nearestsort help says so. Accepted: a world pane no longer
-shows another world pane drawn earlier in the same view; Source interleaves translucent world faces and
-entities leaf by leaf (viewrender.cpp:4316-4374), so it is the same there when no model copies in between.
+panes draw after the model panes). A model pane still copies fresh each (P878's order), nested views still
+bind the last top-level copy, and every other $currentrender user -- the water fallback at r_refract_fbo 0,
+scripted shaders, particles, 2D -- keeps a copy per batch, as does r_nearestsort 0 (the old order and
+cost). The r_nearestsort help says so. Accepted: a world pane no longer shows another world pane drawn
+earlier in the same view; Source mixes translucent world faces and entities part by part, so it is the same
+there when no model copies in between.
 
 **Verified:** exe 5100d6f0 (git-7657-patch-879-2-ge4c003552, on P879), Lex's r_renderscale 2, each view
 P895 / control (r_nearestsort 0) / P895 again, copies per frame and Transparent ms: surf_pantheon start
@@ -29169,32 +30307,31 @@ splits a capture shader's surfaces into one batch per plane: garden's stepped ca
 as Lex's game loads it, is one batch per step (3 heights in view at save 3, 4 at saves 1-2). surf_boreas's
 pond is one plane split into two batches (4 views at saves 2 and 8). Our rig arms exec'd Lex's cfg after the
 map load, when the water had been batched under hl2_water 3, so they never saw his state (the "2.2x a fresh
-client" of P868). Source renders one reflection and one refraction per view, for the one fog volume
-GetVisibleFogVolume picks (viewrender.cpp:2400-2420, DetermineWaterRenderInfo :2253), and every water
-material samples those same targets (water.cpp:259-266); its main view draws every water surface
-(DF_RENDER_WATER, :5453).
+client" of P868). Source renders one reflection and one refraction per view, for the one body of water it
+picks, and every water material samples those same targets; its main view draws every water surface.
 
-**Change:** `r_waterviews` (default 1). Before a view submits anything, GLBE_WaterViewsBegin picks its water:
-each view reads its own eye's point contents (above water: level tops below the eye; in water: level
-undersides above it -- Mod_VBSP emits a water's underside whenever the eye is below its plane), weighs each
-such plane by the exact solid angle of its faces clipped to the frustum, and takes the heaviest whose top
-on-screen centres the eye can trace to past the world's opaque brushes, displacements and brush entities
-(the hl2 plugin's new Mod_OccluderTrace export over Patch 509's tree, built at map load when the world has level capture water, else on the first trace, and never on a dedicated server;
-static props, glass brush entities and all-nodraw light-only toolsblocklight brushes do not hide water; narrower than Source's MASK_VISIBLE, which also skips OPAQUE brushes with any nodraw side), so a pool behind a wall cannot set
-every other water's mirror plane (Source's own choice is engine-side; vvis only flags fog volumes). Each
-seat's world-drawing view keeps last frame's plane while it has half the best's share and is seen. The first water batch drawn
-captures it once: the union of what the on-screen water facing the eye samples, the chosen material's scale
-and $reflectentities, and every such water mesh for the PVS -- the reflection unions the PVS just above each
-mesh, the refraction just under each (GLR_DrawPortal now moves each world mesh's probe past its own surface).
-Every level water facing the same way then draws with it, as in Source; water facing the other way, sloped
-water, entity water and ripple shaders capture as before, and such a capture clears only the kinds it
-overwrote; a water batch with nothing in the frustum is skipped before any capture. `$forcecheap` water with an
-$envmap is now Source's cheap water (DrawCheapWater, water.cpp:493-518: opaque fog colour to the cubemap by
-(1-n.e)^5, or by $reflectblendfactor under $nofresnel; no refraction; its normal map's frames still
-play, and like Source's cheap water no $bumptransform scroll; vmt/waterbudget[anim]#CHEAPOPAQUE), and $forcecheap clears $forceexpensive as in Source -- 13 of the
-library's 16 map-pak $forcecheap materials; the 3 without an $envmap keep the refraction path. The PVS unions merge each cluster once. The state lives from Begin to the end of its
-GLBE_DrawWorld; views past r_portalrecursion or inside a water capture skip it. 2: one capture per plane over all of its batches. 0: per-batch captures as before (the $forcecheap material and the refraction probe apply in every mode).
-`r_capturelog N` prints each view's choice (and any plane rejected as hidden) and each capture and share.
+**Change:** `r_waterviews` (default 1). Before a view submits anything, GLBE_WaterViewsBegin picks its water: each view
+reads its own eye's point contents (above water: level tops below the eye; in water: level undersides above it --
+Mod_VBSP emits a water's underside whenever the eye is below its plane), weighs each such plane by the exact solid angle
+of its faces clipped to the frustum, and takes the heaviest whose top on-screen centres the eye can trace to past the
+world's opaque brushes, displacements and brush entities (the hl2 plugin's new Mod_OccluderTrace export over Patch 509's
+tree, built at map load when the world has level capture water, else on the first trace, and never on a dedicated
+server; static props, glass brush entities and all-nodraw light-only toolsblocklight brushes do not hide water; Source
+leaves out more), so a pool behind a wall cannot set every other water's mirror plane (how Source chooses is not known
+to us). Each seat's world-drawing view keeps last frame's plane while it has half the best's share and is seen. The
+first water batch drawn captures it once: the union of what the on-screen water facing the eye samples, the chosen
+material's scale and $reflectentities, and every such water mesh for the PVS -- the reflection unions the PVS just above
+each mesh, the refraction just under each (GLR_DrawPortal now moves each world mesh's probe past its own surface). Every
+level water facing the same way then draws with it, as in Source; water facing the other way, sloped water, entity water
+and ripple shaders capture as before, and such a capture clears only the kinds it overwrote; a water batch with nothing
+in the frustum is skipped before any capture. `$forcecheap` water with an $envmap is now Source's cheap water, after
+Valve's public code (opaque, from the fog colour to the cubemap by the viewing angle, or by $reflectblendfactor under
+$nofresnel; no refraction; its normal map's frames still play, but do not scroll; vmt/waterbudget[anim]#CHEAPOPAQUE),
+and $forcecheap clears $forceexpensive as in Source -- 13 of the library's 16 map-pak $forcecheap materials; the 3
+without an $envmap keep the refraction path. The PVS unions merge each cluster once. The state lives from Begin to the
+end of its GLBE_DrawWorld; views past r_portalrecursion or inside a water capture skip it. 2: one capture per plane over
+all of its batches. 0: per-batch captures as before (the $forcecheap material and the refraction probe apply in every
+mode). `r_capturelog N` prints each view's choice (and any plane rejected as hidden) and each capture and share.
 
 **Verified (bin_new12 = 145e7da70, P879 merged onto engine main e6d7ca9f4, exe 9fa7da1b; Lex's cfg exec'd before
 the load, 1920x1111, paused cameras, 21 Oct 00:22-00:44Z; same-base control = the installed e6d7ca9f4 exe a2ce8e61
@@ -29290,31 +30427,28 @@ lines are the evidence for the other eight).
 bhop_mom_training_beta, bhop_offstyles' one-key sections ...) and 2 slides (bhop_parallel,
 surf_rogue) did nothing: movement runs in the engine's mover, and nothing told it.
 
-**Change:** before each command's move, once its movetype is final, QC tests the limit and slide
-triggers the body overlaps where the move starts (spawnflags >> 13; BhopCooldown, absent 0.2 s; the
-slide's Stuck/Allowing/Disable keys in both spellings) and sets run_momlimit/run_momcool/run_momslide;
-that is where the last move's touches were, and after a warp it is the destination (Momentum's
-Teleport runs no touch pass, so there one command after a warp keeps the old limits). A jump the limit
-strips does not latch run_jumpcmd, and the client's prestrafe aid neither takes +forward for one nor
-holds it past 0.5 s on the ground (before that fix, jump and forward held in surf_journeys'
-jump-limited start stood the body still). run_momtriggers 0 (latched per run) leaves them inert. The engine
-reads them in SV_RunCmd (the replay bounds them the same way) and
-pins them (momlimit momcool momslide, appended: 73 names at pmsrcver 10). At mover 10 a limited key's
-move is cut (Momentum strips only the button bit, which would leave forward/side moving; the FGD says
-"prevent moving"), jump and duck are stripped and SPRINT strips CS's shift-walk (Momentum's IN_SPEED;
-its WALK flag is AHOP's IN_WALK and does nothing here), a bhop-limited jump is refused until
-ceil(cool / tick) ticks after landing (landticks, carried in pmsourcestate_t and written into `seed`;
-required for an exact replay at mover 10), and for a walking body a slide's flags join Patch 280's
-func_slide contact. Prediction reads the
-last move's values from stats 22-24 (Momentum likewise networks the mask; an edge mispredicts until it
-arrives). A pin is complete with every name its own version publishes, each once and none standing
-in for another (SV_PMPinNeed, SV_PMPinNamesBelow): 70 below mover 10, so every existing recording still
-replays exact; a mover-10 file on an older verifier is refused
-("not a mover this engine has"), not faulted. Callers of PM_PlayerMove that are not a player's own
-move zero the inputs. Known: the limits are read once per command, so a command of several ticks
-that enters a thin limit trigger partway is not limited until the next; 34 model-less zone-tool
-triggers on 8 maps are not built (both in FTESurf BACKLOG). Mover 10 is mover 9 (Patch 888) plus the
-limits; SV_PMSrcVer accepts both.
+**Change:** before each command's move, once its movetype is final, QC tests the limit and slide triggers
+the body overlaps where the move starts (spawnflags >> 13; BhopCooldown, absent 0.2 s; the slide's
+Stuck/Allowing/Disable keys in both spellings) and sets run_momlimit/run_momcool/run_momslide; that is
+where the last move's touches were, and after a warp it is the destination (Momentum's Teleport runs no
+touch pass, so there one command after a warp keeps the old limits). A jump the limit strips does not latch
+run_jumpcmd, and the client's prestrafe aid neither takes +forward for one nor holds it past 0.5 s on the
+ground (before that fix, jump and forward held in surf_journeys' jump-limited start stood the body still).
+run_momtriggers 0 (latched per run) leaves them inert. The engine reads them in SV_RunCmd (the replay
+bounds them the same way) and pins them (momlimit momcool momslide, appended: 73 names at pmsrcver 10). At
+mover 10 a limited key's move is cut (Momentum strips only the button bit, which would leave forward/side
+moving; the FGD says "prevent moving"), jump and duck are stripped and SPRINT strips CS's shift-walk
+(Momentum's sprint key; its WALK flag is Ahop's walk key and does nothing here), a bhop-limited jump is
+refused until ceil(cool / tick) ticks after landing (landticks, carried in pmsourcestate_t and written into
+`seed`; required for an exact replay at mover 10), and for a walking body a slide's flags join Patch 280's
+func_slide contact. Prediction reads the last move's values from stats 22-24 (Momentum likewise networks
+the mask; an edge mispredicts until it arrives). A pin is complete with every name its own version
+publishes, each once and none standing in for another (SV_PMPinNeed, SV_PMPinNamesBelow): 70 below mover
+10, so every existing recording still replays exact; a mover-10 file on an older verifier is refused ("not
+a mover this engine has"), not faulted. Callers of PM_PlayerMove that are not a player's own move zero the
+inputs. Known: the limits are read once per command, so a command of several ticks that enters a thin limit
+trigger partway is not limited until the next; 34 model-less zone-tool triggers on 8 maps are not built
+(both in FTESurf BACKLOG). Mover 10 is mover 9 (Patch 888) plus the limits; SV_PMSrcVer accepts both.
 
 **Verified:** 0 new warnings; pm_selftest passes with 15 new checks (cooldown ticks, refusal leaves jump
 unheld, key cuts per direction, mover 9 untouched), on this patch and on it over P888. FTESurf
@@ -29398,11 +30532,11 @@ maps), so the lobbies need this native, not content alone.
 **Problem:** surf_demise's first ramp (Lex, save 3) drew its panels near-black where Momentum shows
 dark red. Each panel's underlay is UnlitGeneric with only `$envmap elly/fakeskies/sky_demise_05.hdr`
 and `$envmaptint [1 .1 .1]`; that cube is RGBA16161616F, linear light. Source writes the envmap term
-through an sRGB encode (vertexlitgeneric_dx9_helper.cpp, BaseVSShader.cpp); vmt/unlitreflect (and
-the vertexlit, lightmapped and imposter envmap terms, water, refract) add textureCube().rgb straight
-into the gamma framebuffer, so the underlay drew at about 12/255 red against Source's ~69, and
-little of that survives the pane above it. 414 materials on 45 maps name an .hdr cube (census over
-1,926 map paks), and baked `.hdr.vtf` env_cubemaps that P264 falls back to are the same format.
+through an sRGB encode; vmt/unlitreflect (and the vertexlit, lightmapped and imposter envmap terms,
+water, refract) add textureCube().rgb straight into the gamma framebuffer, so the underlay drew at
+about 12/255 red against Source's ~69, and little of that survives the pane above it. 414 materials
+on 45 maps name an .hdr cube (census over 1,926 map paks), and baked `.hdr.vtf` env_cubemaps that
+P264 falls back to are the same format.
 
 **Change:** img_vtf.c encodes a float cube (flag 0x4000, IMAGE_FORMAT_RGBA16161616F) linear -> sRGB
 at load, in place, through a 65,536-entry half-to-half table built in VTF_Init (values over 1 keep
@@ -29454,16 +30588,13 @@ icicles from behind show up in front". The Refract ones are props: `icicle_r01_x
 mesh) and `icicle_refracttest01` (`project_tendies/models/ice_refracttest`: $normalmap + env_cubemap);
 `icicle_01`-`06` are UnlitGeneric `ice03` and were never involved.
 
-**Cause:** Source draws a Refract with a $normalmap and no $envmap through SetDefaultBlendingShadowState:
-$additive always blends, otherwise only a translucent one does ($alpha other than 1, $vertexalpha, or
-a normal VTF with 1- or 8-bit alpha and no $alphatest; BaseShader.cpp:499, 607-671). Every other
-Refract is opaque and writes depth unless $nowritez (refract_dx9_helper.cpp:96, 138; blending turns
-depth writes off, BaseShader.cpp:593-598). Ours drew the opaque ones as alpha 1 through `blendfunc
-blend` with no depth write, so of two overlapping icicles the later one covered the other. Source
-copies the screen only for model renderables (c_baseanimating.cpp:799; never for brushes,
-c_baseentity.cpp:1801-1804), draws them back to front, each after a fresh copy
-(viewrender.cpp:4316-4374), and skips them in its water views (:4360-4363). Our screen-copy panes
-sort NEAREST (gl_shader.c Shader_Finish) and went world list first, then models, as submitted.
+**Cause:** In Source a Refract with a $normalmap and no $envmap blends only when it is $additive or
+translucent ($alpha other than 1, $vertexalpha, or a normal VTF with 1- or 8-bit alpha and no
+$alphatest). Every other Refract is opaque and writes depth unless $nowritez. Ours drew the opaque ones
+as alpha 1 through `blendfunc blend` with no depth write, so of two overlapping icicles the later one
+covered the other. Source copies the screen only for models, never for brushes, draws them back to front,
+each after a fresh copy, and skips them in its water views. Our screen-copy panes sort NEAREST
+(gl_shader.c Shader_Finish) and went world list first, then models, as submitted.
 
 **Change:**
 - `VMT_RefractBlend` is Source's rule (opaque, blend, additive by alpha, additive), reading the normal
@@ -29514,28 +30645,24 @@ garden 5, spectra 20 and gigapede 9 vary between runs of one build as much as be
 
 **Problem (Lex, 21 Oct):** surf_boreas save 8: "Momentum has a blue haze under the surface and ours is
 clearer." Source draws the above-water refraction view in height fog toward the water's `$fogcolor`
-and clears it to that colour (viewrender.cpp:5772-5773; lightmappedgeneric_ps2_3_x.h:592-598 lerps
-the colour by CalcWaterFogAlpha and writes the factor to alpha), then the water shader lerps toward
-the fog colour again by that alpha from 0.05 (water_ps2x_helper.h:180). Patch 867 computed the same
-factor from `$refractiondepth` -- `(scene depth - surface depth) / ($fogend - $fogstart)` is
-CalcWaterFogAlpha (common_ps_fxc.h:208-224) for an eye above the plane -- but did only the second
-lerp.
+and clears it to that colour, then the water itself is mixed with the fog colour again by the same
+factor. Patch 867 computed that factor from `$refractiondepth` -- `(scene depth - surface depth) /
+($fogend - $fogstart)`, the same thing for an eye above the plane -- but did only the second of the
+two.
 
-**Change:** water.glsl does the refraction view's lerp, then (only under `$blurrefract 1`, the one
-path where Source applies it, water_ps2x_helper.h:147) `$refracttint`, then the water's lerp. The
-surface depth is taken on the refracted sample's own ray (1/depth's screen gradient), as Source's
-alpha was, and the shoreline rejection keeps a sample only beyond the plane on that same ray (a ray
-that never meets the plane rejects). Under `$blurrefract` the distortion is not fog-scaled (:72-76). A face on a
-downward plane (normal z below -0.5) -- Patch 233's stand-in for a missing `$bottommaterial`, or water
-with no bottom material -- takes no above-water terms (census of 1,741 readable library maps:
-104,925 top faces on upward planes; 96,033 bottom faces and 7,346 undersides of top materials on
-downward planes; 4,456 downward faces of 62 materials with no upward partner, unverified). Gamma
-space, not Source's linear: fitted on boreas save 8 from the measured untinted refraction and fog
-factor (hl2_waterdebug 1 and 5) against Momentum's surf_boreas0002, mean error over three open-water
-boxes 11.9/255 gamma, 38.9 linear, 13.6 for Patch 867's single lerp. Eye under water Source also
-lerps by the surface's distance (:182-183); ours does not, because our capture is already
-water-fogged there (BACKLOG). In the shader rather than a fogged capture: the factor needs only the
-depth the water already reads.
+**Change:** water.glsl does the refraction view's lerp, then (only under `$blurrefract 1`, the one case where
+Source applies it) `$refracttint`, then the water's lerp. The surface depth is taken on the refracted sample's
+own ray (1/depth's screen gradient), as Source's alpha was, and the shoreline rejection keeps a sample only
+beyond the plane on that same ray (a ray that never meets the plane rejects). Under `$blurrefract` the
+distortion is not fog-scaled. A face on a downward plane (normal z below -0.5) -- Patch 233's stand-in for a
+missing `$bottommaterial`, or water with no bottom material -- takes no above-water terms (census of 1,741
+readable library maps: 104,925 top faces on upward planes; 96,033 bottom faces and 7,346 undersides of top
+materials on downward planes; 4,456 downward faces of 62 materials with no upward partner, unverified). Gamma
+space, not Source's linear: fitted on boreas save 8 from the measured untinted refraction and fog factor
+(hl2_waterdebug 1 and 5) against Momentum's surf_boreas0002, mean error over three open-water boxes 11.9/255
+gamma, 38.9 linear, 13.6 for Patch 867's single lerp. With the eye under water Source also mixes by the
+surface's distance; ours does not, because our capture is already water-fogged there (BACKLOG). In the shader
+rather than a fogged capture: the factor needs only the depth the water already reads.
 
 **Verified:** builds with only the 3 warnings from unchanged lines; all 1,024 vmt/water (GLSL 110)
 and 2,048 vmt/wateranim (130) permutations compile offline on this RTX 2080 SUPER (a mutant fails
@@ -29558,14 +30685,14 @@ to the stage start.
 
 **Problem (Lex, 21 Oct):** surf_tendies "window lowers fps": 900 fps in the start room looking away
 from the window (save 2), 90 looking slightly left at it (save 3); and "save 5 gets no skybox when
-outside looking at the skybox and 90fps, and save 6 which is next to save 5 ... 850fps". The window
-is ordinary LightmappedGeneric glass; the cost was the 3D sky seen through it. R_DrawSkyroom took the
-sky view's PVS from the scaled eye (sky_camera + eye/scale) and the hl2 plugin its area bits from that
+outside looking at the skybox and 90fps, and save 6 which is next to save 5 ... 850fps". The window is
+ordinary LightmappedGeneric glass; the cost was the 3D sky seen through it. R_DrawSkyroom took the sky
+view's PVS from the scaled eye (sky_camera + eye/scale) and the hl2 plugin its area bits from that
 eye's leaf; at saves 3 and 5 that eye sits above the sky room's ceiling (z 14848) in solid: cluster
 -1, area 0 ("everything"), so the 3D sky drew the whole map from inside solid (installed exe, Lex's
 cfg: save 3 148 fps, 3D sky 4.78 ms / 440 draws; save 5 151 fps and grey walls where the sky is).
-Source draws the 3D sky with the sky camera's own vis and only its area (viewrender.cpp:4627-4630,
-4675), and only when the eye's leaf has 3D sky in its PVS (IsSkyboxVisibleFromPoint, :4595).
+Source draws the 3D sky with the sky camera's own vis and only its area, and only when 3D sky can be
+seen from the eye's leaf.
 
 **Change:** on a Source map (MDLF_SOURCEBSP) R_DrawSkyroom takes the sky view's pvsorigin from the sky
 camera and area bits holding the camera's area alone (all areas for the null area, as
@@ -29574,11 +30701,11 @@ before. The camera is the first sky_camera's origin from the entity lump (CSQC's
 agrees with CSQC's camera + eye/scale within a unit: that sum arrives float-rounded, and seven maps'
 cameras sit exactly on a floor plane (surf_santorini, santorini2, santorini3, santorini_ksf, tropic,
 tropic2, mesa_aether). The hl2 plugin keeps each leaf's flags; VBSP_PrepareFrame answers per view in an
-appended refdef_t field whether the eye's leaf has LEAF_FLAGS_SKY (vrad bakes the 3D-sky PVS test into
-it, utils/vrad/lightmap.cpp:1350-1470; maps without vrad keep it on every leaf): the main view from its
-eye, a portal view from its exit (IsSkyboxVisibleFromExitPortal, :4840-4843; a kitsune door tests its
-partner's), a water view keeps its outer view's answer (bDrawSkybox). skyroom_enabled stays CSQC's.
-`hl2_3dskyleaf 0` is the old rule. r_viewstats adds "3D skies from the sky camera". No CSQC change.
+appended refdef_t field whether the eye's leaf is marked as seeing 3D sky (the map's compiler sets that
+mark when it bakes the light; maps without baked light keep it on every leaf): the main view from its
+eye, a portal view from its exit (a kitsune door tests its partner's), a water view keeps its outer
+view's answer. skyroom_enabled stays CSQC's. `hl2_3dskyleaf 0` is the old rule. r_viewstats adds "3D
+skies from the sky camera". No CSQC change.
 
 **Verified:** Lex's cfg, paused, uncapped, against the installed exe: tendies save 3 148 -> 1,011 fps,
 save 5 151 -> 1,116 (the 2D sky with clouds and sun where the skyline was; Momentum shows its 2D sky
@@ -29592,9 +30719,9 @@ unfilled sky. Census: CSQC's parse and the engine's give bit-identical origins o
 maps; 62 of 221 put the scaled eye outside the sky room from some spawn or teleport (61 in solid);
 leaf flags: 72 maps SKY at every point, 7 at none, 142 mixed. Four review rounds (rebuilt camera, null
 area, CoD1 passing the gate; then nothing; the gate inherited through portals, fixed per view; then
-nothing). Limits: the first sky_camera wins (Source: SF_SKY_MASTER, else the last constructed,
-SkyCamera.cpp:23-29); RT_PORTALCAMERA never sets pvsorigin (unused here); the mirror fallback re-tests
-at the mesh centre where Source inherits; with r_portalareas 0 a door view uses the near view's areas.
+nothing). Limits: the first sky_camera wins (Source: the one its spawnflags call the master, else the
+last one); RT_PORTALCAMERA never sets pvsorigin (unused here); the mirror fallback re-tests at the
+mesh centre where Source inherits; with r_portalareas 0 a door view uses the near view's areas.
 
 ## Patch 883 — vid_restart and ent_view crashes (exe)
 
@@ -29675,10 +30802,10 @@ corner; packet granularity (BACKLOG).
 
 ## Patch 884 — a func_physbox with "notsolid" 1 is not solid (qwprogs)
 
-**Problem:** Lex, surf_lovetunnel save 10: stopped mid-map standing on a func_physbox. Source reads
-"notsolid" as m_bNotSolidToWorld and adds FSOLID_NOT_SOLID (physobj.cpp:382, :458); SV_SpawnBreakable
-made every physbox SOLID_BSP. Here *16 is the butterflies' motor axle (a 16-unit cube) and *17 beside
-it a 16 x 4112 x 4112 wall. 229 such boxes on 30 of 1,926 library maps.
+**Problem:** Lex, surf_lovetunnel save 10: stopped mid-map standing on a func_physbox. In Source the
+key "notsolid" makes a physbox one can walk through; SV_SpawnBreakable made every physbox SOLID_BSP.
+Here *16 is the butterflies' motor axle (a 16-unit cube) and *17 beside it a 16 x 4112 x 4112 wall.
+229 such boxes on 30 of 1,926 library maps.
 
 **Change:** func_physbox (and func_physbox_multiplayer through it) spawns SOLID_NOT when notsolid is
 set, relinked. No map sends Enable/Disable/Toggle to one (census), so SV_IOEnable's SOLID_BSP default
@@ -29737,12 +30864,12 @@ title has not been seen in a rig (update_state is engine read-only).
 **Problem:** the entity census found env_sun on 247 maps and move_rope/keyframe_rope on 181, drawn by
 nothing: no sun glow over the sky, no cables between poles.
 
-**Change:** cl_sun.qc draws Source's C_Sun: two additive quads 100 units ahead of the eye along the
-sun's direction (its target, or use_angles with SetupLightNormalFromProps; no target keeps CSun's
-(0,0,1)), the core at `size`, the glow at `overlaysize` x6 fading out by a view dot of 0.9, drawn
-without depth as light_glow02_add_noz, hidden over 0.05 s when a CONTENTS_SOLID trace toward it hits
-anything but a sky side. cl_ropes.qc draws each NextKey span as the parabola whose length is the
-distance plus Slack, 4-16 camera-facing segments with c_rope.cpp's texture density, lit once from the
+**Change:** cl_sun.qc draws Source's env_sun, after Valve's public code: two additive quads 100 units
+ahead of the eye along the sun's direction (its target, or its angles with use_angles; straight up
+without a target), the core at `size`, the glow at `overlaysize` x6 fading out by a view dot of 0.9,
+drawn without depth as light_glow02_add_noz, hidden over 0.05 s when a CONTENTS_SOLID trace toward it
+hits anything but a sky side. cl_ropes.qc draws each NextKey span as the parabola whose length is the
+distance plus Slack, 4-16 camera-facing segments with Source's texture density, lit once from the
 lightgrid, one polygon begin per span, skipped outside an 80-degree cone or past vbsp_ropes_dist
 (4096), every other point past 2048. Static: no wind, collision, breaking or dangling ends. Both load
 from CSQC_WorldLoaded; gfx menu rows Sun and Ropes (vbsp_sun, vbsp_ropes).
@@ -29765,9 +30892,9 @@ trigger_soundscape) or reuse one through env_soundscape_proxy played nothing the
 
 **Change:** a proxy is a candidate at its own origin and radius playing what MainSoundscapeName
 names. A triggerable is an ordinary distance candidate, and entering a trigger_soundscape naming it
-makes it current (DelegateStartTouch) until something closer qualifies; with nothing qualifying it
-stays, as Source's update never clears audio.ent. The triggers are SOLID_BSPTRIGGER probes, linked at
-their origin, tested with the predicted hull as cl_triggers.qc tests its own.
+makes it current until something closer qualifies; with nothing qualifying it stays, as Source's
+update never clears audio.ent. The triggers are SOLID_BSPTRIGGER probes, linked at their origin,
+tested with the predicted hull as cl_triggers.qc tests its own.
 
 **Verified:** 0 warnings. `cfg/test/p870vis.cfg` on bhop_pokemans_xd: inside *2 `snd_report` says
 `active: s1`, inside *3 `active: s2`, 10 trigger volumes built (before the origin link: none active).
@@ -29781,11 +30908,11 @@ these four entities (removed at spawn) never showed.
 **Change:** the server sends MM_EV_* events to the activator or to everyone, as Source's flags say
 (game_text spawnflag 1, env_fade without "activator only", env_shake by radius, on-ground unless
 flag 4, not with flag 32 or frequency 0); the entities are stashed and re-created after the lump, so
-no map entity changes number. cl_mapmsg.qc: game_text on eight channels placed as message.cpp places
-it, with fade and scan-out (a character every fadein, settling from color2 over fxtime; effect 1
-draws as 0, as Source 2013's flicker is compiled out); env_hudhint in a Dusk panel, a repeat only
-holding it; env_fade under the HUD (in, out, stay, FadeReverse); env_shake a roll and offset of the
-camera only. hud_mapmsg / hud_mapfx (hud_edit Display Info) turn them off.
+no map entity changes number. cl_mapmsg.qc: game_text on eight channels placed as in Source, with
+fade and scan-out (a character every fadein, settling from color2 over fxtime; effect 1 draws as 0:
+Source shows no flicker either); env_hudhint in a Dusk panel, a repeat only holding it; env_fade
+under the HUD (in, out, stay, FadeReverse); env_shake a roll and offset of the camera only.
+hud_mapmsg / hud_mapfx (hud_edit Display Info) turn them off.
 
 **Verified:** 0 warnings. `cfg/test/p870vis.cfg`, the server's own lines and the screenshots:
 bhop_grid2's "Bunnyhop Grid 2" types out in 0 155 200 centred on the whole line (0.6 s: "Bunny" in
@@ -29800,13 +30927,13 @@ Source does not shake without flag 4). One review: layout, channels, hint, shake
 function: 16 roster maps (22 of the 1,926 in Momentum's folder), all inert (bhop_mom_training_beta, surf_mom_training, bhop_floodwaters,
 bhop_lego2...).
 
-**Change:** read from mom_triggers.cpp: progress (sets the destination, clears onehops), multihop (hold,
-0.5 s when absent), onehop (a multihop whose second landing teleports; flag 32768 onehops leave the
-list on a new first landing), resetonehop, teleport_progress, reversespeed, userinput (key edges per
-command), catapult (speed along a direction or at a target, exact/approximate aim, threshold) and
-filter_momentum_progress. Teleports follow MomTeleportEntity (target first); a START or stage zone
-entered is the progress trigger, and with none reached a failed hop goes to that zone's destination.
-Two hold slots per player; track_number honoured. The triggers spawn where they stand
+**Change:** these follow Momentum's own source: progress (sets the destination, clears onehops),
+multihop (hold, 0.5 s when absent), onehop (a multihop whose second landing teleports; flag 32768
+onehops leave the list on a new first landing), resetonehop, teleport_progress, reversespeed, userinput
+(key edges per command), catapult (speed along a direction or at a target, exact/approximate aim,
+threshold) and filter_momentum_progress. Teleports take the trigger's target first; a START or stage
+zone entered is the progress trigger, and with none reached a failed hop goes to that zone's
+destination. Two hold slots per player; track_number honoured. The triggers spawn where they stand
 (SV_OnEntityNoSpawnFunction already kept trigger_* edicts), so numbering is unchanged. `tele` warps for
 the teleports, new kinds `catapult` and `reverse` (reccheck); header key `momtrig` records the
 run_momtriggers switch latched at the run's start, and saves/rewinds carry it with the progress.
@@ -29838,17 +30965,17 @@ gravity, as Momentum's zone entry does. Team filters: one team per map, the spaw
 filters: NamesMatch against `.run_srcclass`, which AddOutput classname writes and saves carry
 (`srcclass`, additive). filter_velocity: both FGD dialects. Point entities that used to be freed at
 spawn are stashed and re-created on the first frame, so no map entity changes number; vectors are read
-by component (the engine's PF_getentityfieldstring tests field 0's type, so a vector whose x is 0
-read empty) and a string "0" stays "0". point_teleport's Teleport/TeleportToCurrentPos/TeleportEntity
-move a player (absent UseDestinationAngles turns to the entity's angles, as Source's; the library's
-lowercase spelling read) and write a `tele` warp, as AddOutput origin at a player does; a frozen body
-(spectate, replay pin, save-lock park, resume countdown) is not moved. Break/Shatter remove a breakable
-and fire OnBreak. `+attack` fires one silent shot (`run_shoot` 1, `lobby_shoot` 0, `run_shoot_damage`
-100): a damage-activated button presses, a breakable loses health (minhealthdmg honoured) and breaks;
-the trace adds MONSTERCLIP, because Source grates load as clip. On a lobby, Break and AddOutput target
-stay inert (`lobby_mapedits` 0): they would change the map for everyone, and pm_verify replays on an
-unbroken copy. AddOutput target takes the destination's own spelling; AddOutput angles on a player is
-Source's SetAbsAngles (no view turn). The csprogs trigger mirror evaluates team and class filters.
+by component (the engine's PF_getentityfieldstring tests field 0's type, so a vector whose x is 0 read
+empty) and a string "0" stays "0". point_teleport's Teleport/TeleportToCurrentPos/TeleportEntity move a
+player (absent UseDestinationAngles turns to the entity's angles, as Source's; the library's lowercase
+spelling read) and write a `tele` warp, as AddOutput origin at a player does; a frozen body (spectate,
+replay pin, save-lock park, resume countdown) is not moved. Break/Shatter remove a breakable and fire
+OnBreak. `+attack` fires one silent shot (`run_shoot` 1, `lobby_shoot` 0, `run_shoot_damage` 100): a
+damage-activated button presses, a breakable loses health (minhealthdmg honoured) and breaks; the trace
+adds MONSTERCLIP, because Source grates load as clip. On a lobby, Break and AddOutput target stay inert
+(`lobby_mapedits` 0): they would change the map for everyone, and pm_verify replays on an unbroken
+copy. AddOutput target takes the destination's own spelling; AddOutput angles on a player turns the
+body and not the view, as in Source. The csprogs trigger mirror evaluates team and class filters.
 
 **Verified:** 0 warnings. `cfg/test/p865ents.cfg` (subject progs against the installed ones, which
 print none of these lines): bhop_landmark2's class gate holds a classless player and opens after the
@@ -29951,18 +31078,18 @@ shared with the server: check a server's mounts before deploying one built from 
 **Problem (Lex, 20 Oct):** "I would like to get the reflections/refractions rendering correctly,
 meaning high fps, and the full effect, sort of like how source does it" -- three surf_garden saves at
 ~120 fps, CPU-bound, his r_budget dumps putting the 3D sky at 45% of GPU time. Our captures drew the
-3D sky and every entity and static prop; Source's reflection draws the 2D skybox "instead of the 3d
-skybox" and entities only under `$reflectentities` / r_waterforcereflectentities, its above-water
-refraction no sky (viewrender.cpp:5692-5700, 5271-5290, 5751-5753).
+3D sky and every entity and static prop; Source's reflection draws the 2D sky, not the 3D one, and
+entities only under `$reflectentities` / r_waterforcereflectentities, its above-water refraction no
+sky.
 
 **Change:** `r_waterskyroom 0` (default): a water capture shows the 2D skybox, not the 3D sky, unless
-the eye is in water/slime/lava (Source's under-water refraction draws over the 3D sky, :5912-5927) or
-the water is seen through a portal. GLR_DrawPortal clears RDF_SKIPSKY for every nested view (each view
-decides its own sky). The Water arm reads `$reflectentities` and emits `fte_reflectnoentities` when it
-is 0/absent (a shader_t field appended at the end; the plugin never reads shader_t past passes[]):
-such a reflection skips entities and the plugin's static-prop walk (RDF_NOENTS), keeping world decals
-and paint; `r_waterforcereflectentities 1` is the old picture. `$forcecheap` (#LQWATER) water no
-longer maps a `$reflection` it never samples. r_viewstats prints CPU and draws per kind of view.
+the eye is in water/slime/lava (Source's under-water refraction draws over the 3D sky) or the water is
+seen through a portal. GLR_DrawPortal clears RDF_SKIPSKY for every nested view (each view decides its
+own sky). The Water arm reads `$reflectentities` and emits `fte_reflectnoentities` when it is 0/absent
+(a shader_t field appended at the end; the plugin never reads shader_t past passes[]): such a
+reflection skips entities and the plugin's static-prop walk (RDF_NOENTS), keeping world decals and
+paint; `r_waterforcereflectentities 1` is the old picture. `$forcecheap` (#LQWATER) water no longer
+maps a `$reflection` it never samples. r_viewstats prints CPU and draws per kind of view.
 
 **Verified:** Lex's cfg and window, matched paused cameras, frametime p50 old / P868 / old again:
 save 1 2.95-2.90 / 2.51-2.54 / 2.87-2.86 ms; 2 3.16-3.28 / 2.79-2.80 / 3.25-3.27; 3 3.43-3.40 /
@@ -29976,7 +31103,7 @@ particles/decals, sky contents), all fixed. Not measured: the under-water except
 Lex's own session draws ~2.2x a fresh client's draws at save 3 (unexplained); capture resolution is
 0.5x the framebuffer where Source uses 1024^2.
 
-## Patch 867 — Source water moves and fogs as water_ps2x does (hl2 plugin)
+## Patch 867 — Source water moves and fogs as in Source (hl2 plugin)
 
 **Problem (Lex, 20 Oct):** surf_garden save 4 "water is rippling and moving and looks scaled up maybe?
 our water is static"; boreas save 8 "scaled wrong". Besides P875's wrong texture, the Water arm ignored
@@ -29986,11 +31113,9 @@ TextureScroll, and differed from Source's terms.
 **Change:** a water normal map whose resolved file has frames is bound as a `$2darray` and animated
 at the proxy's rate in `vmt/wateranim` (water.glsl under GLSL 130, only for those materials; the rest
 keep the old version); the shader falls back to the plain normal map when no frame loaded (a failed
-array read zero and drew a mirror). TextureScroll on the bump transform scrolls it. Source's terms
-(water_ps2x_helper.h, water.cpp): refraction tint default 1 (ours was .7/.8/.7), distortion scaled by
-fog depth (depth/range, no start term) and normal alpha above water and without a `$basetexture`,
-MULTITEXTURE averaging alpha too, the shallow-water reflection cut, fog blend from 0.05 depth.
-`hl2_waterdebug 1-9` shows each term.
+array read zero and drew a mirror). TextureScroll on the bump transform scrolls it. The terms follow
+Valve's public shaders: refraction tint default 1 (ours was .7/.8/.7), distortion that grows with
+depth, no reflection in very shallow water, fog by depth. `hl2_waterdebug 1-9` shows each term.
 
 **Verified:** with P875: garden save 4 runs vmt/wateranim with water_normal as a 256x256x29 array, 40.5%
 of water pixels move over 0.5 s (0% before); boreas 11.6% (MULTITEXTURE scroll, no frames there);
@@ -30014,7 +31139,7 @@ avg M  1% low ...`. The cvar's help says so. Numbered 870 at first (ftesurf-79 h
 **Verified:** builds clean; one review (ring indexing, empty and one-frame windows, the boundary,
 the format string). Display only.
 
-## Patch 866 — "Refracting" glass is Source's refract_ps20b (hl2 plugin + client exe)
+## Patch 866 — "Refracting" glass is Source's Refract (hl2 plugin + client exe)
 
 **Problem (Lex, 20 Oct, hl2_refract 1):** surf_garden's fountain "looks like frozen water" (save 5;
 Momentum shows the statue behind rippling sheets) and surf_boreas's icicles "look too transparent"
@@ -30024,14 +31149,14 @@ the tint texture, `$envmap`, `$bluramount` and the normal's alpha. `$currentrend
 copy (glCopyTexImage2D) for every batch that sampled it, and bound nothing in a nested view.
 
 **Change:**
-- `vmt/refract` is refract_ps20b: warp = normal.xy x normal.a x `$refractamount` (default 2);
+- `vmt/refract` follows Valve's public shader: warp = normal.xy x normal.a x `$refractamount` (default 2);
   screen x `$refracttint` (x 2^(1/2.2) x tint texture, the 2x of linear light in gamma space);
   `$bluramount` 1 is Source's 4-tap blur; the `$envmap` term (tint, contrast, saturation) under
-  REFLECTCUBEMASK; alpha = normal.a, blended as refract_dx9_helper does (none with `$envmap`,
+  REFLECTCUBEMASK; alpha = normal.a, blended as Source does (none with `$envmap`,
   additive under `$additive` and fogged to black, `$alphatest` drops the blend unless `$alpha` is
   fractional). The tail's blend is cleared as in mode 0 (Patch 859).
 - `$normalmap` only (DX9 Refract's; `$dudvmap` is DX8's and loads unsigned): none means no warp. A
-  real `$basetexture` is sampled instead of the screen (refract_dx9_helper.cpp:240-247).
+  real `$basetexture` is sampled instead of the screen.
 - Refract's `env_cubemap` reflects whatever `hl2_envcubemap` says, both modes: on Refract the
   reflection is most of what makes the pane visible; r_reflectcube/r_envcubemap still gate it.
 - T_Gen_CurrentRender copies into the storage it has (glCopyTexSubImage2D; reallocated only when the
@@ -30150,11 +31275,11 @@ a parent.
 **Change (sv_entities.qc):** what cannot touch a player moves, and NO collision moves.
 - A `func_rotating` turns when non-solid (bit 64) or faceless (SV_RotButtonDrawn); a faceless SOLID
   one keeps its frozen hull and only its children see the turn. Source's ACCDCC ramps (fanfriction),
-  Start/Stop/Reverse/SetSpeed/StartForward/StartBackward and StopAtStartPos; speed starts at 0 and
-  START_ON spins it up after 0.2 s (bmodels.cpp:668, SUB_CallUseToggle).
+  Start/Stop/Reverse/SetSpeed/StartForward/StartBackward and StopAtStartPos; speed starts at 0 and a
+  brush that starts on spins up after 0.2 s.
 - A non-solid `func_movelinear` (bit 8) moves when every output it owns is Open/Close/SetPosition/
   SetSpeed aimed at itself and no frozen entity shares its name (surf_era's painting1_move pair
-  stays); it fires OnFullyOpen/OnFullyClosed as Source's MoveDone does.
+  stays); it fires OnFullyOpen/OnFullyClosed as Source does.
 - SOLID_NOT `prop_*` with a parentname follow a moving chain (Source's matrix convention); a chain
   that does not end at a mover is not placed.
 - Poses come from clocks (as SV_RotButtonPlace's), written at most 20 times a second from StartFrame;
@@ -30209,11 +31334,11 @@ none: of 1,074 packed Refract materials (1,926 maps, pakfiles only) 907 on 386 m
 normal map, so the material's own name went in as a texture (white), and 149 on 86 maps name a
 `$refracttinttexture`, drawn as an opaque picture. Mode 2 dithered the same missing texture.
 
-**Change:** mode 0 is refract_ps20b.fxc minus the warp, in a new `vmt/refractflat`:
+**Change:** mode 0 is our refraction without the warp, in a new `vmt/refractflat`:
 - a pass multiplying the screen by `$refracttint` times the tint texture (Source's 2x in linear light
   is 2^(1/2.2) here), drawn `GL_DST_COLOR GL_SRC_COLOR` at half the factor; without `$envmap` the
   normal map's alpha is the coverage, `$alphatest` discards and (unless `$alpha` is fractional) drops
-  that blend as BaseShader does, `$additive` is Source's add (1 + f*a in linear light), and a
+  that blend as in Source, `$additive` is Source's add (1 + f*a in linear light), and a
   `$bumptransform` TextureScroll scrolls the normal map;
 - an additive pass for the `$envmap` term in Source's tint -> contrast -> saturation order, emitted
   only where an env_cubemap reflects on any other class (`hl2_envcubemap`) and discarding outside
@@ -30789,15 +31914,14 @@ left open by Patches 799 and 802"). Census of 1,926 Momentum maps: brush entitie
 with a partial renderamt 1,386; with renderamt 0 87; mode 5 448; mode 10 585 (func_illusionary 97,
 func_button 83, func_physbox 64 ...), all drawn solid here except func_brush's.
 
-**Change:** SV_BrushRenderMode (sv_entities.qc), Source's RenderMode_t: 1, 2 and 4 fade by
-renderamt/255, 5 adds (EF_ADDITIVE), 10 and a zero renderamt hide (C_BaseEntity::ShouldDraw); 3 and
-6-9 are drawn as before. func_brush keeps P683's StartDisabled rule. Every other brush class gets it
-once the lump is built (SV_BrushRenderAll, StartFrame's first frame) and from the Alpha input; those
-classes own their EF_NODRAW (I/O, toggles), so the mode adds it and takes back only its own
-(`vbsp_rmhide`). The plugin's `vmt/lightmapped` and `vmt/unlit` multiply the output alpha by
-`e_colourident.a`, as Source's g_flAlpha2 (lightmappedgeneric_ps2_3_x.h:429); it is 1 on the world
-and on an opaque entity. Engine commits e1670ac29 and 45e4ddb65, tag patch-844; plugin
-fteplug_hl2_x64.dll sha256 2b60d9c3.
+**Change:** SV_BrushRenderMode (sv_entities.qc), Source's render modes: 1, 2 and 4 fade by
+renderamt/255, 5 adds (EF_ADDITIVE), 10 and a zero renderamt hide; 3 and 6-9 are drawn as before.
+func_brush keeps P683's StartDisabled rule. Every other brush class gets it once the lump is built
+(SV_BrushRenderAll, StartFrame's first frame) and from the Alpha input; those classes own their
+EF_NODRAW (I/O, toggles), so the mode adds it and takes back only its own (`vbsp_rmhide`). The
+plugin's `vmt/lightmapped` and `vmt/unlit` multiply the output alpha by `e_colourident.a`, as Source
+does; it is 1 on the world and on an opaque entity. Engine commits e1670ac29 and 45e4ddb65, tag
+patch-844; plugin fteplug_hl2_x64.dll sha256 2b60d9c3.
 
 **Verified:** conbridge, bhop_eazy spawn (-451 -254 65, yaw 0), r_blendsort 2 (Lex's): the control
 (installed plugin dd6dce96, qwprogs 45013167) draws the window glass solid blue; this build draws it
@@ -30809,7 +31933,7 @@ and now add, the black gone; surf_replicant's func_brush *317 (white, 150) was a
 now a glow the room shows through. Server lines: kz_bhop_beginner 25, surf_replicant 0 (its six are
 func_brush). One review round, two lenses, plus a re-check of the fixes: the window-pane and TurnOn
 cases above, and lightmapped under `$basealphaenvmapmask` (ENVFROMBASE) starting a faded entity's
-alpha from 1, the mask not being opacity (ps2_3_x.h:413-418).
+alpha from 1, the mask not being opacity.
 
 ## Patch 843 — a fire behind a translucent surface draws its flame under it (csprogs)
 
@@ -31780,8 +32904,8 @@ the player" (two Momentum screenshots), and "r_portalmaxviews 16 is much better!
 **Change.** FTESurf `src/client/cl_proximity.qc` (new). At map load the brush submodels' materials
 are read; an UnlitGeneric with `$alpha <- Subtract($var, P)`, `P <- PlayerProximity` (Source's
 Init rules: the vars must be declared) on a plain identity-alphaGen pass gets a deltalisten
-callback, which writes alpha = base - scale * |entity centre - player centre| every frame
-(proxyplayer.cpp:45-60). The pass takes it through RF_TRANSLUCENT -> BEF_FORCETRANSPARENT
+callback, which writes alpha = base - scale * |entity centre - player centre| every frame, which
+is Source's rule. The pass takes it through RF_TRANSLUCENT -> BEF_FORCETRANSPARENT
 (gl_backend.c:3054-3058). Measured from the player (feet + 31), a replay's or watched player's
 body, or a free camera. `vbsp_proximity` 0/1/2. r_portalmaxviews default 2 -> 16 (default.cfg,
 defaultuser.cfg; a saved 2 moves once, `portal_cfg_rev`). No native change.
@@ -31802,10 +32926,9 @@ trigger brush which is a smoke volume".
 
 **Change.** FTESurf `src/server/sv_entities.qc`: func_dustmotes, func_dustcloud,
 func_smokevolume, func_precipitation and color_correction_volume drop their model after setmodel;
-the precache stays for cl_emit.qc's probe. ShouldDraw is false for C_Func_Dust,
-C_BaseParticleEntity and C_ColorCorrectionVolume; precipitation is kRenderEnvironmental and
-always transparent, so RENDER_GROUP_OTHER. 112 in 34 maps had faces the plugin draws (a Strata
-v25 face's texinfo is an int at offset 16). No native change.
+the precache stays for cl_emit.qc's probe. Source never draws the brush of any of these. 112 in
+34 maps had faces the plugin draws (a Strata v25 face's texinfo is an int at offset 16). No
+native change.
 
 **Verified.** surf_voyager save 1: the tools/toolsfog block is drawn by the live build and gone in
 the new one; the map's smoke emitters still load. The two added classes were not seen on screen.
@@ -31856,16 +32979,15 @@ new genuine signed HTTPS journal join remain pending. Provenance is in FTESurf
 
 **Problem.** Lex: on surf ramps "you randomly stop", rarely. His lobby run on
 surf_colin_blaster_69000 (18 Oct, 0009194, pin 7) stopped dead at t 19.200 on its curved
-ramp: position unchanged for a tick, velocity exactly (0, 0, -6). `pm_verify` on the Pi and
-`pm_recsim` on Windows replay that file exactly, stop included. A diagnostic build
-(`pm_stopprobe`, never shipped) showed the tick: crossing the concave seam between two of
-the curve's brushes, 1.4 degrees apart, left the hull about 0.001 u from the new face
-(Source's both-ends-in-front early-out does not keep the 1/32 clearance on a shallow
-approach). At x ~ -20000 a float32 origin resolves 1/512, so the retrace parallel to that
-face dips into it and hits it at fraction 0. Since Patch 492 a fraction-0 trace is valid on
-fixrampbugs 2, so bumps 1-5 filed the same plane five times and the loop cleared the
-velocity. Momentum 0.8.7's IsValidMovementTrace refuses every fraction-0 trace and its ramp
-fix nudges the hull 0.2 off the face.
+ramp: position unchanged for a tick, velocity exactly (0, 0, -6). `pm_verify` on the Pi
+and `pm_recsim` on Windows replay that file exactly, stop included. A diagnostic build
+(`pm_stopprobe`, never shipped) showed the tick: crossing the concave seam between two
+of the curve's brushes, 1.4 degrees apart, left the hull about 0.001 u from the new face
+(on a shallow approach the usual 1/32 clearance is not kept). At x ~ -20000 a float32
+origin resolves 1/512, so the retrace parallel to that face dips into it and hits it at
+fraction 0. Since Patch 492 a fraction-0 trace is valid on fixrampbugs 2, so bumps 1-5
+filed the same plane five times and the loop cleared the velocity. Momentum 0.8.7 does
+not accept such a trace and moves the hull a little off the face.
 
 **Change.** `PMSrc_SamePlaneAgain` (engine/common/pm_source.c): at bump >= 1 in the air, a
 fraction-0 hit on a plane already clipped against since the last progress is refused like an
@@ -31897,7 +33019,7 @@ the crease's same-plane push is unreachable there. Brush faces only. `pm_dettest
 
 **Known.** An old client exe on a mover-8 lobby predicts the old stop and is corrected. Never
 roll the sweeper back below 813 (an older verifier REFUSEs pin 8). The rest of the audit
-(start-of-tick ground check, duck crop, CheckStuck, edge bevels) is in FTESurf BACKLOG.
+(start-of-tick ground check, duck crop, getting unstuck, edge bevels) is in FTESurf BACKLOG.
 
 ## Patch 812 — velocity past 4096 u/s is predicted: PEXT2_BIGVELOCITY is offered (client and server exe)
 
@@ -32086,16 +33208,16 @@ func_illusionary on surf_dragon is hidden where Momentum draws it.
   and 496 in the engine, so `sort` sits at 8672 against 8800 (measured with both builds' flags).
   Alpha-tested materials count as see-through (foliage gaps). An all-bits mask (WPhys_CheckWater,
   solidhere) and a renderer-less server never reach the draw-only tree.
-- cl_sprites.qc: glares trace SOLID|BODY|VISUAL, without WINDOW. VBSP gives translucent brushes
-  TRANSLUCENT|WINDOW (the dragon pane is 0x10000002) and MASK_OPAQUE leaves them out. The mask
-  rides on the passedict: the skipped occluder, or a tracer entity.
-- func_areaportalwindow (276 on 73 maps): the server hides the window's first target
-  (EF_NODRAW, as CFuncAreaPortalWindow::Activate does) and the client draws that brush with Source's
-  `RemapValClamped(eye distance to its box, FadeStartDist, FadeDist, TranslucencyLimit, 1)`.
-  Both sides take the first caseless match, and a non-brush first match draws nothing, as in
-  Source. The hide survives Alpha and Enable inputs (`vbsp_apwhide`; Source's InputAlpha leaves
-  EF_NODRAW alone), runs before the first frame's spawn outputs, and panes are not glare
-  occluders (Source draws them translucent). Windows join the stale-lump signature.
+- cl_sprites.qc: glares trace SOLID|BODY|VISUAL, without WINDOW. Translucent brushes are
+  compiled as TRANSLUCENT|WINDOW (the dragon pane is 0x10000002), and Source's test for opaque
+  things leaves them out. The mask rides on the passedict: the skipped occluder, or a tracer
+  entity.
+- func_areaportalwindow (276 on 73 maps): the server hides the window's first target (EF_NODRAW, as
+  Source does) and the client draws that brush with an alpha that goes from TranslucencyLimit at
+  FadeStartDist to 1 at FadeDist, by the eye's distance to its box. Both sides take the first
+  caseless match, and a non-brush first match draws nothing, as in Source. The hide survives Alpha
+  and Enable inputs (`vbsp_apwhide`), runs before the first frame's spawn outputs, and panes are not
+  glare occluders (Source draws them translucent). Windows join the stale-lump signature.
 
 **Verified:** this PC, one client per variant, control = the installs' live exe 8abba595, plugin
 de079afd and progs. jumble: 741 of 819 props in the draw-only tree (78 see-through declined), 86528
@@ -32391,7 +33513,7 @@ they whited out the room.
 **Change:**
 - tools/pcf.py `translate_rope`: a rope writes a 25-word `rope` index line -- spawn offset,
   gravity, life, rate, width, colour, the fade (start_alpha up to the particle's alpha, then
-  down to end_alpha: C_OP_FadeAndKill as read, closed source), image and blend from the .vmt.
+  down to end_alpha, as the operator's own values say), image and blend from the .vmt.
   Refused rather than drawn wrong: operators outside ROPE_OPS, a spawn box with spread, a
   timed emitter, a material that does not resolve. Width is 0.5 x radius, fitted to ONE
   Momentum screenshot (surf_boreas0000, core ~120 units of laser01).
@@ -32411,8 +33533,8 @@ lobbies with 89's deploy of QC main e3dfce05.
 
 **Problem:** Lex, 18 Oct: Momentum's surf_boreas end room has spinning floor symbols; ours
 were frozen, and solid. momentary_rot_button spawned as func_wall; Source makes it non-solid
-under SF_ROTBUTTON_NOTSOLID (buttons.h:16) and turns it on SetPosition. Census of 1,349
-maps: 131 on 17 maps, 115 non-solid on 16 (walls here), 60 looping themselves on 6.
+when its spawnflags say so and turns it on SetPosition. Census of 1,349 maps: 131 on 17
+maps, 115 non-solid on 16 (walls here), 60 looping themselves on 6.
 
 **Change (sv_entities.qc):**
 - Spawnflag 1 gives SOLID_NOT, model kept; a solid one stays a frozen func_wall and answers
@@ -32424,8 +33546,9 @@ maps: 131 on 17 maps, 115 non-solid on 16 (walls here), 60 looping themselves on
 - A child of a spinning yaw-axis button orbits it (surf_boreas's outer three).
 - A model with no faces or only tools/ faces does not turn: 77 prop carriers, whose props
   do not follow here, would only cost the lobbies packets.
-- SV_IODeliver: Source's classname fallback (cbase.cpp:944-958) for this class only; the
-  library's other classname targets (player_speedmod, player, ...) are BACKLOG.
+- SV_IODeliver: a target that is no entity's name is taken as a class name, as in
+  Source, for this class only; the library's other classname targets (player_speedmod,
+  player, ...) are BACKLOG.
 - Enable / Disable / Toggle are swallowed: they gate Use in Source.
 
 **Consequence, Lex's call (ship now, rule bump after):** the `pe` digest hashes solid
@@ -32548,8 +33671,8 @@ particles; ours has neither. They are child systems of `tendies_endparticle01`, 
 **Change (tools/pcf.py, tools/sourceassets.py, test_pcf_resources.py):** `material_look`
 resolves the .vmt (map pak first, then `--content`, default CS:S's cstrike_pak and
 hl2_misc) to its `$basetexture`, and writes `blend adda` for `$additive` or a Sprite in
-render mode 3/5/7/9 (sprite_dx9.cpp). `render_rope` systems are declined. A quoted
-`"[ 0.5 0.5 ]"` VMT value is a vector, not a `[$X]` conditional.
+render mode 3/5/7/9. `render_rope` systems are declined. A quoted `"[ 0.5 0.5 ]"` VMT
+value is a vector, not a `[$X]` conditional.
 
 **Verified:** 24 resource tests (two new). surf_boreas re-bake: 8 blocks change image
 and blend, two ropes declined, index otherwise identical; surf_tensor2's bake and index
@@ -32566,16 +33689,16 @@ its water lacks Momentum's blue fog (his surf_boreas0001.tga against surf_boreas
 - `tendies_smoke.vtf` is BGRA4444 (VTF format 19); img_vtf.c rejected all three 16-bit
   formats. Library: BGRA4444 5 files on 3 maps, BGR565 6 on 3, BGRA5551 none.
 - Loaded, the ribbons (displacements; `$additive $translucent $vertexalpha`) drew ONE
-  ONE, a saturated white column. Source adds with SRC_ALPHA when alpha is opacity
-  (BaseShader.cpp:632), and their painted alpha is 0-6 of 255.
+  ONE, a saturated white column. Source adds with SRC_ALPHA when alpha is opacity,
+  and their painted alpha is 0-6 of 255.
 - water01's blue is `srgb?$fogcolor {120 200 255}`. Every srgb? key read false, so the
   water fogged toward the plain `{255 255 255}`.
 
 **Change:**
 - img_vtf.c: the three formats are sized at 2 bytes a texel and each mip expanded to
-  BGRA8 (BGRX8 for 565), first-named channel in the low bits (imageformat.h:230-284).
-  Not uploaded as ARGB4444/1555/RGB565: Vulkan claims ARGB4444 and Sys_Errors creating
-  it, the software converters swap red and blue, nothing converts RGB565.
+  BGRA8 (BGRX8 for 565), first-named channel in the low bits. Not uploaded as
+  ARGB4444/1555/RGB565: Vulkan claims ARGB4444 and Sys_Errors creating it, the
+  software converters swap red and blue, nothing converts RGB565.
 - mat_vmt.c `VMT_AdditiveBlend`: SRC_ALPHA ONE for `$vertexalpha` (its value), 0 <
   `$alpha` < 1, or `$translucent` without alphatest/`$selfillum`/`$basealphaenvmapmask`;
   Sprite and SpriteCard always; the emissive pass stays ONE ONE (emissive.glsl writes
@@ -32584,11 +33707,10 @@ its water lacks Momentum's blue fog (his surf_boreas0001.tga against surf_boreas
 - gl_shader.c `Shader_Finish`: a pass 0 of SRC_ALPHA ONE auto-sorts additive as ONE ONE
   does, so those surfaces keep their bucket. Also moves quakers' `gfx/rain/streak` and
   `gfx/tracer` (effects.shader, no sort) from BLEND to ADDITIVE.
-- mat_vmt.c: `srgb?` is taken for `$fogcolor` only: water.cpp:331 converts it
-  gamma-to-linear and the sRGB write converts back, so it shows as written. It wins over
-  a plain `$fogcolor` in either order; an unreadable one is ignored. The other srgb? keys
-  (1,168 materials: `$alpha .375`, `$overbrightfactor .75`, `-dx10` tool textures)
-  compensate for linear-light blending, which FTE does not do, and stay false.
+- mat_vmt.c: `srgb?` is taken for `$fogcolor` only, which Source shows as written. It
+  wins over a plain `$fogcolor` in either order; an unreadable one is ignored. The other
+  srgb? keys (1,168 materials: `$alpha .375`, `$overbrightfactor .75`, `-dx10` tool
+  textures) compensate for linear-light blending, which FTE does not do, and stay false.
 
 **Verified:** build, no new warnings. surf_boreas, fixture basedir: the smoke texture
 loads and the ribbons draw `src_alpha one` at sort 12 (additive; 11 before the sort
@@ -32874,28 +33996,28 @@ spawn a purple checker room; the missing-texture checker "blown up" on big textu
 surf_devil's ramps (one too yellow, one too dark) are only partly fixed.
 
 **Causes and fixes** (all in the hl2 plugin unless named):
-- **Leaf ambient index wrap.** `dleafambientindex_t::firstAmbientSample` is an unsigned
-  short and VRAD stores the running sample count in it (`leaf_ambient_lighting.cpp:672`),
-  so past 65535 samples every later leaf read another leaf's cubes. `VBSP_LoadLeafLight`
-  rebuilds the start from the running total on a lump that can wrap (over 65536 points)
-  and whose counts sum to its size, and drops a range past the lump's end (read
-  unchecked before). Library, 1926 maps: 457 lumps (309 LDR, 148 HDR) wrap, 1,575,459
-  leaves rebuilt, none disagreeing, none out of range. surf_me 3308 of 7893 lit leaves,
-  surf_devil 8580 of 13982, surf_666 6446 of 11505. This is the pillars.
+- **Leaf ambient index wrap.** The number of a leaf's first sample is stored in 16 bits,
+  and the map's compiler writes the running count into it, so past 65535 samples every
+  later leaf read another leaf's cubes. `VBSP_LoadLeafLight` rebuilds the start from the
+  running total on a lump that can wrap (over 65536 points) and whose counts sum to its
+  size, and drops a range past the lump's end (read unchecked before). Library, 1926
+  maps: 457 lumps (309 LDR, 148 HDR) wrap, 1,575,459 leaves rebuilt, none disagreeing,
+  none out of range. surf_me 3308 of 7893 lit leaves, surf_devil 8580 of 13982, surf_666
+  6446 of 11505. This is the pillars.
 - **Leaf ambient blend.** The cube at a point is the inverse-square-distance average of
-  the leaf's samples, 1/(d²+1) in world units: VRAD's `Mod_LeafAmbientColorAtPos`, which
-  its `CompressAmbientSampleList` drops samples against. It was the nearest sample.
-  `hl2_lt_blend 0` restores that, live.
+  the leaf's samples, 1/(d²+1) in world units: VRAD's own rule, by which it also decides
+  what samples to leave out. It was the nearest sample. `hl2_lt_blend 0` restores that,
+  live.
 - **Model light point.** A static prop with no usable lighting origin is lit from the
-  model's `$illumposition` through its transform (Source's `R_ComputeLightingOrigin`;
-  studiomdl defaults it to the hull centre), not from its origin. ramp10's origin is its
-  bottom corner, its illumposition 1000 units up the ramp. `hl2_lt_illumpos 0` restores
-  the origin, live. `galiasinfo_t` gains append-only `hasillum`/`illumposition`.
+  model's `$illumposition` through its transform (as in Source; studiomdl defaults it to
+  the hull centre), not from its origin. ramp10's origin is its bottom corner, its
+  illumposition 1000 units up the ramp. `hl2_lt_illumpos 0` restores the origin, live.
+  `galiasinfo_t` gains append-only `hasillum`/`illumposition`.
 - **Wireframe.** The `Wireframe` class and `$wireframe` draw as UnlitGeneric under `$color`
-  with a new material keyword `fte_wireframe` (gl_shader.c, `shader_s::wireframe`); the
-  GL backend submits that material's triangles as lines (`BE_SubmitMeshChain`), outside
-  the r_wireframe/gl_outline passes, with the current polygon offset. Source applies
-  `$wireframe` as line mode in every shader (`BaseShader.cpp:197`). surf_666's spawn is
+  with a new material keyword `fte_wireframe` (gl_shader.c, `shader_s::wireframe`); the GL
+  backend submits that material's triangles as lines (`BE_SubmitMeshChain`), outside the
+  r_wireframe/gl_outline passes, with the current polygon offset. Source applies
+  `$wireframe` as line mode in every shader. surf_666's spawn is
   `dev_nyro/blends/wire_white` on 8 displacements; about 30 maps draw such materials
   (surf_fortum/jaqen2/zae ramp layers and surf_polygon among them).
 - **Missing-checker grid.** A world face whose diffuse image will not load draws the
@@ -33338,13 +34460,13 @@ depth row, so 4 steps may cover more distance there (unmeasured).
 ## Patch 767 — Modulate multiplies as Source does, whatever `$additive` says (hl2 plugin)
 
 **Problem:** Lex, 17 Oct: surf_board_this's stage 1 sky drew flat yellow with
-streaks. Stage 1 sits inside model `*457`, six faces of
-`Modulate { $basetexture "lody/rainbow" $additive 1 $nocull 1 }`, a box that tints
-the sky behind it. The Modulate arm wrote DST_COLOR*SRC_COLOR for a plain Modulate
-and DST_COLOR*(1-SRC_ALPHA) under `$mod2x`, the reverse of `modulate_dx9.cpp`
-(DST_COLOR*ZERO; DST_COLOR*SRC_COLOR with `$mod2x`), and left `st->additive` set, so
-the tail's `progblendfunc add` replaced the pass blend (Patch 219 lets it reach a
-pass): the rainbow was added over the nebula instead of multiplying it.
+streaks. Stage 1 sits inside model `*457`, six faces of `Modulate { $basetexture
+"lody/rainbow" $additive 1 $nocull 1 }`, a box that tints the sky behind it. The
+Modulate arm wrote DST_COLOR*SRC_COLOR for a plain Modulate and
+DST_COLOR*(1-SRC_ALPHA) under `$mod2x`, the reverse of Source (DST_COLOR*ZERO;
+DST_COLOR*SRC_COLOR with `$mod2x`), and left `st->additive` set, so the tail's
+`progblendfunc add` replaced the pass blend (Patch 219 lets it reach a pass): the
+rainbow was added over the nebula instead of multiplying it.
 
 **Change:** the arm writes Source's two blends and clears `st->additive` and
 `st->alphaval`, which Source's Modulate never blends by (the tail re-derived
@@ -33361,8 +34483,8 @@ Modulate materials in 12 maps move (16 `$additive`, 10 `$mod2x`; board_this,
 surf_era and surf_pride's lody set; six maps' combine_binocoverlay; df_upvno's six
 glass panes go from 2x to Source's 1x).
 
-One review (translation against modulate_dx9.cpp and the tail); its `$alpha` and
-`$mod2x 0` findings are the second commit.
+One review (the blend against Valve's public code, and the tail); its `$alpha`
+and `$mod2x 0` findings are the second commit.
 
 **Limits:** still unlike Source: `$writez` is ignored, `$color`/`$color2` are not
 applied, transparent texels are not faded to grey, and DecalModulate's `$mod2x`
@@ -33470,22 +34592,22 @@ its copy until the map reloads.
 ## Patch 764 — mover 7: a static prop's collision hull is traced as its convex pieces
 
 **Problem:** Lex, 18 Oct: on curved prop ramps the game throws the rider off where
-Momentum and CS:S ride smoothly, hands off (surf_leidenfrost save 4, surf_surreal
-save 3). `pm_dispprobe 3` named both stops: the rider slid on the prop's top faces
+Momentum and CS:S ride smoothly, hands off (surf_leidenfrost save 4, surf_surreal save
+3). `pm_dispprobe 3` named both stops: the rider slid on the prop's top faces
 (`convex_ramp_detailed.mdl`, `ramp10_1.mdl`), then was clipped by an edge-cross-axis
 bevel of a VERTICAL triangle, (0 -0.787 0.617) against the face's (0.330 -0.676 0.659)
 on leidenfrost, (0 0.845 0.534) against (0.508 0.555 0.658) on surreal, about 25
-degrees off the surface. A `.phy` hull is a set of convex IVP ledges, and the walls
-BETWEEN two ledges are faces of both. A solid static prop has collided through its
-model's BIH, built from those triangles, each a prism with four units of solid behind
-it (`BIH_ClipToTriangle`), so the inner walls are thin slabs standing at every seam.
-Offline over the two hulls (FTESurf `tools/census/physeams.py`, the same walk as
+degrees off the surface. A `.phy` hull is a set of convex pieces ("ledges"), and the
+walls BETWEEN two ledges are faces of both. A solid static prop has collided through
+its model's BIH, built from those triangles, each a prism with four units of solid
+behind it (`BIH_ClipToTriangle`), so the inner walls are thin slabs standing at every
+seam. Offline over the two hulls (FTESurf `tools/census/physeams.py`, the same walk as
 `mod_phy.c`): 32 ledges and 168 wall faces on leidenfrost's, 88 and 124 on surreal's,
 every ledge convex; each wall meets its ledge's top a fraction of a degree short of
 square (89.62 and 89.06 degrees), so its slab's far edge stands up to 0.027 and 0.066
 above the ramp, the second over the 1/32 a rider rides at, at all 124 of surreal's
-seams. Source sweeps each ledge as one convex solid, which no box outside it can
-meet at an inner wall.
+seams. A box outside a ledge that is taken as one convex solid, as in Source, never
+meets an inner wall.
 
 **Change:** `mod_phy.c` records where each ledge's triangles start and exports
 `Mod_PHY_ConvexPieces` (the model load's parse and bounds check, kept per ledge). At
@@ -33611,7 +34733,7 @@ Without the argument nothing changes.
 **Mover 6 (`PMSRC_VERSION` 6):** `PM_PortalCSG`'s linked branch clips a trace that
 starts with the hull embedded in the wall behind an exit to the carve region's
 boundary. Its plane 0 is the hull clearing the door into the room in front; the
-clip reported it as a wall facing back and `ClipVelocity` zeroed the forward
+clip reported it as a wall facing back and the velocity clip zeroed the forward
 speed. A bhop tick (10-15 units) can start that deep: 8 of 20 crossings of the hub
 door stopped dead at 700-1000 u/s with autohop, on movers 4 and 5 alike. P756's
 review had recorded it as pre-existing and unseen, from walking speed (3.4 units a
@@ -36381,12 +37503,12 @@ Rebuilds: engine (`make m-rel`) + hl2 plugin (`make plugins-rel NATIVE_PLUGINS=h
   file-scope `static texnums_t r_nulltexnums;` (zeroed) and `… = X->defaulttextures ? X->defaulttextures : &r_nulltexnums;`
   at all 3 sites — `TEXLOADED()` on zeroed texids is false, so the prop draws untextured for a frame instead of faulting.
 - **Source model brightness "all over the place"** (`mod_vbsp.c` `VBSP_LightPointValues`): the per-leaf ambient-cube is
-  decoded correctly (`ColorRGBExp32`, exponent applied) but for HDR leaf-ambient it's *unbounded linear*, and it was
-  pushed through `M_LinearToSRGB(x, mag=1)*256` with no exposure → bright leaves blew past 255 (white), dark stayed tiny
-  → 20× spread straddling the clamp. FIX: cvar defaults `hl2_lt_srgb_mag 1→0` (disable the sRGB curve) and `hl2_lt_scale
-  256→160` (decoded-linear × 160 stays in 0..255); both runtime-tunable. Also fixed a directional bug at
-  mod_vbsp.c:4041/4044 (`res_dir[0]` used for all 3 axes → leaned every prop's shading toward +X; now `res_dir[j]`).
-  (If bright leaves still clamp, the follow-up is a Reinhard cap before the scale; not applied yet.)
+  decoded correctly (exponent applied) but for HDR leaf-ambient it's *unbounded linear*, and it was pushed through
+  `M_LinearToSRGB(x, mag=1)*256` with no exposure → bright leaves blew past 255 (white), dark stayed tiny → 20× spread
+  straddling the clamp. FIX: cvar defaults `hl2_lt_srgb_mag 1→0` (disable the sRGB curve) and `hl2_lt_scale 256→160`
+  (decoded-linear × 160 stays in 0..255); both runtime-tunable. Also fixed a directional bug at mod_vbsp.c:4041/4044
+  (`res_dir[0]` used for all 3 axes → leaned every prop's shading toward +X; now `res_dir[j]`). (If bright leaves still
+  clamp, the follow-up is a Reinhard cap before the scale; not applied yet.)
 - **VMT proxy/field spam**: (1) the `else` that warns "Unknown block" became `else if (st)` — only the material TOP level
   warns; nested sub-blocks recurse with `st==NULL`, so every proxy entry inside `Proxies`
   (GaussianNoise/PlayerProximity/Add/Subtract/Sine/Clamp/…) is now silent. (2) extended `VMT_IsKnownIgnoredField` with the
@@ -36438,11 +37560,10 @@ Rebuilds: engine (`make m-rel`) + hl2 plugin (`make plugins-rel NATIVE_PLUGINS=h
 
 Supersedes the P17 stop-gap (skip the HDR face, show the LDR `$basetexture`) and closes P19's "Still pending"
 R8G8B8E8 item. HL2 campaign sky `.vmt`s ship a compressed-HDR face the 8-bit LDR `$basetexture` can't match → the
-sky gradient bands. The real Source format (verified against the SDK shader — NOT the power-of-2 "shared exponent"
-the Valve wiki implies; see [[source-hdr-compressed-sky-decode]]) is **RGBS**: a plain `BGRA8888` VTF where
-**alpha is a per-pixel LINEAR scale**, decoded `linear.rgb = srgb_to_linear(rgb/255) * (alpha/255) * 8`
-(`sky_hdr_compressed_rgbs_ps2x.fxc`: `result.rgb = rgb*alpha; result *= InputScale`, with `InputScale = 8*$color`
-and an sRGB read on rgb). Decoding to float kills banding — the alpha scale carries sub-8-bit gradient precision.
+sky gradient bands. The real format (it follows Valve's public shader — NOT the power-of-2 "shared exponent" the
+Valve wiki implies; see [[source-hdr-compressed-sky-decode]]) is **RGBS**: a plain `BGRA8888` VTF where **alpha is
+a per-pixel LINEAR scale**, decoded `linear.rgb = srgb_to_linear(rgb/255) * (alpha/255) * 8`. Decoding to float
+kills banding — the alpha scale carries sub-8-bit gradient precision.
 
 Threaded through the existing `$`-prefix texture-name mechanism (same plumbing as `$cube:`/`$rt:`/`$linear:`):
 
@@ -36461,7 +37582,7 @@ Threaded through the existing `$`-prefix texture-name mechanism (same plumbing a
   The engine transcodes RGBA32F → RGBA16F/byte on upload (the plugin has no FloatToHalf, so it can't emit RGBA16F
   directly). The original BGRA8 bytes are freed via the existing `mips->extrafree`.
 
-Caveats: `$color` tint ignored (defaults to white); the multi-exposure `sky_hdr_compressed_ps2x` variant (3 textures
+Caveats: `$color` tint ignored (defaults to white); the multi-exposure variant (3 textures
 @ 0.25/2/16) is NOT handled — only the single-VTF RGBS path. If the sky reads too dark/bright, the knob is the `*8`
 InputScale or the sRGB linearization in `img_vtf.c`.
 
@@ -40184,33 +41305,29 @@ has been exercised on hardware.** Both need a physical test.
 
 **Why.** FTESurf (`C:\FTESurf`) is a surf training tool: it plays Source-engine surf maps and has to
 reproduce CS:S movement exactly, because a trainer whose physics differ from the game being trained
-for is worse than no trainer. FTE's `pmove.c` is the same *shape* as Valve's `CGameMovement` but
-differs in about a dozen load-bearing places, and every one of them ruins surfing specifically:
+for is worse than no trainer. FTE's `pmove.c` is QuakeWorld's movement; it differs from that in
+about a dozen load-bearing places, and every one of them ruins surfing specifically:
 
-* `PM_ClipVelocity` (`pmove.c:74`) has only the backoff pass. Source follows it with
-  `adjust = DotProduct(out, normal); if (adjust < 0) out -= normal*adjust;`. Without that, float
-  error leaves a residual component pointing **into** the plane at overbounce 1.0; on a ramp it is
-  re-clipped every tick and the player sticks instead of sliding. That one line is the difference
-  between surfing working and not.
-* `PM_SlideMove` (`pmove.c:339`) zeroes velocity whenever
-  `DotProduct(velocity, primal_velocity) <= 0`. Source has no such bail on the airborne
-  first-impact branch — it uses `allFraction` instead — and QW's version kills momentum in ramp
-  corners.
+* `PM_ClipVelocity` (`pmove.c:74`) leaves a small part of the speed pointing **into** the plane
+  (float error). On a ramp that is clipped again every tick and the player sticks instead of
+  sliding. Taking that remainder out is the difference between surfing working and not.
+* `PM_SlideMove` (`pmove.c:339`) stops the player dead when a second plane turns the speed
+  back, which kills momentum in ramp corners.
 * `PM_AirMove:854` passes `movevars.accelerate` to `PM_AirAccelerate`, so **`sv_airaccelerate` is
   dead code** in the QW path.
 * Gravity is applied in one step, not split either side of the move, so jump height varies with
   tick rate.
 * There is no `surfaceFriction`, no per-axis `sv_maxvelocity`, and no duck at all
-  (`PM_CheckDuck` does not exist anywhere in FTE).
+  (nowhere in FTE).
 * Player physics runs per usercmd with `frametime = cmd.msec/1000` (`sv_user.c:7512`), so the
   simulation step is whatever the client's framerate produced. Air acceleration adds
   `airaccel * wishspeed * dt` against a fixed 30 u/s budget, so **the speed a ramp gives you
   depends on your framerate.**
 
 **Approach — a separate module, not a mutation of `pmove.c`.** This tree is shared with
-`quakers`/nettest at `C:\FTEQuake`. Patching QuakeWorld's pmove into Source's shape would have put
-every one of those differences into that game too. Instead `pm_source.c` is self-contained and
-selected by one branch at the top of `PM_PlayerMove`:
+`quakers`/nettest at `C:\FTEQuake`. Changing QuakeWorld's pmove would have put every one of those
+differences into that game too. Instead `pm_source.c` is self-contained and selected by one branch
+at the top of `PM_PlayerMove`:
 
 ```c
 if (movevars.physicsmode == PHYSMODE_SOURCE)
@@ -40226,29 +41343,21 @@ portals, `physent_t.scale` (Patch 57) and the convex-hull prop collision (Patche
 working under Source physics for free. `PM_AddTouchedEnt` lost its `static` so the new module can
 reuse the same touch list — `trigger_push`/`trigger_teleport` fire exactly as they did.
 
-**Ported from** `nettest/src/gamemovement_momentummod.cpp` (Momentum Mod's `CGameMovement`, 4190
-lines — the real thing), function by function, with the C++ line numbers left in the comments:
-`TryPlayerMove` (2582), `ClipVelocity` (3159), `Friction` (1644), `Accelerate` (1833),
-`AirAccelerate` (1718), `WalkMove` (1906), `StepMove` (1549), `StayOnGround` (1870),
-`CategorizePosition` (3786), `Duck` (4316), `CheckJumpButton` (2376), `FullWalkMove` (2036),
-`CheckVelocity` (3060), `Start`/`FinishGravity` (1261/1702).
+**Ported from** Momentum Mod's public movement code, which contains Valve's, function by
+function.
 
 **Three things that look like bugs and are not — do not "fix" them.**
 
-1. **`AirAccelerate`'s asymmetry.** `addspeed` is computed against wishspeed *clamped to 30*, but
-   `accelspeed` uses the *unclamped* wishspeed (cpp:1733-1747). So the amount you may add along
-   wishdir is tiny while the rate at which you may add it is large — which is precisely why
-   air-strafing gains speed without bound: your velocity's projection onto a perpendicular wishdir
-   is ~0, so the full 30 is available no matter how fast you are already going.
-2. **`FinishGravity` is called twice on the jump tick.** Once inside `CheckJumpButton` (cpp:2520)
-   and again at the end of `FullWalkMove` (cpp:2133). Takeoff velocity is therefore
-   `268.328 - 3 * (0.5 * 800 * 0.015)` = **250.328**, not the impulse. Verified by `pm_selftest`.
-3. **The jump impulse is `+=` when standing but `=` when ducked** (cpp:2474-2487). Adding is what
-   lets you keep upward velocity coming off a ramp.
+1. **Air acceleration's asymmetry.** How much you may add along the wish direction is small
+   (`pm_maxairspeed`, 30), but how fast you may add it is not, which is why air-strafing gains
+   speed without bound: the full 30 is available sideways no matter how fast you are already
+   going.
+2. **A jump tick has more gravity than another tick.** Takeoff velocity is **250.328**, not the
+   impulse of 268.328. Verified by `pm_selftest`.
+3. **Coming off a ramp, a standing jump keeps your upward speed; a ducked one does not.**
 
-Source's duck-jump machinery (`m_flJumpTime` / `bInDuckJump`) is gated on
-`gpGlobals->maxClients == 1` at cpp:2530 — it only ever runs in single-player HL2 — so in a CS:S
-build that whole branch is dead and is not ported. `PMSrc_Duck` implements what is left.
+Source's duck-jump only ever acts in single-player HL2, so it is not ported. `PMSrc_Duck`
+implements what is left.
 
 **Tick rate.** `pm_ticrate 0.015` — 66.666… Hz. That value and not 64 for a concrete reason:
 0.015 s is **15 ms exactly**, and `usercmd_t.msec` is an integer number of milliseconds, so the step
@@ -40288,7 +41397,7 @@ byte-identical values — each falls back to the same default the server uses, *
 | `pm_physicsmode` | `0` | 1 = Source. **Leave at 0 for every other game on this engine.** |
 | `pm_ticrate` | `0.015` | 66.666… Hz; match `cl_netfps` |
 | `pm_jumpvelocity` | `268.3281572999747` | `sqrt(2*800*45)`, apex 45u. CS:GO's `sv_jump_impulse` is 301.993 (57u) — a different game |
-| `pm_maxairspeed` | `30` | `GetAirSpeedCap()`. The entire air-strafe budget |
+| `pm_maxairspeed` | `30` | The entire air-strafe budget |
 | `pm_standablenormal` | `0.7` | normal.z below this leaves you airborne and sliding — this one number is the whole of surfing |
 | `pm_maxvelocity` | `3500` | clamped **per axis**, as Source does, so diagonal speed can exceed it |
 | `pm_standheight` / `pm_duckheight` | `72` / `54` | the 18 difference is the crouch-jump: 45+18 = 63 |
@@ -40298,7 +41407,7 @@ byte-identical values — each falls back to the same default the server uses, *
 `sv_airaccelerate` finally means something (150 for surf; stock CS:S is 10). QW's dead-code bug at
 `pmove.c:854` is deliberately left alone.
 
-Duck input is `cmd.buttons` bit 3 (value 8, Source's `IN_DUCK`), which FTE fills from `+button4`
+Duck input is `cmd.buttons` bit 3 (value 8), which FTE fills from `+button4`
 (`cl_input.c:1267`). It is **not** `upmove` — that axis is for swimming and `pm_source` does not
 read it for ducking.
 
@@ -40343,9 +41452,9 @@ duck and crouch-jump, and prediction smoothness under latency. All five need som
 
 **Files:** `engine/client/cl_input.c` · `engine/client/menu.c`
 
-**Why.** Patch 125 put Source's `IN_DUCK` on usercmd button bit 3, which FTE only reached through
-`+button4`. FTESurf's config therefore read `bind CTRL +button4`, which is both opaque and wrong
-next to the game it reproduces — in Counter-Strike: Source the bind is literally `+duck`.
+**Why.** Patch 125 put duck on usercmd button bit 3, which FTE only reached through `+button4`.
+FTESurf's config therefore read `bind CTRL +button4`, which is both opaque and wrong next to the
+game it reproduces — in Counter-Strike: Source the bind is literally `+duck`.
 
 **Why not an alias.** `alias +duck "+button4"` looks like it should work, and it half does: the
 key-release machinery is purely textual and does prepend the `-` (`keys.c:3548-3559`), so both
@@ -40447,6 +41556,8 @@ headlessly.
 
 ## Patch 128 — CS:S stamina  *(APPLIED — `m-rel` + `sv-rel`; pmove.h/protocol.h changed, `-Full` required)*
 
+*Replaced by Patch 3034: the calculation below is not what CS:S does.*
+
 **Files:** `engine/common/pm_source.c` · `engine/common/pmove.h` · `engine/common/protocol.h`
 · `engine/server/sv_phys.c` · `engine/server/sv_main.c` · `engine/client/cl_main.c`
 
@@ -40454,15 +41565,14 @@ headlessly.
 that's not there."
 
 **The cause is not friction.** `sv_friction 4` / `sv_stopspeed 75` were already CS:S's numbers and
-`PMSrc_Friction` already matched `CGameMovement::Friction` line for line. What was missing is a
-separate system: `CCSGameMovement`'s **stamina**, which the reference sources this port was built
-from do not contain. `nettest/src/gamemovement_momentummod.cpp` is *Momentum Mod's* movement, and
-Momentum deliberately strips stamina because it ruins their bhop; `movementmath/` models a
-CS2-flavoured version that is `enabled: false` by default. Both authorities agreed by omission, and
-both are wrong for a tool whose whole point is reproducing CS:S.
+`PMSrc_Friction` already did the same. What was missing is a separate system, CS:S's **stamina**,
+which the code this port was built from does not contain: that is *Momentum Mod's* movement, and
+Momentum has no stamina because it ruins their bhop; `movementmath/` models a CS2-flavoured version
+that is `enabled: false` by default. Both authorities agreed by omission, and both are wrong for a
+tool whose whole point is reproducing CS:S.
 
-**What it does.** `m_flStamina` is a pool held in MILLISECONDS that drains at real time
-(`ReduceTimers`). Jumping and landing REFILL it — a full pool is the penalised state:
+**What it does.** Stamina is a pool held in MILLISECONDS that drains at real time.
+Jumping and landing REFILL it — a full pool is the penalised state:
 
 ```
 ratio = (100 - (stamina_ms/1000) * recoveryrate) / 100
@@ -40470,22 +41580,20 @@ jump:  stamina = (25/19)*1000 = 1315.8 ms  ->  ratio 0.75, gone in 1.32 s
 land:  stamina = (20/19)*1000 = 1052.6 ms  ->  ratio 0.80, gone in 1.05 s
 ```
 
-and the ratio scales exactly two things: the jump impulse (`CheckJumpButton`, read BEFORE that
-jump's own cost is charged, so a first jump from rest is always full height) and `m_flMaxSpeed`
-(`CCSGameMovement::PlayerMove`, before `BaseClass::PlayerMove`).
+and the ratio scales exactly two things: the jump impulse (before that jump's own cost is
+charged, so a first jump from rest is always full height) and the player's top speed.
 
 Scaling maxspeed rather than velocity is why the absence reads as "friction feels wrong". It does
 not slow you down; it lowers the speed ground friction is pulling you *toward*. Land at 400 and you
 bleed to ~200 instead of ~250, then climb back over the next second.
 
-**It does not touch surfing.** `AirAccelerate`'s `addspeed` is measured against the 30 u/s air cap,
-and `accelspeed = airaccel * wishspeed * dt` is 562 at the default tuning — still two orders above
-30 even at ratio 0.75. That asymmetry is precisely why CS:S can afford this at all.
+**It does not touch surfing.** In the air only `pm_maxairspeed` (30 u/s) limits what a strafe adds,
+and the push behind it stays far above that even at ratio 0.75. That is why CS:S can afford this at
+all.
 
 **Landing site.** Charged in `PMSrc_FullWalkMove` on a false→true `onground` transition rather than
-inside `CategorizePosition`, which runs several times per tick (once per `FinishDuck`) and would
-charge repeatedly. The penalty therefore bites from the NEXT tick — which is also the order Source
-reads `m_flMaxSpeed` in.
+inside the ground check, which runs several times per tick and would charge repeatedly. The penalty
+therefore bites from the NEXT tick.
 
 `pmove.stamina` is PREDICTED and is in `pmsourcestate_t` alongside the duck fields. A client
 replaying a move without it would rubber-band on every landing.
@@ -40500,17 +41608,16 @@ penalty. 36/36 pass.
 
 ---
 
-## Patch 129 — the duck eye slide (SetDuckedEyeOffset)  *(APPLIED — same build as 128)*
+## Patch 129 — the duck eye slide *(APPLIED — same build as 128)*
 
 **Files:** `engine/common/pm_source.c` · `engine/common/pmove.h` · `engine/server/sv_user.c`
 · `engine/server/sv_phys.c` · `engine/server/sv_main.c` · `engine/client/cl_main.c`
 
 **Why the engine and not QC.** In Source the hull SNAPS at the end of a crouch but the eye SLIDES
-for the whole of it, on a `SimpleSpline` (smoothstep) over `TIME_TO_DUCK` 0.4 s going down and
-`TIME_TO_UNDUCK` 0.2 s coming up. QC cannot reproduce that curve: `PMF_DUCKED` only flips once the
-transition has already FINISHED, so anything driven from it can only ever be the snap
-`PlayerPostThink` was already doing. The fraction lives in pmove's carried duck state and nothing
-outside pmove can reconstruct it.
+for the whole of it, on a smooth curve over 0.4 s going down and 0.2 s coming up. QC cannot
+reproduce that curve: `PMF_DUCKED` only flips once the transition has already FINISHED, so
+anything driven from it can only ever be the snap `PlayerPostThink` was already doing. The
+fraction lives in pmove's carried duck state and nothing outside pmove can reconstruct it.
 
 So `pmove.viewheight` is computed here and `sv_user.c` writes it to `sv_player->v->view_ofs[2]`
 right beside the `PMF_DUCKED` write, gated on `physicsmode == PHYSMODE_SOURCE`.
@@ -40518,19 +41625,17 @@ right beside the `PMF_DUCKED` write, gated on `physicsmode == PHYSMODE_SOURCE`.
 and `Z_EXT_VIEWHEIGHT` is in `SERVER_SUPPORTED_Z_EXTENSIONS` whenever `QUAKESTATS` is defined
 (`protocol.h:175`), so the whole curve survives to `pv->viewheight` and `view.c:1684`.
 
-**DERIVED, not written at the four Source call sites.** This is the part that matters. Source calls
-`SetDuckedEyeOffset` from inside `Duck()`. Doing the same here breaks at high framerates: this
-module runs a FIXED 66 Hz tick and carries the remainder, so at 300 fps most usercmds run ZERO
-ticks — and on those the eye keeps whatever the last command left, or whatever the entry seed
-wrote. Visible jitter for the whole 0.4 s. `PMSrc_DuckFraction` instead computes it as a pure
-function of the carried state, once per move, after the tick loop.
+**DERIVED, not written where the crouch changes.** This is the part that matters. Setting it there
+breaks at high framerates: this module runs a FIXED 66 Hz tick and carries the remainder, so at 300
+fps most usercmds run ZERO ticks — and on those the eye keeps whatever the last command left, or
+whatever the entry seed wrote. Visible jitter for the whole 0.4 s. `PMSrc_DuckFraction` instead
+computes it as a pure function of the carried state, once per move, after the tick loop.
 
 The three-state read needs `oldbuttons`, not just `ducked`: releasing crouch PART WAY DOWN leaves
-`ducking=true, ducked=false` while running the UNDUCK timeline (`Duck()` inverts the remaining time
+`ducking=true, ducked=false` while running the UNDUCK timeline (the remaining time is turned round
 for exactly that case), so `ducked` alone cannot tell a duck-in from a duck-out.
 
-Source's `fMore = duckHullMin.z - standHullMin.z` term is dropped rather than carried as a constant
-zero: in the Source player convention both mins.z are 0.
+Both hulls start at the feet, so nothing is added for their lower ends.
 
 Mid-air ducking still snaps, and that is invisible — the origin rises by the same 18 units the eye
 offset drops, so the absolute eye position does not move.
@@ -40538,7 +41643,7 @@ offset drops, so the absolute eye position does not move.
 Cvars `pm_viewheight` (64) / `pm_duckviewheight` (46), `CVAR_SERVERINFO`. Inert at
 `pm_physicsmode 0`. `sv_player.qc`'s `PlayerPostThink` no longer writes `view_ofs`.
 
-**Testing.** `pm_selftest` checks `SimpleSpline` at 0/0.25/0.5/1 and the eye at standing, ducked,
+**Testing.** `pm_selftest` checks the curve at 0/0.25/0.5/1 and the eye at standing, ducked,
 mid-duck (0.2 s of 0.4 s → 55) and mid-unduck (0.1 s of 0.2 s → 55).
 
 ---
@@ -40567,9 +41672,8 @@ So it is opt-in: `in_speedbutton` (CVAR_ARCHIVE, default **0**). At 0 the `GATHE
 every other game on this tree sees exactly the byte it saw before. FTESurf's `cfg/default.cfg` sets
 it to 1. `BUTTON_SPEED` (128) is read only by `PMSrc_NoClipMove`.
 
-Note `MOVETYPE_NOCLIP` maps to `PM_SPECTATOR` (`sv_user.c:7343`), which `PMSrc_Tick`'s
-CheckParameters deliberately does not clamp — so the move values arrive unscaled and normalising
-them is safe.
+Note `MOVETYPE_NOCLIP` maps to `PM_SPECTATOR` (`sv_user.c:7343`), which `PMSrc_Tick`
+deliberately does not clamp — so the move values arrive unscaled and normalising them is safe.
 
 ---
 
@@ -40621,9 +41725,9 @@ measurement:
     dot  = |v.n| / |v|          sinA = sqrt(1 - dot^2)
     loss = |v| * (1 - sinA)     kept = sinA * 100
 
-because `ClipVelocity` at overbounce 1 is an orthogonal projection and removes exactly `(v.n)n`.
-`pm_selftest` checks that identity in the real function at three angles — head-on into 45 degrees
-keeps 707.107 of 1000, parallel keeps all 1000, dead-on into a wall keeps none.
+because our velocity clip at overbounce 1 is an orthogonal projection and removes exactly
+`(v.n)n`. `pm_selftest` checks that identity in the real function at three angles — head-on into
+45 degrees keeps 707.107 of 1000, parallel keeps all 1000, dead-on into a wall keeps none.
 
 The alternative, `|v_before| - |v_after|`, does not work and it is worth recording why: wrlines
 shipped exactly that, measured it over 27,508 boards, and removed it, because a surfer's per-tick
@@ -40892,12 +41996,11 @@ the map's lighting; that was only possible because of Patch 152 below.
 
 `engine/common/pm_source.c`, `PMSrc_CheckJumpButton`.
 
-Source assigns rather than adds when **`m_bDucking || FL_DUCKING`** (cpp:2472) — the duck
-*transition* counts, not only the finished duck. We tested `pmove.ducked` alone, which is
-`FL_DUCKING`, and ignored `pmove.ducking`.
+A jump that is pressed during a crouch, also while the crouch is still going down, should
+set the jump speed and not add it. We tested `pmove.ducked` alone, the finished crouch,
+and ignored `pmove.ducking`.
 
-The tick charges gravity in three half-steps (StartGravity, FinishGravity inside CheckJumpButton,
-FinishGravity at the end of FullWalkMove), so at 800/66.67Hz `velocity[2]` is -6 on arrival:
+At 800/66.67Hz `velocity[2]` is -6 when the jump comes:
 
 | | takeoff | apex |
 |---|---|---|
@@ -40916,9 +42019,8 @@ ground duck takes 0.4 s and that window is where most crouch-jumps are actually 
 case Source rewards was the one case we penalised. Three new `pm_selftest` cases pin both takeoff
 velocities and the gain; they fail on the code before this patch.
 
-*Also confirmed, not assumed:* `flMul = 268.3281572999747f` appears literally in the reference
-`CGameMovement` for every non-HL2 build, so our jump velocity was already right. CS:GO's 301.993
-is a different game.
+*Also confirmed, not assumed:* 268.328 is the jump velocity of the Source games other than HL2 and
+CS:GO, so ours was already right. CS:GO's 301.993 is a different game.
 
 ## Patch 150 — the engine warning about its own generated text
 
@@ -40985,17 +42087,16 @@ if (hdridx && hdrvals)  lump_idx = hdridx, lump_vals = hdrvals;
 ```
 
 VRAD writes a full-size HDR ambient lump on an LDR-only compile and fills it with zeros. Measured
-on surf_666 (`LIGHTING_HDR` is 0 bytes): `LEAF_AMBIENT_LIGHTING_HDR` = 24,951 entries, **all
-zero**; `LEAF_AMBIENT_LIGHTING` = 132,972 entries, mean **R/B 1.80** — the map's real warm tone,
-which its world lightmap independently measures at 1.88. Now chosen by content and by the same
-question `VBSP_LoadFaces` asks, so the ambient cube and the lightmaps always agree.
+on surf_666 (`LIGHTING_HDR` is 0 bytes): the HDR ambient lump has 24,951 entries, **all zero**;
+the LDR one has 132,972 entries, mean **R/B 1.80** — the map's real warm tone, which its world
+lightmap independently measures at 1.88. Now chosen by content and by the same question
+`VBSP_LoadFaces` asks, so the ambient cube and the lightmaps always agree.
 
-**2. Every prop was lit at the origin of the coordinate system.** `LightingOrigin` is only written
-when the prop carries `STATIC_PROP_USE_LIGHTING_ORIGIN` (0x02) — the flags byte this code parsed
-and discarded (`/*ent->flags = *prop*/`). Without it Source lights the prop at its own origin.
-surf_666: **653 props, zero with the flag set.** So `VBSP_PointLeafnum` was asked about (0,0,0),
-which is nowhere near the map, and returned leaf 0 — the solid leaf, which carries no ambient — for
-all 653.
+**2. Every prop was lit at the origin of the coordinate system.** A prop's lighting origin is only
+written when its flags say that it has one (0x02) — the flags byte this code parsed and discarded
+(`/*ent->flags = *prop*/`). Without it Source lights the prop at its own origin. surf_666: **653
+props, zero with the flag set.** So `VBSP_PointLeafnum` was asked about (0,0,0), which is nowhere
+near the map, and returned leaf 0 — the solid leaf, which carries no ambient — for all 653.
 
 **3. The fallback for a missed lookup could never fire.** It tested brightness:
 
@@ -41121,9 +42222,9 @@ pre-build-13 behaviour minus the bug.
 `plugins/hl2/img_vtf.c`.
 
 `faces = ((mips->type==PTI_CUBE)?6:1);` was used as both the upload depth and the **mip stride**.
-Valve's `CVTFTexture::FaceCount()` returns 7 for an envmap below minor version 5 and 6 at 7.5+ —
-the seventh is a precomputed spheremap, dropped in 7.5, and it is stored per mip level interleaved
-with the real faces, so it is part of the stride whether or not anything wants it.
+An envmap has 7 faces below minor version 5 and 6 at 7.5+ — the seventh is a precomputed
+spheremap, dropped in 7.5, and it is stored per mip level interleaved with the real faces, so it
+is part of the stride whether or not anything wants it.
 
 Inert until Patch 153 made cubemaps load at all, and then immediately load-bearing: surf_666's and
 surf_pipeline's baked cubemaps are **v7.4**, so every mip after the first would have been read from
@@ -41360,10 +42461,10 @@ don't have the correct hue, with each of them a slightly different colour per mo
 of that sentence have one cause, and it is not a tuning problem.
 
 **The leaf ambient cube is not how Source lights a static prop.** It is the fallback — for dynamic
-models, and for props carrying `STATIC_PROP_NO_PER_VERTEX_LIGHTING` (12 of surf_666's 653). For
-everything else VRAD runs a full radiosity gather at every vertex and writes the answer into the
-map's own pakfile as `sp_<index>.vhv`, **one file per prop instance**. surf_666 ships 633 of them,
-629 with usable LOD-0 data. We have never opened one.
+models, and for props marked as having no light per vertex (12 of surf_666's 653). For everything
+else VRAD runs a full radiosity gather at every vertex and writes the answer into the map's own
+pakfile as `sp_<index>.vhv`, **one file per prop instance**. surf_666 ships 633 of them, 629 with
+usable LOD-0 data. We have never opened one.
 
 That is exactly why neighbouring copies of one model came out different colours: we were reading a
 six-sample-per-leaf average and picking whichever sample was nearest, and adjacent props kept
@@ -41384,9 +42485,9 @@ outputs for the same point cannot disagree that consistently; only one ordering 
 the sign says which. Stated the other way: 91% of those leaves are warm and only 7% of props have
 byte0 > byte2.
 
-The header is 40 bytes, not 24 — `HardwareVerts::FileHeader_t` is six ints followed by
-`int m_nUnused[4]` — then one 28-byte `MeshHeader_t` per mesh. Read as 24, mesh[0] comes back as
-(lod 0, 0 verts, offset 0) and every file looks empty, which is what the first pass at this did.
+The header is 40 bytes, not 24 — six numbers and four unused ones — then one 28-byte record per
+mesh. Read as 24, mesh[0] comes back as (lod 0, 0 verts, offset 0) and every file looks empty,
+which is what the first pass at this did.
 
 **The overbright, and where it goes.** `Surf_LightmapShift` gives a VBSP world lightmap
 `shift = gl_overbright` (1 by default, r_surf.c:71-72): the luxel is halved into the texture and
@@ -41419,7 +42520,7 @@ Measured after, on surf_666: `props: 629 of 653 lit from VRAD's baked vertex lig
 62.7 48.6 48.5, R/B 1.29 from Build 12. Two unrelated data paths landing on the same level is the
 corroboration that the ×2 is real.
 
-Fixed in passing: `m_DiffuseModulation` (sprp v7+) is applied only when its alpha byte is non-zero.
+Fixed in passing: a prop's own colour (sprp v7+) is applied only when its alpha byte is non-zero.
 CS:S's VBSP does not populate the field and it reads `(0, 1, 0, 0)` on 620 of surf_666's 653 props
 — applied literally that multiplies the prop by black. Nothing downstream currently reads
 `shaderRGBAf` for these, which is the only reason it has never shown; that is luck, not a design.
@@ -41537,12 +42638,12 @@ map load.
 
 Reported as "the jumping or gravity doesn't feel quite right, I can't make some jumps I can in
 Momentum mod". It is the jumping, it is two units, and the port was right about Source the whole
-time — Momentum simply does not ship Source's behaviour here. From the installed game:
-`mom_mv_normalize_jump_height "1"`, *"Fixes subtle variations in jump height."*
+time — Momentum simply does not ship Source's behaviour here. The installed game has
+`mom_mv_normalize_jump_height` at 1.
 
 **Where the two units are.** Measure the height against the velocity the move is PERFORMED with,
-not the velocity left at the end of the tick. This is leapfrog integration — StartGravity, drift,
-FinishGravity — so the apex is `(v_drift + g*dt/2)^2 / 2g`. At 800/66.67 Hz a half-step is 6.0 u/s:
+not the velocity left at the end of the tick. Half of a tick's gravity comes before the move and
+half after it, so the apex is `(v_drift + g*dt/2)^2 / 2g`. At 800/66.67 Hz a half-step is 6.0 u/s:
 
 | | at the impulse | v_drift | apex |
 |---|---|---|---|
@@ -41553,30 +42654,28 @@ FinishGravity — so the apex is `(v_drift + g*dt/2)^2 / 2g`. At 800/66.67 Hz a 
 crouch-jump is the honest number and the standing jump is the anomaly — the opposite of how it
 reads.
 
-**Why.** `CheckJumpButton` calls `FinishGravity()` (cpp:2520) and `FullWalkMove` calls it again
-(cpp:2133), so a jump tick is charged three half-steps instead of two. The ADD case eats that
-duplicate. The ASSIGN case only looks correct because discarding StartGravity's half-step happens
-to cancel it — two bugs cancelling, which is not the same as no bug, and the cancellation holds
-only from rest.
+**Why.** A jump tick is charged three half-steps of gravity instead of two. The ADD case eats
+that extra one. The ASSIGN case only looks correct because discarding the tick's first half-step
+happens to cancel it — two bugs cancelling, which is not the same as no bug, and the cancellation
+holds only from rest.
 
 **The fix follows from that and needs no tuning constant.** Under `pm_normalizejump`, add
-unconditionally and drop the duplicate `FinishGravity`:
+unconditionally and drop the extra half-step:
 
     (v0 - g*dt/2 + I + g*dt/2)^2 / 2g  ==  (v0 + I)^2 / 2g
 
 Free of `dt`, free of duck state, and still additive over inbound vertical speed — which matters,
-because `CategorizePosition` will hand `CheckJumpButton` up to `NON_JUMP_VELOCITY` (140 u/s) of rise
-and still call it grounded, and an unconditional ASSIGN would have deleted all of it. That is the
-trap this patch exists to avoid, and it is why "just always assign" is the wrong fix even though it
-produces the right number from rest.
+because a player can count as grounded with up to 140 u/s of rise, and an unconditional ASSIGN would
+have deleted all of it. That is the trap this patch exists to avoid, and it is why "just always
+assign" is the wrong fix even though it produces the right number from rest.
 
 `pm_jumpzoffset` is Momentum's `mom_mv_jump_z_offset`, an instantaneous rise at takeoff. It is
 **traced** before being applied — an unchecked origin bump embeds you in whatever is overhead, and a
 jump under a low ceiling is precisely where someone would reach for it. Default 0, which leaves the
 jump at its ideal apex and keeps `pm_selftest` trace-free.
 
-Not ported: Momentum's mode 2 ("normalize landing height only unless jumping from ladders") is a
-separate landing-side correction. Any non-zero value here means mode 1.
+Not ported: Momentum's mode 2 is a separate landing-side correction. Any non-zero value here
+means mode 1.
 
 **`pm_selftest` was pinning the wrong quantity under the right name.** "standing jump apex 39.165"
 came from `v_end^2 / 2g` — the end-of-tick velocity, half a step too late, which throws away the
@@ -41710,10 +42809,12 @@ quake nor clones, probably buggy (sys)defs.qc"*, which does not name the line yo
 
 ## Patch 171 — the move values were the real speed cap, and the walk key was tangled in them
 
+*Replaced by Patch 3034, as far as stamina goes: it does not touch the speed limit any more.*
+
 Patch 170 raised `sv_maxspeed` to Momentum's 260 and **nothing moved**, because `sv_maxspeed` was
-never the binding constraint. The client sends `forwardmove`/`sidemove` in **units**, and
-`CheckParameters` clamps their *magnitude* to maxspeed — so a move value below maxspeed is a cap on
-your speed, silently, and only on the axes you are actually pressing.
+never the binding constraint. The client sends `forwardmove`/`sidemove` in **units**, and their
+*magnitude* is clamped to maxspeed — so a move value below maxspeed is a cap on your speed,
+silently, and only on the axes you are actually pressing.
 
 At `cl_forwardspeed 250` with `sv_maxspeed 260`:
 
@@ -41741,15 +42842,14 @@ equal maxspeed**, because past that point the clamp decides everything. Raising 
 450 would have turned the walk key into `0.52 * 450 = 234 u/s`, a 0.9x amble, with nothing to
 indicate it had happened.
 
-CS:S does not walk that way. `CCSPlayer::HandleSpeedChanges` **reduces `m_flMaxSpeed`** by
-`CS_PLAYER_SPEED_WALK_MODIFIER`, and `CheckParameters` clamps against the smaller number. New
+CS:S does not walk that way. Its walk key **lowers the player's top speed**. New
 `pm_walkspeed` (engine default `0`, FTESurf `0.52`) does it there, so walk is 0.52 of whatever
-maxspeed currently is, and it compounds with the duck crop exactly as Source's does because
-`Duck()` runs afterwards. `cl_movespeedkey 1` takes the client out of it.
+maxspeed currently is, and it compounds with the duck crop, as in CS:S. `cl_movespeedkey 1`
+takes the client out of it.
 
-No per-command state was needed: Source tracks `m_bIsWalking` across the button edge, but what it
-derives is a pure function of the button, so reading the bit is identical and `pmsourcestate_t` is
-unchanged. It does need the client's `in_speedbutton`, or `BUTTON_SPEED` never reaches the server.
+No per-command state was needed: what the key does follows from the button alone, so
+`pmsourcestate_t` is unchanged. It does need the client's `in_speedbutton`, or `BUTTON_SPEED`
+never reaches the server.
 
 ### The noclip trap this opened, and closed
 
@@ -41793,18 +42893,14 @@ maxspeed does nothing at all.
 `engine/common/pmove.h`, `engine/common/pm_source.c`, `engine/server/sv_phys.c`,
 `engine/server/sv_main.c`, `engine/client/cl_main.c`
 
-The Build 15 audit's central finding was that `mom_gamemovement.cpp` — the half of Momentum's
-movement carrying every surf-critical fix — was not on this disk, so Patches 149/168 had been
-written against Valve's base `CGameMovement` for the wrong layer, and Stages B/C were planned as
-reconstructions from one-line ConVar help strings. The Momentum tree is now checked out at
-Momentum Mod's public archive (github.com/momentum-mod/game), and that file is in it. This patch is the first of three that
-replace guesses with ports.
+The Build 15 audit's central finding was that the half of Momentum's movement carrying every surf-critical fix was
+missing from what we had, so Patches 149/168 had been written against Valve's half, the wrong layer, and Stages B/C were
+planned as reconstructions from one-line help strings. Momentum Mod's public archive (github.com/momentum-mod/game) has
+the missing half. This patch is the first of three that replace guesses with ports.
 
-**`pm_jumpzoffset` was implementing the opposite of what it should.** The help string —
-*"Instantaneous height increase when the player jumps"* — reads like an addition, and Patch 168
-wrote one: `origin[2] += offset`, guarded by a stuck test. `mom_gamemovement.cpp:1596-1616` does
-something else entirely. It traces **down** to the ground, then **up** by `sv_jump_z_offset`, and
-sets the origin to that. It *pins* the takeoff height.
+**`pm_jumpzoffset` was implementing the opposite of what it should.** Its name reads like an
+addition, and Patch 168 wrote one: `origin[2] += offset`, guarded by a stuck test. Momentum does
+something else entirely: it *pins* the takeoff height, `sv_jump_z_offset` above the ground.
 
 That distinction is the whole value of the feature, and it only makes sense once you know what
 `sv_considered_on_ground` is. You count as standing on a surface anywhere inside that band without
@@ -41836,16 +42932,14 @@ hang. All four are in `pms_lockedmovevars[]` — a movement rule the ruleset loc
 hole in the lock — and all four take the `*s?:` form in `CL_CheckServerInfo`, since all four
 default non-zero and the bare `Q_atof` idiom would have predicted against a 0-unit ground trace.
 
-**`PMSrc_StayOnGround`'s epsilon was half of Source's.** Source tests `delta > 0.5f *
-COORD_RESOLUTION` with `COORD_RESOLUTION` = 1/32, i.e. 1/64. We had `0.5f * (1.0f/64.0f)` = 1/128,
-so we snapped the origin in roughly twice as many cases as Source does — every extra one an origin
-move nothing asked for, onto ground we were already close enough to.
+**`PMSrc_StayOnGround`'s epsilon was half of Source's**: 1/128 instead of 1/64, so we snapped the
+origin in roughly twice as many cases as Source does — every extra one an origin move nothing
+asked for, onto ground we were already close enough to.
 
-**`ClipVelocity`'s wall test is an epsilon compare now**, matching `CloseEnough(normal.z, 0,
-FLT_EPSILON)` at reference :2757; same for the identical test in `TryPlayerMove`. A plane 1e-9 off
-vertical is a wall and exact-float equality says it is not. Cosmetic today — every caller in
-`pm_source.c` discards `blocked` — fixed so the next person to start reading it does not have to
-find this first.
+**The clip's wall test is an epsilon compare now**; same for the identical test in the move loop.
+A plane 1e-9 off vertical is a wall and exact-float equality says it is not. Cosmetic today —
+every caller in `pm_source.c` discards `blocked` — fixed so the next person to start reading it
+does not have to find this first.
 
 `pm_selftest` gains eight cases: the two clamps in both directions, the two fallbacks, and the
 epsilon in both the near-vertical and real-slope directions. The traced parts (the jump offset, the
@@ -41992,8 +43086,8 @@ the sky, and to the 42 TF2 maps.
 `engine/server/sv_phys.c`, `engine/server/sv_main.c`, `engine/client/cl_main.c`.
 Header change, so this was a **`-Full`** rebuild and a dual deploy.
 
-Stage 2 of Build 16. Ports Momentum's `sv_slope_fix` and `sv_edge_fix` from
-`mom_gamemovement.cpp:1750-1864` as `pm_fixslopes` and `pm_fixedges`, both default 1.
+Stage 2 of Build 16. Ports Momentum's `sv_slope_fix` and `sv_edge_fix` from its
+public code as `pm_fixslopes` and `pm_fixedges`, both default 1.
 
 ### What was wrong
 
@@ -42012,58 +43106,55 @@ One comparison covers both of Momentum's slope cvars. Clip next tick's velocity 
 you are about to land on, and:
 
 * **it gains 2D speed** — downhill. The collision converts your fall into forward motion, so keep
-  it. That is `mom_mv_fix_downhill_slopes`, "always collide and gain horizontal speed".
+  it. That is `mom_mv_fix_downhill_slopes`.
 * **it would still be throwing you up at over 140 u/s** — uphill. That is a ramp you are riding,
   not a floor you landed on, so decline the landing entirely and keep the speed stock Source would
-  have taken off you. That is `mom_mv_fix_uphill_slopes`, "land instead of colliding if
-  beneficial".
+  have taken off you. That is `mom_mv_fix_uphill_slopes`.
 
 Both halves fire on the same vector, which is the point: *the collision you would lose speed to is
 the one that was never a landing.*
 
 ### The edge fix (`pm_fixedges`)
 
-Three traces — the fall, the clip-and-slide, then a ground test under where that ended up. No
-ground means you were about to land on a lip and drop straight off it, so stay airborne instead.
-This removes the RNG in **both** directions: a deliberate edgebug becomes repeatable, and an
-accidental one stops happening. Skipped while the player holds jump with `pm_autobunny` on, since
-they have already said they do not want to be grounded (`cpp:1761`).
+The next tick is tried out before the landing counts. No ground at its end means you were about
+to land on a lip and drop straight off it, so stay airborne instead. This removes the RNG in
+**both** directions: a deliberate edgebug becomes repeatable, and an accidental one stops
+happening. Skipped while the player holds jump with `pm_autobunny` on, since they have already
+said they do not want to be grounded.
 
 The traces cost nothing in the common case — the whole block runs only on the airborne→grounded
 transition, so walking, standing and prestrafe never reach it.
 
 ### Three decisions worth recording
 
-**We ported the `sv_rngfix_enable == 0` arm (`cpp:1847`), not the other one.** The rngfix arm at
-`cpp:1812` skips the 140 test entirely on any mode that allows bhop — which for us would mean
-`pm_autobunny` silently disabling half the fix. rngfix ships **off** in this tree, so that arm is
-also the less exercised of the two.
+**We ported Momentum's rule for `sv_rngfix_enable 0`, not the other one.** The other one skips
+the 140 test entirely on any mode that allows bhop — which for us would mean `pm_autobunny`
+silently disabling half the fix. rngfix ships **off** in this tree, so it is also the less
+exercised of the two.
 
 **The 140 test is bound to `pm_fixslopes`, where Momentum leaves it unconditional.** Deliberate.
 These cvars exist so a regression can be bisected against the build before them, and
 `pm_fixslopes 0 pm_fixedges 0` has to *be* that build — stock Source, ground on the first standable
 plane — or it is not a bisection. The Momentum-faithful setting is the default.
 
-**`cpp:1774`'s `GetInteraction(0)` branch was dropped.** It reuses the collision the player already
-recorded this tick when the ground trace comes back flush. We keep no per-tick collision record,
-and adding one for a single fallback would be a large change; the reference's own third branch
-(`cpp:1783`, `pmFall = pm`) is what *it* uses when that record is absent, so that is what we use
-always.
+**One fallback was dropped.** Momentum can reuse a collision it recorded earlier in the tick when
+the ground is flush. We keep no per-tick collision record, and adding one for a single fallback
+would be a large change.
 
-### `DidHit` is not `fraction < 1`
+### A hit is not `fraction < 1`
 
-Source's `CGameTrace::DidHit()` is `fraction < 1 || allsolid || startsolid`. A trace that begins
-inside a brush reports fraction 1 and has certainly hit something. That distinction is invisible
-everywhere else in `pm_source.c` and load-bearing here, so it is now a named function,
-`PMSrc_TraceDidHit`, with its own selftest cases rather than an inline comparison.
+A trace that begins inside a brush reports fraction 1 and has certainly hit something. That
+distinction is invisible everywhere else in `pm_source.c` and load-bearing here, so it is now a
+named function, `PMSrc_TraceDidHit`, with its own selftest cases rather than an inline
+comparison.
 
 ### Verified
 
-`pm_selftest` cannot call `CategorizePosition` — it traces, and the selftest runs with no map. So
-the rule was factored into two **pure** functions, `PMSrc_NextTickVelocity` and
-`PMSrc_SlopeLandingGains`, and those are what get pinned; what is left in `CategorizePosition` is
-three trace calls and an `if`. Fourteen new cases, all hand-derived rather than recorded from a run,
-so a change in `ClipVelocity` fails them instead of quietly updating them:
+`pm_selftest` cannot call the ground check — it traces, and the selftest runs with no map. So the
+rule was factored into two **pure** functions, `PMSrc_NextTickVelocity` and
+`PMSrc_SlopeLandingGains`, and those are what get pinned; what is left in the ground check is three
+trace calls and an `if`. Fourteen new cases, all hand-derived rather than recorded from a run, so a
+change in the clip fails them instead of quietly updating them:
 
 | case | measured |
 |---|---|
@@ -42098,15 +43189,11 @@ freely, Box3D 8 workers, every `BAD=0`, hulls 72/36/24, sqlite ready.
 `engine/server/sv_main.c`, `engine/client/cl_main.c`.
 
 New: **`pm_fixrampbugs`** (default 1) and **`pm_rampretrace`** (default 0.2). Momentum Mod's
-`sv_ramp_fix` and `sv_ramp_initial_retrace_length`, ported from
-`mom_gamemovement.cpp:2393-2700` and `:109-144`.
+`sv_ramp_fix` and `sv_ramp_initial_retrace_length`, ported from its public code.
 
 ### What was wrong
 
-`PMSrc_TryPlayerMove` was stock Source, and stock Source has exactly one answer for a movement
-trace that comes back useless: stop. `pm.allsolid` zeroed velocity and returned 4; a swept trace
-that reported a clean pass to an endpos that was itself solid zeroed velocity and broke out of the
-loop.
+`PMSrc_TryPlayerMove` had exactly one answer for a movement trace that comes back useless: stop.
 
 That is defensible for a player walking into a wall. It is not defensible for a surfer, who is a
 32x32x72 box riding a plane at several hundred units a second. One tick of clipping leaves you a
@@ -42114,74 +43201,27 @@ fraction of a unit *inside* the face often enough that it is the normal case, no
 So "stop" is the dead stop on a seam, and the variant where the engine's own push-out happens to
 point the wrong way is the launch. Neither is anything the player did.
 
-### The three things the loop now carries
+### What the loop does now
 
-* **`fixed_origin`**, a working origin separate from `pmove.origin`. Recovery nudges `fixed_origin`
-  and re-traces from it; `pmove.origin` is only ever assigned from a trace that actually succeeded.
-  A recovery that finds nothing therefore costs a bump and cannot move the player — which is the
-  property that makes this safe to ship on by default.
-* **`valid_plane` / `has_valid_plane`**, the plane to push away from, looked for in three places in
-  descending order of trust: this trace's own normal, then the planes already accumulated this tick
-  walked *backwards* (newest first, because on a seam the plane that stopped you is usually the one
-  you were riding a moment ago), then `PMSrc_FindRecoveryPlane`.
-* **`stuck_on_ramp`**, which turns the next pass of the loop into a recovery pass.
+All of this follows Momentum's public code. A move whose trace is useless no longer ends the tick.
+The loop looks for a plane to push away from — this trace's own, then the ones met earlier in the
+tick, then one found by probing around the player (`PMSrc_FindRecoveryPlane`) — moves a working copy
+of the origin off it and tries again, a little wider each time.
 
-### `PMSrc_FindRecoveryPlane` — the 27-direction search
-
-Trace the intended move 27 times, once per combination of `{-o, 0, +o}` on each axis, with the hull
-grown to match; sum every normal that comes back sane and normalise the sum. `o` is
-`(bumpcount * 2) * pm_rampretrace`, so each failed attempt searches wider than the last.
-
-The average is deliberately not "the nearest surface". In the case this exists for, the player is
-wedged and several faces are touching at once, and the direction that gets them out is the one all
-of them agree on.
-
-Momentum's asymmetric hull growth (`cpp:2494-2509` — half the offset on the trailing face, a quarter
-on the leading one) is copied as-is. It looks arbitrary because it is; the only property that
-matters is that the probe box is bigger than the player, so it can find a face the player's own hull
-is already inside of.
-
-**It rejects any probe that is itself `startsolid`**, which gives the fix a useful bound: a player
-entombed deep inside a brush has no reachable face at any offset the search reaches, so nothing is
-found and nobody is teleported. Verified below. This is a ramp-seam recovery, not a noclip.
-
-### `PMSrc_IsValidMovementTrace`
-
-Ported verbatim from `cpp:109` minus one dead test — `cpp:125-129` is the fraction-is-zero test
-ANDed with an extra condition, so it can only be reached after the earlier one has already returned.
-Dropped rather than copied, because a check that cannot fire reads like a check that can.
-
-The last of its four tests is the interesting one: a swept trace can report a clean pass to an
-endpos that is inside geometry, which is a precision artefact of triangle-soup (displacement)
-tracing. So it re-tests the destination with an **unswept** hull, which cannot lie about it.
-
-### Two gates that read backwards until you see what they are for
-
-* **The unswept re-test now only runs on the first bump** (or on the ground, or with the fix off),
-  `cpp:2645`. On later bumps `PMSrc_IsValidMovementTrace` has already run and already done that
-  exact test, so the old unconditional version would be the second of two identical traces. On the
-  first bump its failure is now routed into `stuck_on_ramp` instead of into a dead stop.
-* **`pm.allsolid` no longer returns 4 while the fix is on**, `cpp:2627`. Being inside a solid is the
-  state the recovery path exists to get out of; returning early is conceding it.
-
-### `allFraction` moved inside the `fraction > 0` block  (cpp:2688)
-
-It used to be added at the trace. That meant a bump spent entirely on a *refused* move still looked
-like progress to the `allFraction == 0` guard at the bottom of the function — so a player who never
-moved at all kept their velocity, and on a ramp that velocity accumulates every tick without bound.
-Momentum's own comment at `cpp:2906` is about exactly this: *"if a client is triggering this, and if
-they are on a surf ramp they will stand still but gain velocity that can build up for ever."*
-
-### The vertical rampbug  (cpp:2856)
-
-Two clip planes that are the **same plane** is not a crease, it is a surfer who has sunk into the
-ramp: the face did not push them out far enough, the next trace hits it again, and the loop believes
-it is wedged between two surfaces. The cross product of a vector with itself is zero, so the crease
-maths sets velocity to nothing and the ride ends in a dead stop, mid-ramp, for no visible reason.
-
-Now it pushes away from the face instead, `VectorMA(original_velocity, 20, planes[0])` — and **only
-in x/y**. z belongs to gravity; adding to it here would be a free boost proportional to how badly
-the player happened to clip.
+* **A recovery that finds nothing cannot move the player**: `pmove.origin` is only ever set from a
+  trace that succeeded. That is the property that makes this safe to ship on by default.
+* **A probe that is itself `startsolid` is rejected**, which gives the fix a useful bound: a player
+  entombed deep inside a brush has no reachable face, so nothing is found and nobody is teleported.
+  Verified below. This is a ramp-seam recovery, not a noclip.
+* **`PMSrc_IsValidMovementTrace`** decides what a useless trace is. A trace that reports a clean
+  pass to a place inside geometry (displacements can do that) counts as useless too.
+* **A refused move no longer counts as progress.** It did before, so a player who never moved at all
+  kept their velocity, and on a ramp that builds up every tick without bound.
+* **The vertical rampbug.** Two clip planes that are the same plane are not a crease, they are a
+  surfer who has sunk into the ramp. The crease maths then gives a velocity of nothing and the ride
+  ends in a dead stop, mid-ramp, for no visible reason. Now the player is pushed away from the face
+  instead, **only in x/y**: z belongs to gravity, and adding to it here would be a free boost
+  proportional to how badly the player happened to clip.
 
 ### Three decisions
 
@@ -42189,10 +43229,10 @@ the player happened to clip.
 unconditionally.** Same reason as Patch 176's 140 test: `pm_fixrampbugs 0` has to be *exactly* the
 pre-patch build, or the cvar is not a bisection and is not worth having.
 
-**`pm_rampretrace` is clamped to 4 at the top; Momentum has no ceiling.** It arrives over serverinfo
-and is therefore whatever the other end sent, and it is a distance the player is teleported by, once
-per bump. At 4 with a 16-bump budget that is already 64 units of free movement; past that a hostile
-or broken server could walk a client through a wall using nothing but a movevar.
+**`pm_rampretrace` is clamped to 4 at the top; Momentum has no upper limit.** It arrives over
+serverinfo and is therefore whatever the other end sent, and it is a distance the player is
+teleported by, once per bump. At 4 with a 16-bump budget that is already 64 units of free movement;
+past that a hostile or broken server could walk a client through a wall using nothing but a movevar.
 
 **This needs Patch 172's bump count.** Recovery spends bumps re-tracing, and at Source's 4 there is
 not enough budget left to both recover and finish the move — which is why Momentum ships
@@ -44321,8 +45361,8 @@ gives:
 | `0x02000200` | 512, 512 | 13 |
 
 A power of two paired with itself, five times over. That is a **per-prop lightmap resolution
-X/Y pair**, which the CS:GO-lineage static prop lump carries at this offset — not
-`m_FlagsEx`, which is what the stride table's own comment at `:2743` (`case 10://-360+flags`)
+X/Y pair**, which the CS:GO-lineage static prop lump carries at this offset — not a second
+flag word, which is what the stride table's own comment at `:2743` (`case 10://-360+flags`)
 claims lives here. The raw tail confirms the rest of the layout is right:
 
 ```
@@ -45232,7 +46272,7 @@ window accepts." The measurement was aimed at the middle of the thing it was mea
 proved the mechanism and said nothing whatever about whether anyone could use it.
 
 The fix is to test the box's **centre**. Your middle is in the hole, so you are going
-through the hole — which is also what Source asks (`WorldSpaceCenter` against the door
+through the hole — which is also what Source asks (its middle against the door
 rectangle). It is safe to let half the box sit inside the wall mid-crossing because the
 **exit carves symmetrically**: the same function runs from `PM_TestPlayerPosition`'s
 fallback on the arrival, so a landing partly inside the exit wall is accepted for exactly
@@ -46401,14 +47441,7 @@ Two reports in one sentence, and one cause under both of them:
 
 ### The cause
 
-`momentum.fgd:5366-5372`, shipped in the Momentum Mod install, in the Hammer helper's own name:
-
-```
-	orientedwidthheighthalf(width, height)
-= linked_portal_door: ...
-	width(integer)  : "Half-Width (G)"  : 128 : "Half-width of the portal, on the Green axis."
-	height(integer) : "Half-Height (B)" : 128 : "Half-height of the portal, on the Blue axis."
-```
+In the map editor's own entity list, which ships with Momentum Mod, both keys are half sizes: `width` is "Half-Width", `height` is "Half-Height", 128 each by default.
 
 The keys are **half-extents**. `cl_portal.qc:339-340` and `sv_entities.qc:1033-1034` each halved
 them a second time, so every `linked_portal_door` on every map was **half its size in each axis,
@@ -48307,8 +49340,8 @@ pose to be in. Deleting the weights deletes an identity transform.
 
 **The gate is studiomdl's own assertion, not our inference.** `num_bones <= 1` is necessary but
 not sufficient: a one-bone model with a sequence that moves that bone is legal and animatable, and
-stripping its weights would freeze it. `STUDIOHDR_FLAGS_STATIC_PROP` (0x10) is the flag studiomdl
-sets once it has collapsed the rig and Source itself refuses to animate the model. Both required.
+stripping its weights would freeze it. A model compiled as a static prop carries a flag for it
+(0x10), and Source itself does not animate such a model. Both required.
 
 Measured offline from the `.mdl` headers before any code was written, and confirmed in-engine
 afterwards by the per-model `Con_DPrintf` this patch adds (`developer 1`):
@@ -48382,8 +49415,8 @@ Naming it here would hand a brush model to `SV_SpawnProp`, which drops `*N` mode
 Every classname the FGD declares matching `prop_*` / `simple_physics_*` — 19 of them:
 
 - **14 point-entity props** — all now have a spawn function.
-- **`prop_dynamic_base`** — an `@BaseClass` (`momentum.fgd:9665`), a Hammer inheritance node.
-  Never placeable, so never a classname in an entity lump.
+- **`prop_dynamic_base`** — only a base for other classes in the game's entity list, a node
+  for the map editor. Never placeable, so never a classname in an entity lump.
 - **`prop_static`** — the `sprp` game lump, Patch 228.
 - **`prop_detail` / `prop_detail_sprite`** — moved by VBSP into the `dprp` game lump, stubbed
   no-op at `mod_vbsp.c:3108`. A separate feature, still out of scope.
@@ -48663,12 +49696,11 @@ and "it teleports me" are one bug seen from two sides.
   `zone_timer_*` note two paragraphs below it documents. It is also **not** a
   newer-map special case — `bhop_futile` is a plain VBSP v20 and its lump is
   compressed too, as are its geometry lumps.
-- **`base(trigger_momentum_bhop)` was read as evidence of a trigger.**
-  `momentum.fgd:10736` is `@SolidClass`, which is a solid brush that *also* has
-  trigger behaviour; the base class supplies `LandingLimit`/`TimeLimit` and its
-  own text says "Only full groundings count toward this, not just touching from
-  above". The map agrees — all 1122 write `solid 6`, `solidity 0`,
-  `startdisabled 0`.
+- **`base(trigger_momentum_bhop)` was read as evidence of a trigger.** In the
+  editor's entity list it is a solid brush that *also* has trigger behaviour;
+  the base only supplies `LandingLimit`/`TimeLimit`, which count landings and
+  not touches from above. The map agrees — all 1122 write `solid 6`, `solidity
+  0`, `startdisabled 0`.
 
 So `func_bhop` gets a real spawn function: `SOLID_BSP`, reading
 `solidity`/`Solidity` and `startdisabled`/`StartDisabled` through `SV_Key2`
@@ -48792,13 +49824,13 @@ purpose is what surfaced it on the first regression run.
 So `+use` exists now. `.float button5` has been declared in `sv_entities.qc`
 since build 1, with an essay about which usercmd bit `+use` lands on under
 QuakeWorld, and **nothing had ever read it** — there was nothing for a press to
-do until outputs existed. `SV_UseFrame` traces 80 units (Source's
-`PLAYER_USE_RADIUS`) from the eye along `.v_angle` and fires `OnPressed`.
+do until outputs existed. `SV_UseFrame` traces 80 units (Source's reach) from
+the eye along `.v_angle` and fires `OnPressed`.
 
 ### Filters fail OPEN, and both reasons are live
 
-Source's `CBaseFilter` lookup returns NULL for an unresolvable name and
-`PassesFilter` then returns true, so failing open is faithful rather than lazy:
+In Source a filter name that cannot be resolved lets everyone pass, so failing
+open is faithful rather than lazy:
 
 - **futile** — 6 `trigger_multiple` reference `boosterqwd`, which is not an
   entity in the map at all.
@@ -48910,10 +49942,10 @@ surf_aesthetic materials/nature/water_epic_clear.vmt             (Water)
                    $bottommaterial "water/clear_beneath"
 ```
 
-Neither bottom material exists in the map's pakfile, in CS:S, CS:GO, TF2, HL2 or Momentum,
-in either spelling. **Both are drawn**, measured from lumps 2/6/7/44 and confirmed twice by
-independent reads: 325 faces on surf_aesthetic, 7 on surf_demise, every one `SURF_WARP`, none
-`SURF_NODRAW` or `SURF_SKIP`.
+Neither bottom material exists in the map's pakfile, in CS:S, CS:GO, TF2, HL2 or Momentum, in
+either spelling. **Both are drawn**, measured from lumps 2/6/7/44 and confirmed twice by
+independent reads: 325 faces on surf_aesthetic, 7 on surf_demise, every one marked as
+warping, none as nodraw or skip.
 
 `mat_vmt.c:924` parsed `$bottommaterial` and discarded it. The engine was reading the link
 between the missing material and the material that defines it, and dropping it on the floor.
@@ -48934,10 +49966,10 @@ link exists only inside the VMT.
   that is in the missing census AND is some VMT's `$bottommaterial` is re-registered under the
   parent's name. `RegisterBasicShader` dedups on name, so the underside ends up sharing the
   SAME shader object as the water it belongs to, which is what `$bottommaterial` means and
-  needs no new shader path. Both texinfos carry `SURF_WARP`, so the `#WARP` argument matches.
-  A second pass and not inline, because inline would depend on the parent's texdata entry
-  preceding the child's — it does on both maps (VBSP appends bottom materials last, 54 of 55
-  and 25 of 26) but nothing guarantees it.
+  needs no new shader path. Both texinfos are marked as warping, so the `#WARP` argument
+  matches. A second pass and not inline, because inline would depend on the parent's texdata
+  entry preceding the child's — it does on both maps (VBSP appends bottom materials last, 54
+  of 55 and 25 of 26) but nothing guarantees it.
 - **Gated on the census, not on the table.** A map that DOES ship its bottom material has a
   link here too and must keep the material it shipped.
 - **`hl2_bottommaterial`** (default 1, `CVAR_SHADERSYSTEM`) so it is revertible in place.
@@ -48963,9 +49995,9 @@ maps/surf_demise.bsp: 3 material(s) did not resolve:
     models/elly/bones/Bone_Pearl.vmt           -- a prop skin
 ```
 
-`a prop skin` from the `models/` prefix (exact — nothing else in a Source map is there);
-`N world face(s)` from a walk of `mod->surfaces`, which is the exposure itself; `water` from
-the texinfo's `SURF_WARP`, taken from the compiler's flag and not from the `_beneath`
+`a prop skin` from the `models/` prefix (exact — nothing else in a Source map is there); `N
+world face(s)` from a walk of `mod->surfaces`, which is the exposure itself; `water` from
+the texinfo's warp flag, taken from the compiler's flag and not from the `_beneath`
 spelling, which is the mapper's; and `named by the map but drawn by no face` for a texdata
 entry no surface uses. `hl2_missing` prints the same column, and says so for names that
 arrived after the load rather than inventing a measurement for them.
@@ -49361,8 +50393,8 @@ the screenshot (`tint06_rise_spawn.png`) is only consistent with it.**
   friends), parsing it with `st == NULL` at `:727`, so a `$translucent`/`$alphatest` written inside
   a DX-level block is thrown away.
 - `mod_vbsp.c:1346` tests `out->flags & TIHL2_TRANS` before `out->flags` is written (`:1352`), so
-  `SURF_TRANS` has never done anything; the suffix it would append (`#ALPHA=1`) means opaque
-  anyway, and `:1383` lowercases the name while the GLSL define is case-sensitive.
+  the 'translucent' flag has never done anything; the suffix it would append (`#ALPHA=1`) means
+  opaque anyway, and `:1383` lowercases the name while the GLSL define is case-sensitive.
 - `mat_vmt.c`'s `Sprite` arm is unconditionally `blendFunc add`, and `SpriteCard` is unrecognised
   and degrades to `vmt/unlit`.
 - `img_vtf.c:41-42` loads DXT1 as `PTI_BC1_RGB` without reading `TEXTUREFLAGS_ONEBITALPHA`, and
@@ -49456,10 +50488,10 @@ on `.hdr.vtf` cubemaps, which is BC6H's purpose.
   Note `alphaFunc` accepts only `gt0`/`lt128`/`ge128`; an unrecognised token *clears*
   `SBITS_ATEST_BITS` and matches nothing, i.e. disables the test, so the reference is
   quantised to the two thresholds that exist rather than written as a number.
-- **The 7.3+ resource table offset.** Valve's header ends `numResources` followed by
-  `pad5[8]`; the struct omitted the padding, so `filedata+sizeof(*vtf)` addressed the table
-  eight bytes — exactly one entry — early. Measured: `headerSize == 80 + numresources*8`
-  in **3807 of 3807** v7.3+ files, bytes 72..79 zero in all of them, first real tag at 80.
+- **The 7.3+ resource table offset.** The header has eight bytes of padding after its last
+  field; our struct left them out, so `filedata+sizeof(*vtf)` addressed the table eight
+  bytes — exactly one entry — early. Measured: `headerSize == 80 + numresources*8` in
+  **3807 of 3807** v7.3+ files, bytes 72..79 zero in all of them, first real tag at 80.
   Harmless by luck so far (the short walk fell through to the `headerSize` path, which
   computed a byte-identical offset every time); that luck ends at the first 7.6 file whose
   image resource is last in the table.
@@ -49470,16 +50502,16 @@ on `.hdr.vtf` cubemaps, which is BC6H's purpose.
   Prevention, not a fix.
 - **The low-res format shift.** Byte 1 was shifted 16, colliding with byte 2, and the
   little-end-first assembly was then wrapped in a redundant `LittleLong`. Exposure nil.
-- **`SURF_TRANS` deleted, not repaired** (`mod_vbsp.c`). `else if (out->flags & TIHL2_TRANS)`
-  read `out->flags` eight lines before the loop assigns it, and `out` comes from
-  `GMalloc → Z_Malloc → calloc` — so the test was `0 & 0x10` on every texinfo of every map
-  ever loaded. Not stale data: deterministically zero. Repairing the variable would still
-  be wrong — VBSP registers world textures through `Shader_DefaultBSPLM`, which reads no
-  `#` arguments, and `R_LoadShader` truncates the name at the first `#` before the material
-  loaders see it, so a map-side argument can never reach `mat_vmt.c`. Measured: correcting
-  it would rename **159,651 texinfos** and change zero pixels. And there is nothing left to
-  say — of SURF_TRANS materials whose VMT resolves, **95.5%** declare translucency in the
-  VMT, which `mat_vmt.c` already acts on.
+- **The test for the 'translucent' flag deleted, not repaired** (`mod_vbsp.c`). `else if
+  (out->flags & TIHL2_TRANS)` read `out->flags` eight lines before the loop assigns it, and
+  `out` comes from `GMalloc → Z_Malloc → calloc` — so the test was `0 & 0x10` on every
+  texinfo of every map ever loaded. Not stale data: deterministically zero. Repairing the
+  variable would still be wrong — VBSP registers world textures through
+  `Shader_DefaultBSPLM`, which reads no `#` arguments, and `R_LoadShader` truncates the name
+  at the first `#` before the material loaders see it, so a map-side argument can never reach
+  `mat_vmt.c`. Measured: correcting it would rename **159,651 texinfos** and change zero
+  pixels. And there is nothing left to say — of the materials with that flag whose VMT
+  resolves, **95.5%** declare translucency in the VMT, which `mat_vmt.c` already acts on.
 - **`r_texdiag` now reports every VTF** — version, format, flags, resulting `PTI_`, size.
   The absence of exactly this is what let the bug live.
 
@@ -49555,17 +50587,17 @@ had the server write the local player's carrier into the same global).
 
 ### QC side
 
-- `trigger_push`'s continuous arm is now `other.fs_basevelocity = dir * spd` — Source's
-  actual `SetBaseVelocity` — replacing the raise-the-along-component approximation that
-  stood in while basevelocity was believed unavailable. The `Once` arm still writes
-  `.velocity`: `ApplyAbsVelocityImpulse` is meant to stay with you.
+- `trigger_push`'s continuous arm is now `other.fs_basevelocity = dir * spd` — which is
+  how Source pushes — replacing the raise-the-along-component approximation that stood
+  in while basevelocity was believed unavailable. The `Once` arm still writes
+  `.velocity`: that push is meant to stay with you.
 - **`.Speed`, and this one was live.** 885 `trigger_push` entities write the capitalised
   spelling against 4608 lowercase, and the touch read `self.speed` bare — so **~16% of
   every push in the library silently ran at the default of 100**. `.Speed` was declared and
   read nowhere. The spawn function's `if (!self.speed) self.speed = 100;` had to move into
   the touch as well: writing the default into `.speed` would make `SV_Key2` return it and
-  permanently shadow the capital spelling. (100 is right; the FGD's suggested 40 is not —
-  `CTriggerPush::Spawn` applies 100 when the key is absent.)
+  permanently shadow the capital spelling. (100 is right, as in Source; the 40 that the map
+  editor suggests is not.)
 - **`AddOutput basevelocity`** writes the field, targeting `!activator` (the player).
 - **`OnJump` is fired**, from `SV_TriggerIOTouch`, detected by comparing the pre-move ground
   state `PlayerPreThink` stamps against the post-move state — so it fires on the exact
@@ -49598,15 +50630,15 @@ reaches pmove.
 
 ### The number nobody will like, stated up front
 
-**`basevelocity` Z is an ACCELERATION in Source, not a velocity.** `StartGravity` does
-`velocity[2] += basevelocity[2] * frametime` and then zeroes Z, and FTE's port is faithful.
-So `bhop_futile`'s `basevelocity 0 0 1140` is worth 1140 × one tick — about **11 u/s at
-bhop's 100 Hz** — and not the 1140 u/s launch the number looks like. The six pads now fire,
-and they now do exactly what they would do in Source, which is *almost nothing*. That is a
-property of the ported map, not of this code: the port tool appears to have written a
-velocity where Source wants an acceleration, and the factor between them is the tick rate.
-Horizontal basevelocity has no such scaling, which is why `trigger_push` at speed 1800
-above is dramatic and the pads are not.
+**`basevelocity` Z is an ACCELERATION in Source, not a velocity.** It counts for the length
+of one tick and is then dropped, and our port does the same. So `bhop_futile`'s
+`basevelocity 0 0 1140` is worth 1140 × one tick — about **11 u/s at bhop's 100 Hz** — and
+not the 1140 u/s launch the number looks like. The six pads now fire, and they now do
+exactly what they would do in Source, which is *almost nothing*. That is a property of the
+ported map, not of this code: the port tool appears to have written a velocity where Source
+wants an acceleration, and the factor between them is the tick rate. Horizontal
+basevelocity has no such scaling, which is why `trigger_push` at speed 1800 above is
+dramatic and the pads are not.
 
 ### Not predicted, and saying so is part of shipping it
 
@@ -49629,12 +50661,11 @@ combining 2 jumps, this isn't source accurate."*
 It is exactly that, it is reproducible on paper, and it is the other half of what Patch 168
 removed.
 
-**The mechanism.** Stock Source ASSIGNS the jump impulse when `ducked || ducking`
-(`gamemovement_momentummod.cpp:2474-2487`) and ADDS otherwise. That assign was doing two jobs:
-buying back the duplicate `FinishGravity` on a jump tick, and **capping the jump when you arrive
-already rising**. Patch 168 kept the first job — properly, by dropping the duplicate — and quietly
+**The mechanism.** Before Patch 168 a jump was SET when the player was ducked or ducking and ADDED
+otherwise. Setting it did two jobs: buying back the extra half-step of gravity on a jump tick, and
+**capping the jump when you arrive already rising**. Patch 168 kept the first job and quietly
 dropped the second, so from Patch 168 to Patch 237 there was **no state in which the impulse was
-capped**, where stock Source capped it in exactly the state a surfer spends most of their time in.
+capped**, where stock Source caps it in exactly the state a surfer spends most of their time in.
 
 What that opens, with every step already in the tree:
 
@@ -49642,7 +50673,7 @@ What that opens, with every step already in the tree:
   `PMSRC_NON_JUMP_VELOCITY` = **140 u/s** of rise still on the clock.
 - `pm_groundtracedist` is 2, so you count as standing on a floor you are not touching.
 - `trigger_teleport_touch` (`sv_entities.qc:1632-1662`) places you **one unit** above the
-  destination with your velocity intact — which is Source's own `tmp.z++` and is correct.
+  destination with your velocity intact — as in Source, and correct.
 - `pm_autobunny 1` re-fires the jump on the first grounded tick with no button release, and
   `pm_fixedges` self-disables while jump is held (`pm_source.c:1783-1784`).
 
@@ -49654,8 +50685,8 @@ apex = (inbound + 268.3281573)^2 / 1600
 ```
 
 **The fix is not an assign.** An unconditional assign is what Patch 168 was right to refuse — it
-deletes rise you *earned*. Instead `PMSrc_CheckJumpButton` undoes the half-step `StartGravity` just
-took, recovering the velocity the tick was entered with, and discards it only if it is upward:
+deletes rise you *earned*. Instead `PMSrc_CheckJumpButton` undoes the half-step of gravity just
+taken, recovering the velocity the tick was entered with, and discards it only if it is upward:
 
 ```c
 inbound = pmove.velocity[2] + (ent_gravity * movevars.gravity * 0.5f * pms_frametime);
@@ -49666,7 +50697,7 @@ pmove.velocity[2] += flMul;
 
 From rest that subtracts exactly zero, so every pinned number is untouched; from a handed rise it
 collapses to the from-rest case. Only rises are discarded — a downward inbound cannot normally
-occur (`FullWalkMove`'s closing `if (onground) velocity[2] = 0`) and discarding it would be a buff.
+occur (a grounded tick ends with vertical speed 0) and discarding it would be a buff.
 
 **`pm_jumpaddrise`**, `CVAR_SERVERINFO`, default **0** (clamp), `1` restores build 38 byte for
 byte. Registered exactly like `pm_normalizejump`: `sv_phys.c:107` declaration, `:2883` marshal,
@@ -49704,12 +50735,11 @@ ok  addrise 1: from rest is still 45         45.00000     new
 in the air and duck, you lose hull from the top and bottom"*. `PMSrc_FinishDuck`
 (`pm_source.c:1897-1917`) raises the **feet** by the full 18 in air and leaves them alone on the
 ground, so the box shrinks from the bottom in air and from the top on the ground, never from both.
-`gamemovement_momentummod.cpp:4174-4203` does the same — `viewDelta = hullSizeNormal -
-hullSizeCrouch`, the **full** delta, not half. Nothing changed; eight cases were added so it cannot
-drift, the load-bearing one being `eye: drops by exactly the hull delta = 0`, which is what makes
-the absolute eye position not move during a mid-air crouch. The origin step itself is not pinned
-here: `FinishDuck` calls `CategorizePosition`, which traces, and `pm_selftest` runs with no map —
-the same reason `jumpzoffset` is held at 0 in the jump block.
+The code it was ported from does the same: the **full** difference, not half. Nothing changed;
+eight cases were added so it cannot drift, the load-bearing one being `eye: drops by exactly the
+hull delta = 0`, which is what makes the absolute eye position not move during a mid-air crouch.
+The origin step itself is not pinned here: the end of a crouch runs the ground check, which traces,
+and `pm_selftest` runs with no map — the same reason `jumpzoffset` is held at 0 in the jump block.
 
 **Related, and the same belief was right:** `pm_normalizejump 1` makes every jump 45.0 units — the
 crouch-jump height — standing or ducked, free of tick rate. FTESurf already standardises on the
@@ -49729,13 +50759,13 @@ rising and jumps 0.09 s later would be treated differently from one who jumps at
 
 ### Two placements that claimed ground contact they never made (QC, same build)
 
-Both are consistency fixes and **neither closes the jump hole** — `PMSrc_Tick` runs
-`CategorizePosition` (`pm_source.c:2732`) *before* `FullWalkMove`, so the flag `sv_user.c:7944`
-loads out of the edict is overwritten by a fresh trace before `CheckJumpButton` reads it. Nor does
+Both are consistency fixes and **neither closes the jump hole** — `PMSrc_Tick` runs the ground
+check (`pm_source.c:2732`) *before* the walk move, so the flag `sv_user.c:7944` loads out of the
+edict is overwritten by a fresh trace before the jump reads it. Nor does
 `trigger_teleport_touch:1662`, the sibling they are being made to match. What the flag really
 drives is the QC's own picture — `STAT_FS_FLAGS`, the HUD's ground regime, `Board_Frame`'s segment
-kind, the bhop dwell timer — plus a usercmd that runs zero ticks and reaches no
-`CategorizePosition` at all.
+kind, the bhop dwell timer — plus a usercmd that runs zero ticks and reaches no ground check at
+all.
 
 - `trigger_teleport_relative_touch` (`sv_entities.qc:1894`) — clears `FL_ONGROUND` like both
   siblings, and reads `SV_Key2(self.StartDisabled, self.startdisabled)` instead of the raw field,
@@ -49821,10 +50851,10 @@ removed.
 
 `board_losse` (`cl_board.qc:624`) is `(vin.n)^2/2g` — a closed form for an orthogonal projection,
 with no sampling in it. `seg_bd_de` was `Strafe_Energy(org,vel) - Strafe_Energy(org,vin)`. Those are
-not the two ends of one clip: the engine latches `boardvelocity` **inside** `TryPlayerMove`
-(`pm_source.c:1151`), after `StartGravity` and before `FinishGravity`, while `vel` is the
-end-of-tick value. Half a step of gravity sits between them, unpaired because both energies are
-evaluated at the same origin, so the height it was exchanged with is missing. With `G = g*dt = 12`:
+not the two ends of one clip: the engine latches `boardvelocity` **inside** the move loop
+(`pm_source.c:1151`), between the two halves of the tick's gravity, while `vel` is the end-of-tick
+value. Half a step of gravity sits between them, unpaired because both energies are evaluated at the
+same origin, so the height it was exchanged with is missing. With `G = g*dt = 12`:
 
 ```
 e - eb  =  -(v.n)^2/2g  +  (G^2/4 - G*v'z)/2g  =  -(v.n)^2/2g + 0.0225 - 0.0075*v'z
@@ -49855,15 +50885,16 @@ not been established, and guessing is what this project's own test notes warn ag
 **And the instrumentation is aimed at a specific suspect.** `HUD_RampNormal:1801` oriented the
 plane with `if (vel * n > 0) n = -n`. `cl_board.qc:584` uses the identical idiom and is **correct**
 there, because it orients against `vin` — the pre-clip velocity, for which `dot <= 0` is guaranteed
-by the trace having hit the plane. `HUD_RampNormal` is handed the post-clip, post-`FinishGravity`
-velocity, where nothing of the kind holds: `dot(vel, n) > 0` means "rising away from the face",
-which is a ramp exit at the lip or any frame `AirAccelerate` has pushed you off the plane. The flip
-then stores `n_z < 0`, the `nz >= 0.05` gate rejects it, and the panel falls back to flat **for the
-whole of `RAMPHOLD`, 0.25 s**, because the inverted value is what the hold hands back. The essay at
-`cl_hud.qc:1855` supposed this "costs one dot product and changes nothing". Now oriented by
-geometry (`if (n_z < 0)`), which is what the engine's own `fabs(nz)` band (`pm_source.c:1132`)
-admits and the only thing the flip was ever for. `hud_strafe_orient 0` restores the velocity test;
-`RW_FLIPPED` is published either way, so a ride settles it rather than this paragraph.
+by the trace having hit the plane. `HUD_RampNormal` is handed the velocity after the clip and the
+tick's gravity, where nothing of the kind holds: `dot(vel, n) > 0` means "rising away from the
+face", which is a ramp exit at the lip or any frame air acceleration has pushed you off the plane.
+The flip then stores `n_z < 0`, the `nz >= 0.05` gate rejects it, and the panel falls back to flat
+**for the whole of `RAMPHOLD`, 0.25 s**, because the inverted value is what the hold hands back.
+The essay at `cl_hud.qc:1855` supposed this "costs one dot product and changes nothing". Now
+oriented by geometry (`if (n_z < 0)`), which is what the engine's own `fabs(nz)` band
+(`pm_source.c:1132`) admits and the only thing the flip was ever for. `hud_strafe_orient 0`
+restores the velocity test; `RW_FLIPPED` is published either way, so a ride settles it rather than
+this paragraph.
 
 **And when there is genuinely no plane, it now says nothing.** `hud_strafe_strict 1` blanks the
 target and prints the reason, using the path the widget already has for "air cap does not bind".
@@ -49874,8 +50905,8 @@ restores the flat fallback.
 
 **Not done:** the `onground` regime. `Strafe_IdealTurnGround` consults no normal at all, so every
 walkable slope is graded as flat ground — real, but a separate defect with no reference to port,
-and unreachable while surfing anyway (a surfable face has `nz < 0.7`, which
-`CategorizePosition:1740` refuses to stand on).
+and unreachable while surfing anyway (a surfable face has `nz < 0.7`, which the ground check
+refuses to stand on).
 
 ### 39d — a replay's split energy was a different quantity from the live one
 
@@ -50342,8 +51373,7 @@ if (Length(ent->v->velocity) > sv_maxvelocity.value)
 `SV_RunCmd` calls it on the player every usercmd (`sv_user.c:7812`) **before** the velocity
 reaches the mover (`:7943`). So horizontal speed was capped at `sqrt(3500² - vz²)`: 36 u/s gone
 at 500 of fall, 146 at 1000, **628 at 2000**, re-applied 66.67 times a second. Source clamps
-each axis independently (`CGameMovement::CheckVelocity`, gamemovement.cpp:3060) and never
-couples the axes at all.
+each axis on its own.
 
 Worse, it was server-only — `CL_PredictUsercmd` has no equivalent call — so it was also a
 permanent prediction miss, correcting every frame on top of eating the speed.
@@ -50357,9 +51387,9 @@ undid it.
 if (sv_nqplayerphysics.ival || movevars.physicsmode == PHYSMODE_SOURCE)
 ```
 
-That branch (`:194-211`) was already byte-for-byte Source's `CheckVelocity`: NaN scrub plus a
-per-component bound. Gated on the mode rather than changed outright because `quakers`/nettest
-share this tree at `pm_physicsmode 0`, where radial is the long-standing behaviour.
+That branch (`:194-211`) already did the right thing: NaN scrub plus a per-component bound.
+Gated on the mode rather than changed outright because `quakers`/nettest share this tree at
+`pm_physicsmode 0`, where radial is the long-standing behaviour.
 
 ### 2. There were two velocity cvars and the wrong one was authoritative
 
@@ -50371,7 +51401,7 @@ share this tree at `pm_physicsmode 0`, where radial is the long-standing behavio
 
 `pm_maxvelocity` was added by Patch 125 *because* `sv_maxvelocity` was the wrong shape, but
 nothing removed `sv_maxvelocity` from the player path. **Momentum has exactly one, and it is
-`sv_maxvelocity` at 3500** (`CGameModeBase::SetGameModeVars`, mom_system_gamemode.cpp:49).
+`sv_maxvelocity` at 3500**.
 
 So `sv_maxvelocity` gains `CVAR_SERVERINFO`, `SV_SetSourceMoveVars` resolves
 `pm_maxvelocity > 0 ? pm_maxvelocity : sv_maxvelocity`, and `CL_ParseServerinfo` resolves the
@@ -50425,14 +51455,13 @@ not negotiate `PEXT2_BIGVELOCITY` gets the old 16-bit wire automatically.
 
 ### The finding that produced this patch
 
-Patch 125 ported the mover from `gamemovement.cpp`, and Patch 241 answered a bug report by
-quoting `gamemovement_momentummod.cpp`. **Both files are Momentum's BASE class,
-`CGameMovement`.** `CMomentumGameMovement` overrides `CanUnduck`, `Duck`, `FinishDuck`,
-`FinishUnDuck`, `Friction`, `CategorizePosition`, `TryPlayerMove` and `ClipVelocity`, and the
-constants live in `mom_gamerules.cpp` / `mom_system_gamemode.*` — none of which had been read.
+Patch 125 ported the mover, and Patch 241 answered a bug report, from the part of Momentum's
+public code that is Valve's movement. **Momentum overrides much of it**: crouching, standing
+up, friction, the ground check, the move loop and the clip. Its constants live elsewhere too —
+none of which had been read.
 
-The real tree is Momentum Mod's public archive, **`mp/src`** in github.com/momentum-mod/game. `CGameMode_Surf` derives
-`CGameModeBase` and overrides **no** movement value, so surf inherits the base ones:
+All of it is in Momentum Mod's public archive (github.com/momentum-mod/game). Surf overrides **no** movement value
+there, so it has the base ones:
 
 | quantity | Momentum surf | shipped to build 40 |
 |---|---|---|
@@ -50441,7 +51470,7 @@ The real tree is Momentum Mod's public archive, **`mp/src`** in github.com/momen
 | ducked hull | **45** | 54 |
 | standing eye | 64 | 64 (correct) |
 | ducked eye | **47** | 46 |
-| `GetViewScale()` | **0.5** | (none — full delta) |
+| share of the hull difference a mid-air duck moves | **0.5** | (none — full delta) |
 | `sv_considered_on_ground` | **1** | 2 |
 | `sv_edge_fix` | **false** | 1 |
 
@@ -50453,10 +51482,9 @@ that Momentum clears without crouching was impossible here. This is the largest 
 divergence the port had and nobody had reported it, because you cannot see a jump you never
 make.
 
-Note 54.76, not 57: Momentum has **no** jump normalisation — searching its tree for
-`normalize_jump` returns nothing — so it pays stock Source's duplicated `FinishGravity` and a
-301.993 impulse lands short of its own nominal. FTESurf keeps `pm_normalizejump 1`, which
-recovers that, so the apex here is the full 57.
+Note 54.76, not 57: that code has **no** jump normalisation, so it pays stock Source's extra
+half-step of gravity and a 301.993 impulse lands short of its own nominal. FTESurf keeps
+`pm_normalizejump 1`, which recovers that, so the apex here is the full 57.
 
 **The crouch-jump, by coincidence, was nearly right.** The oversized 18-unit duck lift almost
 exactly compensated for the 12-unit-smaller impulse: reach was `45 + 1.5 + 18 = 64.50` against
@@ -50467,15 +51495,15 @@ a 3-unit margin.
 
 ### `pm_viewscale` — and a report that was answered wrongly
 
-`CMomentumGameMovement::FinishDuck` (mom_gamemovement.cpp:1114) moves the origin by
-`GetViewScale() * (hullSizeNormal - hullSizeCrouch)`, **not** by the whole difference. At 0.5 and
-a 17-unit shrink that is 8.5, so a mid-air duck raises the feet 8.5 **and drops the crown 8.5**.
+In Momentum a mid-air duck moves the origin by half of the hull difference, **not** by the whole.
+With a 17-unit shrink that is 8.5, so a mid-air duck raises the feet 8.5 **and drops the crown
+8.5**.
 
 Patch 241 recorded the report *"when you're in the air and duck, you lose hull from the top and
-bottom"* and dismissed it, writing in `pm_source.c` that the base file uses "the FULL delta, not
-half". **The report was correct and the patch was not.** New `movevars.viewscale` / cvar
-`pm_viewscale` (0.5), consumed by a single `PMSrc_AirDuckShift()` used by `FinishDuck`,
-`FinishUnDuck` and `CanUnduck`.
+bottom"* and dismissed it, on the ground that the code it was ported from uses the whole
+difference. **The report was correct and the patch was not.** New `movevars.viewscale` / cvar
+`pm_viewscale` (0.5), consumed by a single `PMSrc_AirDuckShift()` used by ducking, standing up
+and the test for room to stand.
 
 Visible consequence, which is correct behaviour and not a regression: ducking in mid-air now
 dips the eye by 8.5 units, where before it did not move at all.
@@ -50493,16 +51521,15 @@ VectorCopy (pms_standmaxs, pmove.player_maxs);   /*[2] never recomputed*/
 the entity is resized to the **ducked** hull by the writeback at `sv_user.c:8134-8137` and read
 straight back at `:7926-7932`. So while ducked — precisely when the function is worth calling —
 `pms_standmaxs[2]` was the ducked height wearing the standing name. The test traced the box the
-player already occupied, always fitted, and `FinishUnDuck` then installed the tall hull inside
-the ceiling. Reported as *"uncrouching under a slanted ceiling caused the player to stand up
-into the ceiling"*; nothing about the slant was special, it fails under any ceiling with between
+player already occupied, always fitted, and standing up then installed the tall hull inside the
+ceiling. Reported as *"uncrouching under a slanted ceiling caused the player to stand up into
+the ceiling"*; nothing about the slant was special, it fails under any ceiling with between
 `duckheight` and `standheight` of clearance.
 
 This is the exact circularity Patch 125's own notes warned about ("taking the standing height
 from the entity would be circular"), defeated in the one function that did not go through
 `PMSrc_ApplyHull`. Fixed by factoring **`PMSrc_ApplyStandHull()`** and using it in both places,
-so they cannot drift again. Momentum sidesteps it by passing the literal `VEC_HULL_MIN/MAX`
-constants to `UTIL_TraceHull` (mom_gamemovement.cpp:736).
+so they cannot drift again.
 
 **The forced-crouch indicator was already correct and had simply never been reachable.**
 `cl_hud.qc` draws the `C` key cell amber (`KEY_FORCED`) when `PMF_DUCKED` is set without the key
@@ -50535,18 +51562,18 @@ silently. It also prints the eye/viewscale line and the resolved per-axis cap.
 them — apex 57, stock standing 54.758, stock crouch 57.000, hull 62/45, shrink 17, mid-air shift
 8.5, reach 67.0, eyes 64/47.
 
-More importantly it gained the case that would have caught the `CanUnduck` bug: with `pmove`
-ducked and `pms_standmaxs` poisoned exactly the way the writeback poisons it, assert that
-`PMSrc_ApplyStandHull` still produces a 62-unit box. **There had been no `CanUnduck` coverage at
+More importantly it gained the case that would have caught the `PMSrc_CanUnduck` bug: with
+`pmove` ducked and `pms_standmaxs` poisoned exactly the way the writeback poisons it, assert
+that `PMSrc_ApplyStandHull` still produces a 62-unit box. **There had been no coverage of it at
 all**, which is why a wrong hull in a trace survived a 20-case suite.
 
 ### Reverting
 
-Every number is a `CVAR_SERVERINFO` cvar: `pm_jumpvelocity 268.3281572999747`,
-`pm_standheight 72`, `pm_duckheight 54`, `pm_duckviewheight 46`, `pm_viewscale 1`,
-`pm_groundtracedist 2`, `pm_fixedges 1` restores build 40's feel exactly. `pm_normalizejump 0`
-reproduces Momentum's *measured* 54.76 apex rather than its nominal 57. The `CanUnduck` fix has
-no switch — it replaces a test that could not fail with one that can.
+Every number is a `CVAR_SERVERINFO` cvar: `pm_jumpvelocity 268.3281572999747`, `pm_standheight
+72`, `pm_duckheight 54`, `pm_duckviewheight 46`, `pm_viewscale 1`, `pm_groundtracedist 2`,
+`pm_fixedges 1` restores build 40's feel exactly. `pm_normalizejump 0` reproduces Momentum's
+*measured* 54.76 apex rather than its nominal 57. The `PMSrc_CanUnduck` fix has no switch — it
+replaces a test that could not fail with one that can.
 
 ## FTESurf Build 41 (QC) — the mirrored movement constants, and the eye height measured instead of argued  *(APPLIED, QC only — `build.ps1`)*
 
@@ -50566,8 +51593,8 @@ note saying why.
 Reported as *"viewhight is like 32units to high? I believe your eye-height is 64units in CSS /
 Momentum mod"*. Reading the code says it is not: `VF_ORIGIN` is `simorg + 1/16 + pv->viewheight`
 (+bob and +crouch, both 0 at rest), `simorg` is the feet because the hull's `mins.z` is 0, and
-`viewheight` is 64 — which is Momentum's `VEC_VIEW` exactly. No offset is applied twice anywhere
-in the camera path.
+`viewheight` is 64 — which is Momentum's exactly. No offset is applied twice anywhere in the
+camera path.
 
 But "the code says so" is what was said about the crouch-jump too, twice, and both times it was
 wrong — so this shipped a measurement rather than an argument. `hud_debug`'s new **`eye`** row
@@ -50637,10 +51664,10 @@ all, and the 9 that do are split across three different layouts.
 
 | lump 45 version | layout | maps | overlays |
 |---|---|---|---|
-| 0 | 352 bytes; `nTexInfo` int16, facecount+renderorder packed in a u16 | 221 | 9397 |
+| 0 | 352 bytes; texinfo int16, facecount+renderorder packed in a u16 | 221 | 9397 |
 | 1 | 356 bytes; the same struct with both header fields widened to int32, everything after +8 shifted by 4 | 3 | 156 |
 | 2 | 360 bytes; exactly version 1 plus a trailing int32 (always −1) | 1 | 4 |
-| 3 | not an array at all: `int numOverlays; int numFaceIndices; int aFaces[numFaceIndices];` then 108-byte records with 2D uv points and an explicit basis U | 5 | 145 |
+| 3 | not an array at all: the number of overlays, the number of face indices, the indices (ints), then 108-byte records with 2D uv points and an explicit basis U | 5 | 145 |
 
 Three of the five version-3 lumps are an 8-byte `{0,0}` stub — an *empty* overlay lump that a
 stride test reads as garbage rather than as nothing.
@@ -50836,8 +51863,7 @@ can stamp over it. Commented at both ends, with the failure spelled out, and `sv
 stale safety claim corrected in place.
 
 **Engine — `pm_source.c`, defence in depth.** In Source the origin *is* the feet, so the box
-bottom is `0` by definition; Momentum never derives it at all, passing literal
-`VEC_HULL_MIN`/`VEC_HULL_MAX` to `UTIL_TraceHull` (`mom_gamemovement.cpp:736`). Two changes:
+bottom is `0` by definition; it is never worked out from anything. Two changes:
 
 * `PMSrc_ApplyStandHull` now sets `player_mins[2] = 0` and `player_maxs[2] = StandHeight()`
   outright. The mod still owns the WIDTH; it no longer owns the floor, and the top is no longer
@@ -50852,8 +51878,8 @@ Any mod that gets this wrong now moves correctly and is told.
 `pm_selftest` gained five cases that poison `pms_standmins[2]` with `-16` exactly as
 `PF_setmodel` did, and check **both ends** of the resulting box — height alone cannot catch a box
 that is the right size in the wrong place, which is precisely why the existing 20-case suite and
-Patch 245's new `CanUnduck` coverage both missed it. All five pass; the suite is still
-`all checks passed`.
+Patch 245's new coverage of standing up both missed it. All five pass; the suite is still `all
+checks passed`.
 
 Measured in-game on `surf_aesthetic`, same cfg, before and after:
 
@@ -50865,8 +51891,7 @@ Measured in-game on `surf_aesthetic`, same cfg, before and after:
 | ducked eye above floor | 63.97 | **47.00** |
 | head above floor | 62.97 | 62.00 |
 
-64.00 and 47.00 are Momentum's `g_ViewVectorsMom` values exactly
-(`mom_gamerules.cpp:34-46`).
+64.00 and 47.00 are Momentum's values exactly.
 
 ### Consequences
 
@@ -50990,9 +52015,8 @@ kill switch is the whole of it.
 
 ### What decides a sprite's size, and why it needed a builtin
 
-A Source sprite's world size is its texture's size in PIXELS times `scale`: `spritemodel.cpp`
-:317-330 sets the quad's half-extents to `m_width/2` and `m_height/2` with no other factor, and
-`c_sprite.cpp`:102-105 multiplies those by `scale` alone. One texel is one unit at scale 1.
+A Source sprite's world size is its texture's size in PIXELS times `scale`: there is no other
+factor. One texel is one unit at scale 1.
 
 QC cannot see a texture's dimensions — which is why `fs_decal_size` is a guess and says so. There
 is exactly one builtin that can: `drawgetimagesize`, which blocks until the image has loaded
@@ -51015,7 +52039,7 @@ Each is one Source itself performs, and all three are load-bearing on real maps:
 - strip a leading `materials/` — 37 of 847 distinct names carry it, and `VMT_ReadVMT` adds its own
   (`mat_vmt.c:2189`);
 - **strip the extension** — 122 of 847 name a `.spr`, the HL1 sprite container, and Source resolves
-  those by stem too (`spritemodel.cpp:252`, `Q_StripExtension` before the material lookup).
+  those by stem too.
 
 That last one is the difference between working and not. Of 11232 sprite instances only **three**
 name a `.spr` with no matching `.vmt` beside it. Had the extension been kept,
@@ -51031,38 +52055,31 @@ where a soft glow belongs is worse than the nothing that is there today.
 
 ### Three rules that are not guessable from the entity
 
-**The start-on gate is not `spawnflags & 1`.** `Sprite.cpp`:208-216 turns a sprite off only if it
-has a targetname AND lacks the flag; an unnamed sprite is on whatever its spawnflags say. That
+**The start-on gate is not `spawnflags & 1`.** In Source a sprite is off only if it has a
+targetname AND lacks the flag; an unnamed sprite is on whatever its spawnflags say. That
 distinction decides thousands: 49.2% of the library writes `spawnflags 1` and 50.8% writes 0, so
 reading the flag alone would blank half of every map. Only 8.7% carry a targetname, so the number
 actually turned off is small — measured on bhop_rpg as exactly **1 of 862**.
 
-`point_spotlight` is the opposite and IS a plain flag test (`point_spotlight.cpp:182`, and
-`Activate` at :262 only builds the beam if it is set). 3.3% of the library starts dark.
+`point_spotlight` is the opposite and IS a plain flag test. 3.3% of the library starts
+dark.
 
-**An oriented sprite's angles are not the angles in the lump.** `Sprite.cpp`:855-863:
-`CSpriteOriented::Spawn` saves the authored angles, calls `CSprite::Spawn` — which swaps yaw into
-roll whenever yaw is non-zero and roll is zero, commented "Worldcraft only sets y rotation" — and
-then restores the SAVED angles with 180 degrees added to the yaw, because "ORIENTED sprites
-'forward' vector points in the players 'view' direction, not the direction 'out' from the sprite
-(gah)". Net: authored angles, yaw + 180. Both halves matter; either one wrong turns bhop_murder's
-208 trees and wall lamps to face the walls they are mounted on.
+**An oriented sprite's angles are not the angles in the lump.** An oriented sprite faces the
+authored angles, yaw + 180, while an ordinary sprite takes its yaw as roll when it has no roll of
+its own. Both halves matter; either one wrong turns bhop_murder's 208 trees and wall lamps to
+face the walls they are mounted on.
 
-**The beam is not a cone.** `BeamInit(name, goalwidth)` sets the START width to `spotlightwidth`
-(`beam_shared.cpp:589-590`), and `ComputeRenderInfo` sets the END width to
-`goalwidth * (reached / intended)` (`point_spotlight.cpp:210-212`) — so a beam that reaches its
-full length is parallel-sided and one that stops short CONVERGES. The endpoint is a trace of
-**2×** `spotlightlength` (`SpotlightCurrentPos`, :341-347 — the double is not a typo), and
-`FBEAM_SHADEOUT` with a fade length equal to the reach becomes `brightness = 1 - fraction`
-(`beamdraw.cpp:359`): full at the source, zero at the far end. Alpha is fixed at 64/255 because
-`SetBrightness(64)` at :372 is unconditional — `renderamt`, which 91.6% of these entities write
-and 98.5% write as 255, never reaches the beam at all. Wiring it in would make every light shaft
-in the library four times too bright.
+**The beam is not a cone.** What follows is after Valve's public code. A beam starts at
+`spotlightwidth`; one that reaches its full length is parallel-sided and one that stops short
+CONVERGES. The endpoint is a trace of **2×** `spotlightlength`, and the brightness goes from
+full at the source to zero at the far end. Alpha is fixed at 64/255 — `renderamt`, which 91.6%
+of these entities write and 98.5% write as 255, never reaches the beam at all. Wiring it in
+would make every light shaft in the library four times too bright.
 
 ### A bug this found, and the screenshot that found it
 
-The first cut ran texture V **upward**. Source's own quad pairs the top two corners with `flMinV`
-(`c_sprite.cpp:110-131`), so v=0 is the top of the image — the ordinary top-left origin.
+The first cut ran texture V **upward**. In Source v=0 is the top of the image — the ordinary
+top-left origin.
 
 This is invisible on exactly the material you would reach for to test it. Nearly every sprite in
 the library is a radially symmetric glow; kz_anubis' six-digit timer display looked perfect with
@@ -51131,12 +52148,11 @@ as its parent swings it, and a trail whose points all coincide draws nothing in 
 honest options were a stationary blob where a moving streak belongs, or a line in the status
 print. Drawing it needs server-side parenting and the parent's motion replicated to the client.
 
-**`env_lightglow`** (3393 / 137 maps) is a lens flare, not a world quad. `glow_overlay.cpp`:330-331
-places it at a FIXED 100 units in front of the camera along the direction to the glow, scales it by
-70x–150x on the view dot product (:288-308), and gates it on an occlusion query (:313). Its
-apparent size does not change with distance. Half of it — a world quad at `HorizontalGlowSize`
-units — would be a small dull square where a large soft flare belongs. Every key it needs is
-present on 98.9% of them, so it is buildable; it is simply a second renderer.
+**`env_lightglow`** (3393 / 137 maps) is a lens flare, not a world quad. Source draws it at a FIXED
+100 units in front of the camera along the direction to the glow, and only while the glow can be
+seen. Its apparent size does not change with distance. Half of it — a world quad at
+`HorizontalGlowSize` units — would be a small dull square where a large soft flare belongs. Every
+key it needs is present on 98.9% of them, so it is buildable; it is simply a second renderer.
 
 ### Known limits, stated rather than discovered later
 
@@ -51148,9 +52164,9 @@ present on 98.9% of them, so it is buildable; it is simply a second renderer.
   entirely to one side of the entity rather than centred; 41 instances on one map. The key is in
   `mat_vmt.c`'s known-ignored list and QC has no channel to read it.
 - **Animated sprites do not animate.** `framerate` is parsed and unused; 97.1% write 10.0.
-- **The beam trace is CSQC's**, so it sees the world and not brush entities, where Source uses
-  `MASK_SOLID_BRUSHONLY` and sees both. A spotlight aimed at a door reaches past it to the wall
-  behind. One traceline per spotlight at map load, none afterwards.
+- **The beam trace is CSQC's**, so it sees the world and not brush entities, where Source's
+  sees both. A spotlight aimed at a door reaches past it to the wall behind. One traceline per
+  spotlight at map load, none afterwards.
 - **`fadescale` / `fademindist` / `fademaxdist`** (17.6% of `env_sprite`) are not honoured;
   `fs_sprite_dist` is the global equivalent.
 
@@ -52179,38 +53195,25 @@ numbers just looked bigger than they were. That note was wrong, and this is the 
 
 ### What Patch 240 built, and the one thing it left out
 
-Patch 240 built `m_vecBaseVelocity` and the add/move/subtract sandwich around it. `pm_source.c` had
-consumed `pmove.basevelocity` in eleven places all along; the only writer in the tree was
-`GT_HALFLIFE`-only, so for a `GT_PROGS` game the field was permanently zero. Patch 240 added the
-writer. What it did not add is `CPlayerMove::CheckMovingGround` (`player_command.cpp:97-127`), which
-is where a carrier turns into speed you keep:
-
-```c
-if ( !( player->GetFlags() & FL_BASEVELOCITY ) )
-{
-    player->ApplyAbsVelocityImpulse( (1.0 + ( frametime * 0.5 )) * player->GetBaseVelocity() );
-    player->SetBaseVelocity( vec3_origin );
-}
-player->RemoveFlag( FL_BASEVELOCITY );
-```
+Patch 240 gave the player a carrier velocity for the length of a move. `pm_source.c` had consumed
+`pmove.basevelocity` in eleven places all along; the only writer in the tree was `GT_HALFLIFE`-only,
+so for a `GT_PROGS` game the field was permanently zero. Patch 240 added the writer. What it did not
+add is the place where a carrier turns into speed you keep.
 
 Basevelocity is not consumed by being ridden. It is **cashed out** into real velocity on the first
-tick that nothing re-armed it — and the flag, cleared unconditionally on the line after, is what
-"nothing re-armed it" means.
+tick that nothing re-armed it, with half a tick's share on top.
 
-### The two writers differ in exactly one bit
+### The two writers differ in exactly one thing
 
-| writer | sets the flag? | consequence |
+| writer | re-arms it every tick? | consequence |
 |---|---|---|
-| `trigger_push` (`triggers.cpp:2270-2271`) | **yes** | you ride it inside the volume with full strafe control, and collect the horizontal part on the way **out** |
-| `AddOutput basevelocity` (`baseentity.cpp:7440` → `saverestore_gamedll.cpp:80`) | **no** | the very next tick cashes it out in full |
+| `trigger_push` | **yes** | you ride it inside the volume with full strafe control, and collect the horizontal part on the way **out** |
+| `AddOutput basevelocity` | **no** | the very next tick cashes it out in full |
 
 So `AddOutput basevelocity 0 0 650` is a **654.9 u/s launch**, not the 9.75 u/s Patch 240's note
-claimed. That note reached its number by reading `StartGravity`'s
-`velocity[2] += basevelocity[2] * frametime; basevelocity[2] = 0;` in isolation and concluding Z is
-an acceleration. It *is* an acceleration — for a carrier that a conveyor or a push re-arms every
-tick. For an `AddOutput` write, `CheckMovingGround` (`:472`) has already emptied basevelocity before
-`ProcessMovement` (`:515`) ever runs, so `StartGravity` never sees it.
+claimed. That note took Z for an acceleration. It *is* one — for a carrier that a conveyor or a push
+re-arms every tick. An `AddOutput` write is paid out before the next move begins, so the move never
+sees it.
 
 **Scale.** 2004 `AddOutput basevelocity` outputs across **298 of the 1310 maps**, carried by
 `OnEndTouch` (776), `OnStartTouch` (613) and `OnJump` (579). bhop_futile's six pads were never the
@@ -52223,42 +53226,40 @@ and left you with nothing.
 QC owns the vector and the flag; the engine field stays exactly what Patch 240 made it, a
 one-command hand-off.
 
-| field | Source | |
+| field | what it is | |
 |---|---|---|
-| `.fs_basevel` | `m_vecBaseVelocity` | survives across commands |
-| `.fs_basevel_armed` | `FL_BASEVELOCITY` | set by a touch, cleared every command |
+| `.fs_basevel` | the carrier | survives across commands |
+| `.fs_basevel_armed` | whether it was re-armed | set by a touch, cleared every command |
 | `.fs_basevelocity` | — | the engine's read-and-clear window for this command |
 
-`SV_BaseVelocityFrame` is `CheckMovingGround` and runs first thing in `PlayerPreThink`: after last
+`SV_BaseVelocityFrame` does the paying out and runs first thing in `PlayerPreThink`: after last
 command's touches wrote the carrier, and before the engine reads the field at `sv_user.c:7994`.
 
 **The Z drain has to happen there too, and putting it after the move is wrong twice.** The obvious
-place to mirror `StartGravity` spending `basevelocity[2]` is `PlayerPostThink`. The touch loop runs
-between the move and PostThink, so a post-move drain (a) zeroes an `AddOutput basevelocity 0 0 500`
-written by a touch *on this command* before the next command's cash-out can see it — vertical boosts
-vanish entirely — and (b) eats a re-arming `trigger_push`'s fresh Z a tick early. Draining it on the
-value being handed over, inside `SV_BaseVelocityFrame`, is Source's ordering exactly.
+place for it is `PlayerPostThink`. The touch loop runs between the move and PostThink, so a
+post-move drain (a) zeroes an `AddOutput basevelocity 0 0 500` written by a touch *on this command*
+before the next command's cash-out can see it — vertical boosts vanish entirely — and (b) eats a
+re-arming `trigger_push`'s fresh Z a tick early. Draining it on the value being handed over, inside
+`SV_BaseVelocityFrame`, avoids both.
 
 ### trigger_push, four other corrections
 
-- **The class gate was missing entirely.** `PassesTriggerFilters` (`triggers.cpp:340-377`) tests the
-  toucher's class against spawnflags before `filtername` is consulted; a player needs bit 1
-  (`ALLOW_CLIENTS`) or bit 64 (`ALLOW_ALL`). **100 trigger_push in 39 maps** set neither — spawnflags
-  0, 8, 12, 1032, 1036 — and every one was pushing the player here while pushing nothing in Source.
-- **The within-command accumulate.** Source folds the existing carrier in only when the flag is
-  already set (`:2248-2251`), and the flag is cleared at the top of every command — so two
-  *overlapping* volumes sum in the tick they both touch, and one volume touching for a hundred
-  commands does not compound. Backwards, this is a rocket.
-- **The one-unit origin lift** on an upward push (`:2255-2257`), tested on the *net* push after the
-  accumulate. Absent from the `PUSH_ONCE` branch, which is deliberate in the original.
-- **`ApplyAbsVelocityImpulse`'s clamp** on `PUSH_ONCE` (`baseentity_shared.cpp:1121-1142`): above
-  4000 the vector is rescaled to length 4000, at 400000 it is discarded. Library `speed` values run
-  to 999999999999.
+- **The class gate was missing entirely.** A trigger's spawnflags say which classes it acts on,
+  before `filtername` is consulted; a player needs bit 1 (players) or bit 64 (everything). **100
+  trigger_push in 39 maps** set neither — spawnflags 0, 8, 12, 1032, 1036 — and every one was pushing
+  the player here while pushing nothing in Source.
+- **The within-command accumulate.** Two *overlapping* volumes sum in the tick they both touch,
+  and one volume touching for a hundred commands does not compound. Backwards, this is a
+  rocket.
+- **The one-unit origin lift** on an upward push, tested on the *net* push after the accumulate. A
+  push that acts once has none, as in Source.
+- **A limit** on a push that acts once: above 4000 the vector is rescaled to length 4000, at 400000
+  it is discarded, as in Source. Library `speed` values run to 999999999999.
 
 ### Case, which cost whole maps
 
-Source matches keyvalue names with `stricmp` (`saverestore_gamedll.cpp:46`) and input names with
-`stricmp` (`baseentity.cpp:3887`). Both were `==` here.
+Source does not care about upper and lower case in the names of keys and inputs. Both were
+compared exactly here.
 
 - Of the 2004 basevelocity outputs, 1835 say `basevelocity`, **164 say `Basevelocity` and 5 say
   `BaseVelocity`** — 8.4% missed, and missed whole maps, because a mapper picks one spelling and uses
@@ -52269,12 +53270,11 @@ Source matches keyvalue names with `stricmp` (`saverestore_gamedll.cpp:46`) and 
 
 ### Zero-fill, not rejection
 
-`UTIL_StringToVector` (`util_shared.cpp:916-946`) parses up to three floats and zero-fills the rest,
-so `AddOutput basevelocity 0 0 650` clears X and Y as a side effect and `basevelocity 450` is a
-450 u/s push along **+X**. 14 outputs in the library write fewer than three components, including one
-un-substituted Hammer instance parameter (`Basevelocity boostAmountY 1100`). Counted and dprinted,
-because a sideways launch from a value that reads like a height is exactly what gets reported as a
-bug in this code later.
+A vector with fewer than three numbers has zeros for the rest, so `AddOutput basevelocity 0 0 650`
+clears X and Y as a side effect and `basevelocity 450` is a 450 u/s push along **+X**. 14 outputs in
+the library write fewer than three components, including one un-substituted Hammer instance parameter
+(`Basevelocity boostAmountY 1100`). Counted and dprinted, because a sideways launch from a value that
+reads like a height is exactly what gets reported as a bug in this code later.
 
 ### Measured
 
@@ -52318,10 +53318,9 @@ library now goes through a changed dispatch line.
   *is* replicated, so the exit boost is correct on the client one packet later; the ride through the
   volume rubber-bands by roughly (speed x unacked time). Bounded, not cumulative.
 - A teleport out of a volume carries the held vector with it and cashes out on arrival. Source does
-  the same — `CTriggerPush` has no `EndTouch`, and Momentum's saveloc saves only
-  `m_afButtonDisabled` — so this is faithful rather than overlooked.
-- `PUSH_ONCE` here still refuses to push a noclipping player. Source's `PUSH_ONCE` branch runs before
-  the movetype switch and would push one. Deliberate: noclip is practice mode.
+  the same, so this is faithful rather than overlooked.
+- `PUSH_ONCE` here still refuses to push a noclipping player. Source would push one. Deliberate:
+  noclip is practice mode.
 - One of the three `bv02` probes (surf_fungus `*209`, `0 0 500`) never registered a touch and is
   unexplained; the other two carried the measurement. Not chased, because two axes and both signs
   were already covered by the volumes that did fire.
@@ -52347,64 +53346,47 @@ solid — there's a few props and things that end up being solid when they shoul
 maps, and non-solid in Source. It is already in the hard-coded list at
 `sv_entities.qc:3543-3550`. Not it.
 
-**Wrong answer 2: "this is faithful, Source blocks you too."** The collision chain
-is contents-only — `LUMP_BRUSHES.contents` → `VBSP_TranslateContentBits` → BIH leaf
-→ `node->data.contents & tr->hitcontents` (`com_bih.c:843`) — and nothing about a
+**Wrong answer 2: "this is faithful, Source blocks you too."** The collision chain is
+contents-only — `LUMP_BRUSHES.contents` → `VBSP_TranslateContentBits` → BIH leaf →
+`node->data.contents & tr->hitcontents` (`com_bih.c:843`) — and nothing about a
 material participates. The smoke's displacements carry
-`CONTENTS_WINDOW|CONTENTS_TRANSLUCENT`; `CONTENTS_WINDOW` **is** in Source's
-`MASK_PLAYERSOLID` (`bspflags.h:108`) and in FTE's `MASK_BOXSOLID` (`bspfile.h:683`).
-By the brush rules the smoke should stop you in both engines, so this looked like
-correct behaviour and was nearly closed as such.
+`CONTENTS_WINDOW|CONTENTS_TRANSLUCENT`; `CONTENTS_WINDOW` stops a player in Source,
+and it **is** in FTE's `MASK_BOXSOLID` (`bspfile.h:683`). By the brush rules the
+smoke should stop you in both engines, so this looked like correct behaviour and was
+nearly closed as such.
 
-It is false for **displacements**, which have a second gate the brush path does not:
+It is false for **displacements**, which have a second gate the brush path does not: a displacement
+can be marked as "no collision with the player's hull", and then the hull passes through it.
 
-```c
-bool CDispCollTree::AABBTree_SweepAABB( ... )
-{
-    if ( CheckFlags( CCoreDispInfo::SURF_NOHULL_COLL ) )
-        return false;                       //public/dispcoll_common.cpp:892-897
-```
+That mark lives in a field FTE reads as a tessellation level. The map's compiler uses the same field
+for both: when its highest bit is set, the rest of it are flags. `mod_vbsp.c`'s `hl2ddisplacement_t`
+called it `minpower` and commented it as ignored.
 
-That flag lives in a field FTE reads as a tessellation level. VBSP overloads it:
-
-```c
-pDisp->minTess  = pMapDisp->flags;
-pDisp->minTess |= 0x80000000;               //utils/vbsp/disp_vbsp.cpp:326-327
-```
-```c
-if ( ( minTess & 0x80000000 ) != 0 )
-{   // If the high bit is set, this represents FLAGS (SURF_NOPHYSICS_COLL, etc.)
-    int nFlags = minTess;                   //public/builddisp.cpp:758-761
-```
-
-`mod_vbsp.c`'s `hl2ddisplacement_t` called it `minpower` and commented it
-`//ignored... FIXME: add lod...`.
-
-**All 552 `ELLY/ANIMATED_SMOKE` displacements carry `minTess 0x80000006`** —
-`NOPHYSICS|NOHULL`. The mapper ticked "no collision" in Hammer and vbsp wrote it
-down. So did 10 of surf_demise's terrain displacements, which is the "few props and
-things" half: mappers use it on detail geometry you should not snag on.
+**All 552 `ELLY/ANIMATED_SMOKE` displacements carry `0x80000006` there** — no
+physics, no hull collision. The mapper ticked "no collision" in Hammer. So did 10
+of surf_demise's terrain displacements, which is the "few props and things" half:
+mappers use it on detail geometry you should not snag on.
 
 Library-wide, a 90-map sample: **100% of displacements carry the magic bit**, so the
-field is never ambiguous, and **2,184 of 4,719 (46%) are NOHULL**, across 7 of the
-28 maps that use displacements at all. Every one has been an invisible wall.
+field is never ambiguous, and **2,184 of 4,719 (46%) have the mark**, across 7 of
+the 28 maps that use displacements at all. Every one has been an invisible wall.
 
 ### What changed
 
 `VBSP_LoadDisplacements` reads the field into `dispinfo_t.collflags` (only when the
-magic bit is set — a bare `minTess` is a real tessellation level and means no
+magic bit is set — without it the field is a real tessellation level and means no
 opt-out). `VBSP_BuildBIHMain` then strips the player-solid bits from that
 displacement's BIH leaves. `hl2_dispflags 0` reproduces the old behaviour exactly.
 
 **The honest limit.** A BIH leaf carries one contents word and `BIH_RecursiveTrace`
 does a single `contents & hitcontents`, so there is nowhere to put "solid to bullets,
-not to the player". `NOHULL` therefore also stops point traces. 1,335 of the 2,184
-are NOHULL *without* NORAY, so this is a real divergence and not a theoretical one;
-in a surf game nothing shoots, and the alternative is the bug. Source's `MASK_OPAQUE`
-ray gate (`dispcoll_common.cpp:573`) is likewise not implemented. `NORAY` without
-`NOHULL` cannot be expressed at all, so it is **counted separately and named in the
-census line** rather than silently mishandled — surf_rise has some, which is how I
-found out the 90-map sample's "zero such cases" was wrong.
+not to the player". A displacement without hull collision is therefore open to point
+traces too. 1,335 of the 2,184 should still stop those, so this is a real divergence
+and not a theoretical one; in a surf game nothing shoots, and the alternative is the
+bug. What Source does for sight lines is likewise not implemented. "Open to rays,
+solid to the player" cannot be expressed at all, so it is **counted separately and
+named in the census line** rather than silently mishandled — surf_rise has some,
+which is how I found out the 90-map sample's "zero such cases" was wrong.
 
 ### Measured
 
@@ -52445,8 +53427,8 @@ conflated; the cost is that it cannot be pointed at a `func_brush`.
 
 Census of the maps' own packed VMTs: 387 files across the three maps, 114 distinct
 `$keys`, **45 unknown to this build**. Widening to 90 random maps: 11,096 VMTs, 371
-keys, **274 unknown**. Cross-checked against Source's own 441 `SHADER_PARAM`
-declarations:
+keys, **274 unknown**. Cross-checked against the 441 parameters that Source's
+public shaders declare:
 
 - **101 are real Source shader parameters** (692 uses) — enumerable.
 - **173 are not Source parameters at all** (2,021 uses) — material-proxy result
@@ -52481,17 +53463,15 @@ correctly: both are branch extensions absent from the 2013 SDK.
 ### `$treeSway`: recorded, deliberately not implemented
 
 Sixteen keys, and on these maps **one material**. They are vertex wind animation
-(`stdshaders/tree_sway.h`, params `vertexlitgeneric_dx9.cpp:142-156`) that deforms
-geometry and touches no colour, mask or blend, driven by a global wind vector FTE
-has no equivalent of. Silenced as a class and listed by `vmt_keys`.
+that deforms geometry and touches no colour, mask or blend, driven by a global
+wind vector FTE has no equivalent of. Silenced as a class and listed by
+`vmt_keys`.
 
 ### `$emissiveblend*` — implemented, NOT visually confirmed
 
-Source's scrolling self-illumination pass, six lines of shader
-(`emissive_scroll_blended_pass_ps20b.fxc:31-48`) blended `ONE ONE` (`helper:174`):
-`base.rgb * emissive(flow.xy + scroll*time).rgb * tint * strength`, alpha 0. Note the
-flow map **replaces** the texture coordinate rather than offsetting it — it is a
-lookup table into the emissive texture, not a perturbation of the surface's UV.
+Source's scrolling self-illumination pass: a flow map moves over the material and
+picks the place in the emissive texture that lights up, added on top. Our shader
+follows Valve's published one.
 
 Implemented as one arm rather than a second pass because **all six materials in the
 library that use it have `$basetexture` commented out** and set `$additive 1`: the
@@ -52555,12 +53535,11 @@ VTF loader, not a cvar.
 
 ### Dead work, measured rather than assumed
 
-`LUMP_DISP_TRIS` (48) is declared and never read, and Source's per-triangle
-`DISPTRI_TAG_REMOVE` would leave removed triangles both drawn and solid. Across
-**560,352 displacement triangles in 33 maps only three flag words ever occur** —
-`0x0000`, `0x0002`, `0x0006` — all walkability hints for NPC navigation. No removal
-bit is ever set. Not implemented, and the lump's field is now named for what it
-actually is (`m_iDispTriStart`, an index, not "two shorts per quad").
+The per-triangle lump (48) is declared and never read. If a map marked triangles as removed there,
+they would stay both drawn and solid here. Across **560,352 displacement triangles in 33 maps only
+three flag words ever occur** — `0x0000`, `0x0002`, `0x0006` — all walkability hints for NPC
+navigation. No removal bit is ever set. Not implemented, and the lump's field is now named for what
+it actually is (an index to the first triangle, not "two shorts per quad").
 
 ### Also fixed, same file
 
@@ -52687,8 +53666,7 @@ showed every world face on `surf_666` was healthy (`lmpage=0/1`, `samples=yes`, 
 
 ### 3. `$seamless_scale` — Source's triplanar projection
 
-Valve's PC math exactly (`lightmappedgeneric_vs20.fxc:117`/`:212`,
-`common_lightmappedgeneric_fxc.h:103-130`):
+It follows Valve's public shaders for the PC:
 
 ```
 coords = worldPos * $seamless_scale
@@ -52696,24 +53674,22 @@ w      = normal * normal                       // sums to 1
 result = w.x*tex(coords.zy) + w.y*tex(coords.xz) + w.z*tex(coords.xy)
 ```
 
-The X360 branch additionally does `max(w-0.3,0)` and renormalises; the PC branch does not, and
-does not need to. The `zy / xz / xy` pairing is load-bearing — swap two and a wall facing an axis
-still looks right while every slope goes wrong.
+The `zy / xz / xy` pairing is load-bearing — swap two and a wall facing an axis still looks right
+while every slope goes wrong.
 
 In **both** `lightmapped.glsl` and `transition.glsl`, because roughly half the uses are
 `WorldVertexTransition`. World space via `m_model`, so a brush entity's texture stays put when the
-brush moves. One deliberate divergence: Valve skips `albedo *= vertexColor` under SEAMLESS because
-it has spent the colour register on the weights; this carries the weights in their own varying, so
-`$vertexcolor` keeps working.
+brush moves. One deliberate difference: in Valve's shader `$vertexcolor` does nothing together
+with this key; here it keeps working, because the weights have a varying of their own.
 
 **Reach:** 367 materials across 89 of the library's 1310 maps. `surf_outra` 28, `surf_surreal` 24,
 `surf_fantasy` 18, `surf_demise` 13 (over 1221 terrain faces). Cvar `hl2_seamless`, default 1.
 
 ### 4. `$bumpmap2` — the second normal map
 
-`lightmappedgeneric_ps2_3_x.h:378-382`: `vNormal.xyz = lerp(vNormal.xyz, vNormal2.xyz, blendfactor)`
-— the *same* factor as the two base textures, including the `$blendmodulatetexture` reshaping, on
-decompressed normals, not renormalised. `transition.glsl` already computed exactly that factor.
+The two normals are mixed by the *same* factor as the two base textures, including the
+`$blendmodulatetexture` reshaping, and are not renormalised, as in Valve's public shaders.
+`transition.glsl` already computed exactly that factor.
 
 Carried on the free `s_specular` slot (`specularmap`, `gl_shader.c:3531`), which `mat_vmt.c`
 emits for nothing else. Not `s_fullbright` — that goes to any material with `$selfillum`,
@@ -52785,8 +53761,8 @@ under test, lit. `shader_here` naming the material and the frame's mean luminanc
 preconditions for reading the number at all.
 
 **Not verified by me:** that the triplanar projection and the blended normal *look right*. The
-mechanism is Valve's, quoted line by line, and the permutations demonstrably reach the shader —
-but nobody has looked at a seamless cliff and judged it. `hl2_seamless` and `hl2_bumpmap2` are
+mechanism follows Valve's, and the permutations demonstrably reach the shader — but nobody has
+looked at a seamless cliff and judged it. `hl2_seamless` and `hl2_bumpmap2` are
 `CVAR_SHADERSYSTEM`, so they flip live with no reload.
 
 **Water: proven, by a new census line.** `shader_here` cannot answer this one — a water surface
@@ -53105,8 +54081,8 @@ flipbook back on frame 0 exactly as it shipped.
 ### 6. `VLUMP_DISP_TRIFLAGS` — measured, and deliberately not built
 
 The Stage 1 leftover. Lump 48 is declared at `mod_vbsp.c:289` and never read, and
-the plan's concern was that Source's per-triangle `DISPTRI_TAG_REMOVE` would leave
-removed triangles both drawn and solid.
+the plan's concern was that triangles marked as removed there would stay both
+drawn and solid.
 
 Patch 250 sampled 33 maps and found no removal bit. This extends that to the whole
 library and then finds the reason, which is stronger than the count:
@@ -53115,13 +54091,9 @@ library and then finds the reason, which is stronger than the count:
   two tag words ever occur**: `0x0002` (WALKABLE, 856,856) and `0x0006`
   (WALKABLE|BUILDABLE, 7,717,061). 41.8% of triangles carry one, so the lump is
   populated and the zero is a real zero rather than an unwritten field.
-- **vbsp cannot emit the bit.** `utils/vbsp/map.cpp:1223` rebuilds the tag word
-  from scratch — `nTriTags = 0`, then `WALKABLE` and `BUILDABLE` and nothing else
-  — so `REMOVE`, `SURFACE` and the two `SURFPROP` flags are dropped by the
-  compiler before they ever reach a `.bsp`. Nothing in Source's own engine reads
-  `DISPTRI_TAG_REMOVE` either; the only `IsTriRemove` tests a *core* tag
-  (`COREDISPTRI_TAG_FORCE_REMOVE_BIT`) that lives in a different bit space and
-  never survives the collapse.
+- **The map's compiler never writes the bit.** It only ever writes the two
+  navigation hints, so a removal mark is gone before it reaches a `.bsp`, and
+  nothing we know of in Source reads it from there.
 
 Both surviving bits are NPC navigation hints this engine has no use for. Reading
 the lump would cost a per-triangle indirection on every displacement in the game
@@ -53238,14 +54210,9 @@ takes both (argv 5 → alpha, argv 6 → depthbias). **No change to `CL_Fog_f` o
 `fogstate_t` was needed**; the commented-out `start`/`end` fields at
 `render.h:225-226` are a red herring.
 
-**But the naive substitution is wrong, and this is the part worth remembering.**
-Source does not multiply by `fogmaxdensity`, it takes a `min()` — from the
-Momentum tree, `materialsystem/stdshaders/common_fxc.h:238-242`:
-
-```c
-float dist = distance( eyePos.xyz, worldPos.xyz );
-return min( flFogMaxDensity, saturate( (dist*flFogOORange) - flFogEndOverRange ) );
-```
+**But the naive substitution is wrong, and this is the part worth remembering.** Source does not
+multiply by `fogmaxdensity`, it uses it as an upper limit: the fog grows with distance as if there
+were no limit and stops there.
 
 A multiply draws fog **6.7x too thin across the whole near field** at the census
 p10 of `fogmaxdensity 0.15`. 125 of the 244 enabled controllers sit at
@@ -53259,9 +54226,9 @@ disposes of the `fogmaxdensity 2` maps for free — alpha can no longer exceed 1
 so `mix()` can no longer extrapolate past the fog colour into negative RGB.
 
 **Selection rule.** The default controller is the one with `spawnflags&1`
-(`SF_FOG_MASTER`), else the **first in lump order**, *regardless of* `fogenable`.
-Not "the first enabled one": that is wrong on **34 of 194** maps, because **26**
-have a master deliberately set `fogenable 0` (usually named `fog_none`) so the map
+(master), else the **first in lump order**, *regardless of* `fogenable`. Not "the
+first enabled one": that is wrong on **34 of 194** maps, because **26** have a
+master deliberately set `fogenable 0` (usually named `fog_none`) so the map
 *starts* unfogged and triggers fog in later. `surf_minimumwage`'s only enabled
 controller is `fog_underwater`, so the naive rule drowns the map from spawn.
 
@@ -53283,12 +54250,10 @@ controller is `fog_underwater`, so the naive rule drowns the map from spawn.
    of 8000 became 125 and, with a start of 2000, the `(density-depthbias)`
    denominator went to **-1875** — fog that *thins* with distance and inverts.
    That constant was standing in for a real quantity: Source divides skybox fog
-   distances by the `sky_camera` scale (`viewrender.cpp`, `Enable3dSkyboxFog`:
-   `scale = 1/m_skybox3d.scale`, then `FogStart(GetSkyboxFogStart()*scale)`),
-   because the skybox geometry is built at 1/scale size. FTE's skyroom renders
-   that small geometry at true size and only moves the camera, so the division is
-   still needed — but the **gamecode** knows the scale, so the gamecode does it
-   and the engine stops guessing 64.
+   distances by the `sky_camera` scale, because the skybox geometry is built at
+   1/scale size. FTE's skyroom renders that small geometry at true size and only
+   moves the camera, so the division is still needed — but the **gamecode** knows
+   the scale, so the gamecode does it and the engine stops guessing 64.
 3. **`R_SetFrustum` — the fog far-plane cull.** It solves the EXP/EXP2 equation
    for the 2/255 cut-off, reading `density` as a rate. Under linear mode that
    field is a distance, so with `fogend 12000` it yields
@@ -53324,11 +54289,10 @@ the lookup mirrors `SV_FindByName`'s exact-then-`strcasecmp` rule, because
 - `fogblend`/`fogcolor2`/`fogdir` (40 controllers) blend two colours by view
   angle; `fogstate_t` holds one. We use `fogcolor`.
 - Source measures **radial** distance and lerps by the fog factor **squared**, in
-  linear light space (`common_ps_fxc.h:271-272,349-352`); FTE uses planar eye
-  depth and lerps by the factor in gamma space. The two errors partly cancel and
-  the residue wants a screenshot against Momentum with `vid_srgb` pinned, not an
-  argument. Radial-vs-planar affects every map, not just the 13 setting
-  `fogradial`.
+  linear light space; FTE uses planar eye depth and lerps by the factor in gamma
+  space. The two errors partly cancel and the residue wants a screenshot against
+  Momentum with `vid_srgb` pinned, not an argument. Radial-vs-planar affects
+  every map, not just the 13 setting `fogradial`.
 - `TurnOn`/`TurnOff` fired *at* a controller (8 each, library-wide) still do
   nothing: the controller is a point entity and is removed at spawn, so the
   output finds no target. `SetFogController` — 397 of the 413 real inputs — is
@@ -53499,12 +54463,12 @@ unit with the independent `LUMP_DISP_TRIS` census in Patch 253, which is worth
 having as a cross-check because getting here took two stride mistakes:
 
 - the first pass measured **23 maps** and read 30.2%, because it assumed a 56-byte
-  `dface_t` and so silently skipped every Strata map (`LUMP_FACES_VERSION 2` widens
-  five fields to 32 bits, making the record 72 bytes — 683 of 1310 maps dropped
-  without a word);
-- fixing that produced 97.41%, which was still wrong, because `LUMP_EDGES_VERSION 1`
-  widens the edge lump's vertex indices from 16 to 32 bits too (`VBSP_LoadEdges`).
-  Reading an 8-byte record at 4 puts vertex 0 in every odd slot and quietly builds
+  face record and so silently skipped every Strata map (version 2 of the lump
+  widens five fields to 32 bits, making the record 72 bytes — 683 of 1310 maps
+  dropped without a word);
+- fixing that produced 97.41%, which was still wrong, because version 1 of the edge
+  lump widens its vertex indices from 16 to 32 bits too (`VBSP_LoadEdges`). Reading
+  an 8-byte record at 4 puts vertex 0 in every odd slot and quietly builds
   degenerate base quads.
 
 Both are the same shape as the compressed-lump trap this file already records, one
@@ -53558,15 +54522,14 @@ prints the centroid of its own flattest re-wound and untouched displacements at
 is the instrument that made the fix falsifiable.
 
 **What this does NOT fix, and how to tell.** There is a second, independent defect
-in the same function, and it is real but not addressed here.
-`mplane_t planes[5]` (com_bih.c:257) is the whole non-axial plane budget: face
-front, face back, and three *in-plane* edge planes carrying `//FIXME: use adjacency
-info` at :312. An AABB-vs-triangle sweep needs the **nine edge×axis bevels** Source
-builds (`dispcoll_common.cpp:1363-1373`); FTE builds none of them. Checked against
-exact 13-axis SAT, FTE's 11-plane set reports contact where there is none at
-**8.89% of 8M sampled box positions**, up to 33 units out, and on collision meshes
-rebuilt from five maps the collision floor sits above the true one at 39% of
-samples — >4u at 10%, >18u (unsteppable) at 0.68%.
+in the same function, and it is real but not addressed here. `mplane_t planes[5]`
+(com_bih.c:257) is the whole non-axial plane budget: face front, face back, and
+three *in-plane* edge planes carrying `//FIXME: use adjacency info` at :312. An
+AABB-vs-triangle sweep needs **nine more planes, one for each edge and axis**; FTE
+builds none of them. Checked against exact 13-axis SAT, FTE's 11-plane set reports
+contact where there is none at **8.89% of 8M sampled box positions**, up to 33
+units out, and on collision meshes rebuilt from five maps the collision floor sits
+above the true one at 39% of samples — >4u at 10%, >18u (unsteppable) at 0.68%.
 
 That is a bigger change than this patch wants to make in the same build: it lowers
 the collision floor on 39% of walkable displacement area, so every recorded time,
@@ -53585,7 +54548,7 @@ replay and zone trigger tuned against today's floor moves. `pm_dispprobe 1`
 **Two hypotheses I had and discarded, with the measurement that killed each.**
 *Unsewn displacement edges / a T-junction crack:* 75,218 of 76,660 shared-edge
 vertex pairs are bit-exact between neighbours (98.12%), and only 30 are more than
-0.1u apart. There is no crack. *A spurious `startsolid` cancelling `StepMove`'s
+0.1u apart. There is no crack. *A spurious `startsolid` cancelling the step's
 18-unit lift:* the player is always positioned by FTE's own traces, so they rest
 **on** a phantom, never inside one, and `BIH_ClipToTriangle` only sets `startsolid`
 when the start point is behind all of its planes. The real chokepoint is
@@ -53624,9 +54587,9 @@ in the library** and a build that handles one gets most of the maps wrong:
 | mode | `HorizontalSpeedMode` / `VerticalSpeedMode` / `HorizontalSpeed` / `VerticalSpeed` / `HorizontalSpeedAngle` / `StrictMode` | 205 | 83 |
 | boolean | `keephorizontalspeed` / `keepverticalspeed` / `horizontalspeedamount` / `verticalspeedamount` / `direction` / `onthink` / `interval` / `everytick` | 167 + 7 | 12 |
 
-The old dialect is *this engine tree's own* `momentum.fgd`; the new one is the FGD
-shipped with the playtest build. Same entity, so the old keys are mapped onto the
-new modes rather than given a second code path.
+The old dialect is that of older Momentum builds; the new one came with the
+playtest build. Same entity, so the old keys are mapped onto the new modes rather
+than given a second code path.
 
 **The defaults are the trap.** An absent mode key reads as 0, and 0 is a valid
 *horizontal* mode ("set exact speed and direction") but not a valid *vertical* one
@@ -53636,15 +54599,14 @@ so read naively it means "set horizontal speed to 0" and stops the player dead o
 discriminator (167 of 167 lowercase and 7 of 7 capitalised old-dialect entities
 write it; none of the 205 new-dialect ones do).
 
-Vertical increase/decrease are **signed**, not magnitudes — the shipped FGD spells
-it out: "Decrease only with a speed of -500 will ensure an entity is moving at
-least 500 units/sec downward". So they are `max()`/`min()` on signed z, while the
-horizontal pair operate on the speed, which is a length. `StrictMode` (155
+Vertical increase/decrease are **signed**, not magnitudes: decrease with -500
+means falling at 500 u/s or faster. So they are `max()`/`min()` on signed z, while
+the horizontal pair operate on the speed, which is a length. `StrictMode` (155
 entities, 113 of them on) is censused, not built.
 
-This is `SetAbsVelocity` and is written straight to `.velocity` — deliberately not
-routed through `.run_basevel`. A carrier is cashed out and can be ridden; this is
-the map saying what your speed **is**.
+It is written straight to `.velocity` — deliberately not routed through
+`.run_basevel`. A carrier is cashed out and can be ridden; this is the map saying
+what your speed **is**.
 
 Also: **`trigger_push` never read `StartDisabled`**, which `trigger_teleport` has
 honoured since Build 37. 176 pushes across 63 maps set it and have been pushing
@@ -53654,9 +54616,8 @@ from the first frame while Source waits for an Enable.
 
 The "unknown and owns brushes -- made SOLID" line ends with *"If Source does not
 block the player with it, it belongs in the non-solid list"*. I wrote that, and for
-`func_rotating` it would have been a bug. `CFuncRotating::Spawn`
-(bmodels.cpp:618-632) is solid **unless** spawnflag 64 (`SF_ROTATING_NOT_SOLID`,
-bmodels.cpp:21, whose own comment names the case: "fake volumetric lights").
+`func_rotating` it would have been a bug. In Source it is solid **unless**
+spawnflag 64 is set, which mappers use for fake volumetric lights.
 
 Census, all 1310 maps: **2,937 `func_rotating` own a `*` model across 372 maps;
 1,614 of them across 262 maps carry bit 64** and have been invisible walls here.
@@ -53668,13 +54629,12 @@ would have made it invisible too.
 
 Two more from the same sweep, both outright bugs rather than noise:
 
-- **`func_clip_vphysics`** is `SOLID_VPHYSICS | FSOLID_NOT_SOLID | EF_NODRAW` in
-  Source (bmodels.cpp:1337-1346) and only ever collides `MOVETYPE_VPHYSICS`
+- **`func_clip_vphysics`** is invisible in Source and only ever stops physics
   objects. Here it was a **visible solid wall** — 55 brushes on 8 maps.
-- **`func_reflective_glass` and `func_monitor`** are literally
-  `public CFuncBrush`, so the alias *is* the port. 29 of 148 glass and 7 of 24
-  monitors write `Solidity 1` = Never Solid; those 36 are walk-through mirrors and
-  screens in Source and were walls here.
+- **`func_reflective_glass` and `func_monitor`** are ordinary `func_brush`es in
+  Source, so the alias is all they need. 29 of 148 glass and 7 of 24 monitors
+  write `Solidity 1` = Never Solid; those 36 are walk-through mirrors and screens
+  in Source and were walls here.
 
 Plus 15 rules and effect volumes into the non-solid list, and
 `func_physbox_multiplayer` aliased to `func_physbox`.
@@ -53691,37 +54651,35 @@ turned up a fourth that is larger than all three together.
   inputs; `SV_IOEnable` re-arms it, because a timer that stops its own think when
   disabled would otherwise get exactly one Disable.
 - **`OnEndTouchAll`** (555 outputs / 40 maps) is one line, and it is one line
-  *because* of the one-toucher design rather than in spite of it: Source sweeps
-  `m_hTouchingEntities` and fires when none is left (triggers.cpp:481); we track
-  one toucher, so "the last one left" and "the one left" are the same event. Not a
-  duplicate of `OnEndTouch` — only 10 of the 555 owners declare both, so on 545 of
-  them this is the map's only leave notification. `OnStartTouchAll` (116) with it.
+  *because* of the one-toucher design rather than in spite of it: Source fires it
+  when nothing touches the trigger any more; we track one toucher, so "the last
+  one left" and "the one left" are the same event. Not a duplicate of `OnEndTouch`
+  — only 10 of the 555 owners declare both, so on 545 of them this is the map's
+  only leave notification. `OnStartTouchAll` (116) with it.
 - **`OnLockedUse`** (23 / 6 maps) at the existing `+use` site. All 23 carry
   `SF_DOOR_LOCKED` at spawn, so the Lock/Unlock inputs are not needed for any of
   them; four also carry the passable spawnflags, so `SV_SpawnDoor` makes them
   `SOLID_NOT` and the traceline cannot reach them — noted rather than discovered
   later.
-- **`OnPass` is not where anyone looks for it.** Source's
-  `CBaseFilter::PassesFilter` (filters.cpp:46-50) fires **nothing** — it is a pure
-  predicate. `m_OnPass`/`m_OnFail` fire only from the `TestActivator` and
-  `TestEntity` *input* handlers (filters.cpp:69-79). So the missing piece was an
-  input, not a fire site. 742 `TestActivator` inputs exist across 20 maps.
-  Scope, said plainly: of the library's 1,543 `OnPass`, **968 belong to
-  `path_track`** — a `func_tracktrain` mechanic that does not exist here — so this
-  closes the 425 on `filter_activator_name` and is not a step toward the rest.
+- **`OnPass` is not where anyone looks for it.** In Source a filter that a trigger
+  asks fires **nothing**. `OnPass`/`OnFail` fire only from the `TestActivator` and
+  `TestEntity` *inputs*. So the missing piece was an input, not a fire site. 742
+  `TestActivator` inputs exist across 20 maps. Scope, said plainly: of the
+  library's 1,543 `OnPass`, **968 belong to `path_track`** — a `func_tracktrain`
+  mechanic that does not exist here — so this closes the 425 on
+  `filter_activator_name` and is not a step toward the rest.
 - **`AddOutput gravity` — 2,239 outputs across 208 maps**, three times the next
   unimplemented key, and one assignment. `.float gravity` was declared, networked
   (`svc_entgravity`), predicted (`cl_pred.c`) and consumed (`pm_source.c:511-532`)
-  and **never once written**. It is a multiplier on `sv_gravity`, and FTE's
-  zero-means-one guard matches `gamemovement.cpp:3113-3116` bit for bit, so
-  negative values give the 64 maps that write `gravity -1` real inverted gravity.
-  1,441 of the writes are the restore-to-1, which is why surf_4am's warning was
-  cosmetic — all three of its writes are `gravity 1`. Reset in
-  `PutClientInServer`, or 0.25 rides into the next map with nothing to explain it.
-- **Output names fold now.** Source resolves them through the same `stricmp`
-  datadesc lookup as inputs, which `SV_ApplyInput` already argued for one function
-  up. surf_paranoid_enigma writes `Onstarttouch` on five teleports and every one
-  was dead.
+  and **never once written**. It is a multiplier on `sv_gravity`, and 0 means 1,
+  as in Source, so negative values give the 64 maps that write `gravity -1` real
+  inverted gravity. 1,441 of the writes are the restore-to-1, which is why
+  surf_4am's warning was cosmetic — all three of its writes are `gravity 1`. Reset
+  in `PutClientInServer`, or 0.25 rides into the next map with nothing to explain
+  it.
+- **Output names fold now.** Source ignores case in them just as in inputs, which
+  `SV_ApplyInput` already argued for one function up. surf_paranoid_enigma writes
+  `Onstarttouch` on five teleports and every one was dead.
 
 ### What this does not close
 
@@ -53779,9 +54737,9 @@ sprites; bhop_canals 81/416 decals + 41/53 overlays + 74/97 sprites; bhop_arcane
   `pm_dispprobe` to justify.
 - Predicting the basevelocity carrier (surf_prosurf's real residual).
 - `func_ladder`: `CONTENTS_LADDER` reaches the trace on 242 maps / 1,750 brushes,
-  and 73% of those brushes are GRATE rather than SOLID — so Momentum's own
-  `LadderMask()` (`MASK_PLAYERSOLID & ~CONTENTS_PLAYERCLIP`) would drop 1,281 of
-  them, because FTE remaps Source GRATE to `PLAYERCLIP|MONSTERCLIP`. Its own patch.
+  and 73% of those brushes are GRATE rather than SOLID — so Momentum's own rule,
+  which leaves out player clips, would drop 1,281 of them, because FTE remaps
+  Source GRATE to `PLAYERCLIP|MONSTERCLIP`. Its own patch.
 - surf_monolith's 44 materials whose VMT is in the map pak and whose VTF is not
   (all CS:GO/CS:S families) and its skybox, whose six faces *are* in the pak.
 
@@ -53853,18 +54811,18 @@ what someone does with it.
 With no bake every prop falls back to the leaf ambient cube and the `hl2_lt_min`
 floor — which is exactly the condition Patch 163 was written to remove.
 
-Fixed by probing HDR then LDR, which is Source's own order in
-`CStaticProp::LoadLighting`. It has to be an *order* and not a choice: a map may
-ship both sets, and the HDR one is what VRAD lit the world with. Whichever file
-answers still goes through the existing version / vertexsize / offset validation —
-those checks were always what stood between us and a stale file from another
-mounted map, and they do not care which name found it.
+Fixed by probing HDR then LDR, which is Source's own order. It has to be an
+*order* and not a choice: a map may ship both sets, and the HDR one is what VRAD
+lit the world with. Whichever file answers still goes through the existing version
+/ vertexsize / offset validation — those checks were always what stood between us
+and a stale file from another mounted map, and they do not care which name found
+it.
 
 ### 2. The lighting origin is trusted when it is uninitialised memory
 
-`m_LightingOrigin` is only meaningful when the prop sets
-`STATIC_PROP_USE_LIGHTING_ORIGIN` (0x02). Patch 152 added that flag test plus an
-all-zero guard. The all-zero guard is too narrow.
+A prop's lighting origin is only meaningful when the prop's flags say that it
+has one (0x02). Patch 152 added that flag test plus an all-zero guard. The
+all-zero guard is too narrow.
 
 Measured on surf_garden: **57 of 429 props set 0x02, and all 57 carry a lighting
 origin that is not a map coordinate.** Values include `(-1.778, -2.397e34, 2.164)`,
@@ -53899,9 +54857,8 @@ skip |= (prop[0] > cpulevel || cpulevel > prop[1]);   /* cpulevel hardcoded 0 */
 
 The second half can never fire against an unsigned byte, so the whole thing reduced
 to "drop every prop whose MinCPULevel is non-zero" — with no zero-guard, though the
-v6 branch immediately below has always had one. Source's own test is per-bound and
-1-based (`m_nMinCPULevel > 0 && m_nMinCPULevel-1 > nCPULevel`); 0 means the mapper
-set no bound.
+v6 branch immediately below has always had one. In Source each bound counts on its
+own and only when it is set; 0 means the mapper set no bound.
 
 CENSUS, all 1310 maps: 564 carry a v8+ `sprp` and only **three** write a non-zero
 byte here at all —
@@ -53927,11 +54884,11 @@ low-hardware stand-ins.
 
 ### What was investigated and deliberately NOT changed
 
-`m_DiffuseModulation` (v7+) and `m_FlagsEx` (v10) were reported as read in the wrong
-order, on the strength of a correlation: `dword@64` is `0x100` on 428 of surf_garden's
-props and `0x40` on exactly prop 169, and 169 is the sole prop with a
+The prop's own colour (v7+) and its second flag word (v10) were reported as read in
+the wrong order, on the strength of a correlation: `dword@64` is `0x100` on 428 of
+surf_garden's props and `0x40` on exactly prop 169, and 169 is the sole prop with a
 `texelslighting_169.ppl` and no `sp_hdr_169.vhv` — so `@64` looked like the flags word
-carrying `NO_PER_TEXEL_LIGHTING`.
+saying "no light per texel".
 
 It does not survive the cross-check. `dword@68` is `0x00200020` on exactly one prop,
 and `0x200020` is precisely the value Patch 200's essay documents as the *flags* word
@@ -53939,7 +54896,7 @@ on surf_gigapede's ramp and surf_rise's five props. That matches the current lay
 Two readings of the same bytes, one supported by a correlation and one by a value this
 tree has already identified by hand — so the field order is left alone. Current
 behaviour is harmless either way: the modulation guard is `if (prop[3])` and byte 67 is
-0 in every record, and `FlagsEx` is read into a local and dropped.
+0 in every record, and the second flag word is read into a local and dropped.
 
 ### 4. `prop_census` — the diagnostic that did not exist
 
@@ -53997,17 +54954,16 @@ Same shape as Patch 256's `func_rotating`, and found the same way. Seven classes
 aliased `func_wall()`, which is unconditional `SOLID_BSP`, so none of them read a
 spawnflag. Four have a "not solid" bit and it is the same bit in all four:
 
-| class | flag | Source |
-|---|---|---|
-| `func_movelinear` | `SF_MOVELINEAR_NOTSOLID` 8 | `func_movelinear.cpp:22,109` |
-| `func_train` | `SF_TRACKTRAIN_PASSABLE` 8 | `trains.h:26`, `CFuncTrain::Spawn` `trains.cpp:1039,1061` |
-| `func_tracktrain` | `SF_TRACKTRAIN_PASSABLE` 8 | `trains.cpp:2693` |
-| `func_tanktrain` | `SF_TRACKTRAIN_PASSABLE` 8 | `CFuncTankTrain : CFuncTrackTrain`, `tanktrain.cpp:40,71` |
+| class | bit |
+|---|---|
+| `func_movelinear` | 8 |
+| `func_train` | 8 |
+| `func_tracktrain` | 8 |
+| `func_tanktrain` | 8 |
 
-Each does `SetSolid(...)`, `SetModel(...)`, then `AddSolidFlags(FSOLID_NOT_SOLID)` on
-the bit. **The model is kept in both branches**, for Patch 256's reason: Source's
-non-solid mover is still drawn, and dropping it would trade a wall you cannot walk
-through for a wall you cannot see.
+With the bit set each of them can be walked through in Source. **The model is kept in
+both branches**, for Patch 256's reason: Source's non-solid mover is still drawn, and
+dropping it would trade a wall you cannot walk through for a wall you cannot see.
 
 CENSUS, all 1310 maps, brush-owning instances / of those with bit 8:
 
@@ -54023,9 +54979,9 @@ on.** surf_garden's `frogy` (`*234`, `spawnflags 8`) is one.
 
 `func_lod` is left alone: all 1960 in the library write `spawnflags 0`, so there is
 nothing to read. `momentary_rot_button` and `button_target` are buttons, not movers.
-`func_water_analog` is excluded by Source itself (`func_movelinear.cpp:109`) and is
-already a separate spawn function here, so that exclusion was structurally honoured
-before this and still is.
+`func_water_analog` does not read the bit in Source either and is already a separate
+spawn function here, so that exclusion was structurally honoured before this and
+still is.
 
 ### 6. `trigger_once` was inert
 
@@ -54034,16 +54990,12 @@ With no spawn function it took the catch-all's `trigger_` arm in
 never be touched — correct for an unknown trigger, wrong for this one, whose whole job
 is to fire an output the first time you cross it.
 
-`CTriggerOnce::Spawn` is `BaseClass::Spawn()` plus `m_flWait = -1`
-(`triggers.cpp:950-955`), and the wait is what `ActivateMultiTrigger` branches on:
-`> 0` re-arms after the delay, anything else drops the touch and removes the entity
-(`:913-925`). So `trigger_multiple`'s touch already serves both and only the wait
-differs. The `-1` is written *after* the base spawn in Source, so an authored `wait`
-is overridden rather than respected; same here.
+A `trigger_once` is a `trigger_multiple` that is removed after it has fired, and an
+authored `wait` on it does not count. So `trigger_multiple`'s touch already serves
+both and only the wait differs.
 
-Removal is deferred to a think for the reason Source states in its own comment at
-`:920` — "we can't just remove (self) here, because this is a touch function called
-while C code is looping through area links". `SOLID_NOT` plus a null touch make it
+Removal is deferred to a think because a touch function runs while the engine is
+still walking its list of touched things. `SOLID_NOT` plus a null touch make it
 inert immediately either way.
 
 CENSUS: 845 `trigger_once` own a brush model across 176 maps, and **841 of those wire
@@ -54511,36 +55463,31 @@ QC lists it under "Decorative and rules brushwork -- walk straight through".
 
 ### The port
 
-`PMSrc_LadderMove` transcribes `CMomentumGameMovement::LadderMove`
-(mom_gamemovement.cpp:494-681) and `PMSrc_FullLadderMove` Valve's
-`FullLadderMove` (gamemovement.cpp:2558), hooked in `PMSrc_Tick` **after**
-`PMSrc_Duck()` -- Source calls Duck at cpp:4577 and the ladder block at :4591, in
-that order, on every movetype.
+`PMSrc_LadderMove` follows Momentum's public code and `PMSrc_FullLadderMove`
+Valve's, hooked in `PMSrc_Tick` **after** `PMSrc_Duck()`, as in Source.
 
 Four things a naive port gets wrong, all now load-bearing comments in the file:
 
-1. **Do not port `LadderMask()`.** It is `MASK_PLAYERSOLID & ~CONTENTS_PLAYERCLIP`,
-   and it is safe in Source only because Source's own `MASK_PLAYERSOLID` carries
-   `CONTENTS_GRATE` as a separate bit. **FTE has no GRATE bit at all** --
-   `mod_vbsp.c` remaps Source GRATE to `PLAYERCLIP|MONSTERCLIP`, and MONSTERCLIP
-   is not in `MASK_BOXSOLID`. So PLAYERCLIP is the ONLY thing making a GRATE
-   ladder eligible, and masking it out would blind **1281 of 1750** brushes
-   (1278 GRATE-only + 3 PLAYERCLIP+MONSTERCLIP). The probe confirms the remap
-   live: `0x10034000` carries both clip bits.
-2. **`onFloor` is a BIT TEST.** Source asks `GetPointContents(floor) ==
-   CONTENTS_SOLID`; equality is wrong here because FTE's remapped words carry
-   DETAIL and TRANSLUCENT alongside SOLID -- the probe read `0x08000001
-   SOLID|DETAIL` off ordinary brushwork, which `==` would call "not floor".
+1. **Do not port Momentum's rule that player clips are no ladder.** It is safe in
+   Source only because grates have a bit of their own there. **FTE has no GRATE bit
+   at all** -- `mod_vbsp.c` remaps Source GRATE to `PLAYERCLIP|MONSTERCLIP`, and
+   MONSTERCLIP is not in `MASK_BOXSOLID`. So PLAYERCLIP is the ONLY thing making a
+   GRATE ladder eligible, and masking it out would blind **1281 of 1750** brushes
+   (1278 GRATE-only + 3 PLAYERCLIP+MONSTERCLIP). The probe confirms the remap live:
+   `0x10034000` carries both clip bits.
+2. **`onFloor` is a BIT TEST.** Asking for exactly `CONTENTS_SOLID` is wrong
+   here because FTE's remapped words carry DETAIL and TRANSLUCENT alongside
+   SOLID -- the probe read `0x08000001 SOLID|DETAIL` off ordinary brushwork,
+   which `==` would call "not floor".
 3. **The state is carried in `pmsourcestate_t`, not `pmove.onladder`.** Four
    callers hard-zero `pmove.onladder` immediately before `PM_PlayerMove` and a
    fifth rebuilds it from a trigger touch, so a value stored there is destroyed on
    every replayed command -- which, on the client, is every command. This matters
-   more than "you get dropped": `LadderDistance()` is 10 while attached and 2
-   while not, and the probe DIRECTION is the remembered normal while attached, so
-   a lost flag changes where the next trace even looks. `pmove.onladder` is still
-   WRITTEN each tick as an output so QC and CSQC keep seeing `PMF_LADDER`. This
-   sidesteps the plan's "guard four callers" entirely -- none of those four files
-   is touched.
+   more than "you get dropped": the reach is longer while attached than while not,
+   and the probe DIRECTION is the remembered normal while attached, so a lost flag
+   changes where the next trace even looks. `pmove.onladder` is still WRITTEN each
+   tick as an output so QC and CSQC keep seeing `PMF_LADDER`. This sidesteps the
+   plan's "guard four callers" entirely -- none of those four files is touched.
 4. **The new `playermove_t` fields are APPENDED**, not placed beside `onladder`.
    The struct's stride is baked into already-built plugins; a mid-struct insert
    silently corrupts a stale one at map load. The header says so, and the first
@@ -54548,12 +55495,12 @@ Four things a naive port gets wrong, all now load-bearing comments in the file:
 
 Two adaptations that are NOT transcriptions, flagged as such in the file:
 
-- Momentum reads four discrete button bits for the climb (`IN_FORWARD` / `IN_BACK`
-  / `IN_MOVELEFT` / `IN_MOVERIGHT`) even though its wishdir comes from the analog
-  values. FTE's usercmd has no such bits -- QuakeWorld sends analog
-  forwardmove/sidemove and nothing else -- so the climb uses the SIGN of the
-  analog value. Identical on keyboard, which is the only way Source could produce
-  those bits, and it degrades sensibly on a stick instead of ignoring it.
+- Momentum reads the four movement keys for the climb even though its wish
+  direction comes from the analog values. FTE's usercmd has no such bits --
+  QuakeWorld sends analog forwardmove/sidemove and nothing else -- so the climb
+  uses the SIGN of the analog value. Identical on keyboard, which is the only way
+  Source could produce those bits, and it degrades sensibly on a stick instead of
+  ignoring it.
 - A startsolid trace while ALREADY attached HOLDS the ladder rather than clearing
   it. `PM_PlayerTrace` merges physents with `(trace.startsolid &&
   !total.startsolid)`, which replaces the whole `trace_t` -- contents included --
@@ -54562,9 +55509,9 @@ Two adaptations that are NOT transcriptions, flagged as such in the file:
   door frame. Without the guard that reads as "the ladder works except when I hug
   the corner", and it would be hunted in this file rather than in the merge rule.
 
-`LadderLateralMultiplier` is deliberately NOT ported: it exists in Momentum but
-has no call site anywhere in that tree, so porting it would introduce a 0.5x
-lateral scale the reference game does not actually apply.
+One multiplier for sideways climbing is deliberately NOT ported: Momentum's
+code has it but never uses it, so porting it would introduce a 0.5x lateral
+scale the reference game does not actually apply.
 
 ### Verified in the engine
 
@@ -54594,9 +55541,9 @@ ground. Re-run at 500ms (~95 units, genuinely mid-ladder):
 | H1 release all keys | 3860.32 | **3860.32 -> 3860.32 -> 3860.32** over 4s |
 
 Jumping detaches and drops the player to the ground; idling hangs dead still, no
-slide and no gravity -- Momentum's behaviour, since velocity is zeroed outright
-and `FullLadderMove` calls neither StartGravity nor Friction. Gravity is not
-zeroed and needs no restoring, because it never runs in this path at all.
+slide and no gravity -- Momentum's behaviour, since the velocity is zeroed
+outright and neither gravity nor friction runs. Gravity is not zeroed and needs
+no restoring, because it never runs in this path at all.
 
 ### Blast radius
 
@@ -55205,12 +56152,12 @@ lever was to stop generating the work.
 
 ### 2. Props that should not be solid — a third of the library
 
-`m_Solid` (lump offset 30) **is** read, at `mod_vbsp.c:3783`, into a field
+A prop's solid number (lump offset 30) **is** read, at `mod_vbsp.c:3783`, into a field
 declared `qboolean solid`. Every use is truthiness (`:5514`, `:5588`, `:8050`),
 so `SOLID_NONE` was already honoured correctly and 1..6 were indistinguishable.
 Library-wide, over 1310 maps (822 carry props):
 
-| `m_Solid` | props | maps |
+| number | props | maps |
 |---|---|---|
 | 0 `SOLID_NONE` | 127,915 | 540 |
 | 1 `SOLID_BSP` | 1 | 1 |
@@ -55229,7 +56176,7 @@ of its own leaf cards.
 
 A prop that asks for a hull and has no `.phy` now gets no BIH leaf.
 
-**`m_Solid` 2/3/4 are excluded on purpose**, and that exclusion is the whole
+**The numbers 2, 3 and 4 are excluded on purpose**, and that exclusion is the whole
 reason the test lives in `mod_vbsp`'s leaf builder and not in the model loader.
 Those ask for the model's bounding box, which Source builds from the studio
 bounds with no `.phy` involved. The loader sees a model; two props sharing one
@@ -55246,7 +56193,7 @@ it changes collision on 380 maps, and collision parity with Momentum is the poin
 of a timing game: if a surface is solid here and not there, a run that uses it is
 not comparable. This is the cvar that says which of the two you are running.
 
-`prop_census` gains the solidity totals and, per prop, the raw `m_Solid` with its
+`prop_census` gains the solidity totals and, per prop, the raw solid number with its
 name instead of `solid: yes/no` — printing 0 and 6 as the same "yes" is what hid
 1..6 all being treated as `SOLID_VPHYSICS`. The load-time line is a real
 `Con_Printf`, not a `Con_DPrintf`: it is the first thing to read when something
@@ -55281,9 +56228,7 @@ there.** That is the evidence this patch was resting on, and it is the only
 place it could have come from.
 
 The runtime rule — no collision hull, no collision — is closed-engine behaviour
-and is **not** in `mp/src`. `utils/vbsp/staticprop.cpp:228-289` synthesises a
-convex hull from render geometry for *leaf assignment* only and says nothing
-about runtime solidity, so the rule was consistent with Source's
+and is **not** in Valve's public code, so the rule was consistent with Source's
 `$collisionmodel` requirement and with what the maps look like, and still
 asserted rather than read. Shipping 380 maps' worth of collision change on that
 would have been a guess with a good story attached. The game itself was the
@@ -55313,7 +56258,7 @@ unmeasured and it is on the route the player actually takes.
   here, since this is where you would look for it.
 - `plugins/hl2/mod_vbsp.c` — `VBSP_ModelHasPhy` and the leaf skip,
   `hl2_propcollision_nophy`, `staticprop_s::nocollide`, the `prop_census`
-  solidity lines and the raw `m_Solid` report.
+  solidity lines and the raw solid number.
 - `ftesurf/cfg/testrun/` — `p262a` (the measurement that did not work and why),
   `p262b` (interleaved, the one that did), `p262c` (collision across five maps),
   `p262d` (the restore switch).
@@ -55650,14 +56595,13 @@ other on none.
 
 **The reason is structural, not incidental.** `SpriteCard` is not a surface
 shader. It is the vertex-format contract between Source's CPU particle system and
-the GPU: `spritecard_vs20.fxc` reads sheet bounding UVs for two cross-faded
-frames, a blend factor, rotation, radius, yaw and a corner id, all written per
-particle from a `CSheet` built out of the VTF's sheet resource. No brush face
-carries any of that, and the frame layout lives in `VTF_RSRC_SHEET` — tag `0x10`,
-not an `SHT` fourCC — which `img_vtf.c` discards (it matches only `0x30`). 19 of
-the 56 base textures located do carry a real sheet with `numframes == 1`, so the
-`PTI_2D_ARRAY` path cannot see them either: a naive arm would paint a 64-frame
-sheet, or all 60 sequences of `vistasmokev1`, flat onto one quad.
+the GPU: frames, blend, rotation and size are written per particle, out of the
+VTF's sheet resource. No brush face carries any of that, and the frame layout
+lives in that resource — tag `0x10`, not an `SHT` fourCC — which `img_vtf.c`
+discards (it matches only `0x30`). 19 of the 56 base textures located do carry a
+real sheet with `numframes == 1`, so the `PTI_2D_ARRAY` path cannot see them
+either: a naive arm would paint a 64-frame sheet, or all 60 sequences of
+`vistasmokev1`, flat onto one quad.
 
 257 of the 334 are named only inside the maps' own `.pcf` files. Nothing in the
 engine or the plugin reads `.pcf`, and there are 4,105 `info_particle_system`
@@ -56374,16 +57318,15 @@ expected headroom.
 
 ### Why the map's own command still does not get to do it
 
-Momentum allows exactly this — `CMomentumGameRules::RunPointServerCommandWhitelisted`
-(`mom_gamerules.cpp:282-288`) whitelists `sv_gravity`, `sv_maxvelocity`,
+Momentum allows exactly this — a map may set `sv_gravity`, `sv_maxvelocity`,
 `sv_airaccelerate` and `sv_accelerate` — so "just do what Momentum does" is an
-available answer. It is the wrong one here, and the maps say why themselves.
-The same `logic_auto` that carries the sv_maxvelocity line on surf_hope also
-fires `sv_airaccelerate 150` and `sv_enablebunnyhopping 1`; surf_beyond's fires
-`sv_cheats 1;sv_airaccelerate 150;sv_enablebunnyhopping 1;...` as one
-semicolon-separated string. A BSP arrives with a download. A run's time is a
-claim about the physics it was set under. Handing every downloaded map the
-physics its author happened to want gives that claim away.
+available answer. It is the wrong one here, and the maps say why themselves. The same
+`logic_auto` that carries the sv_maxvelocity line on surf_hope also fires
+`sv_airaccelerate 150` and `sv_enablebunnyhopping 1`; surf_beyond's fires `sv_cheats
+1;sv_airaccelerate 150;sv_enablebunnyhopping 1;...` as one semicolon-separated
+string. A BSP arrives with a download. A run's time is a claim about the physics it
+was set under. Handing every downloaded map the physics its author happened to want
+gives that claim away.
 
 **So the values are read out of the maps offline and shipped as data.** The map's
 live `Command` stays refused and the allow-list is untouched.
@@ -56438,12 +57381,12 @@ direction of nonsense values.
 ### Not done, and deliberately
 
 **`mode_bhop.cfg` still leaves sv_maxvelocity at 3500, and Momentum's bhop value
-is 100000** (`CGameMode_Bhop::SetGameModeVars`; defrag is also 100000, conc 2000,
-kz and surf 3500). The file's existing comment declines to change it — "without a
-map that actually reaches it, that would be a number copied rather than a number
-chosen" — and that objection is now answered, since the number has a source. It
-is left alone because it is a whole-gamemode physics change on a different mode
-than the one reported, and it would move every bhop time. Flagged, not taken.
+is 100000** (defrag is also 100000, conc 2000, kz and surf 3500). The file's
+existing comment declines to change it — "without a map that actually reaches it,
+that would be a number copied rather than a number chosen" — and that objection
+is now answered, since the number has a source. It is left alone because it is a
+whole-gamemode physics change on a different mode than the one reported, and it
+would move every bhop time. Flagged, not taken.
 
 ### Verification — NOT YET DONE
 
@@ -56496,10 +57439,8 @@ Full plan: `C:\Users\Lex\.claude\plans\i-m-developing-a-professional-inherited-b
 
 ### Part D1 — bumped-lightmap style-walk stride  *(APPLIED AND VERIFIED 2026-09-09 — engine `gl/gl_model.h`, `client/r_surf.c`; plugin `plugins/hl2/mod_vbsp.c`; HEADER change, `build.ps1 -Engine -Full`)*
 
-**What was wrong.** VRAD stores a `SURF_BUMPLIGHT` face's lightmap as four luxel sets per
-lightstyle — the flat map plus three radiosity-normal-map basis maps
-(`vrad/lightmap.cpp:3401-3411`, laid out `[style][set][luxel]`: `radial.cpp:700` loops k over
-styles and `:739` addresses `lightofs + (k*bumpSampleCount + set)*numluxels*4`) — and
+**What was wrong.** The lightmap of a face with a normal map is stored as four luxel sets per
+lightstyle — the flat map plus three radiosity-normal-map basis maps, style after style — and
 `Surf_BuildLightMap` advanced one set per style (`r_surf.c`, the six "skip to next lightmap"
 lines and the luminance twin). So on a bumped face with styles (0, N) the walk summed basis
 map 0 in as style N, and because FTESurf's QC sets only style 0 (`sv_main.qc:440`) an unset
@@ -56517,11 +57458,11 @@ mostly zeros, and the fix reads the real style-1 map at 264/256.
 **The stride is probed, not assumed.** `VBSP_ProbeLightmapStride` (`mod_vbsp.c:3814`, called
 from the loader at `:9230` after `VBSP_LoadFaces`, before displacements) predicts the whole
 lighting lump's size from the faces for three layouts and tags surfaces only when exactly one
-equals it (`:3866-3881`). It models the `nstyles*4` bytes of per-face average colour that VRAD
-writes BEFORE each block (`lightmap.cpp:3396-3399`; the term at `:3862`) — without that term
-every map fits nothing, which is where the plan's first census went wrong — and skips a face
-whose `smax`/`tmax` is not positive (`:3847`), the same guard Patch 281's `VBSP_RepackLuxels`
-keeps. Library census (1310 maps, LZMA-aware, HDR lumps when present):
+equals it (`:3866-3881`). It models the `nstyles*4` bytes of per-face average colour that
+stand BEFORE each block (the term at `:3862`) — without that term every map fits nothing,
+which is where the plan's first census went wrong — and skips a face whose `smax`/`tmax` is
+not positive (`:3847`), the same guard Patch 281's `VBSP_RepackLuxels` keeps. Library census
+(1310 maps, LZMA-aware, HDR lumps when present):
 
 | layout | maps | bumped+lightstyled faces (maps) |
 |---|---|---|
@@ -56615,25 +57556,24 @@ onto a one-set face). Not measured: the optional pre-patch-binary run of `p268d1
 (pixel identity with the OFF arm, which would prove OFF really is today) was not run.
 
 **Not doing here:** identifying the 2/5 maps' per-style record or the v21 trailer (probed
-around, not explained; neither is RGBE so neither was ever a lightmap the walk should read);
-a `hl2_lightmap_repack 0` run of surf_sup in both D1 arms, the only way to see the
-`1/4+trailer` candidate chosen and its 1257 bumped faces tagged on a live map — the offline
-size proof is what stands behind that row; `R_LightPoint` (`gl_rlight.c:2770-2797`) still
-walks one set per style but only feeds the Quake2-protocol usercmd light level
-(`cl_input.c:2695`), unreachable here; unlit maps and dedicated servers print no stride line —
-there is nothing to state; D2. On D2: feasible but its own patch, and D1 is its prerequisite
-because the tag says where sets 1-3 sit; on 2/5 maps the record after each style's four sets
-is not RGBE, so a combine must address basis maps as `lightofs + (style*sets + set)*luxels*4`
-with `sets` from this probe, never assume four contiguous sets — and on the nine repacked
-maps Patch 281 has dropped sets 1-3 from `mod->lightdata` altogether, so D2 would read
-`prv->lightraw` there; the combine itself is `common_ps_fxc.h:118-120`, the atlas (surfstyles
-1, `mod_vbsp.c:3058`), the per-face-vs-per-material permutation and the lightmap-vector
-tangent frame (`prv->texinfo[].lmvecs`, not the texture vectors) are the work. "Specular on
-the ramps" is Part B's `env_cubemap` gate (`gl_backend.c:4410-4414`; `mat_vmt.c:3638` skips the
-literal `env_cubemap`), not a new part; Phong on `LightmappedGeneric` stays decided against
-(Patch 150). Also open, made more visible by this fix: FTESurf never issues a `lightstyle()`
-for styles 32+, so a Source switchable light that starts OFF is drawn ON; the summed basis maps
-used to mask it.
+around, not explained; neither is RGBE so neither was ever a lightmap the walk should read); a
+`hl2_lightmap_repack 0` run of surf_sup in both D1 arms, the only way to see the `1/4+trailer`
+candidate chosen and its 1257 bumped faces tagged on a live map — the offline size proof is
+what stands behind that row; `R_LightPoint` (`gl_rlight.c:2770-2797`) still walks one set per
+style but only feeds the Quake2-protocol usercmd light level (`cl_input.c:2695`), unreachable
+here; unlit maps and dedicated servers print no stride line — there is nothing to state; D2. On
+D2: feasible but its own patch, and D1 is its prerequisite because the tag says where sets 1-3
+sit; on 2/5 maps the record after each style's four sets is not RGBE, so a combine must address
+basis maps as `lightofs + (style*sets + set)*luxels*4` with `sets` from this probe, never
+assume four contiguous sets — and on the nine repacked maps Patch 281 has dropped sets 1-3 from
+`mod->lightdata` altogether, so D2 would read `prv->lightraw` there; the combine itself, the
+atlas (surfstyles 1, `mod_vbsp.c:3058`), the per-face-vs-per-material permutation and the
+lightmap-vector tangent frame (`prv->texinfo[].lmvecs`, not the texture vectors) are the work.
+"Specular on the ramps" is Part B's `env_cubemap` gate (`gl_backend.c:4410-4414`;
+`mat_vmt.c:3638` skips the literal `env_cubemap`), not a new part; Phong on
+`LightmappedGeneric` stays decided against (Patch 150). Also open, made more visible by this
+fix: FTESurf never issues a `lightstyle()` for styles 32+, so a Source switchable light that
+starts OFF is drawn ON; the summed basis maps used to mask it.
 
 **New cvar**
 
@@ -56705,25 +57645,21 @@ texture states and the same particle phase. That is the arm this entry's numbers
 `hl2_envcubemap` cannot do it (`CVAR_SHADERSYSTEM`, and `Shader_Reset` preserves
 `defaulttextures`, so a stale sentinel outlives the switch until the next map load).
 
-**Source parity, under `hl2_envmap_source` (bitmask, 0 = today's arithmetic).** Read out of
-`vertexlit_and_unlit_generic_bump_ps20b.fxc`, `vertexlit_and_unlit_generic_ps20b.fxc`,
-`lightmappedgeneric_ps2_3_x.h` and `vertexlitgeneric_dx9_helper.cpp` in the public
-momentum-mod tree:
-- **1** — the mask. No mask key means **1.0**, not `1.0 - alpha` (`_bump_ps20b.fxc:195`);
-  only `$basealphaenvmapmask` is inverted (`_ps20b.fxc:332`, "this blows!"); and both
-  `$envmapmask` and `$basealphaenvmapmask` are ignored on a **bumped** VertexLitGeneric,
-  because the helper `SetUndefined()`s them (`:187-199`) and the bumped fxc declares no
-  ENVMAPMASK combo. Provably inert on surf_boreas (see below), so it is set from Source's
-  source rather than from a picture — the one part of this patch without a positive test.
+**Source parity, under `hl2_envmap_source` (bitmask, 0 = today's arithmetic).** It follows
+Valve's public shaders:
+- **1** — the mask. No mask key means **1.0**, not `1.0 - alpha`; only
+  `$basealphaenvmapmask` is inverted; and both `$envmapmask` and `$basealphaenvmapmask`
+  are ignored on a **bumped** VertexLitGeneric. Provably inert on surf_boreas (see
+  below), so it rests on Valve's public code rather than on a picture — the one part of
+  this patch without a positive test.
 - **2** — `$envmapcontrast`, which was parsed and thrown away (`mat_vmt.c:1894`), plus
-  Source's **tint → contrast → saturation** order with its own `(0.299,0.587,0.114)` weights;
-  FTE did saturation-then-tint with Rec.709 and no contrast. This also hands
-  WorldVertexTransition its `$envmaptint`/`$envmapsaturation`, which `transition.glsl` had
-  **never applied at all**.
-- **4** — VertexLitGeneric adds the reflection **after** lighting
-  (`result = diffuseComponent + specularLighting`, `:312`), so a dark prop stops dimming its
-  own reflection. Not appended to the world programs, which already add after their lightmap
-  multiply and would only mint a duplicate permutation.
+  Source's **tint → contrast → saturation** order with its own grey weights; FTE did
+  saturation-then-tint with Rec.709 and no contrast. This also hands WorldVertexTransition
+  its `$envmaptint`/`$envmapsaturation`, which `transition.glsl` had **never applied at
+  all**.
+- **4** — VertexLitGeneric adds the reflection **after** lighting, so a dark prop stops
+  dimming its own reflection. Not appended to the world programs, which already add after
+  their lightmap multiply and would only mint a duplicate permutation.
 
 **Why bit 1 shows nothing on surf_boreas** (measured, not assumed): `ramp_wood01` is
 `$normalmapalphaenvmapmask` → `ENVFROMNORM`, which FTE already reads uninverted exactly as
@@ -56804,9 +57740,8 @@ the vertex normal, and before this patch the normal map was sampled only to bend
 reflection — so this prop sampled its normal map for nothing and drew flat.
 
 **What was built.** Source's own method is the leaf's six-face ambient cube evaluated per
-pixel with the bumped world-space normal (`common_vertexlitgeneric_dx9.h:41-50`). Rather
-than throw away VRAD's per-vertex bake, this was applied as a RATIO over the lighting FTE
-already has:
+pixel with the bumped world-space normal. Rather than throw away VRAD's per-vertex bake,
+this was applied as a RATIO over the lighting FTE already has:
 
 ```glsl
 light *= clamp(pow((cube(n_bumped) + eps) / (cube(n_vertex) + eps), 1.0/2.2), 0.0, 4.0)
@@ -58709,13 +59644,12 @@ supplies its own glow materials, so that route could never have worked here.
 in both `PF_R_PolygonBegin` and `PF_R_AddTrisoup`.
 
 **It is a rendering flag, not a visibility policy, and the distinction is the whole
-patch.** With no depth test the polygon is drawn through everything, so whatever
-uses it has to decide visibility itself. The gamecode half (build 52's
-`Sprite_Glare`) mirrors Source's `CGlowOverlay`: a traceline to the glow's centre
-backed off 4 units toward the camera, ramped +/- `frametime / 0.05s` and clamped,
-exactly `cl_sun_decay_rate` (`glow_overlay.cpp:59`, `:262`, `:274`), with the draw
-skipped outright at 0 (`:365`). Source's own material is literally
-`sprites/light_glow02_add_noz` (`:397`) -- the `_noz` is the trick this flag exposes.
+patch.** With no depth test the polygon is drawn through everything, so whatever uses
+it has to decide visibility itself. The gamecode half (build 52's `Sprite_Glare`)
+follows Valve's public code: a traceline to just before the glow's centre, a fade in
+and out over 0.05 s (`cl_sun_decay_rate`), and no draw at all at 0. Source's own
+material is `sprites/light_glow02_add_noz` -- the `_noz` is the trick this flag
+exposes.
 
 ### Verified, by counting rather than by looking
 
@@ -58751,14 +59685,11 @@ too -- fixed world normal, a surface decoration, never a flare.
 
 ### A correction to this tree's own notes, checked against the real source
 
-`cl_sprites.qc` said env_lightglow "scales it by 70x to 150x depending on the view
-dot product (:288-308)". That belongs to the SUN. Those constants are in the base
-`CGlowOverlay::CalcSpriteColorAndSize` (`glow_overlay.cpp:289-315`), and
-`C_LightGlowOverlay` OVERRIDES that method: `c_lightglow.cpp:19-22` takes the size
-straight from the entity's keys and never reads `flDot` at all. Only `CalcBasis`'s
-fixed 100-unit placement is inherited. The practical effect is that a glare is
-easier than that note implied -- the sizes are the raw keys, not keys times a
-view-dependent factor. Corrected in place with the citation.
+`cl_sprites.qc` said that an env_lightglow is scaled by 70x to 150x with the
+viewing angle. That belongs to the SUN. A glare takes its size straight from the
+entity's keys; only the fixed 100-unit placement is the same. The practical effect
+is that a glare is easier than that note implied -- the sizes are the raw keys,
+not keys times a view-dependent factor. Corrected in place.
 
 ### New cvars (gamecode side, build 52)
 
@@ -59450,11 +60381,10 @@ max(cluster)+1` (`:2697-2698`), so the value could not be checked against itself
 trustworthy bound is `prv->vis->numclusters` (`clusterbound`, `:2627`; the essay at
 `:2598-2626`): `VBSP_LoadModel` calls `VBSP_LoadVisibility` four lines before `VBSP_LoadLeafs`
 (the essay's first draft said `VBSP_LoadMap`; corrected in review) and it has already checked
-the count against the lump length (`:1951-1954`). With no vis lump, the bound is the leaf
-count — vbsp gives each non-solid leaf its own cluster (`mp/src/utils/vbsp/prtfile.cpp:185-190`,
-`writebsp.cpp:130`), so a map cannot have more clusters than leafs — which keeps the unvised
-path working and stops a corrupt value from sizing the Patch 273 bucket index in the
-gigabytes.
+the count against the lump length (`:1951-1954`). With no vis lump, the bound is the leaf count
+— each non-solid leaf gets its own cluster at compile time, so a map cannot have more clusters
+than leafs — which keeps the unvised path working and stops a corrupt value from sizing the
+Patch 273 bucket index in the gigabytes.
 
 Out-of-range -> -1 (`:2687-2695`), one `CON_WARNING` per map with the count and the first
 offender (`:2702-2704`). If the rewritten leaf was its cluster's only member the derived
@@ -59606,17 +60536,12 @@ stays with the other testrun cfgs.
 
 ## Patch 280 — func_slide: a brush the player slides on at any angle, predicted on both sides  *(APPLIED AND VERIFIED — engine `common/pmove.h`, `common/pm_source.c`, `server/sv_user.c`, `server/world.c`, `server/sv_phys.c`, `server/sv_main.c`, `server/svhl_game.c`, `client/cl_ents.c`, `client/cl_main.c`, `client/r_surf.c`; gamecode `sv_entities.qc`, `sv_zones.qc`, `sv_player.qc`, `default.cfg`; `build.ps1 -Engine -Full`, the header rule, plus the QC build)*
 
-Momentum's slide is a TRIGGER volume (`trigger_momentum_slide`, `mom_triggers.cpp:1665`):
-touching it sets `m_CurrentSlideTrigger` and the mover then (a) never grounds the player —
-`SetGroundEntity` drops the trace, `mom_gamemovement.cpp:2995-3010` — unless
-`AllowingJump && !StuckOnGround` and jump is pressed, (b) skips both gravity half-steps on
-`DisableGravity` (`:1883-1897`), (c) treats sliding as grounded for every duck rule, (d) snaps
-the player back onto the surface at tick end on `StuckOnGround` (`:2126-2129`, `StuckGround
-:2221-2297`) and (e) retraces a zero-fraction move while sliding (`:2904-2930`). The shipped
-game replaced the trigger with `func_slide`, a `func_brush` whose faces ARE the slide, keys
-`stayonslide` / `allowjump` / `disablegravity` (Steam `momentum.fgd:10041-10046`; not in the
-public tree, so its C++ is not public and the port maps "touching the trigger" onto "the
-ground probe hit a slide brush").
+In Momentum's public code a slide is a TRIGGER volume (`trigger_momentum_slide`): a player in
+it never gets ground, and by the trigger's keys they may jump, have no gravity or are held to
+the surface. The shipped game replaced the trigger with `func_slide`, a `func_brush` whose
+faces ARE the slide, keys `stayonslide` / `allowjump` / `disablegravity` (its code is not
+public, so the port follows the trigger's, with "the ground probe hit a slide brush" in place
+of "touching the trigger").
 
 The workflow drafts carried the number 276, which this file had already spent; every `276`
 in the ~40 comments, the `pm_slide` description, the QC and `default.cfg` reads 280.
@@ -59662,54 +60587,47 @@ predicted as a wall the server does not have.
 ### The mover
 
 `pms_anyslide` (per command: `pm_slide` on and a slide physent present — one byte scan, so on
-the 1293 maps with no func_slide nothing below is reachable) gates all of it;
-`pms_slidecontact` is the flag byte under `CategorizePosition`'s probe, re-derived every tick
-and read AFTER the quadrant retest so a slide under one corner counts (`pm_source.c:2100-2102`);
-`pms_slidetick` latches it once per tick after the first categorize (`:3610-3614`) — no new
-predicted state, nothing added to `pmsourcestate_t` (the three, and their essay, at
-`:380-408`; `PMSrc_SlideFlagsOfTrace` `:413-418`, `PMSrc_SlideAllowsJumpNow` `:423-428`). A
-standable plane that belongs to a slide sets `onground = false` (`:2113-2141`;
-`surfacefriction` NOT quartered, as in the reference: that is the no-standable-plane arm,
-cpp:1739-1747, and here there is a real surface under us). No ground means no `Friction`, no
-`WalkMove`, `AirMove`'s 30 u/s cap, and gravity clipped along the face every tick — the whole
-of "slides at shallow angles".
+the 1293 maps with no func_slide nothing below is reachable) gates all of it; `pms_slidecontact`
+is the flag byte under the ground check's probe, re-derived every tick and read AFTER the
+quadrant retest so a slide under one corner counts (`pm_source.c:2100-2102`); `pms_slidetick`
+latches it once per tick after the first categorize (`:3610-3614`) — no new predicted state,
+nothing added to `pmsourcestate_t` (the three, and their essay, at `:380-408`;
+`PMSrc_SlideFlagsOfTrace` `:413-418`, `PMSrc_SlideAllowsJumpNow` `:423-428`). A standable plane
+that belongs to a slide sets `onground = false` (`:2113-2141`; `surfacefriction` NOT quartered,
+since there is a real surface under us). No ground means no friction, no walk move, the air
+move's 30 u/s cap, and gravity clipped along the face every tick — the whole of "slides at
+shallow angles".
 
-The landing decision (Patch 176, cpp:1750-1865) is SKIPPED on a slide, which is a named
-deviation (`:2125-2138`): in the reference it runs every slide tick and its slope-fix adoption
-(cpp:1857-1860) precedes the `SetGroundEntity` that drops the ground, compounding gravity
-along the face 1.5-2x per tick when the slider gains 2D speed. The shipped func_slide C++ is
-not public and that compounding is a quirk of the trigger's code path, so a slide here
-accelerates at `g*sin(theta)` along the face. The one-line literal port is written in the
-comment beside the arm.
+The landing decision (Patch 176) is SKIPPED on a slide, which is a named deviation
+(`:2125-2138`): in Momentum's public code it runs every slide tick, and gravity along the face
+counts 1.5-2x per tick when the slider gains 2D speed. The shipped func_slide's code is not
+public and that compounding is a quirk of the trigger, so a slide here accelerates at
+`g*sin(theta)` along the face.
 
-`StartGravity`/`FinishGravity` return on `disablegravity` (`:656-659`, `:675-678`; cpp:1883-1897,
-the second also covering `CheckJumpButton`'s own call, as the virtual override does); the
-four duck sites read `!onground && !pms_slidetick` (`:2270` cpp:722, `:2307` cpp:1124, `:2321`
-cpp:1065, and the duck timer's `:2402`, which cites cpp:949-955 / :1022 "(!bIsSliding &&
-bInAir)" — that citation corrected in review); `FullWalkMove` re-categorizes before
-`CheckJumpButton` on an `allowjump` slide (`:2972-2976`, cpp:1971-1976; `PMSrc_SlideAllowsJumpNow`
-is what lets that one call ground) and calls `PMSrc_StuckGround` (`:1552-1582`) at tick end on
-`stayonslide` (`:3028-3031`; not after a portal, the Patch 203 reason). StuckGround's reach is
-64: it only runs when the tick STARTED in contact, and one tick at 3500 x 0.015 opens at most
-52.5 units.
+Both halves of the gravity stop on `disablegravity` (`:656-659`, `:675-678`); the four duck sites
+read `!onground && !pms_slidetick` (`:2270`, `:2307`, `:2321`, `:2402`); the walk move looks for
+the ground once more before the jump on an `allowjump` slide (`:2972-2976`;
+`PMSrc_SlideAllowsJumpNow` is what lets that one call ground) and calls `PMSrc_StuckGround`
+(`:1552-1582`) at tick end on `stayonslide` (`:3028-3031`; not after a portal, the Patch 203
+reason). StuckGround's reach is 64: it only runs when the tick STARTED in contact, and one tick at
+3500 x 0.015 opens at most 52.5 units.
 
-**The zero-fraction retrace, rewritten in review** (`:1447-1492`, cpp:2904-2930, the
-bhop_w1s2 seam where the crease logic wedges a slider against an obtuse corner). A move that
-went nowhere is a dead stop — except while sliding, where the reference retraces to `end`.
-The first draft rebuilt bump 0's segment from the entry velocity; the arm now retraces the
-LOOP'S `end` — the reference's own variable, the post-clip "wanted direction" its comment
-means — and it repeats Patch 177's unswept re-test, `PMSrc_TraceHull (end, end)` (cpp:2654),
-before moving the player there and re-seating with `StayOnGround`. The re-test is the point:
-the one way the retrace CAN pass is a swept trace that reads clean while its end point is
-inside geometry, and without it this arm walked the player into the position Patch 177 had
-just refused. `startsolid` on the retrace counts as "found something", because this engine's
-trace reports fraction 1 for a start in solid that gets out (Source's does not), and a move
-launched from inside geometry is not one to keep. DEVIATION, written beside the code: the
-reference does not re-test and can tunnel. On a plain wedge the arm is inert — the loop's
-last trace ran from the same origin and can only answer differently after a Patch 177 nudge —
-and honest about it.
+**The zero-fraction retrace, rewritten in review** (`:1447-1492`, the bhop_w1s2 seam where
+the crease logic wedges a slider against an obtuse corner). A move that went nowhere is a
+dead stop — except while sliding, where Momentum's code traces once more. The first draft
+rebuilt bump 0's segment from the entry velocity; the arm now retraces to the LOOP'S `end`,
+and it repeats Patch 177's unswept re-test, `PMSrc_TraceHull (end, end)`, before moving the
+player there and re-seating them on the ground. The re-test is the point: the one way the
+retrace CAN pass is a swept trace that reads clean while its end point is inside geometry,
+and without it this arm walked the player into the position Patch 177 had just refused.
+`startsolid` on the retrace counts as "found something", because this engine's trace reports
+fraction 1 for a start in solid that gets out (Source's does not), and a move launched from
+inside geometry is not one to keep. DEVIATION, written beside the code: Momentum's code does
+not re-test and can tunnel. On a plain wedge the arm is inert — the loop's last trace ran
+from the same origin and can only answer differently after a Patch 177 nudge — and honest
+about it.
 
-**The ascent, found in review** (`:2031-2049`). `CategorizePosition`'s `vz > 140` arm
+**The ascent, found in review** (`:2031-2049`). The ground check's `vz > 140` arm
 (`PMSRC_NON_JUMP_VELOCITY`) skips the ground probe, and Momentum's slide state is the TRIGGER
 the player is inside, which an ascent does not leave; ours is what the probe found. So with
 `pms_anyslide` the probe still runs in that arm — for CONTACT only, never for ground — and a
@@ -59717,14 +60635,12 @@ slider crossing 140 u/s of rise (the crest of any `stayonslide` or `disablegravi
 its gravity, jump and duck rules instead of falling back to the no-slide ones mid-slide. One
 hull trace per tick, only on a map that has a func_slide.
 
-**Not ported, and written down as such** (`:3016-3026`): the reference's cpp:2050-2068 "fixes
-some inaccuracies while going up slopes" block, which after WalkMove/AirMove traces old origin
-to new, calls `StepMove` from the NEW origin — a second full `velocity*frametime` move in the
-same tick — and keeps that result when the straight trace was blocked. It is a hack for the
-trigger slide's own inaccuracies, it double-moves the player in exactly the corner cases
-where a func_slide brush IS the geometry, and the shipped func_slide's C++ is not public; so
-a slide moves once per tick like everything else. If a slider ever hangs going up a slope,
-that is the block to revisit.
+**Not ported, and written down as such** (`:3016-3026`): a block of Momentum's code for going
+up slopes that can move the player a second time in the same tick. It is there for the trigger
+slide's own inaccuracies, it double-moves the player in exactly the corner cases where a
+func_slide brush IS the geometry, and the shipped func_slide's code is not public; so a slide
+moves once per tick like everything else. If a slider ever hangs going up a slope, that is the
+block to revisit.
 
 `pm_slide` ships **1** for the Patch 260 reason (intended map content; bhop_aberrant is
 unplayable as designed without it), is `CVAR_SERVERINFO` (`sv_phys.c:110`), mirrored in
@@ -59753,21 +60669,21 @@ or `disablegravity` brush), so both are compile-verified (`pm_source.c` 0 warnin
 dll is not in this path; the QC under test is the progs deployed 04:20-04:21.
 
 **slide01, surf_mom_training — the design's vantages were inside speed triggers.** The design
-targeted `*54` (origin `7200 9824 1088`, `allowjump 0`, top normal `(0, -0.447, 0.894)` =
-26.6 degrees, standable under the 0.7 cut) with a probe 2 above the hull's rest (the hull is
-32 wide, `sh_defs.qc:36-37`, and rests on its uphill edge, so the origin obeys
-`z = 1160 + (y-9760)*0.5`), flat `*6` (`allowjump 1`, top z 1152) at `7008 2872 1154`, and the
+targeted `*54` (origin `7200 9824 1088`, `allowjump 0`, top normal `(0, -0.447, 0.894)` = 26.6
+degrees, standable under the 0.7 cut) with a probe 2 above the hull's rest (the hull is 32
+wide, `sh_defs.qc:36-37`, and rests on its uphill edge, so the origin obeys `z = 1160 +
+(y-9760)*0.5`), flat `*6` (`allowjump 1`, top z 1152) at `7008 2872 1154`, and the
 `info_player_start` as control. All three probes sat inside `trigger_setspeed` volumes the
 design's census had not seen: `*14` (1100 u/s along +y) covers `*6`'s y 2880..2912 and `*53`
 (1180 u/s at pitch 45 along +y) covers `*54`'s whole top. So the ramp arms were ballistic —
 `under 'world' frac 1.000` at 936.8 u/s in every arm — and say nothing about the ramp, and the
 rows taken as `*6` were really `*8` (`allowjump 0`, skin -32) reached at 1100 u/s. What slide01
 DID show, on flat `*8` at 1100 u/s: `pm_slide 1` -> `onground 0`, `under 'func_slide' skin
--32`, velocity kept (1100 for 3 samples, no friction), `+forward` adds exactly 30.0 (the
-AirMove cap), `vel_z -6` (the FinishGravity half-step, clipped each tick); `pm_slide 0` ->
-`onground 1`, friction stops the player at y 3171.2 (299 units), walking at 260 u/s. CTL
-`under 'world' onground 1`. No `under world frac 1.000` at a resting slide vantage. The
-mechanism, on the flat lane, with the cvar the only variable.
+-32`, velocity kept (1100 for 3 samples, no friction), `+forward` adds exactly 30.0 (the air
+move's cap), `vel_z -6` (half a tick of gravity, clipped each tick); `pm_slide 0` -> `onground
+1`, friction stops the player at y 3171.2 (299 units), walking at 260 u/s. CTL `under 'world'
+onground 1`. No `under world frac 1.000` at a resting slide vantage. The mechanism, on the flat
+lane, with the cvar the only variable.
 
 **slide02 — the probes re-placed; PASS on the slope, the allowjump pad and the control.** CTL
 at `-14080 12800 2562` (the real start floor): `under 'world' onground 1 speed 0`.
@@ -59799,7 +60715,7 @@ came to rest on.**
 |---|---|
 | F1 `pm_slide 1` | at rest `onground 0`, speed 0, z 1152.0, `under 'func_slide' skin -32`; `+jump` -> nothing (z 1152, vel_z -6): the `allowjump 0` gate holds on the flat as on the slope |
 | F0 `pm_slide 0` | at rest `onground 1` (1152.6); `+jump` -> vel_z 218, z 1180.8 -> 1210.4 |
-| E1 `pm_slide 1`, `+forward` 700 ms | vel `30.0 0 -6` (the AirMove cap), `onground 0`, x 7008 -> 7029.2 -> 7038.2 |
+| E1 `pm_slide 1`, `+forward` 700 ms | vel `30.0 0 -6` (the air move's cap), `onground 0`, x 7008 -> 7029.2 -> 7038.2 |
 | E0 `pm_slide 0`, `+forward` 700 ms | vel 260 (walk), `onground 1`, x -> 7154.0, then friction to 70.9 |
 
 30 against 260 from identical input is the loudest discriminator, and the A/G0/F0/E0 arms
@@ -59866,8 +60782,7 @@ with the file's byte offset unchanged (no alignment or bounds check; the Q1 load
 bounds-checks at `gl_model.c:5363`), and `VBSP_LoadLighting` (`:4075-4085`) converted the
 whole lump as 4-byte words counted from byte 0. Stock VRAD keeps every `lightofs` on that
 grid: a face block is 4 bytes of average colour per style followed by `styles * sets * luxels
-* 4` bytes of samples (`mp/src/utils/vrad/lightmap.cpp:3397-3414`, `radial.cpp:739`), all
-multiples of 4. The essay is at `mod_vbsp.c:3440-3510`.
+* 4` bytes of samples, all multiples of 4. The essay is at `mod_vbsp.c:3440-3510`.
 
 Nine maps do not — bhop_24 (75.2% of lit faces misaligned), surf_mjk (75.1%, HDR lump),
 surf_at_the_limit (75.0%, HDR), surf_windrunner (73.9%), surf_swagtoast (72.6%, HDR),
@@ -59922,9 +60837,9 @@ when any lit face is off the grid, rebuild the lightmap one face at a time from 
 only during the load). Each face's samples are converted from where the file really puts them
 — by `VBSP_ConvertLuxel` (`:3391`), the old loop body lifted out unchanged — into a fresh
 buffer at a 4-byte position, and `surf->samples` is repointed (`:3585`). Only set 0 of each
-style is copied (the flat set, which is what the reader consumes: `radial.cpp:739` packs it
-first, `r_surf.c:1563` advances one set per style), so a bumped face's block shrinks 4x and
-the per-style stride the reader assumes becomes true for it; `TIHL2_BUMPLIGHT 0x800` is
+style is copied (the flat set, which comes first and is what the reader consumes:
+`r_surf.c:1563` advances one set per style), so a bumped face's block shrinks 4x and the
+per-style stride the reader assumes becomes true for it; `TIHL2_BUMPLIGHT 0x800` is
 uncommented (`:2144`) and read from the raw `hltexinfo_t` lump (`:3571`; it never survived
 into `texinfo->flags`). Bounds are checked per style against the raw lump; a style off the end
 is written black and counted (`:3576-3581`), and the printed line grows a suffix if that ever
@@ -60031,14 +60946,12 @@ prints a lightmapped vmt program on every arm (the record has only `hl2_unresolv
 
 **1. An absent `SpawnRate` is not 40, and the skip is now named.** `Emit_Add` returned in
 silence on `rate <= 0` and the entity surfaced in `emit_list` only as an "unaccounted"
-residual. The proposed 40 fallback would have drawn what Source does not: entity memory is
-zeroed (`baseentity.cpp:3331`), `m_Spawner.Init(0)` (`c_func_dust.cpp:176`) makes
-`TimedEvent`'s period `1/0 = inf` (`timedevent.h:32`) and `NextEvent` fires exactly once
-(`:46-52`) — ONE particle, ever. The FGD's 40 (`momentum.fgd:1965`) is Hammer's editor
-default, and Hammer writes it: a decompressing census of all 1310 BSPs finds `spawnrate` on
-4999/4999 `func_dustmotes` and 529/529 `func_dustcloud`, none <= 0, so nothing shipped is
-invisible for this reason. Fix: a per-kind `em_norate[]` counter (`cl_emit.qc:186`, counted
-at `:654-658`), subtracted from the residual and printed as `N with a rate <= 0, skipped
+residual. The proposed 40 fallback would have drawn what Source does not: by Valve's public
+code a rate of 0 gives ONE particle, ever. The 40 is the map editor's default, and the
+editor writes it: a decompressing census of all 1310 BSPs finds `spawnrate` on 4999/4999
+`func_dustmotes` and 529/529 `func_dustcloud`, none <= 0, so nothing shipped is invisible
+for this reason. Fix: a per-kind `em_norate[]` counter (`cl_emit.qc:186`, counted at
+`:654-658`), subtracted from the residual and printed as `N with a rate <= 0, skipped
 (Source: one particle, ever)` (`:1752-1756`).
 
 **2. `ftesurf_fire` never reddened.** `rgbdelta` latches its change window from `die` AT PARSE
@@ -60067,32 +60980,31 @@ so the report cannot read "to 0" before the first map (`:740-742`); read once pe
 
 ### B — the snow re-judge, in Source's units
 
-Source's `func_dustmotes` has SCALEMOTES (`func_dust.cpp:131-134`): half-width is
-`S*depth/10000` in VIEW space (`c_func_dust.cpp:234`, `:73`; `particle_util.h:128-146` builds
-an axis-aligned square), a constant `S*0.048` px at 1280x720 and `S*0.072` px at 1080p under
-fov 90 (both engines use the 4:3-horizontal convention, `scr_fov_mode 4`) — which is why
-Source's motes read as 2-3 px specks. FTE's quad is a DIAMOND at `org -/+ scale*pup` and
-`org -/+ scale*pright` (`p_script.c:6368-6371`) after `pup`/`pright` were scaled by 1.5
-(`:7153-7154`), so the drawn half-width is `1.5/sqrt(2) = 1.061` times what `:6325-6336`
-computes (`0.25 + 0.001*depth*s` with `scalefactor 0`). Source-exact dustmotes are therefore
-`scalefactor 0`, `scale 0.94 1.89` for the FGD default 10/20; the shipped `scale 11.5 23 /
-scalefactor 0.87` is Source plus a constant `1.061*(0.25 + 0.2175*s)`, about 3.9 world units:
-1.9x Source at 2000 units, 1.4x at 5000, 15-30x near. The build-51 claim "1.0x Source at
-boreas" held only as depth -> infinity. `func_dustcloud` has no SCALEMOTES (`:79-83`):
-half-width = S world units; FTE with `scalefactor 1` draws `0.265*s`, so Source-exact is
-`scale 377 754` for the FGD 100/200 and the shipped `40 90` draws 11..24 units. The cfg's
-"both dust classes share SizeMin/SizeMax 10/20" is true of dustmotes only; dustcloud is
-bimodal in the library (1/5 x163/151, 100/200 x52/84). Frozen in Source is one shot of
-`SpawnRate` permanent, never-aged particles at alpha 1 (`:167-173`, `:183-184`, `:98-104`);
-build 51's per-second treatment draws ~4x the count, fading and drifting. The Source-exact
-family ships as `particles/ftesurf_src.cfg`, a test asset nothing execs, block for block by
-name so an exec mid-map A/Bs against the shipped blocks (blend per the design's VPK read of
+By Valve's public code a mote of `func_dustmotes` grows with its distance (half-width
+`S*depth/10000`), so it is a square of constant size on the screen, `S*0.048` px at 1280x720
+and `S*0.072` px at 1080p under fov 90 (both engines use the 4:3-horizontal convention,
+`scr_fov_mode 4`) — which is why Source's motes read as 2-3 px specks. FTE's quad is a DIAMOND
+at `org -/+ scale*pup` and `org -/+ scale*pright` (`p_script.c:6368-6371`) after
+`pup`/`pright` were scaled by 1.5 (`:7153-7154`), so the drawn half-width is `1.5/sqrt(2) =
+1.061` times what `:6325-6336` computes (`0.25 + 0.001*depth*s` with `scalefactor 0`).
+Source-exact dustmotes are therefore `scalefactor 0`, `scale 0.94 1.89` for the FGD default
+10/20; the shipped `scale 11.5 23 / scalefactor 0.87` is Source plus a constant `1.061*(0.25 +
+0.2175*s)`, about 3.9 world units: 1.9x Source at 2000 units, 1.4x at 5000, 15-30x near. The
+build-51 claim "1.0x Source at boreas" held only as depth -> infinity. `func_dustcloud` does
+not scale with distance: half-width = S world units; FTE with `scalefactor 1` draws `0.265*s`,
+so Source-exact is `scale 377 754` for the FGD 100/200 and the shipped `40 90` draws 11..24
+units. The cfg's "both dust classes share SizeMin/SizeMax 10/20" is true of dustmotes only;
+dustcloud is bimodal in the library (1/5 x163/151, 100/200 x52/84). Frozen in Source is one
+shot of `SpawnRate` permanent, never-aged particles at alpha 1; build 51's per-second
+treatment draws ~4x the count, fading and drifting. The Source-exact family ships as
+`particles/ftesurf_src.cfg`, a test asset nothing execs, block for block by name so an exec
+mid-map A/Bs against the shipped blocks (blend per the design's VPK read of
 `particle/sparkles.vmt`, `UnlitGeneric $translucent 1`, not re-verified in review). Measured
 causes of "fewer specks" on boreas: the clamp, but only inside the brush — from the spawn the
-brush's nearest point is 16437 units away, past its DistMax 10240, and `c_func_dust.cpp:66`
-skips every particle past DistMax, so Source draws NO `func_dustmotes` at spawn while FTE's
-emitter-level cull (d=5810) does — and the map's real snow, `tendies_snow01`, had no bake (C).
-Its `func_dustcloud *30` is culled at both vantages (8998 / 14943 vs 4096).
+brush's nearest point is 16437 units away, past its DistMax 10240, where Source draws no
+particle, so it draws NO `func_dustmotes` at spawn while FTE's emitter-level cull (d=5810)
+does — and the map's real snow, `tendies_snow01`, had no bake (C). Its `func_dustcloud *30` is
+culled at both vantages (8998 / 14943 vs 4096).
 
 ### C — the .pcf bake tool, and the two bakes
 
@@ -60105,15 +61017,13 @@ which also afflicted the shipped surf_tensor2 bake:
 
 * **Orientation.** `Velocity Random` is in the CONTROL POINT's local frame (its key is
   literally `speed_in_local_coordinate_system`), and control point 0 of an
-  `info_particle_system` carries the entity's angles (`c_particle_system.cpp:134`
-  PATTACH_ABSORIGIN_FOLLOW; `particle_property.cpp:644-645`, `:669`; angles networked at
-  `particle_system.cpp:24` / `c_particle_system.cpp:59`). `tendies_snow01` is local X
-  -256..-512 on an entity pitched -90, so forward is UP (`mathlib.c:373`, `forward_z =
-  -sin(pitch)`) and the snow FALLS at 384; its sibling pre-fill box runs 6000 units DOWN, 16 s
-  of that fall. Build 52 passed `(-384, 0, 0)` unrotated — sideways along world -X forever.
-  `Emit_PsysVel` (`cl_emit.qc:485`) now rotates the local column by `makevectors(angles)` and
-  adds a world column (wind, terminal speed) unrotated. The Y sign (`-v_right` = Source left)
-  is unverified; no baked system has a local Y. On tensor2 27 of 44 entities ARE yawed (the
+  `info_particle_system` carries the entity's angles. `tendies_snow01` is local X -256..-512
+  on an entity pitched -90, so forward is UP (`mathlib.c:373`, `forward_z = -sin(pitch)`) and
+  the snow FALLS at 384; its sibling pre-fill box runs 6000 units DOWN, 16 s of that fall.
+  Build 52 passed `(-384, 0, 0)` unrotated — sideways along world -X forever. `Emit_PsysVel`
+  (`cl_emit.qc:485`) now rotates the local column by `makevectors(angles)` and adds a world
+  column (wind, terminal speed) unrotated. The Y sign (`-v_right` = Source left) is
+  unverified; no baked system has a local Y. On tensor2 27 of 44 entities ARE yawed (the
   drafts said none), harmlessly: they carry only portal/water_splash systems with zero local
   velocity.
 * **min > max boxes.** Hammer lets the author type min > max and this library does;
@@ -61207,11 +62117,11 @@ what `test2.cpp` already does:
     pipeline, passing the real call through and editing the result, real `hDevice` and all.
   * `IN_MouseMove` / the event ring (`in_generic.c`) — where the `m` lines are also written.
   * **`IN_MoveMouse` itself** — and this is the one that matters, because a port of
-    `momentum.dll` lands exactly here. It detours Source's `CInput::ApplyMouse`, whose FTE
-    analogue IS this function; a detour runs before the body, so it rewrites `mouse->delta[]`
-    before `mx` is read and therefore before this record is written. **A straight port of the
-    sample cheat defeats this patch.** Saying otherwise was the first draft of this entry and
-    it was wrong.
+    `momentum.dll` lands exactly here. It detours the function of Source that applies the
+    mouse, whose FTE analogue IS this one; a detour runs before the body, so it rewrites
+    `mouse->delta[]` before `mx` is read and therefore before this record is written. **A
+    straight port of the sample cheat defeats this patch.** Saying otherwise was the first
+    draft of this entry and it was wrong.
 
 What the record does buy, stated at its true size:
 
@@ -61234,9 +62144,9 @@ holds is unproven, and this entry does not assume it: assuming a frame correspon
 precisely the mistake that made the `.hid`/`.view` cross-check impossible. Measure it first.
 
 The sample in `C:\FTESurf\test2.cpp` / `momentum.dll` is the delta-mutating shape: it detours
-`CInput::ApplyMouse` and rewrites `mouse_x` in place, then re-quantises onto the sensitivity
-lattice with `round(x/sensitivity)*sensitivity` — i.e. it was already built to satisfy a
-lattice-shaped check.
+the function that applies the mouse and rewrites `mouse_x` in place, then re-quantises onto
+the sensitivity lattice with `round(x/sensitivity)*sensitivity` — i.e. it was already built
+to satisfy a lattice-shaped check.
 
 **WHY A NEW RECORD AND NOT A CROSS-CHECK.** Patch 202 already journals every raw report, and
 `cl_replay.qc` already writes a per-frame angle to the `.view`. Pairing them looks free and is
@@ -61407,9 +62317,8 @@ the leaf ambient cube. 67 maps / 27,178 props across the library.
 | — shuffled control (same prop vs a random equal-vertex-count prop) | 0.236 |
 | — vs each single basis slot | 0.654 / 0.658 / 0.692 — **the mean beats every individual slot**, which is the radiosity-normal signature |
 
-The collapse rule is Valve's own: `utils/vrad/lightmap.cpp:3479-3549` (`LinearToBumpedLightmap`)
-**scales** the three basis colours so their arithmetic mean equals the unbumped value, and
-asserts it in a dead `check` variable at `:3533`.
+The collapse rule follows from Valve's public light compiler: the three basis colours are
+**scaled** so that their arithmetic mean equals the unbumped value.
 
 `hl2_lt_vhv12` default `0` → **`1`**.
 
@@ -61432,10 +62341,7 @@ two pines are different brightnesses" is now a number instead of an argument abo
 
 ### 3. The decode curve was the wrong curve
 
-VRAD is explicit once you read it. A `.vhv` byte is `ConvertLinearToRGBA8888`
-(`utils/vrad/lightmap.cpp:3583-3601`) → `LinearToVertexLight`
-(`public/mathlib/mathlib.h:1410-1428`) over the table at `mathlib/color_conversion.cpp:233-261`,
-and VRAD initialises it `MathLib_Init(2.2f, 2.2f, 0.0f, 2.0f, ...)` (`utils/vrad/vrad.cpp:2356`):
+VRAD's own curve, by Valve's public code, for a byte of a `.vhv`:
 
     byte = round(255 * min(1, 0.5 * pow(clamp(linear,0,4), 1/2.2)))
 
@@ -61455,10 +62361,10 @@ a median **1.66×** brighter than `2 × VRAD's byte` at its own mean vertex, ran
 per prop. The new curve moves the 4-byte maps **+28%**; that is not a regression, it is the
 discovery that they have been drawing too bright.
 
-Also settled, and it removes a suspect that had been carried for two patches: `g_bHDR`
-(`utils/vrad/vradstaticprops.cpp:1540-1547`) changes **only the output filename**. No exposure,
-no divisor, no alternate encode. CS:S's `sp_N.vhv` and `sp_hdr_N.vhv` are byte-identical on
-2207 of 2208 matched props. Treating HDR and LDR the same after load is correct.
+Also settled, and it removes a suspect that had been carried for two patches: compiling for HDR
+changes **only the output filename**. No exposure, no divisor, no alternate encode. CS:S's
+`sp_N.vhv` and `sp_hdr_N.vhv` are byte-identical on 2207 of 2208 matched props. Treating HDR
+and LDR the same after load is correct.
 
 ### 4. Fault 3 is not any of the above, and `hl2_lt_baked_dir` cannot fix it
 
@@ -62200,20 +63106,17 @@ So this is one of the rare maps where the CS:S screenshot is a *valid absolute r
 a relative one.
 
 With no bake, Source lights the prop from its **light cache**: the leaf ambient cube **plus** the
-direct contribution of nearby worldlights. We had only the cube. VRAD admits a light to the cube only
-under `DWL_FLAGS_INAMBIENTCUBE`, which `IsLeafAmbientSurfaceLight`
-(`utils/vrad/leaf_ambient_lighting.cpp:183-198`) grants only to dim unstyled `emit_surface` lights —
-on `surf_tensor2` that is **0 of 603**. The cube is pure bounce, and the engine said so all along:
-`props: 0 of 232 lit from VRAD's baked vertex lighting`.
+direct contribution of nearby worldlights. We had only the cube. VRAD admits only dim unstyled
+`emit_surface` lights to the cube — on `surf_tensor2` that is **0 of 603**. The cube is pure bounce,
+and the engine said so all along: `props: 0 of 232 lit from VRAD's baked vertex lighting`.
 
 `hl2_lt_vhv12` cannot help here. There is no bake to switch on.
 
 ### The term, and where it goes
 
 `VBSP_LoadWorldLights` parses `LUMP_WORLDLIGHTS` (15 LDR / 54 HDR) behind `haverenderer`;
-`VBSP_AddWorldLightCube` is `AddEmitSurfaceLights` (`leaf_ambient_lighting.cpp:92-136`) with the
-emitter test generalised to `emit_surface`/`point`/`spotlight` and VRAD's per-light `TestLine`
-replaced by a PVS test.
+`VBSP_AddWorldLightCube` follows a step of Valve's public light compiler, but takes
+`emit_surface`, `point` and `spotlight` lights, and a PVS test instead of a trace per light.
 
 **It is added into the ambient cube, before the existing decomposition** — not into the entity fields
 downstream. Everything below that point (the dominant-direction solve, the diffuse split,
@@ -62226,14 +63129,13 @@ hand-written into one of those lifts only the lit faces or only the base.
 
 ### What is deliberately excluded
 
-**Sky lights.** `emit_skylight` and `emit_skyambient` both return `1.0` from
-`Engine_WorldLightDistanceFalloff` — no falloff at any distance — so they apply everywhere unless you
-can answer "does this point see sky". Source answers it with a trace ending on a `SURF_SKY` face.
-The map's own `LEAF_FLAGS_SKY` **cannot** stand in for one: it means "3D sky is in this leaf's PVS"
-(`bspfile.h:741`) and is set on **52.8%** of `surf_tensor2`'s leaves *including the sealed concrete
-room this prop stands in*. Measured, the two sky lights are `0.054 0.112 0.263` against
-`0.029 0.042 0.054` for every local light combined — **3× everything else, and blue**. Applying them
-wrongly indoors would be a worse bug than the one being fixed. That is Stage B and it needs the trace.
+**Sky lights.** `emit_skylight` and `emit_skyambient` have no falloff at any distance, so they apply
+everywhere unless you can answer "does this point see sky". Source answers it with a trace ending on a
+sky face. The map's own sky mark of a leaf **cannot** stand in for one: it means "3D sky is in this
+leaf's PVS" and is set on **52.8%** of `surf_tensor2`'s leaves *including the sealed concrete room
+this prop stands in*. Measured, the two sky lights are `0.054 0.112 0.263` against `0.029 0.042 0.054`
+for every local light combined — **3× everything else, and blue**. Applying them wrongly indoors would
+be a worse bug than the one being fixed. That is Stage B and it needs the trace.
 
 Also excluded: styled lights (solved once, so a lightstyle cannot be honoured),
 `DWL_FLAGS_INAMBIENTCUBE` lights (already in the cube), and clusterless lights (`pvs[-1]` reads the
@@ -62241,10 +63143,9 @@ byte before the buffer, `:6702`).
 
 **Lump version 0 only.** A v21 map carries a 100-byte stride instead of 88 — measured on
 `surf_fantasy`, 777 lights, every type/style field plausible at 100 and not at 88. What the extra 12
-bytes are is *not documented in the reference tree* (`public/bspfile.h` caps at `BSPVERSION 20` and
-worldlights is absent from its versioned-lump enum), and Momentum's own client rejects such a lump
-outright (`game/client/momentum/worldlight.cpp:161`). So the loader refuses it rather than guessing a
-layout it cannot verify. That costs nothing: the v21 maps in the library ship full bakes.
+bytes are is *not documented in any public code*, and Momentum's own client rejects such a lump
+outright. So the loader refuses it rather than guessing a layout it cannot verify. That costs
+nothing: the v21 maps in the library ship full bakes.
 
 ### Verification
 
@@ -63076,8 +63977,8 @@ in the bug report.
 bsp v20 / lump version 0 / stride 88; Momentum at v21 / version 1 / stride 100 — the same 777 lights,
 paired **777 of 777** by origin. That turns the v20 build into a Rosetta stone: for each v20 field,
 scan the v21 record for the offset that reproduces it across all 777 lights. The answer is a single
-12-byte insertion immediately after `normal`, everything below shifted by 12 — Strata's added
-`Vector shadow_cast_offset`, which reads as three floats and is **zero on all 39,641 lights measured**.
+12-byte insertion immediately after `normal`, everything below shifted by 12 — Strata's added field,
+which reads as three floats and is **zero on all 39,641 lights measured**.
 
     origin 0, intensity 12, normal 24, <12 NEW BYTES at 36>, cluster 48, type 52, style 56,
     stopdot 60, stopdot2 64, exponent 68, radius 72, constant_attn 76, linear_attn 80,
@@ -63088,7 +63989,7 @@ scan the v21 record for the offset that reproduces it across all 777 lights. The
 | origin, style, stopdot, stopdot2, exponent, radius, attn triple, texinfo, owner | **100.00%** |
 | intensity, normal, type | **99.74%** — 2 lights; the map was RECOMPILED |
 | cluster | 52.12% — a function of the vis tree, which *must* differ between two compiles |
-| flags | 0.26% — the v21 compile sets Strata's new `CASTENTITYSHADOWS` bit (0x2) |
+| flags | 0.26% — the v21 compile sets a new bit of Strata's (0x2: the light casts entity shadows) |
 
 Every field that has to survive a recompile does; the three that do not, do not for reasons that are
 themselves checkable. Validated beyond the map it was derived from: across **all 123** v21 maps the
@@ -63188,11 +64089,11 @@ exists"), and which is now the highest-value item in this area rather than a nic
 ### Still open
 
 The sky-visibility trace (the real fault-3 fix). `vcdeclined` on surf_fantasy, which decides how many
-rocks already have a directional term. Part 2's `ignoresuppress` is correct but unmeasurable at
-`P = 33.5` and ships behind `hl2_cubelight 0`; it should be re-measured once the sun exists, when the
-rock is bright enough for a 4.5% modulation to clear the bar. The 12 inserted bytes are *inferred* to
-be `shadow_cast_offset` from their position and from being identically zero — nothing reads them, so a
-wrong name costs nothing, but it is a name and not a citation.
+rocks already have a directional term. Part 2's `ignoresuppress` is correct but unmeasurable at `P =
+33.5` and ships behind `hl2_cubelight 0`; it should be re-measured once the sun exists, when the rock
+is bright enough for a 4.5% modulation to clear the bar. What the 12 inserted bytes mean is *inferred*
+from their position and from being identically zero (an offset for the shadow); nothing reads them, so
+a wrong guess costs nothing.
 
 ## Patch 309 — 89.6% of the turn-key press records in an honest run described presses that never happened  *(APPLIED — `engine/client/in_generic.c` only (one block inside `IN_Journal_Event`), plus `tools/hidcheck.py` and `tools/test_hidcheck.py`. No header change, no new cvar, no backend change. VERIFIED: three runs of four arms on one binary, `engine/release/fteqw64.exe` B8C976C60728, `cfg/testrun/p309rep.cfg`.)*
 
@@ -63438,7 +64339,7 @@ Plan item **P294b**, and the plan called it *"the check that would catch what P2
 computes **both sides from the engine's own `mx`**, so it tests the engine's multiplication and not
 the player. A hook that rewrites the accumulated delta *upstream* of `mx` gets a conforming 293 record
 for free, because the engine then multiplies the doctored number correctly. That is the FTE shape of
-what `momentum.dll` already does to `CInput::ApplyMouse`, and 293's own essay says so.
+what `momentum.dll` already does to Source's mouse code, and 293's own essay says so.
 
 **The other end of the window.** The `m` records are transcribed straight off the event ring during
 `IN_Commands`; `mx` is read out of `mouse->delta[]` in `IN_MoveMouse`. Those are the two ends of
@@ -63748,16 +64649,16 @@ is "secretly 2 parts" whose collisions do not line up, and that it is brushwork 
 
 It is not brushwork. There is no brush entity within 200 units of the spot. The ramps
 on that map are **`prop_static`**, `models/project_tendies/ramps/ramp_c1m.mdl` and
-friends, `m_Solid 6` (SOLID_VPHYSICS) -- which is why they vanish under
+friends, solid number 6 (SOLID_VPHYSICS) -- which is why they vanish under
 `r_drawentities 0`, the observation that started this. And the ramp is not two parts
-but **sixteen**: `ramp_c1m.phy` is one IVP solid holding 16 convex leaf ledges of 8
-triangles each.
+but **sixteen**: `ramp_c1m.phy` is one solid holding 16 convex ledges of 8 triangles
+each.
 
 **The defect.** `BIH_ClipToTriangle` (com_bih.c:423-430) takes its face plane as
 `cross(p1-p2, p3-p2)` and then hands it four units of solid BEHIND it
 (`planes[1].dist = -planes[0].dist + 4`), so that normal must point OUT of the model.
 Since `cross(p1-p2, p3-p2) == -cross(p2-p1, p3-p1)`, the engine's convention is
-CLOCKWISE seen from outside. IVP `compactledge` triangles are ANTICLOCKWISE from
+CLOCKWISE seen from outside. The triangles in the file are ANTICLOCKWISE from
 outside, and `mod_phy.c`'s `(x, z, -y)` conversion is a determinant `+1` rotation, so
 it preserves that. `PHY_ReadLedge` passed them through untouched.
 
@@ -63832,12 +64733,12 @@ probe armed, the blocking triangles on the scripted ride are `540/542/543`,
 `265/264/268` and `68/67/69` -- ledges 12, 8 and 3 -- and **none of them is one of the
 30 faces that are interior to a neighbouring ledge**, which was the other hypothesis
 (the 16 convex ledges are flattened to 128 independent one-sided triangles by
-`BIH_BuildAlias`, and Source/IVP can never touch an interior face). So the interior
-faces are a real cost and a real divergence from Source, but they are **not** what
-stops this player at these points, and a convex-ledge rework should not be sold as the
-fix for this report. The scripted ride has no strafe input and slides off the ramp
-before reaching the reported wall; naming it needs a human at the controls with
-`pm_dispprobe 2` (`cfg/testrun/p317probe.cfg`).
+`BIH_BuildAlias`, and Source can never touch an interior face). So the interior faces
+are a real cost and a real divergence from Source, but they are **not** what stops
+this player at these points, and a convex-ledge rework should not be sold as the fix
+for this report. The scripted ride has no strafe input and slides off the ramp before
+reaching the reported wall; naming it needs a human at the controls with `pm_dispprobe
+2` (`cfg/testrun/p317probe.cfg`).
 
 **Blast radius, stated plainly.** `hl2_propcollision` defaults to 1 and static props are
 `BIH_MODEL` leaves in the world BIH serviced by `BIH_Trace` -- there is no convex-hull
@@ -63884,10 +64785,10 @@ argument for triangles and added `BIH_TriangleBevels` -- nine edge-cross-axis
 planes. Its essay says the old set "leaves the swept volume a strict SUPERSET of
 the true sum, bulging along every edge". The brush path was never touched.
 
-Quake 2 and Source both know about this and both solve it at COMPILE time:
-qbsp3's and VBSP's `AddBrushBevels` (`utils/vbsp/map.cpp:501` in the Momentum
-tree) appends the missing planes to the brush as extra sides. So the runtime is
-only ever as correct as the compile was -- and maps simply ship without them.
+Quake 2's and Source's map compilers both know about this and solve it at
+COMPILE time: they append the missing planes to the brush as extra sides. So
+the runtime is only ever as correct as the compile was -- and maps simply ship
+without them.
 
 **Measured, on the brush the reporter hits.** surf_boreas BSP brush 170 is a
 worldspawn `PLAYERCLIP|DETAIL` wedge at the foot of the lock-11 ramp: twelve
@@ -63916,14 +64817,13 @@ conclusion for the wrong reason. Coordinates are ~13000; the tolerance was the
 bug. The corrected polytope has every one of the twelve planes touching it,
 passes an inside/outside control pair, and is what the table above uses.
 
-**The fix is Source's own algorithm, run at load because we cannot recompile
-other people's maps.** `VBSP_AddBrushBevels` in `mod_vbsp.c` walks each side's
-winding (`modfuncs->ClipPlaneToBrush`, already exported and already used two
-lines above it for the brush bounds), takes every non-axial edge, crosses it with
-each of the six axis directions, and keeps the plane only if EVERY vertex of the
-hull is behind it. Running that offline against brush 170 yields chiefly
-`(0 0.870 0.492)` and `(-0.870 0 0.492)`, and with them the face test agrees with
-the exact test to within **0.004 units at every sample**.
+**The fix is the map compilers' own step, run at load because we cannot recompile
+other people's maps.** The first version was written after the one in Valve's
+compiler; id Software's Quake 2 tools (GPL) have the step too.
+`VBSP_AddBrushBevels` in `mod_vbsp.c` adds a plane only if EVERY vertex of the
+hull is behind it. Running that offline against brush 170 yields chiefly `(0
+0.870 0.492)` and `(-0.870 0 0.492)`, and with them the face test agrees with the
+exact test to within **0.004 units at every sample**.
 
 **Why it cannot open a hole, which is the only failure worth fearing.** A
 candidate is kept only if it supports the whole hull. A supporting plane cannot
@@ -63932,12 +64832,10 @@ swept volume toward the true Minkowski sum, never past it. That is by
 construction, not by sampling -- the same standard Patch 258 set for the
 triangle bevels' four-unit-slab correction.
 
-Two deliberate departures from VBSP: we walk every side rather than VBSP's
-`i=6..numsides` (its axial pass swaps axial planes to the front first, and our
-side order is the file's, not VBSP's -- extra candidates still face the support
-test, so this can only add planes that were always valid); and we skip axial
-edges exactly as VBSP does, because their bevels are the axial planes
-`BIH_ClipBoxToBrush` already applies at runtime.
+Every side of the brush is walked, since our side order is the file's (extra
+candidates still face the support test, so this can only add planes that were
+always valid). Axial edges are skipped, because their bevels are the axial
+planes `BIH_ClipBoxToBrush` already applies at runtime.
 
 **VERIFICATION -- pre-registered, five points, one binary, one cvar.**
 `p318a.cfg` (`hl2_brushbevels 0`) against `p318b.cfg` (`1`). The player is placed
@@ -65812,15 +66710,15 @@ as a prederr line rather than a shrug.
 
 ## Patch 336 — the filter mirror, or: failing open is a static property  *(APPLIED -- mod only, no engine files: `src/client/cl_triggers.qc` (TF_* filter table and evaluator, skip ledger, raw-spelling key capture), fixtures `cfg/test/p335{h,i}.cfg`.  Engine tree unchanged since Patch 335.  VERIFIED: bhop_arcane census goes 98/15/2 -> 110/15/6 predicted, exactly the twelve teleports and four setspeeds sv_entities.qc's own filter essay names; bhop_futile keeps all 35 blockNfilter-gated teleports server-only (0 resolved static) because they test the player's runtime targetname; p335e rerun against fteqwsv64 shows the same one discrete-lip prederr per run and the same self-heal, no new divergences; p335a listen-gate regression clean.)*
 
-**Problem.**  Patch 335 skipped every trigger with a filtername, on the theory
-that a filter can test state the client cannot see.  But the server's own
+**Problem.** Patch 335 skipped every trigger with a filtername, on the theory
+that a filter can test state the client cannot see. But the server's own
 filter essay (sv_entities.qc:1144) says the opposite for most of the library:
-MISSING AND UNIMPLEMENTED FILTERS BOTH PASS -- Source's CBaseFilter lookup
-fails open, faithfully mirrored -- and the two implemented classes
-(filter_activator_name, filter_multi) are lump-static except for one input:
-the activator's targetname, which outputs rewrite at runtime (bhop_futile
-renames the player block1..block26; that renaming IS its anti-backtrack).
-Blanket-skipping cost sixteen predicted triggers on bhop_arcane alone.
+MISSING AND UNIMPLEMENTED FILTERS BOTH PASS, as in Source, and the two
+implemented classes (filter_activator_name, filter_multi) are lump-static
+except for one input: the activator's targetname, which outputs rewrite at
+runtime (bhop_futile renames the player block1..block26; that renaming IS its
+anti-backtrack). Blanket-skipping cost sixteen predicted triggers on
+bhop_arcane alone.
 
 **Change.**  A sixth lump table (TF_*, 64 rows) records every filter_*
 entity: name, class, its own filtername, negated/Negated and Filter01..08
@@ -66238,12 +67136,11 @@ doubled one, one round trip late.
 
 ## Patch 400 — a zone move clears the push carrier  *(APPLIED -- mod-side only, no engine change: FTESurf `src/server/sv_zones.qc` (SV_ZoneMove). VERIFIED: FTESurf `cfg/test/p400push.cfg`.)*
 
-**Problem.** Found by the Patch 394 review.  SV_ZoneMove (`!r`, `!s`, `!b`, `!m`,
+**Problem.** Found by the Patch 394 review. SV_ZoneMove (`!r`, `!s`, `!b`, `!m`,
 zone_goto) zeroed .velocity and kept .run_basevel/.run_basevel_armed, so `!r`
 typed inside a trigger_push handed the carrier to the mover on the next command
 and cashed it out on the one after: a booster launch from the start, recorded as
-an ordinary `ride` and so verified.  Momentum's restart goes through
-TeleportEntity, which also does SetBaseVelocity(0).
+an ordinary `ride` and so verified. Momentum's restart clears it too.
 
 **Change.** SV_ZoneMove clears both.  No format change: SV_BaseVelocityFrame's
 change test writes `ride arm 0 0 0` on the next command, which pm_verify replays.
@@ -66268,11 +67165,11 @@ speed cap (Momentum's limitStartGroundSpeed).
 
 **Problem.** "The player doesn't take the teleport destination's view angles."
 Both sides read `UseLandmarkAngles "0"` as "keep my angles" in non-landmark mode;
-Source and Momentum (mom_triggers.cpp:930) snap whenever there is no landmark,
-the key speaks to landmark mode only.  A census of the installed maps: 3,596
-non-landmark teleports on 131 maps write it 0 (surf_dragon 511).  The same line
-lost `&& !(spawnflags & 32)` to fteqcc's `x = a && b` parse, so the 6 teleports
-with PRESERVE_ANGLES turned you.
+Source and Momentum snap whenever there is no landmark, the key speaks to
+landmark mode only. A census of the installed maps: 3,596 non-landmark teleports
+on 131 maps write it 0 (surf_dragon 511). The same line lost `&& !(spawnflags &
+32)` to fteqcc's `x = a && b` parse, so the 6 teleports with PRESERVE_ANGLES
+turned you.
 
 **Change.** snapang = !(spawnflags & 32) without a landmark, on both sides.
 Landmark mode is unchanged (it snaps only on UseLandmarkAngles 1).
@@ -66326,12 +67223,11 @@ p395stage S1-S4 held, including two stage rows served from an abandoned run's ev
 
 ## Patch 394 — trigger_teleport_relative uses Source's rule  *(APPLIED -- mod-side only, no engine change: FTESurf `src/server/sv_entities.qc` (trigger_teleport_relative_touch). VERIFIED: FTESurf `cfg/test/p394a.cfg`, `p394b.cfg`, `p394rec.cfg`, `p394verify.cfg`.)*
 
-**Problem.** surf_4am `!s 2`..`!s 7` left you inside the floor.  Their
+**Problem.** surf_4am `!s 2`..`!s 7` left you inside the floor. Their
 destinations sit in 128x128x192 relative boxes; FTESurf added teleportoffset to
-the player's origin and kept velocity, while Source's
-CTriggerTeleportRelative::Touch (triggers.cpp:2305-2315; Momentum does not
-override it) moves you to the TRIGGER's WorldSpaceCenter() + offset, velocity
-zeroed.  The boxes landed 76 u inside the floor.
+the player's origin and kept velocity, while Source and Momentum move you to
+the middle of the TRIGGER plus the offset, velocity zeroed. The boxes landed 76
+u inside the floor.
 
 **Change.** Centre (the absmin/absmax midpoint) + offset, velocity 0, angles
 untouched, lifted 1 u only if resting there is solid.  The planned SV_ZoneDest
@@ -66353,11 +67249,11 @@ whose relative triggers are not stage boxes (surf_colony, bhop_collective,
 surf_chungus_fungus, surf_ofrenda, surf_sirius) now lose speed on them, as Source does.
 
 **Review fix (2145a32).** The 394 review found relative teleports never called
-SV_PassesFilter or SV_TriggerIOTouch (Source's Touch opens with
-PassesTriggerFilters; StartTouch fires the outputs), so surf_race's two filtered
-stage-5 lanes sent everyone one way and AddOutput gravity/speedmod outputs never
-fired.  Both calls added, as in trigger_teleport_touch.  p394flt: unnamed /
-s5_left / s5_right land +5056 / -5056 / +5056; the control sends all three +5056.
+SV_PassesFilter or SV_TriggerIOTouch (in Source both apply to them), so
+surf_race's two filtered stage-5 lanes sent everyone one way and AddOutput
+gravity/speedmod outputs never fired. Both calls added, as in
+trigger_teleport_touch. p394flt: unnamed / s5_left / s5_right land +5056 / -5056
+/ +5056; the control sends all three +5056.
 
 ## Patch 392 — Source's `cl_showfps`, and `chat_open`  *(APPLIED -- mod-side only, no engine change: FTESurf `ftesurf/cfg/default.cfg` (`alias cl_showfps show_fps`), `src/client/cl_chat.qc` (`chat_open`), `cl_spectate.qc` (SPEC_CMDS). VERIFIED: FTESurf `cfg/test/p392cmd.cfg`.)*
 
@@ -66686,10 +67582,10 @@ Patch 380's engine and Patch 385's progs (c06c375).
 ## Patch 380 — a spectating runner's body is held, and pm_verify reads the hold  *(APPLIED -- `server/sv_user.c` (SV_RunCmd: the optional QC field `run_pmhold` zeroes the command's msec after the anti-hover debit, skips the Patch 346 pin/physent snapshot, links the player without touching triggers), `server/pr_cmds.c` (`infokey(world, "*pmhold")` is "1"), `server/sv_ccmds.c` (SV_RecSim_Run reads `spec`: structure REFUSEs; counter and pair HOLDs; the body against the replay, bound in file order between the row's warps and reported only when the replay had not diverged first); FTESurf `ftesurf/cfg/test/p380verify.cfg`, `p382*.cfg` (Patch 382 drives the hold). VERIFIED: see below.)*
 
 **Problem.** Spectating mid-run must leave the body exactly where it was and hand the
-run back ranked.  A MOVETYPE_NONE pin is not a hold: PMSrc_Tick still runs
-ReduceTimers, rampoff and categorize before it dispatches PM_NONE, so stamina and the
-duck timer decay under it, and the counted clock needs QC arithmetic to take the
-pinned ticks back out.
+run back ranked. A MOVETYPE_NONE pin is not a hold: PMSrc_Tick still runs the timers,
+rampoff and the ground check before it dispatches PM_NONE, so stamina and the duck
+timer decay under it, and the counted clock needs QC arithmetic to take the pinned
+ticks back out.
 
 **Change.** While QC sets `.run_pmhold`, SV_RunCmd runs every command with msec 0:
 zero mover ticks, so pmsrc, origin, velocity and `run_movetick` stay put and the
@@ -68012,23 +68908,23 @@ body held on a surface, not one that jumped. Census over 1316 bsps: 21 maps have
 a `trigger_push` overlapping a start zone and 36 more within 300 units.
 
 **Change.** Gate the hopped-start accusation on the INPUT rather than the number:
-`!run_pushed || run_jumpcmd`. `CheckJumpButton` is the only path to a commanded
-rise and it needs the jump button and pre-move ground; a body falling into a pit
-has neither, and no floor angle changes that. `.run_pushed` is set on every
-command the mover was handed a carrier, on a cash-out, and in the `SF_PUSH_ONCE`
-arm; `.run_jumpcmd` is latched per command beside the `run_wasground` stamp. Both
-are read once per packet by the hopped-start branch alone and cleared at the foot
-of `SV_TimerJumpWatch`. `jumped` itself is untouched, so the bhop launch latch,
+`!run_pushed || run_jumpcmd`. The jump is the only path to a commanded rise and
+it needs the jump button and pre-move ground; a body falling into a pit has
+neither, and no floor angle changes that. `.run_pushed` is set on every command
+the mover was handed a carrier, on a cash-out, and by a push that acts once;
+`.run_jumpcmd` is latched per command beside the `run_wasground` stamp. Both are
+read once per packet by the hopped-start branch alone and cleared at the foot of
+`SV_TimerJumpWatch`. `jumped` itself is untouched, so the bhop launch latch,
 `run_t_jumps`, `SV_StageTakeoff` and `SV_StageJump` are unchanged.
 
 TWO DRAFTS WERE REVIEWED OUT, both by reviewers who saw the code and not the
 conclusion. `!run_pushed` alone is far too wide -- a continuous pad re-arms the
 carrier every command you touch it, so it switched the hop rule OFF for as long as
 you stood in the volume and a deliberate bhop start on those 21 maps would have
-ranked. `vz <= PM_JUMP_IMPULSE * 1.05` is beaten -- `CheckJumpButton` runs BEFORE
-`AirMove`, which is where the carrier is added, clipped and subtracted back, so
-the impulse and the clip's gain land in the same tick and ADD: a bhop out of this
-very start box reads ~1259 (296 of jump, ~963 of clip) against a bound of 317.
+ranked. `vz <= PM_JUMP_IMPULSE * 1.05` is beaten -- the jump comes BEFORE the air
+move, which is where the carrier is added, clipped and subtracted back, so the
+impulse and the clip's gain land in the same tick and ADD: a bhop out of this very
+start box reads ~1259 (296 of jump, ~963 of clip) against a bound of 317.
 
 **Verified.** `cfg/test/p409hop.cfg`, both arms on the patched build, differing in
 one input with the verdict flipping: J1 carrier, no jump -> jumps 1, ramp contact
@@ -68096,12 +68992,12 @@ once `seed_csprogs.py` had run.
 **Problem.** Patch 409 gates the accusation on `!run_pushed || run_jumpcmd`, and
 `run_jumpcmd` is latched in PlayerPreThink as `run_wasground && button2`.
 `trigger_push_touch` strips `FL_ONGROUND` on an upward push -- both arms, the
-continuous one and `SF_PUSH_ONCE` -- and the touch loop runs AFTER the move, so the
-next command's `run_wasground` stamp reads FALSE for a body the mover re-grounds
-inside pmove anyway (`PMSrc_Tick` -> `CategorizePosition`, a 2 u ground band
-against the 1 u lift). `run_jumpcmd` never latches, the gate reads
-`!TRUE || FALSE`, and the hop rule is switched off for the whole ride: draft 1's
-hole by another route, in code that shipped that morning.
+continuous one and the one that acts once -- and the touch loop runs AFTER the
+move, so the next command's `run_wasground` stamp reads FALSE for a body the mover
+re-grounds inside pmove anyway (the ground check in `PMSrc_Tick`, a 2 u ground band
+against the 1 u lift). `run_jumpcmd` never latches, the gate reads `!TRUE ||
+FALSE`, and the hop rule is switched off for the whole ride: draft 1's hole by
+another route, in code that shipped that morning.
 
 **Change.** `.run_pushlift` is set in each strip and spent one command later beside
 the stamp it repairs, including on the `run_pmhold` path, whose two early returns
@@ -68260,16 +69156,16 @@ six boosters, the pads the output was implemented for, among them.
 
 **Change.** `SV_EntityIOBuild` gains a second pass chaining every source entity
 that owns an `onjump` row onto `vbsp_onjump_head`. `SV_TriggerJumpEdge` walks that
-chain for one player and fires at any trigger whose touch set holds them —
-Patch 270's per-player masks, or the legacy single-toucher — which is Source's
-own rule (Momentum fires against `m_hTouchingEntities`, a set that persists).
-`PlayerPreThink` calls it on the PREVIOUS command's jump edge, the last moment
-`.run_wasground` still holds that command's pre-move ground state while `.flags`
-and `.velocity` hold its post-move state; above `SV_BaseVelocityFrame`, so a
-carrier armed there still reaches the mover on the same command as before.
-`OnLand` stays in the touch and is correct there — landing puts you into the
-trigger. Nothing here writes velocity: the carrier still cashes out through
-`SV_BaseVelocityFrame`, which marks `run_pushed` as it has since Patch 409.
+chain for one player and fires at any trigger whose touch set holds them — Patch
+270's per-player masks, or the legacy single-toucher — which is Source's own rule
+(Momentum keeps the set of all that touch). `PlayerPreThink` calls it on the
+PREVIOUS command's jump edge, the last moment `.run_wasground` still holds that
+command's pre-move ground state while `.flags` and `.velocity` hold its post-move
+state; above `SV_BaseVelocityFrame`, so a carrier armed there still reaches the
+mover on the same command as before. `OnLand` stays in the touch and is correct
+there — landing puts you into the trigger. Nothing here writes velocity: the
+carrier still cashes out through `SV_BaseVelocityFrame`, which marks `run_pushed`
+as it has since Patch 409.
 
 **Verified.** `cfg/test/p414jump.cfg` places the body inside surf_prosurf bonus
 4's 2 u slab (`setpos` + `noclip` twice, z-drop proven) and jumps. Control
@@ -71788,9 +72684,9 @@ deploy is implied by this patch alone; it ships with the next client release.
 
 Lex, 5 Oct: surf_voyager is a hands-off map -- the geometry flies you for 66 s -- and here it fell short where it flies in Momentum and CS:S.  Measured against his own Momentum run of it (`ftesurf/data/momentum/surf_voyager/main/0004418_proto-2da02252_run.rec`, every tick at %.2f) with a debug build printing every tick's state and every trace, three rules disagreed, each at the first tick where the two runs did:
 
-1. **The brush test decided hits on the true fractions** `d1/(d1-d2)` and only pulled the reported one back by DIST_EPSILON.  Source decides on the adjusted ones -- `(d1-eps)` to enter, `(d1+eps)` to leave, and a strict `<` against the reported fraction across brushes.  At a ramp seam a box riding within 1/32 of the old face still touches it, so Source clips the old face's share of gravity and then the new face: computed by hand from the BSP's planes that reproduces Momentum's (-190.28, -710.33) at the first seam (t 0.54) to the printed digit; ours skipped the old face (+0.04/+0.18 u/s), lost a contact tick at the ramp's end (5.6 u/s), was ~156 units off by the faceted wall at 10 s, lost 25% there and reset at 11.5 s.
-2. **The early-out was Quake 2's** `d1 > 0 && d2 >= d1`.  Source's is `d1 > 0 && d2 > 0`: a box moving parallel to a face within 1/32 does not re-hit it.  With Quake 2's, clip float error re-hit the face at fraction 0 and the ramp fix nudged 0.2 off it.
-3. **A fraction-0 hit on a later bump was a "ramp bug"** (0.8.7's sv_ramp_fix, IsValidMovementTrace), recovered by a 0.2 nudge.  Current Momentum's `mom_mv_fix_slide_bugs` (0.8.7's cvars are gone from its server.dll) lets it reach the two-plane crease, as stock Source does: the start pocket's release and the V troughs end exactly where the recording does only that way (crease projection reproduces Momentum's (-2676.22, 0.19, -2676.12) at t 11.655).
+1. **The brush test** ended a move in other places than Source at a ramp seam. There a box riding within 1/32 of the old face still touches it: computed by hand from the BSP's planes that reproduces Momentum's (-190.28, -710.33) at the first seam (t 0.54) to the printed digit; ours skipped the old face (+0.04/+0.18 u/s), lost a contact tick at the ramp's end (5.6 u/s), was ~156 units off by the faceted wall at 10 s, lost 25% there and reset at 11.5 s. The new test follows Valve's public code.
+2. **A box moving parallel to a face within 1/32** could hit it again: clip float error re-hit the face at once and the ramp fix nudged 0.2 off it. In Source it does not.
+3. **A fraction-0 hit on a later bump was a "ramp bug"** (0.8.7's sv_ramp_fix), recovered by a 0.2 nudge. Current Momentum's `mom_mv_fix_slide_bugs` (0.8.7's cvars are gone from its server binary) lets it reach the two-plane crease, as stock Source does: the start pocket's release and the V troughs end exactly where the recording does only that way (crease projection reproduces Momentum's (-2676.22, 0.19, -2676.12) at t 11.655).
 
 With all three the debug build matched the recording to 0.013 units of position for the first 11 s and stayed within ~1 unit to 46 s; today's game left it in the first second.  The rest is float rounding of positions (a random walk of ~0.0005/tick at x ~ 8700), which decides grazing contacts at the 1/32 boundary and is not a rule this patch can name.
 
@@ -71798,20 +72694,22 @@ The trace rules apply only while `bih_sourceclip` is set, which PMSrc_PlayerMove
 
 **Review round 1** (two reviewers: trace/mover logic, and evidence; neither saw the reasoning above).
 
-1. **A box starting inside the epsilon skipped the brush.**  On a short move from within 1/64 of a face, `(d1-eps)/(d1-d2)` is below -1, and Quake 2's `enterfrac > -1` dropped the brush: the move ended inside it (the reviewer compiled this commit's own functions into a test program).  Source starts `enterfrac` at `NEVER_UPDATED` (-9999) and clamps an accepted one to 0, so the box stops at the face (except a move under ~3e-6 units from under ~3e-6 outside, which Source lets through too).  The reviewer proposed clamping the numerator at 0 instead, as `collisionutils.cpp`'s IntersectRayWithBox does; both were flown on surf_voyager against Lex's Momentum recording:
-   - unchanged (Quake 2's -1): every tick to 11.64 s equal at the recording's %.2f, then the V trough (0.79 u/s) and a different line after it -- 0:58.335, 8 s early, 2110 units off at the end.
-   - the numerator clamp: off from the first seam (t 0.540: vy -190.23 / vz -710.15 against -190.28 / -710.33), but finishes 1:06.270, Momentum's own tick (4418).
-   - **NEVER_UPDATED, shipped: every tick to 11.64 s equal, the first seam included, and 1:06.270 -- 4418 ticks, the recording's count.**  Worst position 5.07 units at the finish; the rest is the V trough's 0.6 u/s and contacts landing a tick apart.  The recording agrees with the unclamped form and not with the clamp.
-   The reviewer's second case (a negative enter undercutting a negative leave at an edge) stays: it is the same unclamped arithmetic the recording agrees with.
-2. **Brushes and triangles decided hits on different numbers in one trace.**  Brushes compared the reported fraction, triangles and embedded models the true one, and a triangle could RAISE `trace.fraction`: riding a displacement (reported 0, true 0.521), a brush ahead at 0.332 lost to 0, then a face behind it at true 0.40 won with 0.399 -- the box ended 1.97 units inside the brush.  Round 1 put triangles, patches and embedded models on the reported fraction too; round 2 found that wrong (below).  The shipped shape: they keep their pre-492 test on true fractions, and a brush competes on `truefraction`, which a brush sets to its adjusted enter -- so among brushes it is Source's test, and a brush can no longer lose to a triangle's low reported fraction (the ride-then-brush case above now stops at the brush, 0.332).
+1. **A box starting very close to a face skipped the brush.** On a short move the brush was dropped and the move ended inside it (the reviewer compiled this commit's own functions into a test program). In Source the box stops at the face. Two ways to get there were flown on surf_voyager against Lex's Momentum recording:
+   - unchanged: every tick to 11.64 s equal at the recording's %.2f, then the V trough (0.79 u/s) and a different line after it -- 0:58.335, 8 s early, 2110 units off at the end.
+   - the reviewer's way: off from the first seam (t 0.540: vy -190.23 / vz -710.15 against -190.28 / -710.33), but finishes 1:06.270, Momentum's own tick (4418).
+   - **Source's way, shipped: every tick to 11.64 s equal, the first seam included, and 1:06.270 -- 4418 ticks, the
+   recording's count.** Worst position 5.07 units at the finish; the rest is the V trough's 0.6 u/s and contacts landing
+   a tick apart. The recording agrees with this one and not with the other. The reviewer's second case, at an edge,
+   stays: the recording agrees with it as well.
+2. **Brushes and triangles decided hits on different numbers in one trace.** Brushes compared the reported fraction, triangles and embedded models the true one, and a triangle could RAISE `trace.fraction`: riding a displacement (reported 0, true 0.521), a brush ahead at 0.332 lost to 0, then a face behind it at true 0.40 won with 0.399 -- the box ended 1.97 units inside the brush. Round 1 put triangles, patches and embedded models on the reported fraction too; round 2 found that wrong (below). The shipped shape: they keep their pre-492 test, and a brush competes with them on the number it decides its own hits by -- so among brushes it is Source's test, and a brush can no longer lose to a triangle's low reported fraction (the ride-then-brush case above now stops at the brush, 0.332).
 3. **`fixrampbugs=2` named two movers.**  Pre-492 engines run any nonzero value as 1 and pin `pmsrcver=1`, so a lobby that got the cfg before the binary would record honest runs whose pin claims physics they did not run, and the new verifier would HOLD them.  The pin's `pmsrcver` now follows the clip (SV_PMSrcVer: 2 at fixrampbugs >= 2, else 1), and pm_verify REFUSEs a header or applied `pm` pin whose pmsrcver is not the one its fixrampbugs needs.  Measured: surf_ace r38 as recorded PASS; fixrampbugs relabelled to 2 REFUSE "a pre-492 mover" (was HOLD); pmsrcver relabelled to 2 REFUSE; both relabelled HOLD (30 packets from row 3662); the same two relabels on a `pm` record of surf_aesthetic r57 REFUSE.  A pre-492 verifier reads only the HEADER's pmsrcver: it REFUSEs a file whose header pins 2 (the voyager recording: PASS here, REFUSE on the old server), but a Multi-Session run parked before the deploy and resumed after it pins 1 in its header and 2 in a later `pm` record, and the old verifier HOLDs it (measured, review round 2) -- so the sweeper must not roll back past this patch.
 4. **pm_dettest could not see the clip**: its traces run outside the mover, and its mover pass copied the running fixrampbugs.  `srctrace` repeats the trace sweep with the clip on; `mover` now pins fixrampbugs 1, the value every recorded reading ran at, and `srcmover` is the same walk at 2.  `trace`/`mover` unchanged (bhop_eazy f7958b04dbcd1008 / 3d136f8de25c9c2c, surf_ace 9ba6ebb01e3518f0 / 2b575b87199f21c4); `srctrace` bhop_eazy de0ed3421db7e9d1, surf_ace f89ef15d3fb57e3e (c16e72359724b916 under round 1's triangle rule), surf_voyager 5abf954b20b42051.  `srcmover` equals `mover` on all three -- the random walk never meets a case where the rules differ -- so the deploy gate verifies a pmsrcver-2 recording as well (FTESurf `tools/pigate.sh`), and runs pm_dettest on surf_ace, whose displacements reach the triangle path that bhop_eazy has none of.
 
 **Review round 2** (the same two lenses, on the round-1 commit): no honest recording from any engine version gets a wrong PASS, and none made on this build a wrong REFUSE.  Fixed: a `fixrampbugs` of NaN (only an edited file can carry one; `atof` reads "nan") was below 2 to the slide rule and not >= 2 to the clip or the pin, a third mover under `pmsrcver 1` -- SV_PMSrcVer now returns 0 for it, which names no mover and REFUSEs, and the slide rule tests `!(x >= 2)` like the other two.  The refusal no longer claims the file came from a pre-492 engine: 492's first cut (62ea3978b, never deployed) also pinned 1 at 2.  And the pin-index name check moved into SV_PMSrcVer, because the verifier never fills a pin and so never ran it.
 
-The logic reviewer, compiling three versions of the clip into one harness, found round 1's triangle change made things worse: (a) the triangle test is Quake 2's (early-out only when moving away, true fractions, `leavefrac` 2), so its true enter can sit in (1, 2] when the box ends within 1/32 in front of a face, and only the old `enterfrac <= truefraction` had capped it -- under round 1 a box dropping to 0.01 above a displacement or prop floor hit it at 0.9785, and the mover's 2-unit ground probe called a player grounded 2.03 units up; (b) a triangle reports the adjusted value of its TRUE-enter plane, which can be far below where the box meets it, and round 1 let that win, tree order deciding.  Hence the shape above, checked with the reviewer's own harness: no phantom hit, and the wall-then-floor case gives the wall at 0.499375 in every order, culled or flat.  Running triangles through the brush's own rules, as Source's `dispcoll_common.cpp` does, is the real fix and needs ground truth on a displacement or prop map: BACKLOG.  Also corrected: brushes do not tie "first tested wins" -- an unclamped negative enter replaces a stored 0, so the later brush wins, which is Source's arithmetic.  On maps the BIH does not trace (BSP29, box hulls) fixrampbugs 2 changes only the slide rule, and the pin still says 2 -- the same mover on both sides of a replay, so a consistent label.
+The logic reviewer, compiling three versions of the clip into one harness, found round 1's triangle change made things worse: (a) the triangle test is still Quake 2's, and its answer can lie past the end of the move when the box ends within 1/32 in front of a face -- under round 1 a box dropping to 0.01 above a displacement or prop floor hit it at 0.9785, and the mover's 2-unit ground probe called a player grounded 2.03 units up; (b) a triangle can report a plane far below where the box meets it, and round 1 let that win, tree order deciding. Hence the shape above, checked with the reviewer's own harness: no phantom hit, and the wall-then-floor case gives the wall at 0.499375 in every order, culled or flat. Running triangles through the brush's own rules, as Source does, is the real fix and needs ground truth on a displacement or prop map: BACKLOG. Also corrected: of two brushes that tie the later one wins, not the first, as in Source. On maps the BIH does not trace (BSP29, box hulls) fixrampbugs 2 changes only the slide rule, and the pin still says 2 -- the same mover on both sides of a replay, so a consistent label.
 
-Not changed: the 8-bump budget (Momentum 0.8.7's `sv_ramp_bumpcount` default; 0.10's `mom_mv_bumpcount` default is not readable from server.dll's strings), and the QC `tracebox` that SL_RowGrounded uses keeps the old test (BACKLOG).  Old recordings: bhop_ambience 0002376, surf_ace r38, surf_aesthetic r57, surf_aweles r19 and surf_how2surf r46 PASS on this build as before.
+Not changed: the 8-bump budget (Momentum 0.8.7's `sv_ramp_bumpcount` default; 0.10's `mom_mv_bumpcount` default could not be read out of its server binary), and the QC `tracebox` that SL_RowGrounded uses keeps the old test (BACKLOG). Old recordings: bhop_ambience 0002376, surf_ace r38, surf_aesthetic r57, surf_aweles r19 and surf_how2surf r46 PASS on this build as before.
 
 ## Patch 494 - three holes left by Patches 485 and 488, and `toggle`  *(APPLIED - engine `common/fs.c`, `common/cmd.c`, `client/renderer.c`, `server/sv_ccmds.c`)*
 
@@ -72654,7 +73552,7 @@ Using movement's collision tree would include the receiving prop itself and
 make lighting depend on movement-only collision flags/cvars.
 
 **Change.** Build a map-owned, unregistered light-trace model over a separate
-BIH: original Source MASK_OPAQUE world brushes plus opaque, ray-collidable
+BIH: the world brushes that are opaque in Source plus opaque, ray-collidable
 displacements; no props or inline movers. Preserve the movement tree. Trace
 contributing local lights after PVS/attenuation/cone rejection; reject hits,
 startsolid and allsolid, and offset surface-light endpoints off the emitter.
@@ -72676,8 +73574,8 @@ pre-existing compiler warnings, zero new ones; existing clangd plugin-header
 configuration errors remain. Graded runtime rays do not independently prove a
 displacement shadow; the helper verifies displacement selection instead.
 
-**Source assessment / limits.** HL2_MODEL_LIGHTING.md records SDK shader and
-VRAD references and within-bounds spatial probes. Source retains six ambient
+**Source assessment / limits.** HL2_MODEL_LIGHTING.md records the comparison
+with public code and within-bounds spatial probes. Source retains six ambient
 faces and evaluates selected local-light distance/direction at vertex world
 positions; our usual path collapses a combined cube at one sample to two slots.
 Prop 46 spans 9152 units: two within-bounds point probes differ 3.85x in +Y
@@ -78571,21 +79469,21 @@ held at 42e. The first cut's checks compared the window with that column,
 which made the same mistake, and passed.
 
 **Change.** FTESurf `d43a0c2`: `cl_board.qc`, `cl_boarding.qc`, `cl_watch.qc`,
-`cl_hud.qc`. `Board_Frame` stamps the energy arrived with and the energy on
-the frame the ride ends, each with the speedometer's zero taken then; the
-window prints level less its own zero, as a Segments row does. `Board_ClipSeen`
-is the part f of the into-plane speed the frame's velocity has already lost:
-the arrival is `e + cost*f*(2-f)` and the ramp opens at `e - cost*(1-f)^2`, so
-the Board row is the cost whatever f is. It puts back the half tick of gravity
-between the latch (after StartGravity) and the drawn state, and takes a body
-up to two ticks earlier in its fall for the arrival. A recording's sample is
-the board's own tick, f is 1 there, and a replay's rows are unchanged. A
-replay never runs `Board_Frame` at the cursor, so the build pass keeps each
-board's level in a table and the window reads it against the viewer's zero
-now. A reset adopts the board counter (a listen server keeps it across maps)
-and closing a replay clears the contact state; both had drawn a board nobody
-rode. `boarding` prints the window, the column's last rows, f and f before
-the allowance.
+`cl_hud.qc`. `Board_Frame` stamps the energy arrived with and the energy on the
+frame the ride ends, each with the speedometer's zero taken then; the window
+prints level less its own zero, as a Segments row does. `Board_ClipSeen` is the
+part f of the into-plane speed the frame's velocity has already lost: the
+arrival is `e + cost*f*(2-f)` and the ramp opens at `e - cost*(1-f)^2`, so the
+Board row is the cost whatever f is. It puts back the half tick of gravity
+between the latch (after the first half of the tick's gravity) and the drawn
+state, and takes a body up to two ticks earlier in its fall for the arrival. A
+recording's sample is the board's own tick, f is 1 there, and a replay's rows
+are unchanged. A replay never runs `Board_Frame` at the cursor, so the build
+pass keeps each board's level in a table and the window reads it against the
+viewer's zero now. A reset adopts the board counter (a listen server keeps it
+across maps) and closing a replay clears the contact state; both had drawn a
+board nobody rode. `boarding` prints the window, the column's last rows, f and
+f before the allowance.
 
 **Verified.** `tools/test_p631boarding.py` over `cfg/test/p631boarding.cfg` on
 a listen server, a dedicated one and a dedicated one behind `sv_minping 120`,
@@ -79504,7 +80402,7 @@ tools of that day had never been committed: their worktree was retired on
 
 **Change.** FTESurf `74e4d44`, `src/client/cl_emit.qc`.
 - **Source's own choice of system.** `floor(firesize / 36)` picks
-  `env_fire_tiny`, `_small`, `_medium` or `_large` (`c_fire_smoke.cpp:167`).
+  `env_fire_tiny`, `_small`, `_medium` or `_large`, as in Valve's public code.
   Each is drawn as Source's three parts: the system (sequences 3-5 of the
   atlas), its `_b` child (sequences 0-2) and its embers, with radius, alpha,
   tint, rise, acceleration, frame rate and particles a second out of
@@ -79523,11 +80421,11 @@ tools of that day had never been committed: their worktree was retired on
   mounted atlas, an engine without `FTE_PART_TEXANIM`, a renderer other than
   OpenGL, `r_particlesystem` other than script, or `vbsp_emit_flame 0`.
 - **The blend.** SpriteCard with `$addself 1`, `$overbrightfactor 2.15` and
-  the `$startfadesize` fade, as `spritecard_ps20b.fxc` computes it. Source
-  sums that in linear light and this framebuffer blends in gamma space:
-  premultiplied in gamma space the same sprites drew a fire that was mostly
-  absent. The shader writes the linear sum's own encoding and a destination
-  factor that is exact on black and on a 0.6 grey.
+  the `$startfadesize` fade, after Valve's public shader. Source sums that
+  in linear light and this framebuffer blends in gamma space: premultiplied
+  in gamma space the same sprites drew a fire that was mostly absent. The
+  shader writes the linear sum's own encoding and a destination factor that
+  is exact on black and on a 0.6 grey.
 - **Room in the compiler.** The fifteen per-emitter arrays moved to memalloc:
   csprogs went from 130,556 definitions to 119,152 with this patch's code in.
 - **Published with it:** `tools/pcf_resources.py`, `sourceassets.py`,
@@ -79740,13 +80638,13 @@ library (`ftesurf_dustmote_N`: six colour buckets, several world units wide, a
 soft glow). Every number that makes a mote in Source is the ENTITY'S, and
 `pointparticles` carries none of them.
 
-**Change.** FTESurf `7e37d30`, `src/client/cl_emit.qc`, from `c_func_dust.cpp`.
+**Change.** FTESurf `7e37d30`, `src/client/cl_emit.qc`, after Valve's public code.
 - **A block per look.** Each distinct (Color, Alpha, SizeMin, SizeMax,
   LifetimeMin, LifetimeMax, DistMax, Frozen) on a map is an `r_part` block
   written at load (48 at most; the library's worst map has 27). The keys are
-  read as the client receives them: `func_dust.cpp:87-93` sends the lifetimes
-  in 4 bits, SpawnRate and SpeedMax in 12, DistMax in 16 (122 volumes on 39 maps
-  write a LifetimeMax that wraps).
+  read as the client receives them: Source sends the lifetimes in 4 bits,
+  SpawnRate and SpeedMax in 12, DistMax in 16 (122 volumes on 39 maps write a
+  LifetimeMax that wraps).
 - **One shader draws the sprite.** What differs per particle rides the colour
   channels (size, life, the colour as one integer, age) and what differs per
   look rides the texture coordinates (DistMax, Alpha, Frozen). The half-side is
@@ -79759,10 +80657,10 @@ soft glow). Every number that makes a mote in Source is the ENTITY'S, and
   reads it off the .vtf: mean difference 0.028). The shader computes that per
   pixel from four taps; under 0.6 px a mote is held at that and dimmed by the
   area it lost. No texture is sampled and none is shipped.
-- **Source's pool.** `MAX_TOTAL_PARTICLES` is 2,048 for every old-style
-  particle in the world (`particle_iterators.h:20`). 173 maps hold volumes that
-  together ask for more (surf_psychedelia: 144,000); every mote volume in range
-  is scaled alike, before the emitter budget.
+- **Source's pool.** There is room for 2,048 old-style particles in the whole
+  world. 173 maps hold volumes that together ask for more (surf_psychedelia:
+  144,000); every mote volume in range is scaled alike, before the emitter
+  budget.
 - **The blend.** Linear light, as Source's, drawn as `ONE /
   ONE_MINUS_SRC_ALPHA` with both factors computed: exact over a 0.25 grey and
   over white.
@@ -80269,12 +81167,12 @@ and also look into the ent_ to see if there's other values that need to be read
 about draw distace?" (The last part was "fires Source drops to the floor".)
 
 **Problem.** Patch 643 drew Source's flame and nothing else of `env_fire`.
-- No smoke. Unless spawnflags 2 (Smokeless), `C_FireSmoke::Start` asks for
-  `env_fire_<size>_smoke`, the flame under a column of smoke
-  (`c_fire_smoke.cpp:173-186`). 39% of the library's 13,529 start-on fires.
+- No smoke. Unless spawnflags 2 (Smokeless), Source uses
+  `env_fire_<size>_smoke`, the flame under a column of smoke. 39% of the
+  library's 13,529 start-on fires.
 - A fire without spawnflags 16 (Don't drop) is lit where a line 1024 units
-  down from its entity ends (`fire.cpp:701-709`, `MASK_FIRE_SOLID`). The mod
-  drew every fire at its entity: 4,309 fires on 85 maps hung in the air.
+  down from its entity ends in Source. The mod drew every fire at its
+  entity: 4,309 fires on 85 maps hung in the air.
 - Bit 16 was read as the glow switch. That is 32.
 - Fires stopped at 4,000 units, a number of the mod's. `env_fire` has no
   draw-distance key; its particle systems say 100000, the large smoke's two
@@ -80286,12 +81184,12 @@ about draw distace?" (The last part was "fires Source drops to the floor".)
   `particle/vistasmokev1/vistasmokev1` (a 16-frame loop). Both sheets are read
   from the mounted game and never shipped; `tools/smokesheet.py` writes their
   frame rectangles to `cl_smokesheet.qc`. The shader does the system's colour
-  fade, its fade-out and SpriteCard's `$startfadesize`/`$endfadesize`
-  (`spritecard_vs20.fxc:187-202`), and blends as Patch 643's flame does: a
-  straight line that is exact for linear-light blending on a 0.25 grey and on
-  white. It sorts a bucket before the flame's so a fire is over its own smoke.
-  Smoke is set up only for the size classes that have a smoking fire.
-  `vbsp_emit_firesmoke 0` is the fire without it.
+  fade, its fade-out and SpriteCard's `$startfadesize`/`$endfadesize`, and
+  blends as Patch 643's flame does: a straight line that is exact for
+  linear-light blending on a 0.25 grey and on white. It sorts a bucket before
+  the flame's so a fire is over its own smoke. Smoke is set up only for the
+  size classes that have a smoking fire. `vbsp_emit_firesmoke 0` is the fire
+  without it.
 - **The floor.** `Emit_DropFires`, once at map load: the glare test's occluder
   copies (`cl_sprites.qc`) stand down, the brush entities Source's mask stops
   at stand up (func_brush by its Solidity), each fire without bit 16 is traced
@@ -80299,9 +81197,8 @@ about draw distace?" (The last part was "fires Source drops to the floor".)
   its entity (Source lights it 1024 below), as does one inside a solid.
 - **Reach** is 10,000 units, and a fire past 2,000 emits `2000 / distance` of
   its particles so the near ones keep the budget.
-- **No fog.** SpriteCard ends in `PIXEL_FOG_TYPE_NONE`
-  (`spritecard_ps20b.fxc:184`): Source's fire and smoke show through fog. The
-  first cut fogged them and the review read the shader.
+- **No fog.** Source's fire and smoke show through fog. The first cut fogged
+  them; the review found it in Valve's public shader.
 
 **Verified.** `tools/p656fire.py` over `cfg/test/p656fire.cfg`, 22 of 22 on
 csprogs `bc2b938e`, the patch-658 client, RTX 2080 SUPER, 1920x1111.
@@ -80533,8 +81430,7 @@ really pop in source."
   On a black wall a white mote at alpha 0.087 then read 0.192 where linear
   light gives 0.329, and a dark wall is where a mote is seen.
 - **The exposure.** Source multiplies every pixel by its tonemap scale,
-  UnlitGeneric included (`vertexlit_and_unlit_generic_ps20b.fxc:481`,
-  `TONEMAP_SCALE_LINEAR`); Momentum runs HDR on any map with HDR lighting.
+  UnlitGeneric included; Momentum runs HDR on any map with HDR lighting.
   This frame has no exposure at all.
 
 **Change.** FTESurf `35510e0`, `src/client/cl_emit.qc`.
@@ -80787,7 +81683,7 @@ of the library's maps (168 volumes) and its snowfall on 41 (201), and most of
 those maps have no other. Patch 659's rain is a different thing, a particle
 system in fixed boxes on a handful of maps.
 
-**Change.** FTESurf `1eca438`, `src/client/cl_emit.qc`, from `c_effects.cpp`.
+**Change.** FTESurf `1eca438`, `src/client/cl_emit.qc`, after Valve's public code.
 - **Type 0, rain.** Each volume emits, every frame, in the part of itself
   within 750 units of the player in x and y, from 512 over his feet at most:
   `renderamt / 255 * 0.001` drops a square unit a second (882 a second at
@@ -80796,11 +81692,10 @@ system in fixed boxes on a handful of maps.
   raised to 0.8. `Emit_StreakShader` is Patch 659's trail shader with that
   power as a parameter.
 - **Sky or roof.** Where a drop passes the player's height Source asks
-  whether anything but `SURF_SKY` is over it. That flag does not come through
-  a VBSP trace (`trace_surfaceflags` reads 0 on a sky side); the plugin's
-  name for the side does, `sky/...`, in `trace_surfacename`, which the
-  engine fills for a progs that declares it. A side that names nothing is a
-  roof.
+  whether anything but sky is over it. That flag does not come through a VBSP
+  trace (`trace_surfaceflags` reads 0 on a sky side); the plugin's name for
+  the side does, `sky/...`, in `trace_surfacename`, which the engine fills
+  for a progs that declares it. A side that names nothing is a roof.
 - **Type 3, snowfall**, one manager a map: 500 flakes a second times
   renderamt a hundred, 500 alive at most, in a cube of 256 (and half the
   player's speed) round a point ahead of him while he stands in a volume,

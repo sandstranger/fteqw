@@ -39,7 +39,7 @@ extern cvar_t *hl2_phywinding;	//FTESurf Patch 317, registered by VBSP_Init besi
 extern cvar_t *hl2_rigidprops;	//FTESurf Patch 230, registered by VBSP_Init beside the others.
 extern cvar_t *hl2_skinfallback;	//FTESurf Patch 234, likewise.
 
-//studiohdr_t::flags.  studiomdl sets this for anything compiled $staticprop:
+//One of the .mdl header's flags.  studiomdl sets this for anything compiled $staticprop:
 //the compiler has collapsed the rig, there is no way to pose the model, and
 //Source itself uses the flag to refuse to attach one to an animating entity.
 #define HL2MDL_STATIC_PROP	0x10
@@ -74,7 +74,7 @@ typedef struct
 	vec3_t maxs;
 	vec3_t _128;
 	vec3_t _140;
-	unsigned int flags;			//FTESurf Patch 230: studiohdr_t::flags.  See HL2MDL_STATIC_PROP.
+	unsigned int flags;			//FTESurf Patch 230: see HL2MDL_STATIC_PROP.
 	unsigned int num_bones;
 	unsigned int ofs_bones;		//hl2mdlbone_t
 	unsigned int _164;
@@ -375,8 +375,8 @@ typedef struct
 /*
 FTESurf Patch 201.  LEVEL OF DETAIL -- the .vtx already ships it.
 
-Source .mdl assets carry the artist's own reduced meshes in the .vtx, under
-ModelLODHeader_t, and this loader parsed the table and then threw it away: the
+Source .mdl assets carry the artist's own reduced meshes in the .vtx, one table
+per level, and this loader parsed the table and then threw it away: the
 whole cull was `lod[1]` on the context below, applied through
 min(vsurf->lod_count, countof(ctx->lod)) at the two walk sites.  The file's own
 header said "FIXME: no lod stuff" and the surface emit said "fixme: lods".
@@ -477,7 +477,7 @@ typedef struct
 	qboolean vhvbad;		//the walk hit something it could not resolve; no table for this model
 } hl2parsecontext_t;
 
-//FTESurf Patch 1625: cdmaterials + texture name as Source joins them, then its V_FixSlashes/V_FixDoubleSlashes.
+//FTESurf Patch 1625: cdmaterials + texture name as Source joins them, then the slashes put right as it does.
 //ahop_coast's props_wasteland bridge_railing (a doubled backslash) printed "Error: empty directory name" every load.
 static void HL2MDL_FixSlashes(char *name)
 {
@@ -527,7 +527,7 @@ FTESurf Patch 259.  WHERE EACH OF VRAD'S BAKED COLOURS BELONGS.
 
 sp_N.vhv holds one colour per LOD0 VTX STRIP-GROUP vertex, walked
 (bodypart, model, mesh, stripgroup) -- the order this is called in, and the
-same walk vrad's ComputeLighting does.  It is NOT one colour per model vertex,
+same walk the map compiler does.  It is NOT one colour per model vertex,
 and it is NOT in model vertex order: a strip group's vertex list is ordered for
 the post-transform cache, so the k'th colour belongs to whatever
 origMeshVertID the k'th strip-group vertex names.
@@ -925,7 +925,7 @@ static qboolean Mod_HL2_LoadVTX(hl2parsecontext_t *ctx, const void *buffer, size
 					/*FTESurf Patch 1810: Source's switch points instead (MDLF_SOURCELOD): the level is drawn while the
 					  metric (100 / a unit sphere's pixel width) is in [its switch point, the next one's); the last
 					  level has no upper bound, and a NEGATIVE last switch point is Source's shadow-only LOD, never in view.*/
-					{	//GetLODForMetric's order: a level's switch point is the running maximum (falling or zero ones never
+					{	//Source's order: a level's switch point is the running maximum (falling or zero ones never
 						//pick it), a level whose range is empty is never drawn, and a level > 0 never starts at 0 (BIH_BuildAlias
 						//takes mindist 0 as LOD 0 for render-mesh collision)
 						const hl2vtxlod_t *vl0 = (const void*)((const qbyte*)vsurf + vsurf->lod_ofs);
@@ -1370,7 +1370,7 @@ static qboolean Mod_ParseModelEvents(model_t *mod, galiasanimation_t *anims, uns
 }
 
 
-// Source v44/v48 sequence/event layouts (CSS SDK / SourceIO). Rendering uses
+// Source v44/v48 sequence/event layouts (after Valve's public code and SourceIO). Rendering uses
 // raw animations; a direct one-animation sequence supplies its sound events.
 typedef struct
 {
@@ -1734,7 +1734,7 @@ qboolean QDECL Mod_LoadHL2Model (model_t *mod, void *buffer, size_t fsize)
 			Mod_HL2_SequenceEvents(mod, ctx.header, fsize, galias->ofsanimations, galias->numanimations);
 		VectorCopy(ctx.header->illumposition, galias->illumposition);	//FTESurf Patch 780
 		galias->hasillum = true;
-		galias->mdlchecksum = (int)ctx.header->revisionid;	//FTESurf Patch 1096: studiohdr_t::checksum
+		galias->mdlchecksum = (int)ctx.header->revisionid;	//FTESurf Patch 1096: the .mdl header's checksum
 		galias->haschecksum = true;
 	}
 

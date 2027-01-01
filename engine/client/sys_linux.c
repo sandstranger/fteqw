@@ -720,6 +720,7 @@ qboolean Sys_FramePacePresentActive(void)
 
 //mode 5, as sys_win.c's block over Sys_FramePacePredictActive describes
 #define PRED_RING 64
+#define PRED_MARGIN (qrenderer == QR_VULKAN ? 0.0002 : 0.0005)	//seconds, all of it input lag. FTESurf Patch 3027: less on Vulkan, where another thread holds the present. Not tried on Windows: sys_win.c has 0.5 ms
 #define SWAP_RING 32
 #define SWAP_BLOCKS 0.001
 static double g_pred_ring[PRED_RING];
@@ -818,7 +819,7 @@ double Sys_FramePacePredictDelay(double fps)
 			target = g_pred_ontime + interval;
 		else
 			target = g_present_base + (floor((g_last_present_t - g_present_base) / interval + 0.05) + 1.0) * interval;
-		start = target - Sys_FramePacePredicted() - 0.0005;
+		start = target - Sys_FramePacePredicted() - PRED_MARGIN;
 		if (start > now)
 			return start - now;
 	}
@@ -905,10 +906,10 @@ static void Sys_FramePacing_Stats_f(void)
 	int i, n = g_present_count;
 	double sum = 0, sq = 0, avg;
 	Con_Printf("sys_framepacing %i (Linux, Patch 1607)%s\n", sys_framepacing.ival,
-		sys_framepacing.ival != 5 ? "" : Sys_FramePacePredictActive() ? " -- mode 5 pacing" : " -- mode 5 stands aside (vid_vsync, a waiting swap, or on Vulkan r_latewarp or vk_reflex)");
+		sys_framepacing.ival != 5 ? "" : Sys_FramePacePredictActive() ? " -- mode 5 pacing" : " -- mode 5 stands aside (vid_vsync, a waiting swap, or on Vulkan r_latewarp, or vk_reflex while the cap is not met)");
 	if (sys_framepacing.ival == 5)
 		Con_Printf("  render time %.3f ms predicted (last %i), frames start %.3f ms before their slot\n",
-			Sys_FramePacePredicted() * 1000, g_pred_count, (Sys_FramePacePredicted() + 0.0005) * 1000);
+			Sys_FramePacePredicted() * 1000, g_pred_count, (Sys_FramePacePredicted() + PRED_MARGIN) * 1000);
 	if (g_swap_count)
 		Con_Printf("  swap blocked: p50 %.3f  p90 %.3f  max %.3f ms (last %i)\n", Sys_FramePace_Quantile(g_swap_ring, g_swap_count, 0.5) * 1000,
 			Sys_FramePace_Quantile(g_swap_ring, g_swap_count, 0.9) * 1000, Sys_FramePace_Quantile(g_swap_ring, g_swap_count, 1.0) * 1000, g_swap_count);
@@ -1425,6 +1426,38 @@ void *Sys_GetAddressForName(dllhandle_t *module, const char *exportname)
 #ifdef DEBUG
 void DumpGLState(void);
 #endif
+//FTESurf Patch 2976: a crash too leaves data/crash/error.txt, which the next start turns into a report the player can
+//send. crash.log stayed on the player's disk. Files by name only: a path holds the player's name.
+static char sys_crashstack[48*96];
+static void Sys_CrashReport(const char *signame, void **frames, size_t n)	//no frames: the first record, before the stack is walked
+{
+	char what[200], *o = sys_crashstack;
+	const char *path, *rec, *file;
+	size_t i;
+	int fd;
+	Dl_info di;
+	Q_snprintfz(what, sizeof(what), "%s, %s thread", signame, Sys_IsMainThread() ? "main" : "another");
+	Q_snprintfz(o, sizeof(sys_crashstack), n ? "== the stack\n" : "== no stack: walking it crashed too\n");
+	for (i = 0; i < n && i < 40; i++)
+	{
+		o += strlen(o);
+		if (!dladdr(frames[i], &di) || !di.dli_fname)
+			Q_snprintfz(o, sys_crashstack+sizeof(sys_crashstack)-o, "%p\n", frames[i]);
+		else
+		{
+			file = strrchr(di.dli_fname, '/');
+			Q_snprintfz(o, sys_crashstack+sizeof(sys_crashstack)-o, "%.60s +%#zx\n", file ? file+1 : di.dli_fname, (size_t)((char*)frames[i] - (char*)di.dli_fbase));
+		}
+	}
+	rec = Log_Crash(what, sys_crashstack, &path);
+	fd = rec ? open(path, O_WRONLY|O_CREAT|O_TRUNC, S_IRUSR|S_IWUSR|S_IRGRP|S_IROTH) : -1;
+	if (fd != -1)
+	{
+		if (write(fd, rec, strlen(rec)) < 0)
+			fprintf(stderr, "crash: %s was not written\n", path);
+		close(fd);
+	}
+}
 static void Friendly_Crash_Handler(int sig, siginfo_t *info, void *vcontext)
 {
 	int fd;
@@ -1439,9 +1472,15 @@ static void Friendly_Crash_Handler(int sig, siginfo_t *info, void *vcontext)
 	case SIGILL:    strcpy(signame, "SIGILL");  break;
 	case SIGFPE:    strcpy(signame, "SIGFPE");  break;
 	case SIGBUS:    strcpy(signame, "SIGBUS");  break;
+	case SIGABRT:   strcpy(signame, "SIGABRT"); break;
 	case SIGSEGV:   Q_snprintfz(signame, sizeof(signame), "SIGSEGV (%p)", info->si_addr);   break;
 	default:    Q_snprintfz(signame, sizeof(signame), "%i", sig);   break;
 	}
+
+	signal(SIGALRM, SIG_DFL);	//FTESurf Patch 2976: whatever this waits for (a lock the crash holds), the game is gone in 10 s
+	alarm(10);
+	if (sig != SIGINT && !fs_readonly)
+		Sys_CrashReport(signame, NULL, 0);
 
 	// get void*'s for all entries on the stack
 	size = backtrace(array, sizeof(array)/sizeof(array[0]));
@@ -1462,6 +1501,8 @@ static void Friendly_Crash_Handler(int sig, siginfo_t *info, void *vcontext)
 	fprintf(stderr, "Error: signal %s:\n", signame);
 #endif
 	backtrace_symbols_fd(array+firstframe, size-firstframe, 2);
+	if (sig != SIGINT && !fs_readonly)
+		Sys_CrashReport(signame, array+firstframe, size-firstframe);
 
 	if (sig == SIGINT || fs_readonly)
 		fd = -1;	//don't write out crash logs on ctrl+c
@@ -1508,7 +1549,11 @@ static void Friendly_Crash_Handler(int sig, siginfo_t *info, void *vcontext)
 	if (qrenderer == QR_OPENGL)
 		DumpGLState();
 #endif
-	exit(1);
+	//FTESurf Patch 2976: not exit(): the driver's own shutdown, run from a crashed thread, waited for itself and left the
+	//window frozen until the alarm. Only the console text still in stdout is saved.
+	alarm(1);
+	fflush(stdout);
+	_exit(1);
 }
 #endif
 
@@ -1876,12 +1921,24 @@ int main (int c, const char **v)
 	if (!COM_CheckParm("-nodumpstack"))
 	{
 		struct sigaction act;
+		//FTESurf Patch 2976: a stack of its own, or running out of stack ends the game without a trace; aborts (glibc's
+		//heap checks, a driver's asserts) and divisions by zero too; and the unwinder is loaded now, not in a crash
+		static char crashstack[128*1024];
+		stack_t ss;
+		void *warm[2];
+		memset(&ss, 0, sizeof(ss));
+		ss.ss_sp = crashstack;
+		ss.ss_size = sizeof(crashstack);
+		sigaltstack(&ss, NULL);
+		backtrace(warm, 2);
 		memset(&act, 0, sizeof(act));
 		act.sa_sigaction = Friendly_Crash_Handler;
-		act.sa_flags = SA_SIGINFO | SA_RESTART;
+		act.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
 		sigaction(SIGILL, &act, NULL);
 		sigaction(SIGSEGV, &act, NULL);
 		sigaction(SIGBUS, &act, NULL);
+		sigaction(SIGABRT, &act, NULL);
+		sigaction(SIGFPE, &act, NULL);
 	}
 #endif
 	{	//no SA_RESTART: the signal also cuts the frame's sleep short

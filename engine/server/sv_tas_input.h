@@ -8,6 +8,9 @@
 
 #define SV_TAS_TAPE_MAX 128
 #define SV_TAS_TAPE_LIMIT 16000000
+#ifndef SV_TAS_BUTTONS_MAX	/* Patch 3045: 15 where the kind of play has the walk key */
+#define SV_TAS_BUTTONS_MAX 7
+#endif
 
 enum sv_tas_tape_state {
 	SV_TAPE_EMPTY, SV_TAPE_STAGING, SV_TAPE_ACTIVE, SV_TAPE_DONE,
@@ -25,7 +28,7 @@ enum sv_tas_plan_mode {
 typedef struct {
 	int move[3];
 	short angle[3];
-	unsigned char buttons, valid; /* compact jump1 / duck2 / walk4 */
+	unsigned char buttons, valid; /* compact jump1 / duck2 / speed key4 / walk key8 */
 } sv_tas_input_t;
 
 typedef struct {
@@ -42,7 +45,7 @@ static int SV_TASInputDecode(const float *move, const float *angle, float button
 {
 	int i;
 	memset(out, 0, sizeof(*out));
-	if (!(buttons >= 0 && buttons <= 7 && floor(buttons) == buttons)) return 0;
+	if (!(buttons >= 0 && buttons <= SV_TAS_BUTTONS_MAX && floor(buttons) == buttons)) return 0;
 	for (i = 0; i < 3; ++i)
 	{
 		if (!(move[i] >= -32768 && move[i] <= 32767 && floor(move[i]) == move[i]) ||

@@ -145,11 +145,8 @@ void PMAg_Friction(playermove_t *move, const movevars_t *vars,
 		move->velocity[axis] *= scale;
 }
 
-// CS 1.6 fuser2 ratio, (100 - fuser2 * 0.001 * 19) / 100.
-float PMAg_CS16StaminaRatio(const playermove_t *move)
-{
-	return (100.0f - move->stamina * 0.001f * 19.0f) * 0.01f;
-}
+/* CS 1.6: tired after a jump. Written anew from a description of what a player notices (Patch 3056). */
+#include "pm_ag_tired.h"
 
 static void PMAg_HalfGravity(playermove_t *move, const movevars_t *vars)
 {
@@ -171,18 +168,9 @@ qboolean PMAg_DryStart(playermove_t *move, const movevars_t *vars,
 	{
 		move->onground = false;
 		if (vars->profilekind == PMPROFILE_CS16)
-		{	// CS 1.6 PM_PreventMegaBunnyJumping: over 1.2x maxspeed drops to 0.8 of that.
-			float cap = 1.2f * vars->maxspeed, speed = sqrtf(DotProduct(move->velocity, move->velocity));
-			if (cap > 0 && speed > cap)
-				VectorScale(move->velocity, cap / speed * 0.8f, move->velocity);
-		}
-		move->velocity[2] = sqrtf(2.0f * 800.0f * 45.0f);
-		if (vars->profilekind == PMPROFILE_CS16)
-		{	// fuser2: the last jump's stamina scales this one, then recharges to 1315.789429 ms.
-			if (move->stamina > 0)
-				move->velocity[2] *= PMAg_CS16StaminaRatio(move);
-			move->stamina = 1315.789429f;
-		}
+			PMAg_TiredJump(move, vars, sqrtf(2.0f * 800.0f * 45.0f));
+		else
+			move->velocity[2] = sqrtf(2.0f * 800.0f * 45.0f);
 		PMAg_HalfGravity(move, vars);
 	}
 	if (move->onground)

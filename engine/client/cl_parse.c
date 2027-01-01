@@ -7468,8 +7468,9 @@ static void CL_ParseSourcePhase(int pnum)
 	int flags = MSG_ReadByte();
 	unsigned int owner = MSG_ReadByte();
 	unsigned int tag = (unsigned int)MSG_ReadLong();
+	unsigned int keys = 0;
 	float carry = MSG_ReadFloat(), stamina;
-	if (!msg_badread && (flags & ~1))	//a server only sends the flags *phasebin 1 promised; anything else would misread what follows
+	if (!msg_badread && (flags & ~7))	//a server only sends the flags *phasebin 1 promised; anything else would misread what follows
 		Host_EndGame("svcfte_sourcephase: unknown flags %#x", flags);
 	if (flags & 1)
 	{
@@ -7478,6 +7479,15 @@ static void CL_ParseSourcePhase(int pnum)
 	}
 	else
 		Q_snprintfz(text, sizeof(text), "%u:%u:%u:%.9g", owner, tag & 0xffff, tag >> 16, carry);
+	if (flags & 2)	//Patch 3045: the new ahop's keys and legs
+	{
+		keys = MSG_ReadByte() & 0xff;
+		keys |= (MSG_ReadShort() & 0xffff) << 8;
+	}
+	else if (flags & 4)
+		keys = PMKEYS_WIREON;	//it has none now
+	if (keys)
+		Q_strncatz(text, va(":k%u", keys), sizeof(text));
 	if (!msg_badread)
 		CL_SetStatString(pnum, STAT_FS_SOURCEPHASE, text);
 }

@@ -6551,7 +6551,7 @@ void SV_InitLocal (void)
 	extern	cvar_t	pm_flyfriction;
 	extern	cvar_t	pm_edgefriction;
 
-	//FTESurf: pm_source.c
+	//FTESurf: pm_player.c
 	extern	cvar_t	pm_physicsmode;
 	extern	cvar_t	pm_ticrate;
 	extern	cvar_t	pm_maxairspeed;
@@ -6573,7 +6573,7 @@ void SV_InitLocal (void)
 	extern	cvar_t	pm_normalizejump;
 	extern	cvar_t	pm_jumpaddrise;
 	extern	cvar_t	pm_jumpzoffset;
-	extern	cvar_t	pm_walkspeed;
+	extern	cvar_t	pm_walkspeed, pm_walkkeyspeed, pm_crouchroom;
 	extern	cvar_t	pm_groundtracedist;
 	extern	cvar_t	pm_bumpcount;
 	extern	cvar_t	pm_snaptoground;
@@ -6677,7 +6677,7 @@ void SV_InitLocal (void)
 	Cvar_Register (&pm_walljump,			cvargroup_serverphysics);
 	Cvar_Register (&pm_edgefriction,		cvargroup_serverphysics);
 
-	//FTESurf: Counter-Strike: Source movement, engine/common/pm_source.c.
+	//FTESurf: Counter-Strike: Source movement, engine/common/pm_player.c.
 	Cvar_Register (&pm_physicsmode,			cvargroup_serverphysics);
 	Cvar_Register (&pm_ticrate,				cvargroup_serverphysics);
 	Cvar_Register (&pm_maxairspeed,			cvargroup_serverphysics);
@@ -6701,6 +6701,8 @@ void SV_InitLocal (void)
 	Cvar_Register (&pm_jumpaddrise,			cvargroup_serverphysics);
 	Cvar_Register (&pm_jumpzoffset,			cvargroup_serverphysics);
 	Cvar_Register (&pm_walkspeed,			cvargroup_serverphysics);
+	Cvar_Register (&pm_walkkeyspeed,		cvargroup_serverphysics);
+	Cvar_Register (&pm_crouchroom,			cvargroup_serverphysics);
 	Cvar_Register (&pm_groundtracedist,		cvargroup_serverphysics);
 	Cvar_Register (&pm_bumpcount,			cvargroup_serverphysics);
 	Cvar_Register (&pm_snaptoground,		cvargroup_serverphysics);

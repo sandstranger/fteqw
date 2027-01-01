@@ -489,7 +489,7 @@ NATIVE_PLUGINS+=irc
 #the tar.gz has a stupid name
 OPENXRVER=1.0.33
 $(ARCHLIBS)/openxr/openxr.h:
-	cd $(ARCHLIBS)/.. && (test -f release-$(OPENXRVER).tar.gz || wget https://github.com/KhronosGroup/OpenXR-SDK/archive/refs/tags/release-$(OPENXRVER).tar.gz)
+	mkdir -p $(ARCHLIBS) && cd $(ARCHLIBS)/.. && (test -f release-$(OPENXRVER).tar.gz || wget https://github.com/KhronosGroup/OpenXR-SDK/archive/refs/tags/release-$(OPENXRVER).tar.gz)
 	cd $(ARCHLIBS) && tar -xvzf ../release-$(OPENXRVER).tar.gz --strip-components=2 OpenXR-SDK-release-$(OPENXRVER)/include/openxr/
 $(PLUG_PREFIX)openxr$(PLUG_NATIVE_EXT): openxr.c plugin.c $(ARCHLIBS)/openxr/openxr.h
 	$(CC) $(BASE_CFLAGS) $(CFLAGS) -DFTEPLUGIN -o $@ -shared $(PLUG_CFLAGS) $^ $(PLUG_DEFFILE) $(PLUG_LDFLAGS) -DXR_NO_PROTOTYPES `$(PKGCONFIG) --cflags openxr` -DGLQUAKE -DVKQUAKE -DD3D11QUAKE
@@ -588,7 +588,7 @@ endif
 # (pvscache_t, model_t, plugmodfuncs_t); one built before such a header changed reads the wrong members, and the game
 # ends with "area > numareas" at the first player (27 Dec 2026, a test tree). Make said it was up to date.
 HL2_ENGINE_HEADERS=$(wildcard ../engine/common/*.h ../engine/client/*.h ../engine/gl/*.h ../engine/qclib/*.h ../engine/server/*.h ../engine/http/*.h plugin.h)
-$(PLUG_PREFIX)hl2$(PLUG_NATIVE_EXT): hl2/fs_vpk.c hl2/fs_vpk_vtmb.c hl2/fs_gma.c hl2/img_tth.c hl2/img_vtf.c hl2/img_ccraw.c hl2/mod_hl2.c hl2/mod_phy.c hl2/mat_vmt.c hl2/mod_vbsp.c hl2/LzmaDec.c hl2/hl2.c plugin.c hl2/mat_vmt_progs.h hl2/mod_hl2_weapon.h hl2/vbsp_lightwalls.h hl2/vbsp_occluders.h $(HL2_ENGINE_HEADERS) Makefile ../engine/Makefile
+$(PLUG_PREFIX)hl2$(PLUG_NATIVE_EXT): hl2/fs_vpk.c hl2/fs_vpk_vtmb.c hl2/fs_gma.c hl2/img_tth.c hl2/img_vtf.c hl2/img_ccraw.c hl2/mod_hl2.c hl2/mod_phy.c hl2/mat_vmt.c hl2/mod_vbsp.c hl2/LzmaDec.c hl2/mapfx.c hl2/mapfx_plug.c hl2/hl2.c plugin.c hl2/mapfx.h hl2/mat_vmt_progs.h hl2/mod_hl2_weapon.h hl2/vbsp_lightwalls.h hl2/vbsp_occluders.h hl2/mod_vbsp_grass.h $(HL2_ENGINE_HEADERS) Makefile ../engine/Makefile
 	$(CC) $(BASE_CFLAGS) $(HL2_OPT_CFLAGS) $(CFLAGS) -DFTEPLUGIN -DMULTITHREAD $(HL2_ZSTD_CFLAGS) -o $@ -shared $(PLUG_CFLAGS) $(filter %.c,$^) $(PLUG_DEFFILE) $(PLUG_LDFLAGS_ZLIB) $(HL2_ZSTD_LDFLAGS) $(PLUG_LDFLAGS)
 	$(call EMBEDMETA,hl2,$@,HL2 Formats,Provides support for various formats used by Valve's Source engine.)
 NATIVE_PLUGINS+=hl2

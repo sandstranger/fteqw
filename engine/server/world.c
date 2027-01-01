@@ -1419,7 +1419,7 @@ static trace_t World_ClipMoveToEntity (world_t *w, wedict_t *ent, vec3_t eorg, v
 	{	//if forcedcontents is set, then ALL brushes in this model are forced to the specified contents value.
 		//we achive this by tracing against ALL then forcing it after.
 		//FTESurf Patch 280: a func_slide's skin (PMSLIDE_SKIN_MIN..MAX, pmove.h) is a
-		//tag for pm_source.c, not a contents value, and is excluded above so the
+		//tag for the movement, not a contents value, and is excluded above so the
 		//brush traces exactly as a skin-0 brush.  Left in, it would take safedefault
 		//below -- forcedcontents 0, a clean miss -- and every server-side trace
 		//(QC traceline/tracebox, the save-loc floor probe, run_eyeinfo) would fall

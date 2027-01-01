@@ -1,9 +1,9 @@
 #include "quakedef.h"
 #include "com_bih_ts.h"
-//Patch 1748: a brush leaf's brush; a BIH_BRUSHPAIR gives its old brush to Source movers below 16
+//Patch 1748: a brush leaf's brush; a BIH_BRUSHPAIR gives its old brush to movement numbers below 16
 #define BIH_LEAFBRUSH(n)	(((n)->type == BIH_BRUSHPAIR && !bih_oldbevel) ? (n)->data.brushpair.farfix : (n)->data.brush)
 //Patch 1467: the clip flags and probe record, one set a thread (com_bih_ts.h)
-static bih_tstate_t bih_main_ts = {0, 0, 0, 0, -1};
+static bih_tstate_t bih_main_ts = {0, 0, 0, -1};
 FTE_TLS bih_tstate_t *bih_ts = &bih_main_ts;
 size_t BIH_ThreadStateSize(void) { return sizeof(bih_tstate_t); }
 void BIH_ThreadState(void *state) { bih_ts = state ? state : &bih_main_ts; }
@@ -173,6 +173,9 @@ void QDECL COM_ParallelFor(void (QDECL *func)(void *ctx, int worker, int idx), v
 #endif
 #include "com_mesh.h"
 #include "com_bih.h"
+#if defined(Q2BSPS) || defined(Q3BSPS)
+#include "box_sweep.h"
+#endif
 
 //BIH traces are capable of checking each object only once, thus our collision structures can be fully const.
 //this also allows traces to be threaded, if we can avoid the temptation to (ab)use globals.
@@ -229,6 +232,7 @@ struct bihtrace_s
 	  for the world and for any unrotated submodel, where the old code was already
 	  right. */
 	qboolean boxrotated;
+	qboolean turnback;	//Patch 3063: rotated, and the caller set bih_turnback
 	vec3_t boxaxis[3];
 
 	enum {
@@ -240,8 +244,9 @@ struct bihtrace_s
 	vec3_t startpos;	//bounds.[min|max]
 	vec3_t totalmove;
 	vec3_t endpos;	//bounds.[min|max]
-	qboolean inphy;	//FTESurf Patch 1248: BIH_ClipBoxToBrush is clipping a .phy piece (set round the piece loop)
-	qboolean vbsp;	//The sweep's model was loaded by the Source BSP plugin.
+#if defined(Q2BSPS) || defined(Q3BSPS)
+	boxway_t way;	//a moving player's box, for box_sweep.h (BIH_SweepPlayer)
+#endif
 	qboolean solidends;	//FTESurf Patch 2754: nothing but startsolid matters once it is set
 	trace_t trace;
 };
@@ -329,8 +334,8 @@ static unsigned int BIH_PropBrushes (const struct bihtransform_s *trn, q2cbrush_
 }
 #endif
 /*FTESurf Patch 2150: the model and transform a prop leaf traces; NULL = none.  A BIH_MODELSCALED leaf is a scaled
-  prop's scale-1 shape, which only a Source mover below 19 meets (bih_oldscale): everywhere else -- mover 19, and every
-  trace outside the mover -- it is skipped, and the world's scaledtree (BIH_SCALEDTREE) holds the prop at its scale.*/
+  prop's scale-1 shape, which only movement numbers below 19 meet (bih_oldscale): everywhere else -- number 19, and every
+  trace outside the movement -- it is skipped, and the world's scaledtree (BIH_SCALEDTREE) holds the prop at its scale.*/
 static model_t *BIH_LeafModel (const struct bihdata_s *d, enum bihtype_e type, const struct bihtransform_s **trn)
 {
 	*trn = d->mesh.tr;
@@ -341,7 +346,6 @@ static model_t *BIH_LeafModel (const struct bihdata_s *d, enum bihtype_e type, c
 //FTESurf Patch 2150: the second tree a model's trace walks after its own, or NULL (gl_model.h, scaledtree).  Only a
 //Source BSP's own model_t (the world, its submodels) is read: plugin-built twins may be an older plugin's shorter struct.
 #define BIH_SCALEDTREE(m)	((!bih_oldscale && ((m)->engineflags & MDLF_SOURCEBSP) && (m)->scaledtree && (m)->scaledtree->cnodes) ? (m)->scaledtree : NULL)
-#define NEVER_UPDATED	-9999	//Patch 492: Source's "no enter plane yet", where Quake 2 has -1
 /*static void BIH_ClipBoxToPlanes (struct bihtrace_s *fte_restrict tr, vec3_t plmins, vec3_t plmaxs, const mplane_t *plane, int numplanes, const q2csurface_t *surf)
 {
 	int			i, j;
@@ -618,7 +622,7 @@ static void BIH_ProbeToWorld (model_t *submod, const struct bihtransform_s *trn)
 BIH_ProbeReport			FTESurf Patch 317
 
 Print the identity of whatever stopped the last trace.  Lives here rather than in
-pm_source.c (where Patch 258 put the first version) because this file OWNS the
+the movement (where Patch 258 put the first version) because this file OWNS the
 record and is linked into the client as well as the server, so the mover and
 `solid_here` can both call it and print the same line.
 
@@ -754,7 +758,7 @@ face normal to within 0.0002 -- it IS one of the in-plane edge planes -- and the
 triangle it belongs to has a face normal of z 0.859, comfortably standable.  An
 exact separating-axis test puts the box 0.11 units clear of that triangle, and
 names the separating axis: edge2 cross Y, one of the nine that were missing.  The
-reported normal's z of 0.411 is below PMSrc_Standable(), so the step-down is
+reported normal's z of 0.411 is below what one can stand on, so the step-down is
 refused too, and the player is wedged on empty air next to walkable ground.
 
 ORIENTATION.  For each edge, the normal is signed so the third vertex ends up
@@ -777,7 +781,7 @@ by construction rather than by sampling.
 
 Both clippers call this, and that is deliberate: BIH_ClipToTriangle and
 BIH_TestToTriangle must agree about what is solid or a move can end at a position
-the unswept test still calls solid, and PMSrc_TryPlayerMove would clear velocity
+the unswept test still calls solid, and the movement would clear velocity
 there.  One function means they cannot drift apart.
 ==================
 */
@@ -812,7 +816,7 @@ static qboolean BIH_TriangleBevel(mplane_t *out, const mplane_t *face, const flo
 
 /*FTESurf Patch 2747: a triangle's planes, made one at a time as the clippers ask: the face, its back, the three edges,
   then (bevels) the nine above.  Each needs a square root, all fourteen used to be made before the first was tested, and
-  most triangles near a move are out by the first or second.  The ramp fix's search (PMSrc_FindRecoveryPlane, 27 sweeps
+  most triangles near a move are out by the first or second.  The ramp fix's search of the movement of that time (27 sweeps
   a bump) spent 5 to 7 ms a move on them at the foot of a bhop_canals wall.*/
 typedef struct
 {
@@ -876,19 +880,57 @@ static const mplane_t *BIH_TriangleNextPlane(bihtriplanes_t *t)
 	return p;
 }
 
-/*FTESurf Patch 1630: Patch 256 assumed a Source face's outward normal is (side ? -plane : +plane) and re-wound every
-  side==1 displacement for collision. side is only planenum's parity: planenum already names the face's outward plane
-  (mod_vbsp.c's own note at its plane read; every ahop_coast displacement face winds around +plane, whose side is
-  empty), so the re-wound third had its four-unit slab IN FRONT of the visible surface -- ahop_coast's ladder rock
-  pushed the climber off at z 5264, and seams stood 4-8 units proud. Every trace now meets those triangles as rendered;
-  only a Source mover below 13 (a replayed old recording) sets bih_oldwind for Patch 256's winding (reviews: with the
-  old winding outside the mover, QC traces found the player standing inside the old slab; AG, unranked, follows QC).*/
+/*FTESurf Patch 1630: a displacement triangle is solid on the side it is drawn on.  Patch 256 had turned a third of them
+  round for collision, which put their slab in front of the visible surface.  Only movement numbers below 13 (bih_oldwind)
+  still meet them that way, so that old recordings replay.*/
 static void BIH_RenderWinding(struct bihdata_s *d, index_t rw[3])
 {
 	rw[0] = d->tri.indexes[0];
 	rw[1] = d->tri.indexes[2];
 	rw[2] = d->tri.indexes[1];
 	d->tri.indexes = rw;
+}
+static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct bihdata_s *info);
+static void BIH_TestToTriangle(struct bihtrace_s *fte_restrict tr, const struct bihdata_s *info);
+/*FTESurf Patch 3063: a triangle of a turned prop, met in the map's axes, where the box stands straight.  The two clippers
+  below take the box's sides along the PROP's axes, so at a prop turned by 90 degrees its width and its depth change places.
+  A player's box is square and cannot tell, and recordings hold what it meets, so only a caller that sets bih_turnback comes
+  here: its box is a player's with a part cut off.*/
+#ifdef __GNUC__
+__attribute__((noinline))	//its copies are not the clippers'
+#endif
+static void BIH_TriangleTurnedBack(struct bihtrace_s *fte_restrict tr, const struct bihdata_s *info, void (*clip)(struct bihtrace_s *fte_restrict tr, const struct bihdata_s *info))
+{
+	struct bihtrace_s straight = *tr;
+	struct bihdata_s d = *info;
+	index_t indexes[3] = {0, 1, 2};
+	vecV_t v[3];
+	vec3_t n;
+	int i, j;
+
+	straight.boxrotated = straight.turnback = false;
+	for (j = 0; j < 3; j++)
+	{	//boxaxis[j] is the map's axis j as the prop sees it
+		straight.startpos[j] = DotProduct(tr->startpos, tr->boxaxis[j]);
+		straight.endpos[j] = DotProduct(tr->endpos, tr->boxaxis[j]);
+		straight.bounds.min[j] = min(straight.startpos[j], straight.endpos[j]) + tr->size.min[j];
+		straight.bounds.max[j] = max(straight.startpos[j], straight.endpos[j]) + tr->size.max[j];
+		for (i = 0; i < 3; i++)
+			v[i][j] = DotProduct(info->tri.xyz[info->tri.indexes[i]], tr->boxaxis[j]);
+	}
+	d.tri.xyz = v;
+	d.tri.indexes = indexes;
+	straight.trace.surface = NULL;
+	clip(&straight, &d);
+	if (!straight.trace.surface)
+		straight.trace.surface = tr->trace.surface;
+	else
+	{	//it is the nearest so far, and the caller turns the normal of whatever is into the map's axes
+		VectorCopy(straight.trace.plane.normal, n);
+		for (i = 0; i < 3; i++)
+			straight.trace.plane.normal[i] = n[0]*tr->boxaxis[0][i] + n[1]*tr->boxaxis[1][i] + n[2]*tr->boxaxis[2][i];
+	}
+	tr->trace = straight.trace;
 }
 static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct bihdata_s *info)
 {
@@ -917,6 +959,12 @@ static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 		{{0, 0, -1}},
 	};
 	size_t u;
+
+	if (tr->turnback)
+	{
+		BIH_TriangleTurnedBack(tr, info, BIH_ClipToTriangle);
+		return;
+	}
 
 	p1 = info->tri.xyz[info->tri.indexes[0]];
 	p2 = info->tri.xyz[info->tri.indexes[1]];
@@ -1171,6 +1219,12 @@ static void BIH_TestToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 		{{0, 0, -1}},
 	};
 
+	if (tr->turnback)
+	{
+		BIH_TriangleTurnedBack(tr, info, BIH_TestToTriangle);
+		return;
+	}
+
 	p1 = info->tri.xyz[info->tri.indexes[0]];
 	p2 = info->tri.xyz[info->tri.indexes[1]];
 	p3 = info->tri.xyz[info->tri.indexes[2]];
@@ -1236,29 +1290,96 @@ static void BIH_TestToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 }
 
 #if defined(Q2BSPS) || defined(Q3BSPS)
-/*FTESurf Patch 492: Source's brush test, set by the Source mover around its own
-  traces (PMSrc_PlayerMove) when movevars.fixrampbugs >= 2, so a replay of an
-  older recording traces exactly as it was recorded.  Three rules differ from
-  the Quake 2 code below; each was the first tick a Momentum recording of
-  surf_voyager disagreed with us (ENGINE_PATCHES.md, Patch 492):
-   - the early-out is "both ends in front of the face", not "moving away";
-   - a hit is decided on the DIST_EPSILON-adjusted enter/leave fractions, and
-     an enter counts once it is above NEVER_UPDATED, not -1: a box starting
-     inside the epsilon on a short move gets an enter below -1, which Quake 2's
-     test skipped (ending the move inside the brush) and Source takes at 0;
-   - a brush compares its unclamped enter strictly and is clamped to 0 after,
-     as Source's is, so of two brushes the box starts inside the epsilon of,
-     the later tested wins.
-  It compares against truefraction, which a brush sets to its adjusted enter, so
-  among brushes that is Source's own test; triangles, patches and embedded models
-  keep Quake 2's test on their true fractions, and the two meet on the one number
-  the tree also culls by.  Source's displacement rules for them are BACKLOG.
-  A global, not a trace flag: the mover's traces run on the main thread and
-  nothing else traces while it does. */
+//This side of this brush stops the box, as far as is known. The shares are written by the caller.
+static void BIH_BrushWon (struct bihtrace_s *fte_restrict tr, const q2cbrush_t *brush, const q2cbrushside_t *side)
+{
+	tr->trace.plane.dist = side->plane->dist;
+	VectorCopy(side->plane->normal, tr->trace.plane.normal);
+	tr->trace.surface = &(side->surface->c);
+	tr->trace.contents = brush->contents;
+	bih_probe_plane = -1;	//FTESurf Patch 258: a brush won, so any triangle record is stale.
+
+	/*Patch 317.  bih_probe_plane STAYS -1: there is no triangle plane
+	  here and the five-plane naming table does not apply to a brush
+	  side.  What it must stop doing is being the ONLY thing said -- the
+	  reader could not tell "a brush won" from "a patch won" from
+	  "nothing was hit", and reported all three as the first one.  With
+	  the normal recorded the reader can run the same match test it runs
+	  on triangles and state which of the three it was. */
+	bih_probe_kind = 2;
+	VectorCopy(side->plane->normal, bih_probe_norm);
+	bih_probe_contents = brush->contents;
+	Q_strncpyz(bih_probe_surf, side->surface->c.name, sizeof(bih_probe_surf));
+	bih_probe_model = NULL;
+	VectorClear(bih_probe_modelorg);
+	bih_probe_idx[0] = bih_probe_idx[1] = bih_probe_idx[2] = 0;
+	bih_probe_seq++;
+}
+
+/*The box of a moving player (bih_sourceclip) is swept by box_sweep.h, for everything else BIH_ClipBoxToBrush below asks.
+  BIH_TraceUncached fills tr->way once for all brushes of a model.*/
+static inline const float *BIH_BrushSide (const void *brush, int number)
+{	//mplane_t begins with the normal and the distance
+	return (const float*)((const q2cbrush_t*)brush)->brushside[number].plane;
+}
+typedef struct
+{
+	const struct bihtrace_s *tr;
+	const q2cbrush_t *brush;
+	float *plane;
+} bihturned_t;
+static inline const float *BIH_TurnedSide (const void *turned, int number)
+{	//in a turned model the box stands askew, which box_sweep.h does not know: the plane is moved out by the box here, and tr->way has no size
+	const bihturned_t *t = turned;
+	const struct bihtrace_s *tr = t->tr;
+	const mplane_t *plane = t->brush->brushside[number].plane;
+	VectorCopy(plane->normal, t->plane);
+	t->plane[3] = plane->dist
+		+ tr->size.max[0]*fabs(DotProduct(tr->boxaxis[0], plane->normal))
+		+ tr->size.max[1]*fabs(DotProduct(tr->boxaxis[1], plane->normal))
+		+ tr->size.max[2]*fabs(DotProduct(tr->boxaxis[2], plane->normal));
+	return t->plane;
+}
+static void BIH_SweepPlayer (struct bihtrace_s *fte_restrict tr, const q2cbrush_t *brush)
+{
+	boxstop_t stop;
+	int result;
+
+	stop.share = tr->trace.fraction;
+	stop.limit = tr->trace.truefraction;
+	stop.side = -1;
+	if (tr->boxrotated)
+	{
+		float plane[4];
+		bihturned_t turned;
+		turned.tr = tr;
+		turned.brush = brush;
+		turned.plane = plane;
+		result = BoxSweep_Brush(&tr->way, &turned, brush->numsides, BIH_TurnedSide, &stop);
+	}
+	else
+		result = BoxSweep_Brush(&tr->way, brush, brush->numsides, BIH_BrushSide, &stop);
+
+	switch (result)
+	{
+	case BOX_STAYED_INSIDE:
+		tr->trace.allsolid = true;
+		//fallthrough
+	case BOX_BEGAN_INSIDE:
+		tr->trace.startsolid = true;
+		break;
+	case BOX_STOPPED:
+		tr->trace.fraction = stop.share;
+		tr->trace.truefraction = stop.limit;
+		BIH_BrushWon(tr, brush, &brush->brushside[stop.side]);
+		break;
+	}
+}
+
 static void BIH_ClipBoxToBrush (struct bihtrace_s *fte_restrict tr, const q2cbrush_t *brush)
 {
 	int			i, j;
-	mplane_t	*plane, *clipplane;
+	mplane_t	*plane;
 	float		dist;
 	float		enterfrac, leavefrac;
 	vec3_t		ofs;
@@ -1266,41 +1387,21 @@ static void BIH_ClipBoxToBrush (struct bihtrace_s *fte_restrict tr, const q2cbru
 	qboolean	getout, startout;
 	float		f;
 	q2cbrushside_t	*side, *leadside;
-	qboolean	geopick;	//Patch 1248
-	float		entergeo, geofrac;
 
 	float nearfrac=0;
-	enterfrac = bih_sourceclip ? NEVER_UPDATED : -1;
+	enterfrac = -1;
 	leavefrac = 2;
-	clipplane = NULL;
 
+	if (bih_sourceclip && tr->shape == shape_isbox)
+	{
+		BIH_SweepPlayer(tr, brush);
+		return;
+	}
 	if (!brush->numsides)
 		return;
 
 	getout = false;
 	startout = false;
-	/*FTESurf Patch 1248: Source sweeps a prop's convex pieces with VPhysics, which has neither the
-	  epsilon-adjusted entry rule below nor the edge planes VBSP_PhyBrushes adds. At a crease the
-	  hull meets the next piece's top face at a grazing angle and an added side plane head on; the
-	  adjusted entry times then tie inside float noise and the side plane could win, throwing the
-	  surfer off (surf_sedona ramp 3: (2169,718,-1175) -> (2169,-279,-334) in Lex's own session).
-	  For pieces at mover 12 the reported plane is the one the hull really meets last (unadjusted
-	  entry) and the box stops DIST_EPSILON in front of it (fraction); whether it is a hit, and which
-	  brush wins (truefraction, the tree's cull key), stay mover 11's. Testing the reported plane's
-	  entry let hits stand on faces the box never reaches (review 1); stopping where mover 11 does
-	  left a grazed reported plane closer than eps, re-hit at fraction 0 (review 2); the earlier stop
-	  as the cross-brush key beat the brush the box meets first (review 3). Reporting the plane only
-	  past a clearance floor kept exactly the snags (simulator rule D: pantheon save 13 lost 1523).*/
-	/* Mover 18 applies the same separation to VBSP box sweeps. On a surf
-	   seam the next ramp face is crossed last, but epsilon backs its entry
-	   up more than the bevel's because the motion grazes the ramp. Using
-	   the adjusted entry to pick the normal can turn the bevel into a floor
-	   or kick an airborne player sideways. Keep the bevel in the sweep: it
-	   must still win when it really limits entry. Do not reorder brush hits
-	   or change the tree's pruning key. */
-	geopick = bih_sourceclip && (tr->inphy ? bih_phypick : (bih_vbspgeopick && tr->vbsp && tr->shape == shape_isbox));
-	entergeo = -1;
-	geofrac = 0;
 	leadside = NULL;
 
 	for (i=0 ; i<brush->numsides ; i++)
@@ -1318,7 +1419,7 @@ static void BIH_ClipBoxToBrush (struct bihtrace_s *fte_restrict tr, const q2cbru
 			startout = true;
 
 		// if completely in front of face, no intersection
-		if (bih_sourceclip ? (d1 > 0 && d2 > 0) : (d1 > 0 && d2 >= d1))
+		if (d1 > 0 && d2 >= d1)
 			return;
 
 		if (d1 <= 0 && d2 <= 0)
@@ -1327,28 +1428,17 @@ static void BIH_ClipBoxToBrush (struct bihtrace_s *fte_restrict tr, const q2cbru
 		// crosses face
 		if (d1 > d2)
 		{	// enter
-			f = bih_sourceclip ? (d1-DIST_EPSILON) / (d1-d2) : (d1) / (d1-d2);
+			f = (d1) / (d1-d2);
 			if (f > enterfrac)
 			{
 				enterfrac = f;
 				nearfrac = (d1-DIST_EPSILON) / (d1-d2);
-				if (!geopick)
-				{
-					clipplane = plane;
-					leadside = side;
-				}
-			}
-			if (geopick && d1 / (d1-d2) > entergeo)
-			{
-				entergeo = d1 / (d1-d2);
-				geofrac = f;
-				clipplane = plane;
 				leadside = side;
 			}
 		}
 		else
 		{	// leave
-			f = bih_sourceclip ? (d1+DIST_EPSILON) / (d1-d2) : (d1) / (d1-d2);
+			f = (d1) / (d1-d2);
 			if (f < leavefrac)
 				leavefrac = f;
 		}
@@ -1361,41 +1451,16 @@ static void BIH_ClipBoxToBrush (struct bihtrace_s *fte_restrict tr, const q2cbru
 			tr->trace.allsolid = true;
 		return;
 	}
-	if (bih_sourceclip ? enterfrac < leavefrac : enterfrac <= leavefrac)
+	if (enterfrac <= leavefrac)
 	{
-		if (enterfrac > (bih_sourceclip ? NEVER_UPDATED : -1) && (bih_sourceclip ? enterfrac < tr->trace.truefraction : enterfrac <= tr->trace.truefraction))
+		if (enterfrac > -1 && enterfrac <= tr->trace.truefraction)
 		{
 			if (enterfrac < 0)
 				enterfrac = 0;
-			if (bih_sourceclip)
-				nearfrac = enterfrac;	//already pulled back by DIST_EPSILON
-			if (geopick && geofrac < nearfrac)
-				nearfrac = (geofrac < 0) ? 0 : geofrac;	//Patch 1248: eps in front of the reported plane
 
 			tr->trace.fraction = nearfrac;
 			tr->trace.truefraction = enterfrac;
-
-			tr->trace.plane.dist = clipplane->dist;
-			VectorCopy(clipplane->normal, tr->trace.plane.normal);
-			tr->trace.surface = &(leadside->surface->c);
-			tr->trace.contents = brush->contents;
-			bih_probe_plane = -1;	//FTESurf Patch 258: a brush won, so any triangle record is stale.
-
-			/*Patch 317.  bih_probe_plane STAYS -1: there is no triangle plane
-			  here and the five-plane naming table does not apply to a brush
-			  side.  What it must stop doing is being the ONLY thing said -- the
-			  reader could not tell "a brush won" from "a patch won" from
-			  "nothing was hit", and reported all three as the first one.  With
-			  the normal recorded the reader can run the same match test it runs
-			  on triangles and state which of the three it was. */
-			bih_probe_kind = 2;
-			VectorCopy(clipplane->normal, bih_probe_norm);
-			bih_probe_contents = brush->contents;
-			Q_strncpyz(bih_probe_surf, leadside->surface->c.name, sizeof(bih_probe_surf));
-			bih_probe_model = NULL;
-			VectorClear(bih_probe_modelorg);
-			bih_probe_idx[0] = bih_probe_idx[1] = bih_probe_idx[2] = 0;
-			bih_probe_seq++;
+			BIH_BrushWon(tr, brush, leadside);
 		}
 	}
 }
@@ -1681,12 +1746,11 @@ static void BIH_TraceModel (struct bihtrace_s *fte_restrict tr, const struct bih
 		return;	//Patch 2150
 #if defined(Q2BSPS) || defined(Q3BSPS)
 	if (bih_phybrushes && (nb = BIH_PropBrushes(ltr, &brushes)))
-	{	//Patch 764: Source sweeps each convex piece of the hull, so the walls
-		//between pieces are inside the solid and no box outside it meets them.
+	{	//Patch 764: every convex piece of the prop is swept like a brush, so the faces
+		//where two pieces meet lie inside the solid and stop nothing.
 		const struct bihtransform_s *trn = ltr;
 		unsigned int i;
 		probeseq = bih_probe_seq;
-		tr->inphy = true;	//Patch 1248
 		for (i = 0; i < nb; i++)
 		{
 			q2cbrush_t *b = &brushes[i];
@@ -1694,7 +1758,6 @@ static void BIH_TraceModel (struct bihtrace_s *fte_restrict tr, const struct bih
 			if ((b->contents & tr->hitcontents) && BIH_BoundsIntersect(b->absmins, b->absmaxs, tr->bounds.min, tr->bounds.max))
 				BIH_ClipBoxToBrush (tr, b);
 		}
-		tr->inphy = false;
 		if (bih_probe_seq != probeseq)
 		{
 			bih_probe_model = submod;
@@ -2154,7 +2217,7 @@ static qboolean BIH_Trace(model_t *model, int forcehullnum, const framestate_t *
 	key.nodes = m->cnodes;
 	key.contents = contents;
 	key.forcehullnum = forcehullnum;
-	key.flags = (capsule?1u:0u) | (axis?2u:0u) | (bih_sourceclip?4u:0u) | (bih_phybrushes?8u:0u) | (bih_phyfix?16u:0u) | (bih_phypick?32u:0u) | (bih_oldwind?64u:0u) | (bih_vphys?128u:0u) | (bih_oldbevel?256u:0u) | (bih_vphysmdl?512u:0u) | (bih_vbspgeopick?1024u:0u) | (bih_oldscale?2048u:0u) | (bih_solidends?4096u:0u);
+	key.flags = (capsule?1u:0u) | (axis?2u:0u) | (bih_sourceclip?4u:0u) | (bih_phybrushes?8u:0u) | (bih_phyfix?16u:0u) | (bih_oldwind?64u:0u) | (bih_vphys?128u:0u) | (bih_oldbevel?256u:0u) | (bih_vphysmdl?512u:0u) | (bih_oldscale?2048u:0u) | (bih_solidends?4096u:0u) | (bih_turnback?8192u:0u);
 	key.bevels = pm_trisoup_bevels.ival;
 	key.rotated = pm_rotatedboxhulls.ival;
 	VectorCopy(start, key.v+0);
@@ -2216,20 +2279,16 @@ static qboolean BIH_TraceUncached(model_t *model, int forcehullnum, const frames
 	int		i;
 	vec3_t point;
 	struct bihtrace_s tr;
-	qboolean isvphys = false;
 
 	if (bih_vphysmdl && bih_vphys && model->type == mod_alias && model->vphysalt && !VectorEquals(mins, maxs))
 		;	//Patch 1812: a model's vphysalt (below) before Patch 888's twin, which has none
 	else if (bih_phyfix && model->phyfixed)
 		model = model->phyfixed;	//Patch 888
-	/* Patch 1713: Source sweeps a BOX against a SOLID_VPHYSICS brush entity's vcollide and a ray against its
-	   brushes (CEngineTrace::ClipRayToVPhysics, "do ray traces with normal code, but use vphysics to do box
-	   traces").  The hl2 plugin builds vphysalt only for the submodels whose entity Source makes VPHYSICS,
-	   with vphysics' half-unit separation in the shape (mod_vbsp.c VBSP_VPhysAlt). */
+	/* Patch 1713: some brush entities have a second shape (vphysalt), which the hl2 plugin builds (mod_vbsp.c,
+	   VBSP_VPhysAlt).  A box meets that one, a line or a point the brushes. */
 	if (bih_vphys && model->vphysalt && !VectorEquals(mins, maxs) && (model->type != mod_alias || bih_vphysmdl))
-	{	//Patch 1812: a Source prop model's vphysalt (its .phy pieces as brushes) only from mover 17
+	{	//Patch 1812: a prop model's (its .phy pieces as brushes) only from movement number 17
 		model = model->vphysalt;
-		isvphys = true;	//its leaves are convex pieces: Patch 1248's crease rule, as for a prop's
 	}
 
 	if (axis)
@@ -2243,6 +2302,7 @@ static qboolean BIH_TraceUncached(model_t *model, int forcehullnum, const frames
 		  COLUMN of that matrix -- and let boxdist do an oriented-box support instead
 		  of an axis-aligned one. */
 		tr.boxrotated = pm_rotatedboxhulls.ival?true:false;
+		tr.turnback = tr.boxrotated && bih_turnback;
 		VectorSet(tr.boxaxis[0], axis[0][0], axis[1][0], axis[2][0]);
 		VectorSet(tr.boxaxis[1], axis[0][1], axis[1][1], axis[2][1]);
 		VectorSet(tr.boxaxis[2], axis[0][2], axis[1][2], axis[2][2]);
@@ -2252,7 +2312,7 @@ static qboolean BIH_TraceUncached(model_t *model, int forcehullnum, const frames
 		VectorCopy(start, tr.startpos);
 		VectorCopy(end, tr.endpos);
 		VectorSet(tr.up, 0, 0, 1);
-		tr.boxrotated = false;
+		tr.boxrotated = tr.turnback = false;
 		VectorSet(tr.boxaxis[0], 1, 0, 0);
 		VectorSet(tr.boxaxis[1], 0, 1, 0);
 		VectorSet(tr.boxaxis[2], 0, 0, 1);
@@ -2261,13 +2321,11 @@ static qboolean BIH_TraceUncached(model_t *model, int forcehullnum, const frames
 
 	// fill in a default trace
 	memset (&tr.trace, 0, sizeof(tr.trace));
-	tr.vbsp = !!(model->engineflags & MDLF_SOURCEBSP);
 	tr.solidends = bih_solidends && !bih_probe_readers && !pm_dispprobe.ival;	//Patch 2754 (the probe record is of the whole walk)
 #ifdef TERRAIN
 	if (model && model->terrain)
 		tr.solidends = false;	//its heightmap hit is compared with the whole walk's fraction
 #endif
-	tr.inphy = isvphys;	//Patch 1248: the prop-piece loop sets it, and a vphysalt sweep (Patch 1713)
 	tr.trace.fraction = tr.trace.truefraction = 1;
 	tr.trace.surface = &(nullsurface.c);
 
@@ -2277,6 +2335,10 @@ static qboolean BIH_TraceUncached(model_t *model, int forcehullnum, const frames
 		VectorCopy (mins, tr.size.min);
 		VectorCopy (maxs, tr.size.max);
 
+#if defined(Q2BSPS) || defined(Q3BSPS)
+		if (bih_sourceclip && !tr.boxrotated)
+			BoxSweep_Prepare(&tr.way, tr.startpos, tr.endpos, mins, maxs);	//it goes to the middle of the box by itself
+#endif
 		if (1)	//center the point of the trace in the middle...
 		{
 			VectorAdd(tr.size.max, tr.size.min, point);
@@ -2292,6 +2354,10 @@ static qboolean BIH_TraceUncached(model_t *model, int forcehullnum, const frames
 				VectorSet(pm, DotProduct(point, axis[0]), DotProduct(point, axis[1]), DotProduct(point, axis[2]));
 				VectorAdd(tr.startpos, pm, tr.startpos);
 				VectorAdd(tr.endpos, pm, tr.endpos);
+#if defined(Q2BSPS) || defined(Q3BSPS)
+				if (bih_sourceclip)
+					BoxSweep_Prepare(&tr.way, tr.startpos, tr.endpos, vec3_origin, vec3_origin);	//BIH_TurnedSide has the size
+#endif
 			}
 			else
 			{
@@ -3563,10 +3629,8 @@ void BIH_BuildAlias (model_t *mod, galiasinfo_t *meshes)
 	external _1.md3/_2.md3 LODs since long before this patch, for the same
 	reason; live now that mod_hl2.c populates the field.
 
-	Only matters where the render mesh IS the collision mesh -- for Source props
-	that is the .phy fallback, 162 of the 3,084 .phy files in the mounted
-	archives (see the essay in mod_hl2.c).  The other 2,922 pass a .phy hull in
-	here instead, which has no LOD chain and is unaffected either way.
+	Only matters where a model's drawn mesh is its collision mesh too; a .phy hull
+	has no levels of detail.
 	*/
 	numleafs = 0;
 	for (submesh = meshes; submesh; submesh = submesh->nextsurf)

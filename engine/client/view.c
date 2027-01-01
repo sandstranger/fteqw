@@ -1788,7 +1788,7 @@ static float V_SourcePracticeEye(const vec3_t feet, const vec3_t gravity, float 
 		/* Same Source head clearance and existing scalar bound as P916/917.
 		   No movement state, command globals or captured fields are written. */
 		limit = -DotProduct(hit, gravity) - 12;
-		return PMSrc_ClipRenderEye(height, limit, -DotProduct(feet, gravity));
+		return PMPlayer_DrawnEye(height, limit, -DotProduct(feet, gravity));
 	}
 	return height;
 }
@@ -2940,7 +2940,7 @@ Two traces along the same ray:
   - one with MASK_PLAYERSOLID, which stops where a player would.
 Print both.  When they disagree, the gap IS the diagnosis: geometry is there,
 and it is deliberately not blocking you.  That is what a displacement carrying
-SURF_NOHULL_COLL looks like from the inside, and it is how Patch 250 was checked
+the mark for moving boxes (TERRAIN_NOBOX) looks like from the inside, and it is how Patch 250 was checked
 rather than assumed -- the smoke on surf_demise reports geom at ~0 and
 playersolid=no, and hl2_dispflags 0 flips it back to yes.
 

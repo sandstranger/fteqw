@@ -36,7 +36,7 @@ void main()
 	//narrower than two pixels, a pixel's middle is mostly outside the streak and the texture's edge is empty: take the
 	//whole texture's mean (its 1x1 mip) instead
 	vec4 t = mix(texture2D(s_img, vec2(0.5, tc.x), 8.0), texture2D(s_img, vec2(clamp(u + 0.5, 0.0, 1.0), tc.x)), clamp(pw - 1.0, 0.0, 1.0));
-	//APOW: c_effects.cpp:430-436 scales a tracer's alpha by its width in pixels where that is under one, then raises it
+	//APOW: Source scales a tracer's alpha by its width in pixels where that is under one, then raises it
 	//to r_rainalphapow
 	float m = min(pw, 1.0);
 	float a = pow(clamp(vc.a * m, 0.0, 1.0), float(APOW)) / max(m, 0.0001) * t.a * cov;

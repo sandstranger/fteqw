@@ -1239,12 +1239,18 @@ static void P_FreeParticleFile(partfile_t *pf)
 	BZ_Free(pf->text);
 	Z_Free(pf);
 }
-static void P_DropWaitingFiles(void)
+static void P_DropWaitingFiles(qboolean keepown)
 {	//their sets were forgotten with the effects; the queued r_partfile lines find nothing
-	partfile_t *pf;
-	while ((pf = part_files))
+	//Patch 3055: keepown: but not text of no set, which r_part_keepuser spares once it is loaded
+	partfile_t *pf, **link = &part_files;
+	while ((pf = *link))
 	{
-		part_files = pf->next;
+		if (keepown && !*pf->name && !pf->weak)
+		{
+			link = &pf->next;
+			continue;
+		}
+		*link = pf->next;
 		P_FreeParticleFile(pf);
 	}
 }
@@ -3919,7 +3925,7 @@ static void PScript_Shutdown (void)
 	pe_size3			= P_INVALID;
 	pe_defaulttrail		= P_INVALID;
 
-	P_DropWaitingFiles();	//P1972
+	P_DropWaitingFiles(false);	//P1972
 	while(loadedconfigs)
 	{
 		pcfg_t *cfg;
@@ -4059,13 +4065,41 @@ static qboolean P_SetNameSafe(const char *name)
 }
 #define PART_MAXFILE (1024*1024)
 #define PART_MAXWAITING (4*1024*1024)	//all queued files together, until their r_partfile lines run (the largest World of Surf file is 145 KB)
+static qboolean P_QueueParticleText(const char *name, const char *text, size_t len, qboolean implicit, int level)
+{	//len is without the zero, and no more than PART_MAXFILE
+	partfile_t *pf, **link;
+	pf = Z_Malloc(sizeof(*pf) + strlen(name));
+	pf->text = BZ_Malloc(len+1);
+	memcpy(pf->text, text, len);
+	pf->text[len] = 0;
+	pf->id = ++part_fileseq;
+	pf->weak = implicit;
+	pf->size = len + strlen(name);
+	part_filebytes += pf->size;
+	strcpy(pf->name, name);
+	for (link = &part_files; *link; link = &(*link)->next)
+		;
+	*link = pf;
+	if (!Cbuf_AddText(va("\nr_partfile %u\n", pf->id), level))
+	{	//the buffer is full: nothing would ever parse it
+		*link = NULL;
+		P_FreeParticleFile(pf);
+		return false;
+	}
+	return true;
+}
+qboolean PScript_QueueText(const char *text, size_t len, int level)
+{	//in no set and not weak, like the blocks of an exec'd config
+	if (len > PART_MAXFILE || len > PART_MAXWAITING - part_filebytes || memchr(text, 0, len))
+		return false;
+	return P_QueueParticleText("", text, len, false, level);
+}
 static qboolean P_QueueParticleFile(const char *name, qboolean implicit, int level)
 {
 	char path[MAX_QPATH];
 	char *file, *text;
 	size_t len;
 	qofs_t size;
-	partfile_t *pf, **link;
 
 	Q_snprintfz(path, sizeof(path), "particles/%s.cfg", name);
 	size = FS_LoadFile(path, (void**)&file);
@@ -4087,23 +4121,8 @@ static qboolean P_QueueParticleFile(const char *name, qboolean implicit, int lev
 		FS_FreeFile(file);
 		return true;
 	}
-	pf = Z_Malloc(sizeof(*pf) + strlen(name));
-	pf->text = BZ_Malloc(len+1);
-	memcpy(pf->text, text, len+1);
+	P_QueueParticleText(name, text, len, implicit, level);
 	FS_FreeFile(file);
-	pf->id = ++part_fileseq;
-	pf->weak = implicit;
-	pf->size = len + strlen(name);
-	part_filebytes += pf->size;
-	strcpy(pf->name, name);
-	for (link = &part_files; *link; link = &(*link)->next)
-		;
-	*link = pf;
-	if (!Cbuf_AddText(va("\nr_partfile %u\n", pf->id), level))
-	{	//the buffer is full: nothing would ever parse it
-		*link = NULL;
-		P_FreeParticleFile(pf);
-	}
 	return true;
 }
 
@@ -4296,7 +4315,7 @@ static void R_Particles_KillAllEffects(void)
 		fallback = NULL;
 	}
 
-	P_DropWaitingFiles();	//P1972
+	P_DropWaitingFiles(r_part_keepuser.ival);	//P1972
 	while(loadedconfigs)
 	{
 		cfg = loadedconfigs;

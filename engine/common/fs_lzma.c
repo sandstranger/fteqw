@@ -37,7 +37,7 @@ int FS_LZMA_DecodeRaw(unsigned char *dst, size_t dstlen,
 
 /* FTESurf Patch 2222: the same raw LZMA1 stream, decoded only as far as the reader has asked for.  dst (dstlen bytes,
    the whole decoded entry) is the dictionary, as in LzmaDecode, so a stopped decode resumes where it left off.  The hl2
-   plugin opens each packed texture to read a 24-byte header (ITexture::IsTranslucent, the top mip's size): decoding the
+   plugin opens each packed texture to read a 24-byte header (has it alpha, the top mip's size): decoding the
    whole entry for that was most of a newer Source map's load (surf_nightingale: ~2.8 s of 4.3 s of LZMA).
    FS_LZMA_StreamTo returns how many bytes of dst are decoded; it stops early, for good, on a bad or short stream. */
 typedef struct

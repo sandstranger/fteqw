@@ -2,6 +2,7 @@
  * The QC ring owns selection/recording cuts; this bounded native ring preserves
  * Source carry/jump/duck state that ordinary save policy deliberately resets.
  * World, counters, command freshness and assistance are never rolled back. */
+#define SV_TAS_BUTTONS_MAX PMKEYS_PACKED_MAX
 #include "sv_tas_input.h"
 #include "sv_tas_strafe.h"
 #include "sv_tas_control.h"
@@ -269,6 +270,8 @@ float SV_TASRewind(edict_t *e, unsigned int slot, unsigned int token, unsigned i
 	if (f) f->_float = cl->pmsrc.msec_carry;
 	f = SV_TASRewindField(e, "run_boardcount", ev_float);
 	if (f) f->_float = cl->pmsrc.boardcount;
+	f = SV_TASRewindField(e, "run_movekeys", ev_float);
+	if (f) f->_float = PMMover_KeysToWire(cl->pmsrc.movekeys, cl->pmsrc.movelegs);
 	VectorCopy(s->origin, e->v->origin); VectorCopy(s->oldorigin, e->v->oldorigin);
 	VectorCopy(s->velocity, e->v->velocity); VectorCopy(s->angles, e->v->angles);
 	VectorCopy(s->viewangles, e->v->v_angle); VectorCopy(s->mins, e->v->mins);
@@ -401,13 +404,12 @@ static int SV_TASInputCapture(const usercmd_t *cmd, sv_tas_input_t *out)
 	float buttons;
 	int i;
 	memset(out, 0, sizeof(*out));
-	if (cmd->impulse || cmd->weapon || (cmd->buttons & ~(quint64_t)(BUTTON_JUMP | BUTTON_DUCK | BUTTON_SPEED))) return 0;
+	if (cmd->impulse || cmd->weapon || (cmd->buttons & ~(quint64_t)PMMover_UnpackButtons(PMKEYS_PACKED_MAX))) return 0;
 	// FTE supplies passive cursor traces during ordinary walking. They are NOT
 	// movement inputs: omit them, reject action buttons, clear live extras on replay.
 	moves[0] = cmd->forwardmove; moves[1] = cmd->sidemove; moves[2] = cmd->upmove;
 	for (i = 0; i < 3; ++i) angles[i] = cmd->angles[i];
-	buttons = ((cmd->buttons & BUTTON_JUMP) ? 1 : 0) |
-		((cmd->buttons & BUTTON_DUCK) ? 2 : 0) | ((cmd->buttons & BUTTON_SPEED) ? 4 : 0);
+	buttons = PMMover_PackButtons(cmd->buttons);
 	return SV_TASInputDecode(moves, angles, buttons, out);
 }
 
@@ -595,8 +597,7 @@ static void SV_TASApplyInput(edict_t *e, usercmd_t *cmd, const sv_tas_input_t *i
 {
 	int i;
 	cmd->forwardmove = in->move[0]; cmd->sidemove = in->move[1]; cmd->upmove = in->move[2];
-	cmd->buttons = ((in->buttons & 1) ? BUTTON_JUMP : 0) |
-		((in->buttons & 2) ? BUTTON_DUCK : 0) | ((in->buttons & 4) ? BUTTON_SPEED : 0);
+	cmd->buttons = PMMover_UnpackButtons(in->buttons);
 	cmd->impulse = cmd->weapon = 0;
 	cmd->lightlevel = 0;
 	memset(cmd->cursor_screen, 0, sizeof(cmd->cursor_screen));

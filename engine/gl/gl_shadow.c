@@ -208,6 +208,33 @@ void Sh_SunThrowDirection(vec3_t out)
 	else
 		VectorNegate(r_sun_dir.vec4, out);
 }
+//FTESurf Patch 3037: a cascade map (the game's r_shadows_cascade_authored or r_shadows_sunfloor) without one sky face: the
+//walls keep its sun out of every room, so nothing casts that sun's shadow. Momentum's port gave the sealed surf_anubis an
+//env_cascade_light, and a statue threw its shadow along it across a wall. Patch 1898 is the same for the world's own faces.
+qboolean Sh_SunSealed(void)
+{
+	static const model_t *model;
+	static const msurface_t *surfaces;
+	static unsigned int numsurfaces, checksum;
+	static qboolean sealed;
+	const model_t *w = cl.worldmodel;
+	unsigned int i;
+	if (!(r_shadows_cascade_authored.ival || Sh_SunFloorMap()) || !w || w->loadstate != MLS_LOADED ||
+		!(w->engineflags & MDLF_SOURCEBSP) || !w->surfaces || w->numsurfaces <= 0)
+		return false;
+	if (model != w || surfaces != w->surfaces || numsurfaces != (unsigned int)w->numsurfaces || checksum != w->checksum)
+	{
+		model = w;
+		surfaces = w->surfaces;
+		numsurfaces = w->numsurfaces;
+		checksum = w->checksum;
+		for (i = 0; i < numsurfaces; i++)
+			if (surfaces[i].flags & (SURF_DRAWSKY | SURF_DRAWSKYBOX))
+				break;
+		sealed = i == numsurfaces;
+	}
+	return sealed;
+}
 cvar_t r_shadows_throwfade					= CVARFD("r_shadows_throwfade", "0.06", CVAR_SHADERSYSTEM, "r_shadows 2 contact-shadow gap fade: fraction of the ortho shadow depth beyond which a caster stops shadowing (stops shadows leaking through floors). Higher = longer reach; 0 = off.");
 //nettest Phase-0 (caster sun-visibility gate) -------------------------------------------------------
 //The fake-SUN pass renders EVERY caster into the sun map regardless of whether the sun actually lights
@@ -3311,6 +3338,7 @@ static qboolean fs_sunpass;			/*Phase-0: true ONLY while the fake-SUN depth pass
 static qbyte *sh_suncaster;			/*the fitted sun map (Sh_GenerateSunMap): which visedicts are in it...*/
 static int sh_maxsuncasters;
 static qboolean sh_suncasting;		/*...while it is drawn, those and no others*/
+static qboolean fs_sunsealed;		/*Patch 3037: this sun pass admits no caster (Sh_SunSealed)*/
 static qboolean fs_propshadowpass;	/*Patch 120: true while the PROPSHADOW atlas renders (as opposed to the r_shadows_slots direction atlas).  The two paths disagree about what fs_entbucket means for the sun cell -- see Sh_FakeShadowFilter.*/
 static vec3_t  fs_sundir;			/*Phase-0: direction TOWARD the sun, for the caster sun-visibility gate*/
 //FTESurf Patch 2230: GoldSrc and Quake never shadowed a map's props; on cyberwave its 250 studio props cost 100-150 ms a
@@ -3376,6 +3404,8 @@ static void Sh_BucketIdToDir(int id, vec3_t out)
 int Sh_FakeShadowFilter(int visedictindex)
 {
 	int base;
+	if (fs_sunpass && fs_sunsealed)
+		return 0;	//FTESurf Patch 3037
 	if (sh_suncasting)
 		return (unsigned)visedictindex < (unsigned)sh_maxsuncasters && sh_suncaster[visedictindex];
 	if (fs_sunpass && (unsigned)visedictindex < (unsigned)cl_numvisedicts && Sh_CasterDropped(&cl_visedicts[visedictindex]))
@@ -3940,6 +3970,22 @@ qboolean Sh_LiveSunCascades(void)
 		r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0 &&
 		r_shadows_sunlm.vec4[0] + r_shadows_sunlm.vec4[1] + r_shadows_sunlm.vec4[2] > 0;
 }
+//FTESurf Patch 2928: will Sh_LiveSunCascades say yes once the map is in play? For what is prepared behind the loading card: the
+//plugin has the map's sun by then, the game's r_shadows_sunfloor and Vulkan's first sun pass come later.
+qboolean Sh_LiveSunPredicted(void)
+{
+	extern cvar_t r_shadows, r_shadows_sunlm, r_shadows_propselfshadow;
+	qboolean asked = Sh_ShadowMapsAsked(r_shadows.value) && r_shadows_cascades.ival > 1 && r_shadows_slots.ival <= 1;
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+	{
+		extern qboolean VKBE_LiveSunPredicted(void);
+		asked = VKBE_LiveSunPredicted();
+	}
+#endif
+	return asked && r_shadows_propselfshadow.ival &&
+		r_shadows_sunlm.vec4[0] + r_shadows_sunlm.vec4[1] + r_shadows_sunlm.vec4[2] > 0;
+}
 qboolean Sh_LiveSunExpected(void)
 {
 	return r_shadows_livefold.ival && Sh_LiveSunCascades();
@@ -4050,7 +4096,7 @@ static qboolean Sh_SunWorldMesh(void)
 	sh_sunworldnumsurfaces = wm->numsurfaces;
 
 	// A skyname or an env_cascade_light can survive a port with no sky faces. Do not let
-	// sealed world geometry cast sun shadows over baked local lights. Model casters still run.
+	// sealed world geometry cast sun shadows over baked local lights. Models: Sh_SunSealed.
 	for (i = 0; i < wm->numsurfaces; i++)
 		if (wm->surfaces[i].flags & (SURF_DRAWSKY | SURF_DRAWSKYBOX))
 			break;
@@ -6445,6 +6491,7 @@ void Sh_GenerateFakeShadows(void)	//generates shadowmaps and selects the dlight,
 	//the same filter later.  fs_sundir points TOWARD the sun (dominant-light dirs are toward-light too, so
 	//the dot in the gate compares like with like).  Reset before every exit so it never leaks.
 	fs_sunpass = true;
+	fs_sunsealed = Sh_SunSealed();	//FTESurf Patch 3037
 	VectorNegate(l->axis[0], fs_sundir);
 
 	//FTESurf Patch 1760: Source surfaces (plugins/hl2 vmt/*.glsl) read only the single sun map (l_cubematrix), so on

@@ -51,6 +51,6 @@ def main():
  a.work_dir.mkdir(parents=True,exist_ok=True)
  with tempfile.TemporaryDirectory(prefix='model-state-',dir=a.work_dir) as d:
   c=Path(d)/'check.c';exe=Path(d)/'check.exe';c.write_text(code)
-  cmd=[a.cc,'-std=gnu99','-Wall','-Wextra','-Werror','-Wno-sign-compare','-I'+str(ROOT/'engine/client'),'-I'+str(ROOT/'engine/common'),str(c),'-lm','-o',str(exe)]
+  cmd=[a.cc,'-std=gnu99','-DMULTITHREAD','-Wall','-Wextra','-Werror','-Wno-sign-compare','-I'+str(ROOT/'engine/client'),'-I'+str(ROOT/'engine/common'),str(c),'-lm','-o',str(exe)]
   print(cmd,flush=True);subprocess.run(cmd,check=True,timeout=30);subprocess.run([str(exe)],check=True,timeout=10)
 if __name__=='__main__':main()

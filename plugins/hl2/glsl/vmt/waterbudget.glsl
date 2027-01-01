@@ -11,8 +11,8 @@
 // Capture-free approximation: no scene/depth samplers, no screen-space warp.
 // FTESurf Patch 879: CHEAPOPAQUE ($forcecheap) moves as Source's cheap water does: P867's AnimatedTexture
 // frames in vmt/waterbudgetanim (this file under GLSL 130, built by the Makefile; a frame array that did not
-// load falls back to the normal map) and $scroll1/$scroll2, but no $bumptransform scroll --
-// watercheap_vs20.fxc:63-66 has it commented out; only the expensive path sets it (water.cpp:304).
+// load falls back to the normal map) and $scroll1/$scroll2, but no $bumptransform scroll: only the
+// expensive water moves by that.
 #ifdef CHEAPANIM
 #define CHEAPBUMP(uv) (bumplayers > 0 ? texture2D(s_bumpanim, vec3(uv, bumplayer)) : texture2D(s_normalmap, uv))
 #else
@@ -63,6 +63,55 @@ void main ()
 
 #ifdef FRAGMENT_SHADER
 #include "sys/fog.h"
+//surf text begin: surf_water_mirror surf_ripple_places
+#ifndef GOT_SURF_WATER_F0
+#define GOT_SURF_WATER_F0
+// Water: share of light mirrored when looking straight down,
+// ((1.33 - 1) / (1.33 + 1)) squared.
+const float SURF_WATER_F0 = 0.02006;
+#endif
+#ifndef GOT_surf_water_mirror
+#define GOT_surf_water_mirror
+float surf_water_mirror(vec3 to_surface, vec3 n)
+{
+    // abs: the normal may point to either side.
+    float x = 1.0 - min(abs(dot(to_surface, n)), 1.0);
+    float x2 = x * x;
+    return SURF_WATER_F0 + (1.0 - SURF_WATER_F0) * x2 * x2 * x;
+}
+#endif
+#ifndef GOT_surfw_broad_turn
+#define GOT_surfw_broad_turn
+// Extra ripple layers: turn and size in one pair (size * cos, size * sin).
+// Broad waves are 3.2 times as long as those at uv, turned by -28 degrees.
+const vec2 surfw_broad_turn = vec2(0.2739, -0.1433);
+#endif
+#ifndef GOT_surfw_middle_turn
+#define GOT_surfw_middle_turn
+// Middle waves are 1.7 times as long, turned by 36 degrees.
+const vec2 surfw_middle_turn = vec2(0.4706, 0.3397);
+#endif
+#ifndef GOT_surfw_turn
+#define GOT_surfw_turn
+// Turns and sizes p in one go.
+vec2 surfw_turn(vec2 p, vec2 t)
+{
+    return vec2(t.x * p.x - t.y * p.y, t.y * p.x + t.x * p.y);
+}
+#endif
+#ifndef GOT_surf_ripple_places
+#define GOT_surf_ripple_places
+void surf_ripple_places(vec2 uv, vec2 move1, vec2 move2, out vec2 broad, out vec2 middle)
+{
+    // The grids of the three layers lie about 30 degrees apart, and the
+    // sizes are chosen so that they do not meet again nearby.
+    // The movement comes after the turn: a move by 1 is a whole picture.
+    // A layer that has moved forward is read further back, hence the minus.
+    broad = surfw_turn(uv, surfw_broad_turn) - move1;
+    middle = surfw_turn(uv, surfw_middle_turn) - move2;
+}
+#endif
+//surf text end
 void main ()
 {
 	vec3 normal = normalize(geometricnormal);
@@ -74,9 +123,10 @@ void main ()
 #endif
 	vec3 n = CHEAPBUMP(ntc).xyz * 2.0 - 1.0;
 #ifdef MULTITEXTURE
-	vec2 tc1 = vec2(ntc.x + ntc.y, ntc.y - ntc.x) * 0.1;
-	vec3 n1 = CHEAPBUMP(tc1 + e_time * vec2(SCROLL1)).xyz * 2.0 - 1.0;
-	vec3 n2 = CHEAPBUMP(ntc.yx * 0.45 + e_time * vec2(SCROLL2)).xyz * 2.0 - 1.0;
+	vec2 broad, middle;	//P3044, sys/surf_water.h; the material's scroll moves the place that is read
+	surf_ripple_places(ntc, -e_time * vec2(SCROLL1), -e_time * vec2(SCROLL2), broad, middle);
+	vec3 n1 = CHEAPBUMP(broad).xyz * 2.0 - 1.0;
+	vec3 n2 = CHEAPBUMP(middle).xyz * 2.0 - 1.0;
 	n = (n + n1 + n2) / 3.0;
 #endif
 	normal = normalize(tangenttoworld * normalize(n));
@@ -91,14 +141,13 @@ void main ()
 	if (dot(normal, viewdir) < 0.0)
 		normal = -normal;
 #ifdef CHEAPOPAQUE
-	//$forcecheap: watercheap_ps20b with BLEND 0 -- opaque, fog colour to the cubemap by (1-n.e)^5
-	//(its FRESNEL combo), no refraction.
+	//$forcecheap: opaque, from the fog colour to the cubemap by the angle, no refraction.
 	vec3 cheap = vec3(FOGTINT);
 #ifdef REFLECTCUBEMASK
 #ifdef NOFRESNEL
-	float f = float(REFLECTBLEND);	//$nofresnel: the FRESNEL combo off mixes by $reflectblendfactor
+	float f = float(REFLECTBLEND);	//$nofresnel: by $reflectblendfactor instead
 #else
-	float f = pow(1.0 - clamp(dot(normal, viewdir), 0.0, 1.0), 5.0);
+	float f = surf_water_mirror(-viewdir, normal);	//P3044, sys/surf_surfaces.h
 #endif
 	cheap = mix(cheap, envLight * vec3(TINT_REFL), f);
 #endif

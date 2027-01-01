@@ -13,7 +13,7 @@ static void PMAg_Hull(void)
 	pmove.capsule = false;
 }
 
-// CS 1.6 eyes sit 17 above the centre (VEC_VIEW), HL/AG's 28; both duck to 12.
+// CS 1.6 eyes sit 17 above the centre, HL/AG's 28; both duck to 12.
 // Patch 1665/1687: the server publishes the eye as pm_viewheight (the mode's, or sv_goldsrcview's, sv_phys.c); anything
 // outside 12..28 (a bare harness's 0, Source's 64) is not an AG eye and the profile's own applies.
 static float PMAg_OwnStandView(void) { return movevars.profilekind == PMPROFILE_CS16 ? 17 : 28; }
@@ -30,20 +30,12 @@ static float PMAg_WaterEye(void)
 	if (shown == own || pmove.ducked) return pmove.viewheight;
 	return own - (own + 6) * (shown - pmove.viewheight) / (shown + 6);
 }
-static float PMAg_DuckingView(float fraction) { return PMAg_StandView() - (PMAg_StandView() + 6) * fraction; }
+static float PMAg_Eye(void);	//pm_ag_body.h
 
 static void PMAg_Posture(void)
 {
-	float fraction;
 	PMAg_Hull();
-	if (pmove.ducked) pmove.viewheight = 12;
-	else if (pmove.ducking)
-	{
-		fraction = bound(0, (1000 - pmove.ducktime) / 400, 1);
-		fraction = fraction * fraction * (3 - 2 * fraction);
-		pmove.viewheight = PMAg_DuckingView(fraction);
-	}
-	else pmove.viewheight = PMAg_StandView();
+	pmove.viewheight = PMAg_Eye();
 }
 
 static trace_t PMAg_Trace(vec3_t start, vec3_t end)
@@ -82,6 +74,7 @@ static void PMAg_Categorize(void)
 {
 	vec3_t down;
 	trace_t trace;
+	pmove.viewheight = PMAg_Eye();
 	PMAg_Water(); pmove.onground = false; pmove.groundent = -1;
 	if (pmove.velocity[2] > 180) return;
 	VectorCopy(pmove.origin, down); down[2] -= 2;
@@ -98,57 +91,6 @@ static qboolean PMAg_Clear(vec3_t origin)
 {
 	trace_t trace = PMAg_Trace(origin, origin);
 	return !trace.startsolid && !trace.allsolid;
-}
-
-static void PMAg_Stand(void)
-{
-	vec3_t candidate;
-	qboolean wasducked = pmove.ducked;
-	VectorCopy(pmove.origin, candidate);
-	if (pmove.onground) candidate[2] += 18;
-	if (!PMAg_Clear(candidate)) return;
-	pmove.ducked = false; PMAg_Hull();
-	if (!PMAg_Clear(candidate)) { pmove.ducked = wasducked; PMAg_Hull(); return; }
-	VectorCopy(candidate, pmove.origin);
-	pmove.ducking = false; pmove.ducktime = 0; pmove.viewheight = PMAg_StandView();
-	PMAg_Categorize();
-}
-
-static void PMAg_Duck(void)
-{
-	qboolean held = (pmove.cmd.buttons & BUTTON_DUCK) != 0;
-	qboolean previous = (pmove.oldbuttons & BUTTON_DUCK) != 0;
-	float fraction;
-	int lift;
-	vec3_t shifted;
-
-	if (pmove.pm_type == PM_DEAD) { if (pmove.ducked) PMAg_Stand(); return; }
-	if (!held) { if (pmove.ducked || pmove.ducking) PMAg_Stand(); return; }
-	if (!previous && !pmove.ducked) { pmove.ducktime = 1000; pmove.ducking = true; }
-	if (!pmove.ducking) return;
-	if (pmove.ducktime <= 600 || !pmove.onground)
-	{
-		pmove.ducked = true; pmove.ducking = false; pmove.viewheight = 12;
-		if (pmove.onground) pmove.origin[2] -= 18;
-		PMAg_Hull();
-		if (pmove.onground)
-		{
-			VectorCopy(pmove.origin, shifted);
-			for (lift = 0; lift <= 36; lift++)
-			{
-				pmove.origin[2] = shifted[2] + lift;
-				if (PMAg_Clear(pmove.origin)) break;
-			}
-			if (lift > 36) VectorCopy(shifted, pmove.origin);
-			PMAg_Categorize();
-		}
-	}
-	else
-	{
-		fraction = (1000 - pmove.ducktime) / 400;
-		fraction = fraction * fraction * (3 - 2 * fraction);
-		pmove.viewheight = PMAg_DuckingView(fraction);
-	}
 }
 
 static void PMAg_Clip(const vec3_t velocity, const vec3_t normal, vec3_t out)
@@ -255,25 +197,6 @@ static float PMAg_Wish(vec3_t direction, qboolean swimming, float forwardmove, f
 	return swimming ? speed * 0.8f : speed;
 }
 
-static void PMAg_CheckWaterJump(void)
-{
-	vec3_t forward, start, end, horizontal;
-	trace_t lower, upper;
-	if (pmove.waterlevel != 2 || pmove.waterjumpremaining || pmove.velocity[2] < -180) return;
-	AngleVectors(pmove.angles, forward, NULL, NULL); forward[2] = 0; VectorNormalize(forward);
-	VectorCopy(pmove.velocity, horizontal); horizontal[2] = 0;
-	if (DotProduct(horizontal, forward) < 0) return;
-	VectorCopy(pmove.origin, start); start[2] += 8; VectorMA(start, 24, forward, end);
-	lower = PMAg_PointTrace(start, end);
-	if (lower.fraction == 1 || fabsf(lower.plane.normal[2]) >= 0.1f) return;
-	start[2] = pmove.origin[2] + pmove.player_maxs[2]; VectorMA(start, 24, forward, end);
-	upper = PMAg_PointTrace(start, end);
-	if (upper.startsolid || upper.allsolid || upper.fraction != 1) return;
-	pmove.waterjumpremaining = pmove.waterjumptime = 2; pmove.agwaterjump = true;
-	pmove.waterjumpdir[0] = -50 * lower.plane.normal[0]; pmove.waterjumpdir[1] = -50 * lower.plane.normal[1];
-	pmove.velocity[2] = 225; pmove.jump_held = true;
-}
-
 static void PMAg_Swim(float forwardmove, float sidemove, float upmove)
 {
 	vec3_t direction, destination, above;
@@ -301,76 +224,29 @@ static void PMAg_Swim(float forwardmove, float sidemove, float upmove)
 	VectorSubtract(pmove.velocity, pmove.basevelocity, pmove.velocity);
 }
 
-/* Ladder membership comes from intersected ladder contents, never a plain wall. */
-static qboolean PMAg_Ladder(void)
-{
-	vec3_t forward, right, up, normal, side, climb, intent, end, below;
-	trace_t contact;
-	float speed, into;
-	qboolean floor;
-	if (!(pmove.onladder || ((PM_PointContents(pmove.origin)|PM_ExtraBoxContents(pmove.origin)) & FTECONTENTS_LADDER)) || pmove.pm_type != PM_NORMAL) { pmove.srcladder = false; return false; }
-	AngleVectors(pmove.angles, forward, right, up);
-	VectorMA(pmove.origin, 24, forward, end);
-	contact = PM_PlayerTrace(pmove.origin, end, MASK_PLAYERSOLID|FTECONTENTS_LADDER);
-	if (contact.fraction == 1 || fabsf(contact.plane.normal[2]) >= 0.999f)
-	{	/* Patch 1655: on a Half-Life BSP a ladder is a brush entity, often with no wall behind it. Its own
-		 * face is the plane then; inside it the last plane is kept. Other worlds return here as before. */
-		int found;
-		if (!pmove.physents[0].model || pmove.physents[0].model->fromgame != fg_halflife) return false;
-		found = PM_LadderEntPlane(pmove.origin, normal);
-		if (found == 2 && pmove.srcladder) VectorCopy(pmove.srcladdernormal, normal);
-		else if (found != 1) return false;
-		if (fabsf(normal[2]) >= 0.999f) return false;
-	}
-	else VectorCopy(contact.plane.normal, normal);
-	pmove.srcladder = true; VectorCopy(normal, pmove.srcladdernormal);
-	if (pmove.cmd.buttons & BUTTON_JUMP) { VectorScale(normal, 270, pmove.velocity); pmove.srcladder = pmove.onladder = false; pmove.onground = false; pmove.jump_held = true; PMAg_Slide(); return true; }
-	speed = min(200, movevars.maxspeed); VectorClear(intent);
-	if (pmove.cmd.forwardmove > 0) VectorMA(intent, speed, forward, intent);
-	if (pmove.cmd.forwardmove < 0) VectorMA(intent, -speed, forward, intent);
-	if (pmove.cmd.sidemove < 0) VectorMA(intent, -speed, right, intent);
-	if (pmove.cmd.sidemove > 0) VectorMA(intent, speed, right, intent);
-	VectorSet(up, 0, 0, 1); CrossProduct(up, normal, side); VectorNormalize(side); CrossProduct(normal, side, climb);
-	into = DotProduct(intent, normal);
-	VectorMA(intent, -into, normal, pmove.velocity);
-	VectorMA(pmove.velocity, -into, climb, pmove.velocity);
-	VectorCopy(pmove.origin, below); below[2] += pmove.player_mins[2] - 1;
-	floor = (PM_PointContents(below) & FTECONTENTS_SOLID) != 0;
-	if (floor && into > 0) VectorMA(pmove.velocity, 200, normal, pmove.velocity);
-	pmove.onground = false; PMAg_Slide(); return true;
-}
+/* Posture, ladders and getting out of the water: written anew from a description of what a player notices (Patch 3056). */
+#include "pm_ag_body.h"
 
 static void PMAg_Tick(void)
 {
 	vec3_t direction, current, originalbase;
-	float wishspeed, factor, forwardmove, sidemove, upmove;
+	float wishspeed, forwardmove, sidemove, upmove;
 	unsigned int contents;
 	int axis;
-	qboolean waswaterjump;
+	qboolean waiting;
 	usercmd_t command = pmove.cmd;
 	/* GoldSrc v1 has no Source surface-material friction state. A fresh
 	 * client carries zeroed Source storage, which must not disable acceleration. */
 	pmove.surfacefriction = 1;
 	VectorSet(pmove.gravitydir, 0, 0, -1); PMAg_Posture();
-	pmove.ducktime = max(0, pmove.ducktime - pmove.cmd.msec);
-	if (movevars.profilekind == PMPROFILE_CS16) pmove.stamina = max(0, pmove.stamina - pmove.cmd.msec);
-	factor = pmove.ducked ? 0.333f : 1;
-	if (movevars.profilekind == PMPROFILE_CS16 && pmove.pm_type != PM_DEAD &&
-		((pmove.cmd.buttons & BUTTON_DUCK) || pmove.ducking))
-		factor = 0.333f;	// CS 1.6 PM_Duck crops from the first ducking tick, not once fully ducked
+	if (movevars.profilekind == PMPROFILE_CS16) PMAg_TiredRest(&pmove);
 	forwardmove = command.forwardmove; sidemove = command.sidemove; upmove = command.upmove;
-	if (factor < 1 && pmove.pm_type != PM_SPECTATOR && pmove.pm_type != PM_OLD_SPECTATOR && movevars.maxspeed > 0)
-	{	// GoldSrc PM_CheckParamters clamps to maxspeed BEFORE the duck crop (Patch 1589). Horizontal only:
-		// this client adds upmove 200 while jump is held, which a GoldSrc client never sends. Uncropped
-		// moves skip it; PMAg_Wish's own clamp leaves their direction and result unchanged.
-		float spd = sqrtf(forwardmove * forwardmove + sidemove * sidemove);
-		if (spd > movevars.maxspeed)
-		{
-			forwardmove *= movevars.maxspeed / spd; sidemove *= movevars.maxspeed / spd;
-		}
-	}
-	forwardmove *= factor; sidemove *= factor; upmove *= factor;
-	PMAg_Categorize(); PMAg_Duck();
+	PMAg_CrouchPace(&forwardmove, &sidemove, &upmove);
+	PMAg_Categorize();
+	// Without room to get up the eye sinks a tick later than with the key held. It decides about water over the head, so it stays.
+	waiting = pmove.ducking && (!(command.buttons & BUTTON_DUCK) || pmove.pm_type == PM_DEAD);
+	if (!waiting) pmove.ducktime = max(0, pmove.ducktime - pmove.cmd.msec);
+	PMAg_Crouch(); pmove.viewheight = PMAg_Eye();
 	VectorCopy(pmove.basevelocity, originalbase); VectorClear(current);
 	contents = pmove.watertype;
 	if (contents & Q2CONTENTS_CURRENT_0) current[0] += 1;
@@ -382,7 +258,7 @@ static void PMAg_Tick(void)
 	VectorMA(pmove.basevelocity, 50 * pmove.waterlevel, current, pmove.basevelocity);
 	pmove.waterjumptime = pmove.waterjumpremaining;
 	if (pmove.pm_type == PM_SPECTATOR || pmove.pm_type == PM_OLD_SPECTATOR)
-	{	// Patch 1687: Source's noclip (PMSrc_NoClipMove), not the swim wish's 60 u/s sink and sv_maxspeed cap (250 under cs16)
+	{	// Patch 1687: the Source movement's noclip, not the swim wish's 60 u/s sink and sv_maxspeed cap (250 under cs16)
 		vec3_t forward, right, up;
 		AngleVectors(pmove.angles, forward, right, up);
 		for (axis = 0; axis < 3; axis++)
@@ -394,27 +270,18 @@ static void PMAg_Tick(void)
 			wishspeed *= 2;
 		PM_NoclipStep(direction, wishspeed, PMAg_Duration());
 	}
-	else if (pmove.pm_type != PM_NONE && pmove.pm_type != PM_FREEZE && !PMAg_Ladder())
+	else if (pmove.pm_type != PM_NONE && pmove.pm_type != PM_FREEZE && !PMAg_Climb())
 	{
-		waswaterjump = pmove.agwaterjump;
-		if (waswaterjump)
-		{
-			pmove.waterjumpremaining -= PMAg_Duration();
-			if (pmove.waterjumpremaining < 0 || !pmove.waterlevel) { pmove.waterjumpremaining = 0; pmove.agwaterjump = false; }
-			pmove.velocity[0] = pmove.waterjumpdir[0]; pmove.velocity[1] = pmove.waterjumpdir[1]; PMAg_Slide();
+		if (PMAg_BankRise())
+		{	// it has moved them
 		}
-		else if (pmove.waterlevel >= 2) { PMAg_CheckWaterJump(); PMAg_Swim(forwardmove, sidemove, upmove); }
+		else if (pmove.waterlevel >= 2) { PMAg_BankBegin(); PMAg_Swim(forwardmove, sidemove, upmove); }
 		else
 		{
 			pmove.velocity[2] += pmove.basevelocity[2] * PMAg_Duration();
 			pmove.basevelocity[2] = originalbase[2] = 0;
 			PMAg_DryStart(&pmove, &movevars, pmove.surfacefriction, PMAg_Edge());
-			// CS 1.6 PM_WalkMove: every ground tick inside the fuser2 window scales horizontal speed.
-			if (movevars.profilekind == PMPROFILE_CS16 && pmove.onground && pmove.stamina > 0)
-			{
-				float ratio = PMAg_CS16StaminaRatio(&pmove);
-				pmove.velocity[0] *= ratio; pmove.velocity[1] *= ratio;
-			}
+			if (movevars.profilekind == PMPROFILE_CS16) PMAg_TiredGround(&pmove);
 			wishspeed = PMAg_Wish(direction, false, forwardmove, sidemove, upmove);
 			PMAg_Accelerate(&pmove, &movevars, direction, wishspeed, pmove.surfacefriction);
 			/* Vertical carrier is command-local and is never accumulated in state. */
@@ -432,6 +299,7 @@ static void PMAg_Tick(void)
 		if (movevars.maxvelocity > 0 && pmove.pm_type != PM_SPECTATOR && pmove.pm_type != PM_OLD_SPECTATOR)	// noclip: as Source's
 			pmove.velocity[axis] = bound(-movevars.maxvelocity, pmove.velocity[axis], movevars.maxvelocity);
 	}
+	if (waiting) pmove.ducktime = max(0, pmove.ducktime - pmove.cmd.msec);
 	pmove.waterjumptime = pmove.waterjumpremaining;
 	pmove.oldbuttons = command.buttons;
 	VectorCopy(originalbase, pmove.basevelocity); pmove.cmd = command;

@@ -21,6 +21,8 @@
 !!argb opaque=false
 #include "sys/defs.h"
 #include "sys/fog.h"
+#include "sys/surf_surfaces.h"
+#include "sys/surf_water.h"
 layout(location=0) varying vec2 tc;
 layout(location=1) varying vec4 clip;
 layout(location=2) varying vec3 incident;
@@ -82,13 +84,17 @@ void main()
 	vec3 colour;
 	if (arg_blur)
 	{
-		const float b = 1.0 / 512.0, h = 0.5 / 512.0;
-		// Only the scene copy is inverted relative to GL. Local taps
-		// address the same rows in material space on both backends.
-		float y = arg_localrefract ? 1.0 : -1.0;
-		colour = scene(uv + vec2(-h, -h*y)) * (4.0 / 9.0)
-		       + (scene(uv + vec2(b, -h*y)) + scene(uv + vec2(-h, b*y))) * (2.0 / 9.0)
-		       + scene(uv + vec2(b, b*y)) * (1.0 / 9.0);
+		// P3044: sys/surf_surfaces.h, surf_water.h. Local images repeat; the scene copy ends at this view's edge.
+		if (arg_localrefract)
+			colour = surf_screen_soft(s_refr, uv);
+		else if (captureRect.z > 0.0)
+		{
+			vec2 size = vec2(textureSize(s_refr, 0));
+			colour = surf_screen_soft_in(s_refr, (captureRect.xy + uv * captureRect.zw) / size,
+				vec4(captureRect.xy, captureRect.xy + captureRect.zw) / size.xyxy);
+		}
+		else
+			colour = surf_screen_soft_in(s_refr, uv, vec4(0.0, 0.0, 1.0, 1.0));
 	}
 	else
 		colour = scene(uv);
@@ -98,9 +104,9 @@ void main()
 	if (REFLECTCUBEMASK)
 	{
 		vec3 ray = (m_model * vec4(reflect(incident, normalize(tbn * tn)), 0.0)).xyz;
-		vec3 env = textureCube(s_reflectcube, ray).rgb * nrm.a * arg_envtint;
-		env = mix(env, env * env, arg_envcontrast);
-		colour += mix(vec3(dot(env, vec3(0.299, 0.587, 0.114))), env, arg_envsat);
+		vec3 env = textureCube(s_reflectcube, ray).rgb * nrm.a;
+		// $envmapsaturation may differ from channel to channel here.
+		colour += mix(surf_cube_colour(env, arg_envtint, arg_envcontrast, 0.0), surf_cube_colour(env, arg_envtint, arg_envcontrast, 1.0), arg_envsat);
 	}
 	if (!arg_nofog)
 		colour = arg_additive ? fog3additive(colour) : fog3(colour);

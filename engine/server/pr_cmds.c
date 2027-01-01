@@ -6822,7 +6822,7 @@ char *PF_infokey_Internal (int entnum, const char *key)
 		else if (!strncmp(key, "*pmpin", 6) || !strncmp(key, "*pmstate", 8))
 		{
 			/* FTESurf Patch 346: what the mover was handed on this client's last
-			   move (*pmpinN) and the pm_source state it carried out of it
+			   move (*pmpinN) and the movement's state it carried out of it
 			   (*pmstateN), as name=value %.9g text in <=240-char chunks; "" past
 			   the last chunk, and always "" before the engine has published
 			   (pmepoch 0).  Answered here so an unknown key can never fall

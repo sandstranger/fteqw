@@ -226,7 +226,7 @@ static unsigned int Held_ClosedTest(const held_record_t *context, const held_rec
 		seed[i] = SV_HeldRecordGet(initial,key,'F')->f;
 	}
 	CT_REQUIRE(SV_HeldPhysicalBegin(&preview,context,initial,sv.world.worldmodel));
-	PMSrc_SaveState(&source_state);
+	PMPlayer_Store(&source_state);
 	CT_REQUIRE(SV_PMStateText(&source_state,f->seed_state,sizeof(f->seed_state)) != 0);
 	Held_PhysicalWipe(&source_state,sizeof(source_state));
 	for (i = 0; i < 4; ++i)

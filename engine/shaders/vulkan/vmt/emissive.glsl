@@ -9,6 +9,7 @@
 !!arg2f emisuvscale=1 1
 #include "sys/defs.h"
 #include "sys/fog.h"
+#include "sys/surf_surfaces.h"
 layout(location=0) varying vec2 tex_c;
 layout(location=1) varying vec2 base_c;
 layout(location=2) varying vec3 lit_c;
@@ -24,10 +25,8 @@ void main()
 #ifdef FRAGMENT_SHADER
 void main()
 {
-	vec3 shape = texture2D(s_diffuse, tex_c).rgb;
-	// The flow map replaces the emissive lookup coordinates, not the shape UVs.
-	vec2 flow = texture2D(s_lower, tex_c).rg + arg_scroll * e_time;
-	vec3 glow = shape * texture2D(s_fullbright, flow).rgb * arg_tint * arg_strength;
+	// As GL: the material's scroll moves the place that is read, so the light drifts the other way.
+	vec3 glow = surf_sign_glow(s_diffuse, s_lower, s_fullbright, tex_c, -arg_scroll, e_time, arg_tint * arg_strength);
 	if (arg_opaquebase)
 		gl_FragColor = fog4(vec4(texture2D(s_upper, base_c).rgb * lit_c + glow, 1.0));
 	else

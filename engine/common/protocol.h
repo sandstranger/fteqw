@@ -149,14 +149,18 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 //The encoder ALSO saturates now, so a client or demo without this bit degrades to
 //a clamp at 4095.875 instead of inverting.
 #define PEXT2_BIGVELOCITY			0x00004000	//32-bit 1/8-unit velocity instead of 16-bit
+//FTESurf Patch 2970: the same 32 bits carry the velocity as an IEEE float. At 1/8 unit a prediction restarted from a
+//snapshot was up to 0.03 units off for as long as it lasted, and a fall that ended on a trigger's face fired it a command
+//early or late.
+#define PEXT2_EXACTVELOCITY			0x00008000
 //Hexen II's own effects, as uHexen2 sends and draws them: the server's list of starteffect/endeffect effects (in
 //svcfte_h2starteffect/svcfte_h2endeffect, uHexen2's svc_start_effect/svc_end_effect), updatesoundpos
 //(svcfte_h2soundpos), particleexplosion (svcfte_h2particleexplosion) and rain_go (svcfte_h2raineffect). The server
 //still sends its particle-script versions of the effects (custom temp entities) too, which such a client leaves be.
-//QW protocol only.
-#define PEXT2_H2EFFECTS				0x00008000
+//QW protocol only. (the last bit: upstream's own go up from the bottom, they took 0x8000 that this one had)
+#define PEXT2_H2EFFECTS				0x80000000
 #define PEXT2_SERVERADVERTISE		~0u
-#define PEXT2_CLIENTSUPPORT			(PEXT2_PRYDONCURSOR|PEXT2_VOICECHAT|PEXT2_SETANGLEDELTA|PEXT2_REPLACEMENTDELTAS|PEXT2_MAXPLAYERS|PEXT2_PREDINFO|PEXT2_NEWSIZEENCODING|PEXT2_INFOBLOBS|PEXT2_STUNAWARE|PEXT2_VRINPUTS|PEXT2_LERPTIME|PEXT2_BONECONTROLS|PEXT2_BODYGROUP|PEXT2_FRAMERATE|PEXT2_BIGVELOCITY|PEXT2_H2EFFECTS) //warn if we see bits not listed here.
+#define PEXT2_CLIENTSUPPORT			(PEXT2_PRYDONCURSOR|PEXT2_VOICECHAT|PEXT2_SETANGLEDELTA|PEXT2_REPLACEMENTDELTAS|PEXT2_MAXPLAYERS|PEXT2_PREDINFO|PEXT2_NEWSIZEENCODING|PEXT2_INFOBLOBS|PEXT2_STUNAWARE|PEXT2_VRINPUTS|PEXT2_LERPTIME|PEXT2_BONECONTROLS|PEXT2_BODYGROUP|PEXT2_FRAMERATE|PEXT2_BIGVELOCITY|PEXT2_EXACTVELOCITY|PEXT2_H2EFFECTS) //warn if we see bits not listed here.
 #define PEXT2_DEPRECATEDORNEW		(PEXT2_INFOBLOBS|PEXT2_VRINPUTS|PEXT2_LERPTIME) //extensions that are outdated
 #define PEXT2_MVDSUPPORT			(PEXT2_CLIENTSUPPORT&~PEXT2_DEPRECATED&~PEXT2_STUNAWARE)	//pext2 extensions to use when recording mvds.
 
@@ -733,7 +737,7 @@ enum {
 
 
 /*
-FTESurf: the engine/common/pm_source.c state that has to survive from one
+FTESurf: the Source movement's state (pm_player.c) that has to survive from one
 usercmd to the next AND be replayed bit-identically by the client's
 prediction, or client and server diverge.
 
@@ -755,7 +759,7 @@ typedef struct
 	qboolean	ducked;
 	float		msec_carry;		//fixed-tick remainder, seconds
 	int			oldbuttons;
-	float		stamina;		//milliseconds, CS:S jump/land speed penalty
+	float		stamina;		//milliseconds until the player is rested after a jump
 	float		rampoff;		//seconds since we last clipped a ramp plane.
 								//Carried because the arrival gate ("were you
 								//actually in the air first?") spans commands --
@@ -783,6 +787,8 @@ typedef struct
 	float		waterjumpremaining;	//P916: Source water-lip assist, seconds
 	vec2_t		waterjumpdir;		//wall-normal XY push, not recomputed from view
 	qboolean	agwaterjump;	//optional AG movement only; carried in prediction rings
+	int			movekeys;		//Patch 3045: PMKEYS_*, the new ahop only
+	float		movelegs;		//and its legs drawn up after a jump, milliseconds left
 } pmsourcestate_t;
 
 // player move types
@@ -1389,6 +1395,7 @@ typedef struct entity_state_s
 			//range changed -- so every consumer's *8 and *(1/8.0) is untouched.  The
 			//WIRE width is still 16 bits unless PEXT2_BIGVELOCITY was negotiated.
 			int velocity[3]; // 1/8th
+			vec3_t exactvelocity;	//FTESurf Patch 2970: velocity/8 when PEXT2_EXACTVELOCITY was not negotiated
 
 			unsigned short weaponframe;
 			unsigned char gravitydir[2];	//pitch/yaw, no roll
@@ -1432,13 +1439,13 @@ typedef struct entity_state_s
 	//animating entity.  Biased, the common case is 0 == 0 and the field costs
 	//nothing until something actually asks for a non-standard rate.
 	//
-	//Signed, because negative IS the point: HL's FindTransition returns
-	//*piDir = -1 for a node-graph link walked backwards (animation.cpp), and
-	//CTentacle turns that straight into pev->framerate = -1.
+	//Signed, because negative IS the point: the way from one pose to
+	//another can be the way back of a sequence, and HL's tentacle then
+	//plays it at rate -1.
 	//
 	//1/64 over a short gives -511..+513 at 0.016 steps.  Half-Life's own uses
-	//sit between -1.5 and 1.5 (tentacle.cpp, barney.cpp) and studiomdl clamps
-	//nothing, so the range is far wider than anything real and the step is well
+	//sit between -1.5 and 1.5 and a model file sets no limit
+	//of its own, so the range is far wider than anything real and the step is well
 	//below what a 10Hz animation can express.
 	short				animrate;
 #define ES_ANIMRATE_SCALE 64.0

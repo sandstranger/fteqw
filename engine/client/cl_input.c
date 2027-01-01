@@ -1175,6 +1175,9 @@ static void IN_UseUp (void) {KeyUp(&in_use);}
 //stands you up. Both commands still fold into bit 3, so +button4 is unaffected.
 static void IN_DuckDown (void) {KeyDown(&in_duck, NULL);}
 static void IN_DuckUp (void) {KeyUp(&in_duck);}
+static kbutton_t	in_walk;	//Patch 3045: +walk, only for a kind of play with a walk key (the new ahop)
+static void IN_WalkDown (void) {KeyDown(&in_walk, NULL);}
+static void IN_WalkUp (void) {KeyUp(&in_walk);}
 //FTESurf Patch 1646 review 2: +attack2 was `alias +attack2 +button3` (cl_main.c), which reaches KeyDown without the
 //key number for the reason +duck gives -- every honest press would count as a script. A real command on button 3.
 static void IN_Attack2Down (void) {KeyDown(&in_button[3], NULL);}
@@ -1216,7 +1219,7 @@ static void IN_JumpDown (void)
 	Reported twice as "+jump still moves the player up during noclip".  The
 	branch above is the whole reason: in noclip pmovetype is PM_SPECTATOR, so
 	`up` is true and the key presses in_up instead of in_jump.  in_up becomes a
-	positive upmove -- which PMSrc_NoClipMove was asked to ignore -- and
+	positive upmove -- which the movement's noclip was asked to ignore -- and
 	BUTTON_JUMP (GATHERBIT(in_jump, 1), cl_input.c:1282) is never set at all.
 	So Patch 156's `buttons & BUTTON_JUMP` could not fire, and neither could
 	SV_TeleportBypassed's `.button2` on the server: two halves of one feature,
@@ -1463,8 +1466,8 @@ cvar_t	cl_sidespeed = CVARF("cl_sidespeed","400", CVAR_ARCHIVE);
 
 cvar_t	cl_movespeedkey = CVAR("cl_movespeedkey","2.0");
 //FTESurf: +speed is normally a purely clientside scale on the move values, so
-//the server cannot tell it apart from "walked slower".  pm_source.c's noclip
-//wants to know, and there is no room left in the QuakeWorld usercmd's single
+//the server cannot tell it apart from "walked slower".  noclip of the
+//Source movement wants to know, and there is no room left in the QuakeWorld usercmd's single
 //BUTTON BYTE to add a bit unconditionally.  Bit 7 (+button8 / QC .button8) is
 //the last free one, so this is opt-in: default 0 means every other game on
 //this engine sees exactly the byte it saw before.
@@ -1566,7 +1569,7 @@ void CL_GatherButtons (usercmd_t *cmd, int pnum)
 	UNUSEDBUTTON(1);				//officially, qc's button1 field is unusable (although qw folds button3 over to it)
 	GATHERBIT(in_button[2],		1);	GATHERBIT(in_jump,			1);
 	GATHERBIT(in_button[3],		2);
-	GATHERBIT(in_button[4],		3);	GATHERBIT(in_duck,			3);	//FTESurf: bit 3 == pmove.h's BUTTON_DUCK, read by pm_source.c
+	GATHERBIT(in_button[4],		3);	GATHERBIT(in_duck,			3);	//FTESurf: bit 3 == pmove.h's BUTTON_DUCK
 	GATHERBIT(in_button[5],		4);
 	GATHERBIT(in_button[6],		5);
 	GATHERBIT(in_button[7],		6);
@@ -1577,6 +1580,8 @@ void CL_GatherButtons (usercmd_t *cmd, int pnum)
 		bits |= BUTTON_NOCLIP_SMOOTH;
 	if (in_speedbutton.ival)	//FTESurf: bit 7 == pmove.h's BUTTON_SPEED. Opt-in; see the cvar.
 		GATHERBIT(in_speed,		7);
+	if (PMMover_WalkKey())	//nobody else is sent it
+		GATHERBIT(in_walk,		6);
 
 	//more inconsistencies, as required for dpcompat.
 	GATHERBIT(in_use,			(cls.protocol==CP_QUAKEWORLD)?4:8);
@@ -2164,7 +2169,7 @@ trigger the send.  So the angular velocity the physics actually integrates is
 
 which is 1.0 only when the video frame grid happens to divide the command
 exactly.  At cl_yawspeed 120.6 the ideal is 1.8090 deg per tick; simulated
-against this file's own arithmetic plus pm_source's tick loop:
+against this file's own arithmetic plus the movement's tick loop:
 
 	 100 fps   -33.5% .. +33.6%
 	 120 fps   -44.7% .. +11.1%
@@ -3941,10 +3946,10 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 		==================================================================
 		FTESurf Patch 252: pace usercmds to a WHOLE number of physics ticks.
 
-		THE BUG.  PMSrc_PlayerMove (pm_source.c:2984) does
+		THE BUG.  PMPlayer_Command (pm_player.c) does
 
 			avail = msec_carry + cmd.msec;
-			while (avail + EPSILON >= tick) { PMSrc_Tick(); avail -= tick; }
+			while (avail + EPSILON >= tick) { one tick; avail -= tick; }
 			pmove.msec_carry = avail;
 
 		i.e. it runs WHOLE ticks and carries the remainder.  A usercmd
@@ -4559,6 +4564,8 @@ void CL_InitInput (void)
 	Cmd_AddCommand ("-use",			IN_UseUp);
 	Cmd_AddCommandD("+duck",		IN_DuckDown, "Crouch. Sets usercmd button bit 3, which pm_physicsmode 1 reads as Source's IN_DUCK.");
 	Cmd_AddCommand ("-duck",		IN_DuckUp);
+	Cmd_AddCommandD("+walk",		IN_WalkDown, "Walk slowly on ahop maps, as Momentum's walk key. Does nothing elsewhere.");
+	Cmd_AddCommand ("-walk",		IN_WalkUp);
 	Cmd_AddCommandD("+attack2",		IN_Attack2Down, "Secondary attack: usercmd button 3, as +button3.");	/*Patch 1646*/
 	Cmd_AddCommand ("-attack2",		IN_Attack2Up);
 	Cmd_AddCommand ("+jump",		IN_JumpDown);

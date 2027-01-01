@@ -28,6 +28,7 @@
 #include "sys/defs.h"
 #include "sys/source_cutout.h"
 #include "sys/fog.h"
+#include "sys/surf_surfaces.h"
 layout(location=0) varying vec3 incident;
 layout(location=1) varying vec3 normal;
 layout(location=2) varying vec2 tc;
@@ -52,7 +53,7 @@ void main()
 #endif
 	float alpha = arg_alpha;
 	float coverage = -1.0;
-	// Without #BASE the base is Source's TEXTURE_BLACK.
+	// Without #BASE the base is black.
 	vec4 base = vec4(0.0);
 	if (arg_base)
 	{
@@ -69,9 +70,9 @@ void main()
 		if (arg_envfrombase)
 			rgb *= 1.0 - base.a;
 	}
-	vec3 grey = vec3(dot(rgb, vec3(0.2126, 0.7152, 0.0722)));
-	rgb = mix(grey, rgb, arg_envsat);
-	rgb = mix(rgb, rgb * rgb, arg_envcontrast);
+	// Saturation, contrast, tint here, unlike the walls; saturation by channel (P3044).
+	rgb = mix(surf_cube_colour(rgb, vec3(1.0), 0.0, 0.0), rgb, arg_envsat);
+	rgb = surf_cube_colour(rgb, vec3(1.0), arg_envcontrast, 1.0);
 	// $color never scales the reflection; an additive $alpha is folded in here instead (mat_vmt.c #ADDALPHA).
 	rgb *= arg_envtint * e_colourident.rgb * arg_addalpha;
 	if (arg_base)

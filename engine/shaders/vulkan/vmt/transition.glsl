@@ -79,12 +79,7 @@ void main()
 	{
 		blend = vertex.a;
 		if (arg_blendmod)
-		{
-			vec2 shape = texture2D(s_lower, tc).rg;
-			float lo = clamp(shape.g-shape.r, 0.0, 1.0);
-			float hi = clamp(shape.g+shape.r, 0.0, 1.0);
-			blend = hi > lo ? smoothstep(lo, hi, blend) : step(lo, blend);
-		}
+			blend = surf_layer_edge(blend, texture2D(s_lower, tc).rg);	// P3044, sys/surf_layers.h
 		base = mix(base, SourceBaseSample(s_upper, tc), blend);
 	}
 	float coverage = arg_masklt ? SourceCutoutCoverage(base.a, arg_mask) : -1.0;
@@ -96,8 +91,8 @@ void main()
 #endif
 	{
 		bump = SourceBaseSample(s_normalmap, tc);
-		// P251: lerp the texels by the diffuse's (reshaped) blend before
-		// unpacking, as lightmappedgeneric_ps2_3_x.h:378-382.
+		// P251: the two pictures are blended as they are, by the diffuse's
+		// (reshaped) blend, before unpacking.
 		if (arg_bump2 && !arg_noblend)
 			bump = mix(bump, SourceBaseSample(s_specular, tc), blend);
 	}

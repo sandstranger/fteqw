@@ -1,4 +1,4 @@
-/* P1827. Included by sv_user.c. PMS1 is 58 ordered finite numbers. Saved native
+/* P1827. Included by sv_user.c. PMS1 is 58 ordered finite numbers, or 60 (Patch 3045). Saved native
  * state is untrusted input: APPLY is gameplay, never evidence of verification.
  * A verifier must independently reproduce the retained endpoint before using it. */
 #include "sv_pm_snapshot.h"
@@ -9,7 +9,7 @@ unsigned int SV_PMSnapshotPin(const float *pin)
 {
  unsigned int h = 2166136261u;
  int i, k;
- for (i = 0; i < SV_PMPIN_COUNT; ++i) {
+ for (i = 0; i < SV_PMPinNames(pin); ++i) {	/* Patch 3045: only what this number has, or every older save would be refused */
   unsigned int bits;
   memcpy(&bits, pin+i, sizeof(bits));
   for (k = 0; k < 4; ++k) { h ^= (bits >> (k*8)) & 255; h *= 16777619u; }
@@ -33,6 +33,7 @@ static void SV_PMSnapshotStateValues(sv_pm_snapshot_t *s)
  v[11]=p->srcladdernormal[0]; v[12]=p->srcladdernormal[1]; v[13]=p->srcladdernormal[2];
  v[14]=p->landticks; v[15]=p->portaloffset[0]; v[16]=p->portaloffset[1]; v[17]=p->portaloffset[2];
  v[18]=p->waterjumpremaining; v[19]=p->waterjumpdir[0]; v[20]=p->waterjumpdir[1]; v[21]=p->agwaterjump;
+ v[22]=p->movekeys; v[23]=p->movelegs;
 }
 
 static qboolean SV_PMSnapshotInteger(double value, double lo, double hi)
@@ -42,17 +43,18 @@ static qboolean SV_PMSnapshotInteger(double value, double lo, double hi)
 
 qboolean SV_PMSnapshotParse(const char *text, sv_pm_snapshot_t *s)
 {
- int i;
+ int i, count=SV_PMSNAPSHOT_VALUES;
  char *end;
  const char *p;
  double *v, *st;
  if (!text || strncmp(text,"PMS1 ",5)) return false;
  memset(s,0,sizeof(*s)); p=text+5; v=s->v;
- for (i=0; i<SV_PMSNAPSHOT_VALUES; ++i) {
+ for (i=0; i<count; ++i) {
   if (!*p || *p==' ' || *p=='\t' || *p=='\r' || *p=='\n') return false;
   v[i]=strtod(p,&end);
   if (end==p || !(v[i]>=-FLT_MAX && v[i]<=FLT_MAX)) return false;
-  if (i+1<SV_PMSNAPSHOT_VALUES) { if (*end!=' ') return false; p=end+1; }
+  if (i+1==SV_PMSNAPSHOT_VALUES && *end==' ') count+=SV_PMSNAPSHOT_KEYS;
+  if (i+1<count) { if (*end!=' ') return false; p=end+1; }
   else if (*end) return false;
  }
  if (v[PMS_MODEL]!=PHYSMODE_SOURCE && v[PMS_MODEL]!=PHYSMODE_AG) return false;
@@ -91,13 +93,16 @@ qboolean SV_PMSnapshotParse(const char *text, sv_pm_snapshot_t *s)
      !SV_PMSnapshotInteger((float)st[9],-2147483648.0,2147483647) ||
      !SV_PMSnapshotInteger(st[10],0,1) || !SV_PMSnapshotInteger(st[14],0,PMLIM_LANDMAX) ||
      !(st[18]>=0 && st[18]<=2) || fabs(st[19])>50 || fabs(st[20])>50 ||
-     !SV_PMSnapshotInteger(st[21],0,1) || (v[PMS_MODEL]==PHYSMODE_SOURCE && st[21])) return false;
+     !SV_PMSnapshotInteger(st[21],0,1) || (v[PMS_MODEL]==PHYSMODE_SOURCE && st[21]) ||
+     !SV_PMSnapshotInteger(st[22],0,PMKEYS_ALL) || !(st[23]>=0 && st[23]<=PMLEGS_MAX) ||
+     (count>SV_PMSNAPSHOT_VALUES && !st[22] && !st[23])) return false; /* one spelling for "none" */
  s->state.surfacefriction=st[0]; s->state.ducktime=st[1]; s->state.ducking=st[2]; s->state.ducked=st[3];
  s->state.msec_carry=st[4]; s->state.oldbuttons=st[5]; s->state.stamina=st[6]; s->state.rampoff=st[7];
  s->state.boardcount=st[8]; s->state.rampcontact=st[9]; s->state.srcladder=st[10];
  for(i=0;i<3;++i) { s->state.srcladdernormal[i]=st[11+i]; s->state.portaloffset[i]=st[15+i]; }
  s->state.landticks=st[14]; s->state.waterjumpremaining=st[18];
  s->state.waterjumpdir[0]=st[19]; s->state.waterjumpdir[1]=st[20]; s->state.agwaterjump=st[21];
+ s->state.movekeys=st[22]; s->state.movelegs=st[23];
  return true;
 }
 
@@ -105,10 +110,11 @@ qboolean SV_PMSnapshotText(const sv_pm_snapshot_t *snapshot, char *out, size_t s
 {
  sv_pm_snapshot_t s=*snapshot;
  size_t used=4;
- int i;
+ int i, count=SV_PMSNAPSHOT_VALUES;
  if (size<5) return false;
  memcpy(out,"PMS1",5); SV_PMSnapshotStateValues(&s);
- for(i=0;i<SV_PMSNAPSHOT_VALUES;++i) {
+ if (s.state.movekeys || s.state.movelegs) count+=SV_PMSNAPSHOT_KEYS;
+ for(i=0;i<count;++i) {
   if (!(s.v[i]>=-FLT_MAX && s.v[i]<=FLT_MAX) ||
       Q_snprintfz(out+used,size-used," %.17g",s.v[i])) { *out=0; return false; }
   used+=strlen(out+used);
@@ -188,7 +194,7 @@ qboolean SV_PMSnapshotStateEqual(const pmsourcestate_t *a, const pmsourcestate_t
  memset(&sa,0,sizeof(sa)); memset(&sb,0,sizeof(sb)); sa.state=*a; sb.state=*b;
  SV_PMSnapshotStateValues(&sa); SV_PMSnapshotStateValues(&sb);
  if(!(a->msec_carry>=0) || !(b->msec_carry>=0)) return false;
- for(i=PMS_STATE;i<SV_PMSNAPSHOT_VALUES;++i) {
+ for(i=PMS_STATE;i<SV_PMSNAPSHOT_VALUES+SV_PMSNAPSHOT_KEYS;++i) {
   /* The move duration is reconstructed from printed horizons. Its fractional
    * carry can differ by float arithmetic; use the existing session print floor,
    * not a new movement/speed allowance. All tick-integrated state stays exact. */
@@ -224,7 +230,7 @@ static qboolean SV_PMSnapshotCompatible(const sv_pm_snapshot_t *s)
  movevars_t mv=movevars;
  qboolean ok;
  SV_SetSourceMoveVars();
- ok=s->v[PMS_MODEL]==movevars.physicsmode && s->v[PMS_VERSION]==movevars.sourceversion &&
+ ok=s->v[PMS_MODEL]==movevars.physicsmode && PMSRC_PINPLAYS(s->v[PMS_VERSION])==movevars.sourceversion &&
     (float)s->v[PMS_TICK]==movevars.ticrate;
  movevars=mv;
  return ok;
@@ -298,6 +304,7 @@ qboolean SV_PMSnapshot(edict_t *e, const char *text, int operation, char *out, s
  PMS_PUBLISH("run_forceduck",0); PMS_PUBLISH("run_movetick",cl->movetickcount);
  PMS_PUBLISH("run_movecarry",cl->pmsrc.msec_carry); PMS_PUBLISH("run_movetickrate",s.v[PMS_TICK]);
  PMS_PUBLISH("run_boardcount",cl->pmsrc.boardcount);
+ PMS_PUBLISH("run_movekeys",PMMover_KeysToWire(cl->pmsrc.movekeys,cl->pmsrc.movelegs));
 #undef PMS_PUBLISH
  World_LinkEdict(&sv.world,(wedict_t*)e,false);
  Q_strncpyz(out,"1",size); return true;
@@ -335,6 +342,22 @@ unsigned int SV_PMSnapshotTest(unsigned int *checks)
  Q_snprintfz(bad,sizeof(bad),"%s 0",text); PS_CHECK(!SV_PMSnapshotParse(bad,&p));
  Q_snprintfz(bad,sizeof(bad),"%s\n",text); PS_CHECK(!SV_PMSnapshotParse(bad,&p));
  PS_CHECK(!SV_PMSnapshotParse("PMS1 nan",&p));
+ /* Patch 3045: the new ahop's two values follow only where there is something to say, and nothing else is added. */
+ PS_CHECK(p.state.movekeys==0 && p.state.movelegs==0);
+ Q_snprintfz(bad,sizeof(bad),"%s 0 0",text); PS_CHECK(!SV_PMSnapshotParse(bad,&p));
+ Q_snprintfz(bad,sizeof(bad),"%s 1024 0",text); PS_CHECK(!SV_PMSnapshotParse(bad,&p));
+ Q_snprintfz(bad,sizeof(bad),"%s 1.5 0",text); PS_CHECK(!SV_PMSnapshotParse(bad,&p));
+ Q_snprintfz(bad,sizeof(bad),"%s 1 -1",text); PS_CHECK(!SV_PMSnapshotParse(bad,&p));
+ Q_snprintfz(bad,sizeof(bad),"%s 1 2000",text); PS_CHECK(!SV_PMSnapshotParse(bad,&p));
+ Q_snprintfz(bad,sizeof(bad),"%s 1 10 0",text); PS_CHECK(!SV_PMSnapshotParse(bad,&p));
+ {
+  sv_pm_snapshot_t k=s;
+  k.state.movekeys=PMKEYS_BACK|PMKEYS_JUMPED|2<<PMKEYS_MEMORY; k.state.movelegs=494.999969f;
+  PS_CHECK(SV_PMSnapshotText(&k,bad,sizeof(bad)) && SV_PMSnapshotParse(bad,&p) && SV_PMSnapshotStateEqual(&k.state,&p.state) &&
+           p.state.movekeys==k.state.movekeys && p.state.movelegs==k.state.movelegs && !SV_PMSnapshotStateEqual(&s.state,&p.state));
+  k.state.movekeys=0;
+  PS_CHECK(SV_PMSnapshotText(&k,bad,sizeof(bad)) && SV_PMSnapshotParse(bad,&p) && p.state.movelegs==k.state.movelegs);
+ }
  for(i=0;i<SV_PMSNAPSHOT_VALUES;++i) {
   const char *q=text+5; int j;
   for(j=0;j<i;++j) { q=strchr(q,' '); if(q) ++q; }

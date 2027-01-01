@@ -141,7 +141,7 @@ qboolean PM_ApplyPreInput(playermove_t *move, const pmpreinput_t *input)
 void PM_Init (void)
 {
 	PM_InitBoxHull();
-	PMSrc_Init();	//FTESurf: registers pm_selftest
+	PMPlayer_Init();	//FTESurf: registers pm_selftest
 }
 
 #define	MIN_STEP_NORMAL	0.7		// roughly 45 degrees
@@ -155,7 +155,7 @@ void PM_Init (void)
 /*
 ** Add an entity to touch list, discarding duplicates
 */
-void PM_AddTouchedEnt (int num)	//FTESurf: was static; pm_source.c reuses it
+void PM_AddTouchedEnt (int num)	//FTESurf: was static; the Source movement reuses it
 {
 	if (pmove.numtouch == MAX_PHYSENTS)
 		return;
@@ -197,7 +197,63 @@ void PM_ClipVelocity (vec3_t in, vec3_t normal, vec3_t out, float overbounce)
 
 #include "pr_common.h"
 FTE_TLS int pm_portalqc;	//FTESurf Patch 1720: portal camera_transform QC runs, so cl_pred.c's memo never keeps a move that ran QC
-static qboolean PM_PortalTransform(world_t *w, physent_t *pe, vec3_t org, vec3_t move, vec3_t newang, vec3_t newvel, vec3_t neweye)
+/* Patch 3045: does this door of the map lead so near that the command about to start has to know what stands behind it? Then
+ * the box of what counts there. The server lists by it (sv_user.c) and the client leaves out by it (cl_pred.c), so both test
+ * the exit against the same things. Older movements never knew them, and their recordings were made that way. */
+qboolean PM_DoorExitBox(const physent_t *door, vec3_t mins, vec3_t maxs)
+{
+	const float half = max(door->portalhalf[0], door->portalhalf[1]);
+	int k;
+
+	if (movevars.physicsmode != PHYSMODE_SOURCE || !PMSRC_IS_NEW(movevars.sourceversion) || door->isportal != 1 || half <= 0)
+		return false;
+	for (k = 0; k < 3; k++)
+	{
+		if (fabsf(door->origin[k] - pmove.origin[k]) > half + 256)
+			return false;
+		mins[k] = door->portaltransform[0][k] - half - 256;
+		maxs[k] = door->portaltransform[0][k] + half + 256;
+	}
+	return true;
+}
+
+/* Patch 3045: no room behind a map's door, a brush reaches into the opening for example. The player is then moved in the plane
+ * of the opening, the middle of his box straight towards the middle of the opening, only until the box fits. org is the plain
+ * place behind the door, centre the middle of the box in the player. False, and org as it was: not even the middle has room. */
+qboolean PM_DoorExitRoom(const physent_t *door, vec3_t org, const vec3_t centre)
+{
+	const float *const middle = door->portaltransform[0], *const out = door->portaltransform[1];
+	const float ahead = 1/16.0f;	/* the sweep runs this far in front of the opening, or the door there would stop it */
+	vec3_t off, fits, from, to, at;
+	trace_t tr;
+	int i;
+
+	for (i = 0; i < 3; i++)
+		off[i] = org[i] + centre[i] - middle[i];
+	VectorMA(off, -DotProduct(off, out), out, off);
+	VectorSubtract(org, off, fits);
+	if (!PM_TestPlayerPosition(fits, true))
+		return false;
+	VectorMA(fits, ahead, out, from);
+	VectorMA(org, ahead, out, to);
+	tr = PM_PlayerTrace(from, to, MASK_PLAYERSOLID);
+	if (tr.startsolid || tr.allsolid)
+		return false;
+	VectorMA(tr.endpos, -ahead, out, at);
+	for (i = 0; i <= 8; i++)
+	{	/* a slanted face may still reach the box without that little bit in front: then further, at the latest to the middle */
+		VectorInterpolate(at, i / 8.0f, fits, to);
+		if (PM_TestPlayerPosition(to, true))
+		{
+			VectorCopy(to, org);
+			return true;
+		}
+	}
+	return false;
+}
+
+/* tight, if somebody asks: how far PM_DoorExitRoom had to move the player at the opening itself, zero with room. */
+static qboolean PM_PortalTransform(world_t *w, physent_t *pe, vec3_t org, vec3_t move, vec3_t newang, vec3_t newvel, vec3_t neweye, vec3_t tight)
 {
 	vec3_t rounded, centre = {0,0,0}, eye = {0,0,0};
 	qboolean linked = movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 4 && pe->portalhalf[0] > 0;
@@ -213,6 +269,8 @@ static qboolean PM_PortalTransform(world_t *w, physent_t *pe, vec3_t org, vec3_t
 	int tmp;
 	float f;
 
+	if (tight)
+		VectorClear(tight);
 	*w->g.self = EDICT_TO_PROG(w->progs, portal);
 	// Linked doors rotate the hull centre, not Source's feet origin.
 	if (linked)
@@ -281,6 +339,14 @@ static qboolean PM_PortalTransform(world_t *w, physent_t *pe, vec3_t org, vec3_t
 			okay = PM_TestPlayerPosition(rounded, true);
 		}
 	}
+	if (!okay && linked && pe->isportal != PM_PORTAL_CONTACT && PMSRC_IS_NEW(movevars.sourceversion))
+	{
+		vec3_t plain;
+		VectorCopy(rounded, plain);
+		okay = PM_DoorExitRoom(pe, rounded, centre);
+		if (okay && tight)
+			VectorSubtract(rounded, plain, tight);
+	}
 	if (okay)
 	{
 		VectorCopy(rounded, org);
@@ -325,7 +391,7 @@ qboolean PM_ContactPortalOpen(physent_t *pe)
 	qboolean known = pmove.safeorigin_known, open;
 	VectorCopy(pmove.safeorigin, safe);
 	VectorCopy(pmove.origin, org);
-	open = PM_PortalTransform(pmove.world, pe, org, move, ang, vel, eye) && PM_TestPlayerPosition(org, false);
+	open = PM_PortalTransform(pmove.world, pe, org, move, ang, vel, eye, NULL) && PM_TestPlayerPosition(org, false);
 	VectorCopy(safe, pmove.safeorigin);
 	pmove.safeorigin_known = known;
 	return open;
@@ -488,7 +554,7 @@ static qboolean PM_FitTurn(const physent_t *p, vec3_t from, vec3_t start)
 	return true;
 }
 
-/*FTESurf Patch 203: no longer static -- pm_source.c's PMSrc_TryPlayerMove calls it
+/*FTESurf Patch 203: no longer static -- the Source movement calls it
   too now.  Declared in pmove.h.*/
 trace_t	PM_PlayerTracePortals(vec3_t start, vec3_t end, unsigned int solidmask, float *tookportal)
 {
@@ -559,7 +625,7 @@ trace_t	PM_PlayerTracePortals(vec3_t start, vec3_t end, unsigned int solidmask, 
 		{
 			vec3_t move;
 			vec3_t from;
-			vec3_t newang, neweye, newvel = {0,0,0}, safe;
+			vec3_t newang, neweye, newvel = {0,0,0}, safe, tight;
 			qboolean safeknown = pmove.safeorigin_known;
 			qboolean guardedexit = impact->isportal != PM_PORTAL_CONTACT && impact->portalhalf[0] > 0 &&
 				movevars.physicsmode == PHYSMODE_SOURCE && (movevars.sourceversion >= 21 ||
@@ -568,12 +634,26 @@ trace_t	PM_PlayerTracePortals(vec3_t start, vec3_t end, unsigned int solidmask, 
 			VectorCopy(pmove.safeorigin, safe);
 			VectorCopy((guided >= 0 ? guidedentry : trace.endpos), from);
 			VectorSubtract((turning ? turnend : end), trace.endpos, move);
-			if (PM_FitTurn(impact, from, start) && PM_PortalTransform(pmove.world, impact, from, move, newang, newvel, neweye))
+			if (PM_FitTurn(impact, from, start) && PM_PortalTransform(pmove.world, impact, from, move, newang, newvel, neweye, tight))
 			{
 				trace_t exit;
 				vec3_t exit_end;
 				int i, tmp;
 				VectorAdd(from, move, exit_end);
+				if (tight[0] || tight[1] || tight[2])
+				{	/* Patch 3045: he makes room for himself where the move ends, not at the opening. By then he has often
+					 * fallen a little, so it takes less. Only if nothing stands between the two places. */
+					vec3_t late, middle;
+					VectorSubtract(exit_end, tight, late);
+					VectorAdd(pmove.player_mins, pmove.player_maxs, middle);
+					VectorScale(middle, 0.5f, middle);
+					if (PM_DoorExitRoom(impact, late, middle))
+					{
+						exit = PM_PlayerTrace(from, late, MASK_PLAYERSOLID);
+						if (exit.fraction == 1 && !exit.startsolid && !exit.allsolid)
+							VectorCopy(late, exit_end);
+					}
+				}
 				if (impact->isportal != PM_PORTAL_CONTACT && !guardedexit)
 					VectorCopy(exit_end, end);
 
@@ -618,7 +698,7 @@ trace_t	PM_PlayerTracePortals(vec3_t start, vec3_t end, unsigned int solidmask, 
 
 				/* FTESurf Patch 203.  A refusal here is INVISIBLE from outside:
 				   the player is left standing against the portal, and because
-				   the bump made no progress PMSrc_TryPlayerMove then deletes
+				   the bump made no progress the movement then deletes
 				   their velocity -- so the symptom is "the doorway is a wall
 				   that eats your speed", with no clue as to which of the three
 				   gates said no.  It cost a full run and a hand derivation of
@@ -1901,7 +1981,7 @@ void PM_PlayerMove (float gamespeed)
 	pmove.numtouch = 0;
 
 	/*FTESurf Patch 325: zeroed HERE, above the PHYSMODE_SOURCE dispatch, and not
-	  in PMSrc_PlayerMove.  `pmove` is one global shared by eight call sites and
+	  in PMPlayer_Command.  `pmove` is one global shared by eight call sites and
 	  only the Source path ever writes ticksrun, so a QuakeWorld move -- or one of
 	  the builtins that drives this with no PMSrc bracketing at all -- would
 	  otherwise hand its caller the PREVIOUS mover's count as if it were its own.
@@ -1929,7 +2009,7 @@ void PM_PlayerMove (float gamespeed)
 	}
 	if (movevars.physicsmode == PHYSMODE_SOURCE)
 	{
-		PMSrc_PlayerMove (gamespeed);
+		PMPlayer_Command (gamespeed);
 		return;
 	}
 

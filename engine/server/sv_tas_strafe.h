@@ -20,7 +20,7 @@ static int SV_TASStrafeUnclipped(float vx, float vy, float vz, float accel,
 	if (!SV_TASStrafeFinite(vx) || !SV_TASStrafeFinite(vy) || !SV_TASStrafeFinite(vz) ||
 		!SV_TASStrafeFinite(accel) || !SV_TASStrafeFinite(limit) ||
 		!SV_TASStrafeFinite(serverlimit) || accel < 0) return 0;
-	if (limit <= 0) limit = 3500; /* PMSrc_CheckVelocity default */
+	if (limit <= 0) limit = 3500; /* the movement's own default */
 	if (serverlimit <= 0 || serverlimit != limit || fabs((double)vz) > limit) return 0;
 	bound = (double)accel * 1.0001 + 0.01;
 	return fabs((double)vx) + bound < limit && fabs((double)vy) + bound < limit;

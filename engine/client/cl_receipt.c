@@ -346,6 +346,11 @@ static void CL_Receipt_Sign_f(void)
 		Con_DPrintf("rec_sign: not connected\n");
 		return;
 	}
+	if (PM_TrialMap())
+	{	//Patch 3042: no signature, so no file of this run is ever taken for the upload queue (CL_Receipt_Pinned)
+		Con_DPrintf("rec_sign: this map tries out a movement (pm_mover_trial), its runs are not signed\n");
+		return;
+	}
 	if (!CL_Receipt_Key())
 	{
 		Con_DPrintf("rec_sign: no key\n");
@@ -1874,6 +1879,14 @@ static void CL_Receipt_ULArm_f(void)
 		Con_DPrintf("rec_ul_arm: %s is not evidence\n", name);
 		return;
 	}
+	if (PM_TrialMap())
+	{	//Patch 3042: nothing to offer; a staged journal goes as an arming that ends unsent does
+		char drop[MAX_QPATH];
+		Q_strncpyz(drop, name, sizeof(drop));
+		CL_Receipt_ArmDrop(drop);
+		Con_DPrintf("rec_ul_arm: this map tries out a movement (pm_mover_trial), nothing is sent\n");
+		return;
+	}
 	for (i = 0; i < RCPT_ULSLOTS; i++)
 	{
 		if (!*rcpt_ularm[i])
@@ -1958,6 +1971,13 @@ static void CL_Receipt_ULSend_f(void)
 	}
 	nonce = Cmd_Argv(1);
 	kind = Cmd_Argv(2);
+	if (PM_TrialMap())
+	{	//Patch 3042
+		CL_Receipt_Disarm();
+		if (strcmp(Cmd_Argv(0), "rec_ul_http"))
+			CL_Receipt_ULDecline();
+		return;
+	}
 	http = (!strcmp(Cmd_Argv(0), "rec_ul_http") && Cmd_Argc() == 5 && (!strcmp(kind, "hid") || !strcmp(kind, "view")));
 	if (!rcpt_upload.ival)
 	{

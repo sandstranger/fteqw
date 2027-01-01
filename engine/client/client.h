@@ -684,7 +684,7 @@ typedef struct {
 	//
 	//frametime is not simply elapsed*rate, because the rate can change while a
 	//sequence is still playing - HL's tentacle sweeps faster the more recently
-	//it heard something (tentacle.cpp) - and rescaling the whole elapsed time
+	//it heard something - and rescaling the whole elapsed time
 	//would teleport the pose.  So the clock is rebased on every rate change:
 	//animphase remembers the frametime reached at animphasetime, and playback
 	//continues from there at the new rate.  Continuous by construction.
@@ -778,6 +778,7 @@ struct playerview_s
 	vec3_t		simorg;
 	vec3_t		simvel;
 	int		simrampcontact;	// Source prediction: 1 ramp, -1 off ramp, 0 unavailable
+	float	simtopspeed;	// Patch 3045: PMMover_TopSpeed of the player's last tick, 0 where sv_maxspeed says all
 	vec3_t		simangles;
 	float		rollangle;
 	float		hdr_last;
@@ -811,7 +812,7 @@ struct playerview_s
 		vec3_t		gravitydir;
 		qboolean	jump_held;
 		int			jump_msec;		// hack for fixing bunny-hop flickering on non-ZQuake servers
-		pmsourcestate_t	pmsrc;		//FTESurf: pm_source.c duck/tick state
+		pmsourcestate_t	pmsrc;		//FTESurf: the Source movement's duck/tick state
 		vec3_t		velocity;		//FTESurf Patch 269c: the velocity this client
 									//PREDICTED for `sequence`.  Belongs in this
 									//struct by its own definition -- under

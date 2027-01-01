@@ -1,6 +1,6 @@
 !!cvardf r_glsl_turbscale_reflect=1	//simpler scaler
 !!cvardf r_glsl_turbscale_refract=1	//simpler scaler
-//FTESurf Patch 1019: refraction offset falls off past this many units; 0 = Source's constant (own line: a trailing comment lands in the default)
+//FTESurf Patch 1019: refraction offset falls off past this many units; 0 = constant (own line: a trailing comment lands in the default)
 !!cvarf hl2_waterrefractfalloff=512
 //FTESurf Patch 1729: the map's water_lod_control pair (#CHEAPLODMAP; the engine's cvars, 0/0 without one)
 !!cvarf r_cheapwaterstart=0
@@ -24,7 +24,7 @@
 //modifier: STRENGTH_REFL	(distortion strength - 0.1 = fairly gentle, 0.2 = big waves)
 //modifier: FRESNEL_EXP	(5=water)
 //modifier: TXSCALE1		(normal UV tiling, not animation speed)
-//modifier: MULTITEXTURE	(Source's extra rotated/scaled normal layers)
+//modifier: MULTITEXTURE	(two more ripple layers, long and middle waves)
 //modifier: SCROLL1/SCROLL2	(signed UV units per second)
 //modifier: RIPPLEMAP		(s_t3 contains a ripplemap
 //modifier: TINT_REFR		(some colour value)
@@ -96,13 +96,13 @@
 #ifndef BUMPSCROLL
 #define BUMPSCROLL 0.0,0.0
 #endif
-// Patch 990: $flowmap water (s_upper flow, s_lower noise), after Valve's Portal 2 flow (Vlachos,
-// SIGGRAPH 2010): two normal layers half an interval apart, each scrolled along the flow vector.
+// Patch 990: $flowmap water (s_upper flow, s_lower noise): two ripple layers half a life apart that take turns, each
+// carried along the flow (surf_stream_places, P3044, sys/surf_water.h; the method is Alex Vlachos's, SIGGRAPH 2010).
 // FLOWPARMS = worlduvscale, normaluvscale, uvscrolldistance, bumpstrength; FLOWTIME = timescale,
 // interval seconds, noise scale. Normal and noise follow world XY; the flowmap the face's UVs.
 
 // FTESurf Patch 867: Source's AnimatedTexture on $normalmap ($bumpframe at #ANIMBUMP
-// frames a second, whole frames, water.cpp:268) samples every layer from one frame.
+// frames a second, whole frames) samples every layer from one frame.
 // Only in vmt/wateranim (this file under !!ver 130, built by the Makefile), so every
 // other permutation keeps its version. A frame array that did not load (0 layers)
 // falls back to the shader's own normal map.
@@ -149,6 +149,156 @@ void main (void)
 
 #ifdef FRAGMENT_SHADER
 #include "sys/fog.h"
+//surf text begin: surf_water_murk surf_water_shore surf_water_mirror surf_ripple_places surf_stream_places surf_water_bend
+#ifndef GOT_SURF_SHORE_PART
+#define GOT_SURF_SHORE_PART
+// Water: the view bends fully once the ray is this part of murky long.
+const float SURF_SHORE_PART = 0.1;
+#endif
+#ifndef GOT_SURF_WATER_F0
+#define GOT_SURF_WATER_F0
+// Water: share of light mirrored when looking straight down,
+// ((1.33 - 1) / (1.33 + 1)) squared.
+const float SURF_WATER_F0 = 0.02006;
+#endif
+#ifndef GOT_SURF_HUGE
+#define GOT_SURF_HUGE
+const float SURF_HUGE = 1.0e9;   // longest distance
+#endif
+#ifndef GOT_SURF_TINY
+#define GOT_SURF_TINY
+const float SURF_TINY = 1.0e-6;  // smallest divisor
+#endif
+#ifndef GOT_surf_ramp
+#define GOT_surf_ramp
+// 0 up to from, 1 beyond to, a straight line in between. Needs from < to.
+float surf_ramp(float x, float from, float to)
+{
+    vec3 v = clamp(vec3(x, from, to), -SURF_HUGE, SURF_HUGE);
+    return clamp((v.x - v.y) / max(v.z - v.y, SURF_TINY), 0.0, 1.0);
+}
+#endif
+#ifndef GOT_surf_water_murk
+#define GOT_surf_water_murk
+float surf_water_murk(float way, float murky)
+{
+    if (murky <= 0.0)
+        return 0.0;
+
+    // Part of the view that is still clear, squared: 3/4 covered half way,
+    // and level where it reaches 1.
+    float clear = 1.0 - surf_ramp(way, 0.0, murky);
+    return 1.0 - clear * clear;
+}
+#endif
+#ifndef GOT_surf_water_shore
+#define GOT_surf_water_shore
+float surf_water_shore(float way, float murky)
+{
+    if (murky <= 0.0)
+        return 1.0;
+
+    // Soft start and soft end.
+    float t = surf_ramp(way, 0.0, murky * SURF_SHORE_PART);
+    return t * t * (3.0 - 2.0 * t);
+}
+#endif
+#ifndef GOT_surf_water_mirror
+#define GOT_surf_water_mirror
+float surf_water_mirror(vec3 to_surface, vec3 n)
+{
+    // abs: the normal may point to either side.
+    float x = 1.0 - min(abs(dot(to_surface, n)), 1.0);
+    float x2 = x * x;
+    return SURF_WATER_F0 + (1.0 - SURF_WATER_F0) * x2 * x2 * x;
+}
+#endif
+#ifndef GOT_surfw_broad_turn
+#define GOT_surfw_broad_turn
+// Extra ripple layers: turn and size in one pair (size * cos, size * sin).
+// Broad waves are 3.2 times as long as those at uv, turned by -28 degrees.
+const vec2 surfw_broad_turn = vec2(0.2739, -0.1433);
+#endif
+#ifndef GOT_surfw_middle_turn
+#define GOT_surfw_middle_turn
+// Middle waves are 1.7 times as long, turned by 36 degrees.
+const vec2 surfw_middle_turn = vec2(0.4706, 0.3397);
+#endif
+#ifndef GOT_surfw_lives
+#define GOT_surfw_lives
+// Stream: the parts of the picture shown repeat after this many lives.
+// Keep it a power of two, so that the wrap is exact.
+const float surfw_lives = 64.0;
+#endif
+#ifndef GOT_surfw_part_step
+#define GOT_surfw_part_step
+// Stream: way from the part shown by one copy to that of the next copy.
+const vec2 surfw_part_step = vec2(0.7549, 0.5698);
+#endif
+#ifndef GOT_surfw_least_way
+#define GOT_surfw_least_way
+// Water: smallest way that is used as a divisor, in map units.
+const float surfw_least_way = 0.001;
+#endif
+#ifndef GOT_surfw_turn
+#define GOT_surfw_turn
+// Turns and sizes p in one go.
+vec2 surfw_turn(vec2 p, vec2 t)
+{
+    return vec2(t.x * p.x - t.y * p.y, t.y * p.x + t.x * p.y);
+}
+#endif
+#ifndef GOT_surf_ripple_places
+#define GOT_surf_ripple_places
+void surf_ripple_places(vec2 uv, vec2 move1, vec2 move2, out vec2 broad, out vec2 middle)
+{
+    // The grids of the three layers lie about 30 degrees apart, and the
+    // sizes are chosen so that they do not meet again nearby.
+    // The movement comes after the turn: a move by 1 is a whole picture.
+    // A layer that has moved forward is read further back, hence the minus.
+    broad = surfw_turn(uv, surfw_broad_turn) - move1;
+    middle = surfw_turn(uv, surfw_middle_turn) - move2;
+}
+#endif
+#ifndef GOT_surfw_new_part
+#define GOT_surfw_new_part
+// Start place in the picture for the copy with this number.
+vec2 surfw_new_part(float number)
+{
+    return fract(mod(number, 2.0 * surfw_lives) * surfw_part_step);
+}
+#endif
+#ifndef GOT_surf_stream_places
+#define GOT_surf_stream_places
+void surf_stream_places(vec2 uv, vec2 push, float beat, out vec2 a, out vec2 b, out float share)
+{
+    float life = floor(beat);
+    float age_a = beat - life;
+
+    // Copy b starts again when copy a is in the middle of its life.
+    float later = step(0.5, age_a);
+    float age_b = age_a + 0.5 - later;
+
+    // Copies are numbered in the order of their start: a even, b odd.
+    float number = 2.0 * mod(life, surfw_lives);
+    a = uv + push * age_a + surfw_new_part(number);
+    b = uv + push * age_b + surfw_new_part(number + 2.0 * later - 1.0);
+
+    // 1 when a starts again, 0 when b starts again, straight in between.
+    share = abs(2.0 * age_a - 1.0);
+}
+#endif
+#ifndef GOT_surf_water_bend
+#define GOT_surf_water_bend
+float surf_water_bend(float way, float murky)
+{
+    // Not set: full strength everywhere.
+    if (murky <= 0.0)
+        return 1.0;
+    return clamp(way / max(murky, surfw_least_way), 0.0, 1.0);
+}
+#endif
+//surf text end
 uniform float cvar_hl2_waterdebug;
 uniform float cvar_hl2_waterrefractfalloff;
 #ifdef CHEAPLODMAP
@@ -265,28 +415,27 @@ void main (void)
 #endif
 
 	vec2 btc = tc * float(TXSCALE1);
-	// $bumptransform's TextureScroll moves the primary layer only (water_vs20.fxc:
-	// the extra layers are built from the untransformed base coordinate).
+	// $bumptransform's TextureScroll moves the primary layer only.
 	ntc = btc + e_time * vec2(BUMPSCROLL);
-	// Source water_vs20 / watercheap_ps20b: decode RGB normally, without
-	// the old +4/256 Z/XY bias. A neutral normal must remain surface-normal.
+	// Decode RGB normally, without the old +4/256 Z/XY bias. A neutral normal must remain surface-normal.
 #ifdef FLOW
 	vec4 fl = vec4(FLOWPARMS);	// bare #FLOW gates the samplers: a 0 first value would not
 	vec3 ft = vec3(FLOWTIME);
 	vec2 flow = texture2D(s_upper, tc * fl.x).rg * 2.0 - 1.0;
 	vec2 nuv = vec2(wxy.x, -wxy.y) / fl.y;
 	float ti = (e_time * ft.x + texture2D(s_lower, vec2(wxy.x, -wxy.y) * ft.z).g) / (ft.y * 2.0);
-	vec4 nsample = mix(BUMPSAMPLE(nuv + floor(ti) * 0.311 + fract(ti) * fl.z * flow),
-	                   BUMPSAMPLE(nuv + floor(ti + 0.5) * 0.311 + 0.5 + fract(ti + 0.5) * fl.z * flow),
-	                   abs(2.0 * fract(ti) - 1.0));	//each layer weighs 0 at its own wrap
+	vec2 streama, streamb;
+	float streamshare;
+	surf_stream_places(nuv, fl.z * flow, ti, streama, streamb, streamshare);
+	vec4 nsample = mix(BUMPSAMPLE(streama), BUMPSAMPLE(streamb), streamshare);
 #else
 	vec4 nsample = BUMPSAMPLE(ntc);
 #endif
 #ifdef MULTITEXTURE
-	// Source water_vs20 / watercheap_vs20 extra layers, including scale/axis swap;
-	// the alpha averages with them (water_ps2x_helper.h:42-45).
-	vec2 tc1 = vec2(btc.x + btc.y, btc.y - btc.x) * 0.1;
-	nsample = (nsample + BUMPSAMPLE(tc1 + e_time * vec2(SCROLL1)) + BUMPSAMPLE(btc.yx * 0.45 + e_time * vec2(SCROLL2))) / 3.0;
+	// Two more layers of the same ripples; the alpha averages with them.  The material's scroll moves the place that is read.
+	vec2 broad, middle;
+	surf_ripple_places(btc, -e_time * vec2(SCROLL1), -e_time * vec2(SCROLL2), broad, middle);
+	nsample = (nsample + BUMPSAMPLE(broad) + BUMPSAMPLE(middle)) / 3.0;
 #endif
 	n = nsample.xyz * 2.0 - 1.0;
 #ifdef FLOW
@@ -313,7 +462,7 @@ void main (void)
 #endif
 #endif
 	// P877: 1/depth is affine across the plane in screen space, so this gives the surface's depth
-	// on the refracted sample's own ray, the ray Source's alpha was computed for (water_ps2x_helper.h:161).
+	// on the refracted sample's own ray, where its fog belongs.
 	float invs = 1.0 / surfaceDepth;
 	vec2 dstc = vec2(dFdx(pstc.x), dFdy(pstc.y));
 	vec2 invgrad = vec2(dFdx(invs), dFdy(invs)) * dstc / max(dstc * dstc, vec2(1e-12));
@@ -322,16 +471,15 @@ void main (void)
 	// with none) sits on a downward plane, as 96,033 bottom faces and 7,346 such undersides do (census).
 	bool topside = norm.z > -0.5;	// not a sign test: overhanging or pitched faces round both ways
 #endif
-	// Source attenuates distortion by the normal map's alpha and, above water and
-	// without a $basetexture, by the refraction's fog depth (water_ps2x_helper.h:64-72).
-	// Its fog depth has no start term (common_ps_fxc.h CalcWaterFogAlpha).
-#if defined(DEPTH) && !defined(UNDERWATER) && !defined(BASETEX) && !defined(BLURREFRACT)	//:72-76
-	float distortion = (topside ? clamp(depth / float(FOGRANGE), 0.0, 1.0) : 1.0) * nsample.a;
+	// The normal map's alpha weakens the bending, and so does shallow water seen from above, unless the
+	// material has a $basetexture (surf_water_bend, P3044, sys/surf_water.h).
+#if defined(DEPTH) && !defined(UNDERWATER) && !defined(BASETEX) && !defined(BLURREFRACT)
+	float distortion = (topside ? surf_water_bend(depth, float(FOGRANGE)) : 1.0) * nsample.a;
 #else
 	float distortion = nsample.a;
 #endif
 #ifdef CHEAPLOD
-	//FTESurf Patch 1729: Source's cheap pass (watercheap_ps2x BLEND: fog colour to the cubemap by (1-n.e)^5) over the
+	//FTESurf Patch 1729: far water is cheap, from the fog colour to the cubemap by the angle, laid over the
 	//refraction from the start to the end distance; past the end it is all there is, and the capture may not exist
 	//(GLBE_WaterLodCheap uses the same test). Here: after the depth block's derivatives, before the refraction colour is read
 	//(the depth reads above are discarded past the end).
@@ -347,7 +495,7 @@ void main (void)
 #ifdef NOFRESNEL
 	float cheapf = float(REFLECTBLEND);
 #else
-	float cheapf = pow(1.0 - clamp(dot(worldnormal, viewdir), 0.0, 1.0), 5.0);
+	float cheapf = surf_water_mirror(-viewdir, worldnormal);
 #endif
 	vec3 cheapRay = reflect(-viewdir, worldnormal);
 	vec3 cheapEnv = textureCube(s_reflectcube, cheapRay).rgb;
@@ -366,7 +514,7 @@ void main (void)
 
 
 	//refraction image (and water fog, if possible)
-	// FTESurf Patch 1019: Source's offset is constant on screen; past hl2_waterrefractfalloff units it is held to
+	// FTESurf Patch 1019: the offset is constant on screen; past hl2_waterrefractfalloff units it is held to
 	// a fixed size on the plane instead. At bhop_ceaseless save 25 (1900 units, $refractamount 1) the constant one
 	// drew 16+ pixels of noise where Lex's Momentum shot is calm (fine-line energy 19.5 -> 14.1, Momentum 12.9).
 	float rfall = cvar_hl2_waterrefractfalloff > 0.0 ? min(1.0, cvar_hl2_waterrefractfalloff / max(tf.w, 1.0)) : 1.0;
@@ -433,30 +581,25 @@ void main (void)
 #endif
 	vec3 dbg_refr = refr;
 #if defined(DEPTH) && !defined(UNDERWATER)
-	float fogw = topside ? clamp(depth / float(FOGRANGE), 0.0, 1.0) : 1.0;
+	float fogw = topside ? surf_water_murk(depth, float(FOGRANGE)) : 1.0;	// P3044, sys/surf_surfaces.h
 #else
-	float fogw = 1.0;	// Source: no depth below water, so the farthest value
+	float fogw = 1.0;	// no depth below water, so the farthest value
 #endif
-#if defined(DEPTH) && !defined(NO_WATERFOG) && !defined(UNDERWATER)
-	// P877: the refraction view draws the world in height fog by this factor (viewrender.cpp:5772,
-	// lightmappedgeneric_ps2_3_x.h:592-598); the water lerps again below (water_ps2x_helper.h:180).
-	// Gamma space, unlike Source's linear: on boreas save 8 linear was 39/255 off Momentum's shot, gamma 12.
-	// Eye under water Source lerps by the surface's distance (:182-183), but our capture is already
-	// water-fogged there, so that lerp is left out.
-	if (topside)
-		refr = mix(refr, vec3(FOGTINT), fogw);
-#endif
-	// Only Source's blurred refraction is tinted (water_ps2x_helper.h:147; $blurrefract defaults 0).
+	// Only the blurred refraction is tinted ($blurrefract defaults 0).
 #ifdef BLURREFRACT
 	refr *= vec3(TINT_REFR);
 #endif
 #if defined(DEPTH) && !defined(NO_WATERFOG) && !defined(UNDERWATER)
+	// The water's own colour covers what lies below, more with every bit of depth.  In display values: on boreas
+	// save 8 linear light was 39/255 off Momentum's shot, this 12 (P877).  With the eye under water the capture is
+	// water-fogged already, so nothing is added there.
 	if (topside)
-		refr = mix(refr, vec3(FOGTINT), clamp(fogw - 0.05, 0.0, 1.0));
+		refr = mix(refr, vec3(FOGTINT), fogw);
 #endif
-#ifndef BASETEX
-	// Shallow water (fog depth under 0.05, fully by 0.1) shows no reflection.
-	fres *= clamp((fogw - 0.05) * 20.0, 0.0, 1.0);
+#if !defined(BASETEX) && defined(DEPTH) && !defined(UNDERWATER)
+	// Very shallow water shows no reflection, or the waterline would stand out.
+	if (topside)
+		fres *= surf_water_shore(depth, float(FOGRANGE));
 #endif
 	vec3 dbg_fogged = refr;
 #if defined(FTE_MATERIAL_RAYS) && defined(DEPTH)
@@ -600,7 +743,7 @@ void main (void)
 #endif
 
 #ifdef CHEAPLOD
-	refr = mix(refr, fog3(cheap), lodf);	//over the finished pass, base layer included, as Source's BLEND pass
+	refr = mix(refr, fog3(cheap), lodf);	//over the finished pass, base layer included
 #endif
 	//done
 	gl_FragColor = vec4(refr, 1.0);

@@ -8,13 +8,12 @@
 
 #include "sys/defs.h"
 
-// FTESurf Patch 859: hl2_refract 0, Source's Refract (refract_ps20b.fxc) without the
-// framebuffer copy, so without the warp.  Two passes:
+// FTESurf Patch 859: hl2_refract 0, the glass of refract.glsl without the screen copy, so without the warp.  Two passes:
 //   default: screen *= mix(1, REFRTINT * tint, normal.a), drawn with GL_DST_COLOR
 //            GL_SRC_COLOR (2*src*dst), so the output is half the factor.
-//   ENVPASS: Source's cubemap term, added.  Gamma-space, as lightmapped.glsl's.  Only
+//   ENVPASS: the reflection, added.  Gamma-space, as lightmapped.glsl's.  Only
 //            under REFLECTCUBEMASK, the engine's gate (r_reflectcube, r_envcubemap).
-// #TINTTEX: Source's 2*tex is in linear light; 2^(1/2.2) is the same factor here.
+// #TINTTEX: the picture doubles linear light; 2^(1/2.2) is the same factor here.
 // #ADDITIVE: $additive without $envmap adds the result to the screen: 1 + f*a, in linear light.
 // #NOCOVER: Source does not blend this pane by the alpha (opaque, or additive ONE ONE; VMT_RefractBlend).
 
@@ -56,6 +55,31 @@ void main()
 
 #ifdef FRAGMENT_SHADER
 #include "sys/fog.h"
+//surf text begin: surf_cube_colour
+#ifndef GOT_SURF_LUMA
+#define GOT_SURF_LUMA
+// Luminance shares of red, green and blue (BT.709).
+const vec3 SURF_LUMA = vec3(0.2126, 0.7152, 0.0722);
+#endif
+#ifndef GOT_SURF_MOST
+#define GOT_SURF_MOST
+// Limits that keep odd input from overflowing.
+const float SURF_MOST = 65504.0; // brightest colour, largest half float
+#endif
+#ifndef GOT_surf_cube_colour
+#define GOT_surf_cube_colour
+vec3 surf_cube_colour(vec3 cube, vec3 tint, float contrast, float saturation)
+{
+    // The order matters: tint, contrast, saturation.
+    vec3 c = clamp(cube * tint, 0.0, SURF_MOST);
+    c = mix(c, c * c, clamp(contrast, 0.0, 1.0));
+
+    // Saturation may lie outside 0 to 1; the limit only stops overflow.
+    float s = clamp(saturation, -SURF_MOST, SURF_MOST);
+    return mix(vec3(dot(c, SURF_LUMA)), c, s);
+}
+#endif
+//surf text end
 void main()
 {
 	vec4 nrm = texture2D(s_bump, tex_c);
@@ -76,9 +100,9 @@ void main()
 	if (nrm.a != 0.0 && any(notEqual(vec3(ENVTINT), vec3(0.0))))
 		spec = materialReflection(v_eyepos + (m_model * vec4(incident, 0.0)).xyz, ray, spec);
 #endif
-	spec *= nrm.a * vec3(ENVTINT);
-	spec = mix(spec, spec * spec, float(ENVCONTRAST));
-	spec = mix(vec3(dot(spec, vec3(0.299, 0.587, 0.114))), spec, vec3(ENVSAT));
+	//$envmapsaturation may differ from channel to channel here
+	spec *= nrm.a;
+	spec = mix(surf_cube_colour(spec, vec3(ENVTINT), float(ENVCONTRAST), 0.0), surf_cube_colour(spec, vec3(ENVTINT), float(ENVCONTRAST), 1.0), vec3(ENVSAT));
 #ifndef NOFOG
 	spec = fog3additive(spec);
 #endif
@@ -88,7 +112,7 @@ void main()
 #ifdef TINTTEX
 	f *= 1.3703 * texture2D(s_tint, tex_c).rgb;
 #endif
-	float cov = nrm.a;	// no $envmap: the alpha is coverage (refract_dx9_helper.cpp:143)
+	float cov = nrm.a;	// no $envmap: the alpha is coverage
 #if defined(ENVMAPPED) || defined(NOCOVER)
 	cov = 1.0;
 #endif

@@ -806,6 +806,10 @@ static qboolean QDECL PlugBI_ExportInterface(const char *name, void *interfacept
 		return Image_RegisterLoader(currentplug, interfaceptr);
 	if (!strcmp(name, plugmaterialloaderfuncs_name))
 		return Material_RegisterLoader(currentplug, interfaceptr);
+#ifdef CSQC_DAT
+	if (!strcmp(name, plugmapeffectsfuncs_name) && structsize == sizeof(plugmapeffectsfuncs_t))	//FTESurf Patch 3055
+		return CSQC_RegisterMapEffects(currentplug, interfaceptr);
+#endif
 #endif
 #ifdef PACKAGEMANAGER
 	if (!strcmp(name, plugupdatesourcefuncs_name))
@@ -2040,6 +2044,9 @@ void Plug_Close(plugin_t *plug)
 	R_RegisterVRDriver(plug, NULL);
 	Image_RegisterLoader(plug, NULL);
 	Material_RegisterLoader(plug, NULL);
+#ifdef CSQC_DAT
+	CSQC_RegisterMapEffects(plug, NULL);
+#endif
 #endif
 	NET_RegisterCrypto(plug, NULL);
 #ifdef PACKAGEMANAGER
@@ -2345,6 +2352,7 @@ plugcorefuncs_t plugcorefuncs =
   it was recorded into now says so.  Accelerometer and Gyroscope are included even
   though neither is journalled today -- the point is the mark, and leaving two of five
   entries un-marked would be a gap that is invisible until someone uses them.*/
+#ifdef HAVE_CLIENT	/*a server without optimising kept these, and has none of what they call*/
 void IN_SynthOrigin(qboolean on);	/*Patch 625, in_generic.c*/
 static void QDECL Plug_IN_KeyEvent(unsigned int devid, int down, int keycode, int unicode)
 {
@@ -2388,6 +2396,7 @@ static void QDECL Plug_IN_Gyroscope(unsigned int devid, float pitch, float yaw, 
 #endif
 	IN_Gyroscope(devid, pitch, yaw, roll);
 }
+#endif
 
 static void *QDECL PlugBI_GetEngineInterface(const char *interfacename, size_t structsize)
 {

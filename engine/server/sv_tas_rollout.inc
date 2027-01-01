@@ -15,10 +15,10 @@
 #define SV_TAS_ROLL_MAX 2048
 #define SV_TAS_ROLL_IN 7	/* fwd side up, pitch yaw roll angle words, buttons (tas_tape's words) */
 #define SV_TAS_ROLL_OUT 13	/* origin3 velocity3 onground ducked contact-kind normal3 entity-QC-may-act-on (negated: before the tick) */
-/* contact-kind: pm_source.c's (0 none, 1 world ramp, 2 nonworld, 3 ambiguous); P1449: 4 = no ramp but a wall or ceiling clipped */
+/* contact-kind: the movement's (0 none, 1 world ramp, 2 nonworld, 3 ambiguous); P1449: 4 = no ramp but a wall or ceiling clipped */
 /* P1449: buttons bits a row may carry. FOLLOW: the yaw slot holds a turn command q (sign = strafe side, +
  * left) and this tick's yaw word and side are set from the velocity before it, so that the wish direction
- * dotted with the horizontal velocity is 30 - |q| (Source's AirAccelerate adds 30 - that: 0 nothing, 30
+ * dotted with the horizontal velocity is 30 - |q| (Source's air movement adds 30 - that: 0 nothing, 30
  * the most speed, 60 the hardest turn that keeps speed). PITCHV: the pitch word follows the velocity.
  * Both are written back into the caller's row (the flag cleared), so the tape it then plays is the rows
  * this rollout ran, exactly. A QC-side approximation needed several rollouts per candidate and did not
@@ -31,7 +31,7 @@
  * degrees off. On the bearing the side flips as the heading crosses it -- the strafe zigzag that flies
  * straight while gaining. The ramp ride keeps the row's own command. */
 #define SV_TAS_ROLL_AIM 1024
-/* P1466: the row's tick reports a wall or ceiling clipped (pm_source.c's pms_tas_wall) as bit 2 of out[7] beside
+/* P1466: the row's tick reports a wall or ceiling clipped as bit 2 of out[7] beside
  * ducked (bit 1), on a ramp or the ground too -- contact kind 4 is only set with no ramp under the body, so a ride
  * rubbing a side wall said nothing (Lex, 10 Nov: the bot rubs walls and loses speed). Opt-in: a caller that does
  * not ask reads out[7] as ducked, as before. Like the bits above it is cleared from each row that runs (the row
@@ -110,7 +110,7 @@ static float SV_TASRollAim(const float *aim, float gain, const float *n, float l
 static int SV_TASRollFlags(const float *r)
 {
 	int b;
-	if (!(r[6] >= 0 && r[6] <= 7 + SV_TAS_ROLL_FOLLOW + SV_TAS_ROLL_PITCHV + SV_TAS_ROLL_AIM + SV_TAS_ROLL_WALLBIT + SV_TAS_ROLL_AIMWIDE && floor(r[6]) == r[6]))
+	if (!(r[6] >= 0 && r[6] <= PMKEYS_PACKED_MAX + SV_TAS_ROLL_FOLLOW + SV_TAS_ROLL_PITCHV + SV_TAS_ROLL_AIM + SV_TAS_ROLL_WALLBIT + SV_TAS_ROLL_AIMWIDE && floor(r[6]) == r[6]))
 		return -1;
 	b = (int)r[6];
 	if ((b & SV_TAS_ROLL_FOLLOW) && !(r[4] >= -180 && r[4] <= 180))
@@ -438,7 +438,7 @@ static int SV_TASRollSetup(edict_t *e, client_t *cl, sv_tasroll_push_t *ps)
 	pmove.pm_type = SV_PMTypeForClient(cl, e);
 	pmove.onground = ((int)e->v->flags & FL_ONGROUND) != 0;
 	pmove.jump_held = cl->jump_held;
-	PMSrc_LoadState(&cl->pmsrc);
+	PMPlayer_Restore(&cl->pmsrc);
 	VectorClear(pmove.basevelocity);
 	pmove.momlimit = 0;
 	pmove.momcool = 0;
@@ -518,8 +518,7 @@ static int SV_TASRollRun(edict_t *e, float *in, int n, float *out, const float *
 		pmove.cmd.forwardmove = row.move[0];
 		pmove.cmd.sidemove = row.move[1];
 		pmove.cmd.upmove = row.move[2];
-		pmove.cmd.buttons = ((row.buttons & 1) ? BUTTON_JUMP : 0) |
-			((row.buttons & 2) ? BUTTON_DUCK : 0) | ((row.buttons & 4) ? BUTTON_SPEED : 0);
+		pmove.cmd.buttons = PMMover_UnpackButtons(row.buttons);
 		for (i = 0; i < 3; ++i)
 			pmove.cmd.angles[i] = row.angle[i];
 		pmove.jump_msec = 0;
@@ -549,12 +548,12 @@ static int SV_TASRollRun(edict_t *e, float *in, int n, float *out, const float *
 			}
 			AddAllLinksToPmove(&sv.world, (wedict_t*)e);
 		}
-		PMSrc_TASContactBegin(true);
-		PMSrc_BankGravityBegin(false);
+		PMPlayer_WatchContacts(true);
+		PMPlayer_WatchGravity(false);
 		PM_PlayerMove(sv.gamespeed);
-		PMSrc_BankGravityEnd();
-		wall = PMSrc_TASContactWall();
-		kind = PMSrc_TASContactEnd(normal, &distance, point);
+		PMPlayer_GravityMattered();
+		wall = PMPlayer_MetWall();
+		kind = PMPlayer_Contact(normal, &distance, point);
 		if (pmove.ticksrun != 1 || pmove.portalcrossings || pmove.pm_type != PM_NORMAL ||
 			pmove.srcladder || pmove.waterlevel > 1 || pmove.numtouch < 0 || pmove.numtouch > MAX_PHYSENTS)
 			break;		// a tick the plain case does not cover: stop before it counts
@@ -641,7 +640,6 @@ typedef struct
 	int t;
 } sv_tasroll_thread_t;
 
-static const void *pms_snapshot;	/* the main thread's mover state, copied before the workers start */
 static int SV_TASRollWorker(void *arg)
 {
 	sv_tasroll_thread_t *th = arg;
@@ -652,7 +650,7 @@ static int SV_TASRollWorker(void *arg)
 	/* its own movement state: pmove, movevars, the mover's, the traces' box hulls and clip flags (pm_thread.h) */
 	playermove_t *pm = BZF_Malloc(sizeof(playermove_t));
 	movevars_t *mv = BZF_Malloc(sizeof(movevars_t));
-	void *pms = BZF_Malloc(PMSrc_ThreadStateSize()), *pmt = BZF_Malloc(PM_ThreadStateSize());
+	void *pms = BZF_Malloc(PMPlayer_ThreadStateSize()), *pmt = BZF_Malloc(PM_ThreadStateSize());
 	void *wbs = BZF_Malloc(World_ThreadStateSize()), *bs = BZF_Malloc(BIH_ThreadStateSize());
 	int k, ran;
 	if (!rows || !outs || !pm || !mv || !pms || !pmt || !wbs || !bs)
@@ -660,13 +658,13 @@ static int SV_TASRollWorker(void *arg)
 		BZ_Free(rows); BZ_Free(outs); BZ_Free(pm); BZ_Free(mv); BZ_Free(pms); BZ_Free(pmt); BZ_Free(wbs); BZ_Free(bs);
 		return 0;
 	}
-	memcpy(pms, pms_snapshot, PMSrc_ThreadStateSize());	/* the main thread's latches (a one-time warning stays one) */
+	PMPlayer_ThreadStateCopy(pms);	/* the main thread waits: its latches (a one-time warning stays one) */
 	memset(pmt, 0, PM_ThreadStateSize());
 	memset(wbs, 0, World_ThreadStateSize());
 	memset(bs, 0, BIH_ThreadStateSize());
 	sv_tasroll_worker = true;
 	PM_ThreadBind(pm, mv);
-	PMSrc_ThreadState(pms);
+	PMPlayer_ThreadState(pms);
 	PM_ThreadState(pmt);
 	World_ThreadState(wbs);
 	BIH_ThreadState(bs);
@@ -689,7 +687,7 @@ static int SV_TASRollWorker(void *arg)
 		p[4] = ran;
 	}
 	PM_ThreadBind(NULL, NULL);
-	PMSrc_ThreadState(NULL);
+	PMPlayer_ThreadState(NULL);
 	PM_ThreadState(NULL);
 	World_ThreadState(NULL);
 	BIH_ThreadState(NULL);
@@ -753,7 +751,6 @@ int SV_TASRolloutBatch(edict_t *e, float *in, int n, float *out, int count, floa
 	if (threads)
 	{
 		PM_PrepareThreads();
-		pms_snapshot = PMSrc_MainState();
 		b.nthreads = nthreads;
 		for (t = 0; t < nthreads; ++t)
 		{

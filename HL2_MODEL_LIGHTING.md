@@ -13,9 +13,9 @@ The apparently brush-built window walls are architectural **models**, not
   zero bases become neutral grey. Baked vertex lighting stays exempt.
 * **World occlusion (509).** PVS remains a cheap rejection step, followed by a
   real point trace to every contributing local light. A dedicated map-owned BIH
-  contains Source `MASK_OPAQUE` world brushes and opaque displacements with ray
-  collision enabled. The contents test uses the original Source bits, before
-  movement remapping. Window/grate-only brushes are not opaque under that mask.
+  contains the world brushes that stop light in Source and opaque displacements
+  with ray collision enabled. The contents test uses the bits as the map has them,
+  before movement remapping. Window/grate-only brushes do not stop light.
 * The light tree excludes receiving props, other prop collision hulls and inline
   movers. It does not depend on `hl2_propcollision`, `hl2_dispcollision`, or a
   displacement's NOHULL flag. NORAY still excludes the displacement from rays.
@@ -61,34 +61,18 @@ is covered by the production-helper harness instead.
 
 ## Against Source: what the current approximation loses
 
-Reference code is the local, unversioned Momentum/Source SDK snapshot:
+What this section says of Source was read in Valve's and Momentum's public code
+(shaders, light compiler, client). The code that picks a model's lights is in the
+closed engine and was not seen.
 
-* `mp/src/materialsystem/stdshaders/common_vs_fxc.h`, `AmbientLight`,
-  `VertexAttenInternal`, `CosineTermInternal`, `DoLighting` (lines 674–812).
-* `mp/src/materialsystem/stdshaders/vertexlitgeneric_dx9_helper.cpp`:
-  `MATERIAL_VAR_HALFLAMBERT` and shader/light-state selection.
-* `mp/src/utils/vrad/vradstaticprops.cpp`, vertex-lighting loop around 1390:
-  transform each vertex position/normal, then compute direct and indirect light.
-* `mp/src/game/client/momentum/worldlight.cpp`, `GetLightAtPoint`: PVS is
-  followed by an opaque ray, not accepted as visibility. This is corroborating
-  client-side worldlight code, **not** the closed engine's model light cache.
-
-The reference snapshot has no Git metadata. For reproducibility, SHA256:
-`common_vs_fxc.h` =
-`4a56acc0c4ff3d15ef5658045968f07eaf6f73e255ed2893bc6a7a738e2d1f20`;
-`vradstaticprops.cpp` =
-`81383a5a4ff40f9c1989be104892e3cbde08bb29b509583cc6ba88f9c208c2df`;
-`momentum/worldlight.cpp` =
-`6b4cf371624408f0dfd36aea09ecacc30a9c9c4d4dbd6123fb9fd8b0c72a0c7f`.
-
-These are source-contract comparisons and measured FTE controls. They are **not
+The comparisons are with that code and with measured FTE controls. They are **not
 matched Source runtime screenshots**, nor proof of Source's exact light-cache
 selection, material permutations, exposure or tone mapping.
 
 ### 1. Ambient cube versus two slots
 
-Source's ambient shader sums `n.x² * faceX + n.y² * faceY + n.z² * faceZ`,
-choosing each face by the sign of the world normal. It retains six RGB faces.
+Source lights a model by all six coloured faces of the cube, each by how far the
+surface turns to it.
 FTE's default split folds the cube into one base, one amplitude and one dominant
 direction. That cannot preserve arbitrary six-face colour/angular structure.
 Opposite-coloured lights or multiple perpendicular lights expose the loss.
@@ -127,10 +111,9 @@ make one origin's lighting describe both ends.
 
 ### 3. Half-Lambert is also not identical
 
-Source chooses half-Lambert via the material flag; when selected,
-`CosineTermInternal` squares `(N·L * 0.5 + 0.5)`. FTE's split-fold shader uses
-an **unsquared** half-Lambert ramp and enables it for the split fold even without
-the material flag. At N·L=0, the directional weights are 0.25 versus 0.5; the
+Source uses half-Lambert only where the material asks for it, and its ramp is
+squared. FTE's split-fold shader uses an **unsquared** ramp and enables it for the
+split fold even without the material's key. At N·L=0, the directional weights are 0.25 versus 0.5; the
 ambient bases and fitted amplitudes differ as well, so this is not a global
 "halve the brightness" correction. It is a separately falsifiable mismatch.
 

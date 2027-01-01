@@ -74,6 +74,7 @@ evalc_t	evalc_forceduck;	//FTESurf Patch 142
 evalc_t	evalc_basevel;		//FTESurf Patch 240
 evalc_t	evalc_mtick, evalc_mtickrate, evalc_mcarry;	//FTESurf Patch 325
 evalc_t	evalc_mstamina;	//Patch 1589
+evalc_t	evalc_mkeys;	//Patch 3045
 static evalc_t evalc_cs16_lastbatch, evalc_cs16_nativepost;
 static void SV_PostRunCmdImpl(void);
 static qboolean SV_ClientMayPrint(client_t *c);	//FTESurf P1998: a connection's lines on the console are limited
@@ -277,13 +278,14 @@ void SV_FS_ResetFieldCaches(void)
 	memset(&evalc_tascontactinfo, 0, sizeof(evalc_tascontactinfo));
 	memset(&evalc_tascontactplane, 0, sizeof(evalc_tascontactplane));
 	memset(&evalc_tascontactpoint, 0, sizeof(evalc_tascontactpoint));
-	PMSrc_TASContactBegin(false);
+	PMPlayer_WatchContacts(false);
 	memset(&evalc_forceduck, 0, sizeof(evalc_forceduck));
 	memset(&evalc_basevel,   0, sizeof(evalc_basevel));
 	memset(&evalc_mtick,     0, sizeof(evalc_mtick));		//FTESurf Patch 325
 	memset(&evalc_mtickrate, 0, sizeof(evalc_mtickrate));	//FTESurf Patch 325
 	memset(&evalc_mcarry,    0, sizeof(evalc_mcarry));		//FTESurf Patch 325
 	memset(&evalc_mstamina,  0, sizeof(evalc_mstamina));	//Patch 1589
+	memset(&evalc_mkeys,     0, sizeof(evalc_mkeys));		//Patch 3045
 	memset(&evalc_cs16_lastbatch, 0, sizeof(evalc_cs16_lastbatch));
 	memset(&evalc_cs16_nativepost, 0, sizeof(evalc_cs16_nativepost));
 	memset(&evalc_pmhold,    0, sizeof(evalc_pmhold));		//FTESurf Patch 380
@@ -318,15 +320,20 @@ const char *sv_pmpin_names[SV_PMPIN_COUNT] =
 	"bumpcount", "snaptoground", "groundquadrants", "fixslopes", "fixedges",
 	"fixrampbugs", "rampretrace", "viewscale", "ladders", "ladderdampen",
 	"ladderangle", "slide",
-	"momlimit", "momcool", "momslide"	//Patch 882: mover 10's inputs
+	"momlimit", "momcool", "momslide",	//Patch 882: mover 10's inputs
+	"walkkeyspeed",	//Patch 3045: only number 27 has it (SV_PMPinNames)
+	"crouchroom"	//Patch 3065: only where it is 1 (SV_PMPinText), and never asked for
 };
+//How many of the names a recording of this number must carry. All others stay as they were, letter for letter. Not the last one,
+//which a recording from before Patch 3065 does not have: a save's sum (SV_PMSnapshotPin) goes over these names, too.
+int SV_PMPinNames(const float *pin)
+{
+	return PMSRC_PINPLAYS(pin[0]) == PMSRC_NEWAHOP && pin[1] == PHYSMODE_SOURCE ? SV_PMPIN_CROUCHROOM : SV_PMPIN_WALKKEY;
+}
 
-//Patch 492: the mover a pin's numbers need.  Below fixrampbugs 2, version 1
-//replays them identically, so older verifiers still can.  An engine that
-//pinned 1 at 2 ran other rules (pre-492, or 492's first cut).  0 is no mover:
-//a NaN, which no cvar holds and only an edited file can.  A bump that moves
-//runs below 2 as well edits this.  The name check is here so the verifier,
-//which never fills a pin, makes it too.
+//The movement a pin's number means, or 0 when this engine does not have it: a number up to PMSRC_OLDMOVER (Patch 3054), one it has
+//never heard of, or a NaN, which no cvar holds and only an edited file can. The checks of the names are here so the verifier,
+//which never fills a pin, makes them too.
 int SV_PMSrcVer(const float *pin)
 {
 	float f = pin[SV_PMPIN_FIXRAMPBUGS];
@@ -338,51 +345,20 @@ int SV_PMSrcVer(const float *pin)
 	//Reject non-finite pins before the shortcut, even with fast-math enabled.
 	if (IS_NAN(f))
 		return 0;
-	//Patch 538: v3 includes swimming at every ramp setting; retain both old movers.
-	//Patch 756: v5 keeps linked portal landings exact. Patch 758: v6 leaves a door's carve forward.
-	//Patch 764: v7 traces static props' hulls as convex pieces.
-	//Patch 813: v8 recovers a fraction-0 retrace onto a plane already clipped since the last progress.
-	//Patch 888: v9 traces .phy hulls whose old 16-bit indices wrapped as they are.
-	//Patch 882: v10 honours momlimit/momcool/momslide.
-	//Patch 1630: v13 collides Patch 256's re-wound displacements as rendered (review: a mover-13 server pinned 2 without it).
-	//Patch 1709: v14 reads fixslopes 2/3 (Momentum 0.10's RNGFix, ahop).
-	//  Below fixslopes 2 it moves as 13, and pins 13 so an older verifier still replays it.
-	//Patch 1713: v15 zeroes vertical speed on every grounding (Source's SetGroundEntity), at any fixslopes.
-	//Patch 1748: v16 traces far brushes' rebuilt bevels; on a world without any it moves as 15 and pins 15.
-	//Patch 1812: v17 sweeps prop models' .phy pieces as brushes. It pins 17 on every map, as 15 did: a pin read from the
-	//  entities (solid props) could differ between the run and its replay (review 1: Enable/Disable, lazy loads).
-	if (pin[0] == 14 && !(pin[SV_PMPIN_FIXSLOPES] >= 2))
-		return 13;
-	if (pin[0] == 16 && !(sv.world.worldmodel && sv.world.worldmodel->farfixbrushes))
-		return 15;
-	//Patch 2150: v19 collides scaled static props at their scale; a server records 18 on a map without any
-	//(SV_SourceVersion), and a 19 pin there (hand-made, or a plugin mismatch) moves as 18.
-	// P2676: replay the recorded Surf rules even if this map's live mode changed.
-	// Conversely, never promote an older linked-door recording to the Surf mover.
-	if (pin[0] == 24)
-		return 24;
-	if (pin[0] == 23)
-		return sv.linkeddoors ? 23 : (sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18);
-	if (pin[0] == 22)
-		return sv.linkeddoors ? 22 : (sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18);
-	if (pin[0] == 21)
-		return sv.linkeddoors ? 21 : (sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18);
-	// Mover 20 was selected only on maps with rolled doors. Don't
-	// upgrade an existing recording to today's mover on those maps.
-	if (pin[0] == 20)
-		return sv.rolleddoors ? 20 : (sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18);
-	if (pin[0] == 19 && !(sv.world.worldmodel && sv.world.worldmodel->scaledprops))
-		return 18;
-	if (pin[0] == 3 || pin[0] == 4 || pin[0] == 5 || pin[0] == 6 || pin[0] == 7 || pin[0] == 8 || pin[0] == 9 || pin[0] == 10 || pin[0] == 11 || pin[0] == 12 || pin[0] == 13 || pin[0] == 14 || pin[0] == 15 || pin[0] == 16 || pin[0] == 17 || pin[0] == 18 || pin[0] == 19)
+	//Patch 3042: these numbers say all by themselves, whatever the map holds and this server runs.
+	if (pin[0] > PMSRC_OLDMOVER && pin[0] <= PMSRC_VERSION && pin[0] == (int)pin[0])
 		return pin[0];
-	return f >= 2 ? 2 : f < 2 ? 1 : 0;
+	//and on trial, one number for each kind of play. pm_verify refuses it all the same.
+	if (PMSRC_IS_TRIAL(pin[0]) && pin[0] <= PMSRC_TRIAL_BASE + PMSRC_OLDMOVER && pin[0] == (int)pin[0])
+		return pin[0];
+	return 0;
 }
 
 //Patch 882: the names a pin of its own version publishes.  Mover 10 appended
 //three; an older pin is complete without them (they replay as 0).
 int SV_PMPinNeed(const float *pin)
 {
-	return pin[1] == PHYSMODE_AG || SV_PMSrcVer(pin) >= 10 ? SV_PMPIN_COUNT : SV_PMPIN_COUNT_PRE882;
+	return pin[1] == PHYSMODE_AG || SV_PMSrcVer(pin) >= 10 ? SV_PMPinNames(pin) : SV_PMPIN_COUNT_PRE882;
 }
 
 void SV_PMPinFill(float *v)
@@ -408,6 +384,8 @@ void SV_PMPinFill(float *v)
 	*o++ = movevars.viewscale;	*o++ = movevars.ladders;	*o++ = movevars.ladderdampen;	*o++ = movevars.ladderangle;
 	*o++ = movevars.slide;
 	*o++ = pmove.momlimit;	*o++ = pmove.momcool;	*o++ = pmove.momslide;
+	*o++ = PMMover_WalkKey() ? movevars.walkkeyspeed : 0;
+	*o++ = movevars.physicsmode == PHYSMODE_SOURCE && movevars.crouchroom > 0;
 	if (o - v != SV_PMPIN_COUNT)
 		Sys_Error("SV_PMPinFill: %i values for %i names", (int)(o - v), SV_PMPIN_COUNT);
 	v[0] = SV_PMSrcVer(v);
@@ -428,7 +406,16 @@ static size_t SV_PMTokens(const char *const *names, const float *v, int n, char 
 }
 size_t SV_PMPinText(const float *v, char *out, size_t outsz)
 {
-	return SV_PMTokens(sv_pmpin_names, v, SV_PMPIN_COUNT, out, outsz);
+	size_t len = SV_PMTokens(sv_pmpin_names, v, SV_PMPinNames(v), out, outsz);
+	if (len && v[SV_PMPIN_CROUCHROOM])
+	{
+		if (Q_snprintfz(out + len, outsz - len, " %s=1", sv_pmpin_names[SV_PMPIN_CROUCHROOM]))
+		{
+			*out = 0; return 0;
+		}
+		len = strlen(out);
+	}
+	return len;
 }
 size_t SV_PMStateText(const pmsourcestate_t *st, char *out, size_t outsz)
 {
@@ -443,7 +430,18 @@ size_t SV_PMStateText(const pmsourcestate_t *st, char *out, size_t outsz)
 	v[14] = st->landticks;	//Patch 882
 	v[15] = st->waterjumpremaining;
 	Vector2Copy(st->waterjumpdir, v+16);
-	return SV_PMTokens(names, v, countof(names), out, outsz);
+	{
+		size_t len = SV_PMTokens(names, v, countof(names), out, outsz);
+		if (len && (st->movekeys || st->movelegs))	//Patch 3045: only the new ahop has any, and only then is it said
+		{
+			if (Q_snprintfz(out + len, outsz - len, " mvkeys=%i mvlegs=%.9g", st->movekeys, st->movelegs))
+			{
+				*out = 0; return 0;
+			}
+			len = strlen(out);
+		}
+		return len;
+	}
 }
 
 size_t SV_PMStateTextForModel(const pmsourcestate_t *st, int model, char *out, size_t outsz)
@@ -508,13 +506,16 @@ qboolean SV_PMTextChunk(const char *text, int idx, char *out, size_t outsz)
 }
 
 /* The reader's half (pm_recsim).  Tokens matched BY NAME; returns how many of
-   the table's names the text supplied (missing ones keep *v's prior value). */
+   the table's names the text supplied (missing ones keep *v's prior value; not
+   "crouchroom", which a text leaves out where it is 0: a text is always a whole one.
+   It is not counted, so the count is the one SV_PMPinNeed asks for). */
 int SV_PMPinParse(const char *text, float *v)
 {
 	int i, found = 0;
 	qboolean seen[SV_PMPIN_COUNT] = {0};	//Patch 882: a repeated name counts once
 	char tok[64];
 	const char *s = text;
+	v[SV_PMPIN_CROUCHROOM] = 0;
 	while (*s)
 	{
 		const char *e = s, *eq;
@@ -527,7 +528,7 @@ int SV_PMPinParse(const char *text, float *v)
 			if (eq)
 				for (i = 0; i < SV_PMPIN_COUNT; i++)
 					if (!strncmp(tok, sv_pmpin_names[i], eq - tok) && !sv_pmpin_names[i][eq - tok])
-						{ v[i] = atof(eq + 1); found += !seen[i]; seen[i] = true; break; }
+						{ v[i] = atof(eq + 1); found += !seen[i] && i != SV_PMPIN_CROUCHROOM; seen[i] = true; break; }
 		}
 		s = *e ? e + 1 : e;
 	}
@@ -566,7 +567,7 @@ int SV_PMPinNamesBelow(const char *text, int below)
 void SV_PMPinApply(const float *v)
 {
 	const float *o = v + 4;
-	movevars.sourceversion = v[0];
+	movevars.sourceversion = PMSRC_PINPLAYS(v[0]);
 	movevars.physicsmode = v[1];	pmove.pm_type = v[2];
 	pmove.player_mins[0] = *o++;	pmove.player_mins[1] = *o++;
 	pmove.player_maxs[0] = *o++;	pmove.player_maxs[1] = *o++;	pmove.capsule = *o++;
@@ -590,6 +591,8 @@ void SV_PMPinApply(const float *v)
 	pmove.momlimit = (o[0] > 0 && o[0] < 512) ? (int)o[0] : 0;	o++;
 	pmove.momcool = (o[0] > 0 && o[0] <= 60) ? o[0] : 0;	o++;
 	pmove.momslide = (o[0] > 0 && o[0] < 16) ? (int)o[0] : 0;	o++;
+	movevars.walkkeyspeed = (o[0] > 0 && o[0] < 100) ? o[0] : 0;	o++;
+	movevars.crouchroom = o[0] > 0;	o++;
 	if (o - v != SV_PMPIN_COUNT)
 		Sys_Error("SV_PMPinApply: %i values for %i names", (int)(o - v), SV_PMPIN_COUNT);
 	//Patch 1589: a pin names no profile; a live server's own must not reach a replay.
@@ -630,7 +633,7 @@ qboolean SV_PMStateHasWater(const char *text)
 	return true;
 }
 
-//pm_source's carried state from SV_PMStateText's tokens; false if any is missing.
+//The Source movement's carried state from SV_PMStateText's tokens; false if any is missing.
 qboolean SV_PMStateParse(const char *text, pmsourcestate_t *st)
 {
 	static const char *names[] = {"surfacefriction", "ducktime", "ducking", "ducked",
@@ -702,6 +705,35 @@ qboolean SV_PMStateParse(const char *text, pmsourcestate_t *st)
 			return false;
 		st->waterjumpremaining = w[0];
 		Vector2Copy(w+1, st->waterjumpdir);
+	}
+	{	//Patch 3045: absent is 0, as in every state from before it. One without the other is not known.
+		const char *keynames[] = {"mvkeys=", "mvlegs="};
+		int present = 0;
+		for (i = 0; i < countof(keynames); i++)
+		{
+			const char *p = text;
+			size_t n = strlen(keynames[i]);
+			while ((p = strstr(p, keynames[i])))
+			{
+				if (p == text || p[-1] == ' ')
+				{
+					char *end;
+					double val = strtod(p+n, &end);
+					if (end == p+n || (*end && *end != ' ' && *end != '\r' && *end != '\n') ||
+						!(val >= 0 && val <= (i ? PMLEGS_MAX : PMKEYS_ALL)) || (!i && val != (int)val))
+						return false;
+					if (i)
+						st->movelegs = val;
+					else
+						st->movekeys = (int)val;
+					present++;
+					break;
+				}
+				p += n;
+			}
+		}
+		if (present && present != 2)
+			return false;
 	}
 	return found == (int)countof(names);
 }
@@ -990,10 +1022,21 @@ void SV_New_f (void)
 		}
 	}
 	// A version pin tells a client what to predict, not whether it knows how.
-	if (movevars.physicsmode == PHYSMODE_SOURCE && SV_SourceVersion() == 24 &&
-		atoi(InfoBuf_ValueForKey(&host_client->userinfo, "*pmsource")) < 24)
+	if (movevars.physicsmode == PHYSMODE_SOURCE && SV_SourceVersion() >= 24 && !PMSRC_IS_TRIAL(SV_SourceVersion()) &&
+		atoi(InfoBuf_ValueForKey(&host_client->userinfo, "*pmsource")) < SV_SourceVersion())
 	{
-		SV_ClientPrintf(host_client, PRINT_HIGH, "Surf movement 24 requires an updated World of Surf client. Please update and reconnect.\n");
+		if (SV_SourceVersion() == 24)
+			SV_ClientPrintf(host_client, PRINT_HIGH, "Surf movement 24 requires an updated World of Surf client. Please update and reconnect.\n");
+		else	//Patch 3042. The words are for a game up to 0.2.21: it looks for an update when it starts, at the title screen every ten minutes only.
+			SV_ClientPrintf(host_client, PRINT_HIGH, "This server has the new player movement (%i), and your World of Surf is too old for it. Restart the game so that it updates itself, then join again. If you turned updates off: F2, Updates.\n", SV_SourceVersion());
+		SV_DropClient(host_client);
+		return;
+	}
+	//Patch 3042: the new movement on trial; both sides must be builds of the same trial.
+	if (SV_MoverTrialOn() &&
+		atoi(InfoBuf_ValueForKey(&host_client->userinfo, "*pmtrial")) != PMSRC_TRIAL_BASE)
+	{
+		SV_ClientPrintf(host_client, PRINT_HIGH, "This server tries out a new movement. It needs the same test build as the server's.\n");
 		SV_DropClient(host_client);
 		return;
 	}
@@ -9014,13 +9057,32 @@ static void AddExitLinksToPmove (world_t *w, wedict_t *player, areagridlink_t *n
 			return;
 	}
 }
+//everything solid in this box behind a portal
+static void AddExitToPmove (world_t *w, wedict_t *player, const vec3_t mins, const vec3_t maxs)
+{
+	int ming[2], maxg[2], g[2];
+	CALCAREAGRIDBOUNDS(w, mins, maxs);
+	AddExitLinksToPmove(w, player, &w->jumboarea, mins, maxs);
+	for (g[0] = ming[0]; g[0] < maxg[0]; g[0]++)
+		for (g[1] = ming[1]; g[1] < maxg[1]; g[1]++)
+			AddExitLinksToPmove(w, player, &w->gridareas[g[0] + g[1]*w->gridsize[0]], mins, maxs);
+}
+//Patch 3045: the same for the map's own doors that the player can reach with this command. Without it he comes out inside a
+//brush entity there, unseen until the next command. Older movements keep doing so, their recordings were made that way.
+static void AddDoorExitsToPmove (world_t *w, wedict_t *player)
+{
+	int i, count = pmove.numphysent;
+	vec3_t mins, maxs;
+	for (i = 1; i < count; i++)
+		if (PM_DoorExitBox(&pmove.physents[i], mins, maxs))
+			AddExitToPmove(w, player, mins, maxs);
+}
 static void AddContactExitsToPmove (world_t *w, wedict_t *player)
 {
 	int i, k, count = pmove.numphysent;
+	vec3_t mins, maxs;
 	for (i = 1; i < count; i++)
 	{
-		vec3_t mins, maxs;
-		int ming[2], maxg[2], g[2];
 		if (pmove.physents[i].isportal != PM_PORTAL_CONTACT)
 			continue;
 		for (k = 0; k < 3; k++)
@@ -9028,11 +9090,7 @@ static void AddContactExitsToPmove (world_t *w, wedict_t *player)
 			mins[k] = pmove.physents[i].portaltransform[0][k] - 256;
 			maxs[k] = pmove.physents[i].portaltransform[0][k] + 256;
 		}
-		CALCAREAGRIDBOUNDS(w, mins, maxs);
-		AddExitLinksToPmove(w, player, &w->jumboarea, mins, maxs);
-		for (g[0] = ming[0]; g[0] < maxg[0]; g[0]++)
-			for (g[1] = ming[1]; g[1] < maxg[1]; g[1]++)
-				AddExitLinksToPmove(w, player, &w->gridareas[g[0] + g[1]*w->gridsize[0]], mins, maxs);
+		AddExitToPmove(w, player, mins, maxs);
 		if (pmove.numphysent == MAX_PHYSENTS)
 		{
 			for (k = 1; k < count; k++)
@@ -9059,6 +9117,8 @@ void AddAllLinksToPmove (world_t *w, wedict_t *player)
 			AddLinksToPmove(w, player, &w->gridareas[g[0] + g[1]*w->gridsize[0]]);
 
 	AddPortalsToPmove(w, player, &w->portallist);
+	if (w == &sv.world)
+		AddDoorExitsToPmove(w, player);
 	// Gun gates are SOLID_NOT in the world. Never let them fall back to map
 	// portal CSG (including on load before the game DLL has swept old gates).
 	if (w != &sv.world || !(nowners = SV_ContactMoverOwners(player, owners)))
@@ -9413,7 +9473,7 @@ static void SV_ClientNoclipSpeed(client_t *client)
 	{
 		int pmt = client->edict ? SV_PMTypeForClient(client, client->edict) : PM_NORMAL;
 		want = v;
-		//review 3: the mover's own set (PMSrc_NoClipMove), not the movetype
+		//review 3: the mover's own set, not the movetype
 		if (pmt == PM_SPECTATOR || pmt == PM_OLD_SPECTATOR || pmt == PM_FLY || pmt == PM_6DOF)
 			movevars.noclipspeed = v;
 	}
@@ -9789,7 +9849,7 @@ static void SV_RunCmdPart (usercmd_t *ucmd, qboolean recurse, int kind, float to
 	//FTESurf Patch 893: one Source tick per part.  A command of several ticks ran QC once, so a
 	//trigger (a thin limit, a fail plate) entered and left between its first and last tick was never
 	//touched; Source runs one usercmd a tick.  A command the mover will run as n >= 2 ticks (counted
-	//with the carry, tick and epsilon of pm_source.c's loop) runs as n parts of exactly one tick: the first
+	//with the carry, tick and epsilon of the movement's loop) runs as n parts of exactly one tick: the first
 	//completes the carried tick (+0.01 ms, so rounding cannot leave it short), the middle ones are a
 	//tick, the last takes the rest -- never a part of no tick or of two.  Only for progs that declare
 	//input_cmd_later: it is set on a later part, and the recorder marks that row (fl 8) so the angle
@@ -9803,7 +9863,7 @@ static void SV_RunCmdPart (usercmd_t *ucmd, qboolean recurse, int kind, float to
 		float tick = movevars.ticrate < 0.001f ? 0.015f : movevars.ticrate;
 		float gs = sv.gamespeed > 0 ? sv.gamespeed : 1;
 		float carry = host_client->pmsrc.msec_carry;
-		int n = (int)((carry + ucmd->msec * 0.001f * gs + 1e-5f) / tick);	//PMSRC_TICK_EPSILON, pm_source.c:164
+		int n = (int)((carry + ucmd->msec * 0.001f * gs + 1e-5f) / tick);	//PMP_TICK_SLACK, pm_player.c
 		if (pm_physicsmode.ival == PHYSMODE_SOURCE && n >= 2 && carry >= 0 && carry < tick	//a carry past a changed tick: not split
 			&& PR_FindGlobal(svprogfuncs, "input_cmd_later", 0, NULL))
 		{
@@ -10164,19 +10224,15 @@ static void SV_RunCmdPart (usercmd_t *ucmd, qboolean recurse, int kind, float to
 	pmove.pm_type = SV_PMTypeForClient (host_client, sv_player);
 	pmove.onground = ((int)sv_player->v->flags & FL_ONGROUND) != 0;
 	pmove.jump_held = host_client->jump_held;
-	PMSrc_LoadState(&host_client->pmsrc);	//FTESurf: duck/tick state carried between commands
+	PMPlayer_Restore(&host_client->pmsrc);	//FTESurf: duck/tick state carried between commands
 
 	/*
 	FTESurf Patch 240 -- basevelocity, Source's carrier velocity.
 
-	pm_source.c has consumed pmove.basevelocity all along, in eleven places: the
-	Z half-step in PMSrc_StartGravity, and the add-move-subtract sandwiches
-	around PMSrc_WalkMove and PMSrc_AirMove.  What was missing was a WRITER.
+	The Source movement has consumed pmove.basevelocity all along.  What was missing was a WRITER.
 	The only one in the tree is svhl_game.c's, behind a GT_HALFLIFE-only
 	FL_BASEVELOCITY test, so for a GT_PROGS game the field was permanently
-	'0 0 0' and all eleven of those sites were dead code.  (Two comments I wrote
-	in Build 37 said pm_source.c had no basevelocity concept at all.  They were
-	wrong; they are corrected where they stand.)
+	'0 0 0' and all of that was dead code.
 
 	OPTIONAL FIELD, the fs_forceduck idiom above: a mod that does not declare
 	fs_basevelocity gets NULL back from GetEdictFieldValue -- cached NULL, so it
@@ -10194,7 +10250,7 @@ static void SV_RunCmdPart (usercmd_t *ucmd, qboolean recurse, int kind, float to
 	it off.
 
 	THE ELSE-BRANCH IS NOT OPTIONAL.  pmove is a single global shared by every
-	client's SV_RunCmd, and pm_source.c clears only basevelocity[2] -- X and Y
+	client's SV_RunCmd, and the movement clears only basevelocity[2] -- X and Y
 	are never cleared there at all.  Without the else, client B inherits client
 	A's booster and rides it forever, and it only shows up with more than one
 	player.  svhl_game.c and SV_AntiKnockBack both clear it for the same reason.
@@ -10261,7 +10317,7 @@ static void SV_RunCmdPart (usercmd_t *ucmd, qboolean recurse, int kind, float to
 	//crouched forever.
 	//
 	//ducking/ducktime are cleared with it: those describe a transition IN
-	//PROGRESS, and a restored state is a finished one. PMSrc_ApplyHull rebuilds
+	//PROGRESS, and a restored state is a finished one. PMPlayer_PutBox rebuilds
 	//player_maxs from pmove.ducked at the top of PM_PlayerMove, so the hull
 	//follows without anything here touching it.
 	{
@@ -10274,6 +10330,14 @@ static void SV_RunCmdPart (usercmd_t *ucmd, qboolean recurse, int kind, float to
 			// Match pre-input prediction; preserve jump and the other button latches.
 			if (ev->_float == 1)
 				pmove.oldbuttons &= ~BUTTON_DUCK;
+			ev->_float = 0;
+		}
+		//Patch 3045: QC writes -1 where it puts a player to a spawn point or a start: no key of before stays taken away there.
+		ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_movekeys", ev_float, &evalc_mkeys);
+		if (ev && ev->_float < 0)
+		{
+			pmove.movekeys = 0;
+			pmove.movelegs = 0;
 			ev->_float = 0;
 		}
 	}
@@ -10381,16 +10445,16 @@ if (sv_player->v->health > 0 && before && !after )
 			"run_tas_contactpoint", ev_vector, &evalc_tascontactpoint);
 		capable = meta && plane && hit && movevars.physicsmode == PHYSMODE_SOURCE;
 		observe = capable && !held;
-		PMSrc_TASContactBegin(observe);
+		PMPlayer_WatchContacts(observe);
 		crash = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "qp_crash_loss", ev_float, &evalc_qpcrash[0]);
 		pmove.qp_crash_track = crash && !held && !host_client->spectator && movevars.physicsmode == PHYSMODE_SOURCE;
 		pmove.qp_crash_loss = 0;
 		SV_HeldSourceBoundary(host_client, HELD_MOVER_ENTER);
-		PMSrc_BankGravityBegin(!held && movevars.physicsmode == PHYSMODE_SOURCE && SV_BankGravityEnabled());
+		PMPlayer_WatchGravity(!held && movevars.physicsmode == PHYSMODE_SOURCE && SV_BankGravityEnabled());
 		PM_PlayerMove (sv.gamespeed);
 		SV_HeldSourceBoundary(host_client, HELD_MOVER_EXIT);
 		if (pmove.qp_crash_track && pmove.qp_crash_loss > 0 && !pmove.portalcrossings && pmove.pm_type == PM_NORMAL &&
-			PMSrc_QuakeCrashStopped(pmove.qp_crash_vel, pmove.velocity))
+			PMPlayer_Crashed(pmove.qp_crash_vel, pmove.velocity))
 		{
 			// Preserve an impact across later commands in this packet/fail touches.
 			// QC consumes the snapshot once; none of it feeds back into movement.
@@ -10406,9 +10470,9 @@ if (sv_player->v->health > 0 && before && !after )
 			}
 		}
 		pmove.qp_crash_track = false;
-		if (PMSrc_BankGravityEnd())
+		if (PMPlayer_GravityMattered())
 			SV_BankGravityUsed(host_client);
-		kind = PMSrc_TASContactEnd(normal, &distance, point);
+		kind = PMPlayer_Contact(normal, &distance, point);
 		if (observe)
 		{
 			if (pmove.ticksrun != 1 || pmove.pm_type != PM_NORMAL ||
@@ -10484,9 +10548,9 @@ if (sv_player->v->health > 0 && before && !after )
 	}
 
 	host_client->jump_held = pmove.jump_held;
-	PMSrc_SaveState(&host_client->pmsrc);	//FTESurf
+	PMPlayer_Store(&host_client->pmsrc);	//FTESurf
 
-	//FTESurf: the engine owns the hull while pm_source is driving, so push
+	//FTESurf: the engine owns the hull while the Source movement is driving, so push
 	//the ducked size back onto the edict.  Without this the entity keeps its
 	//standing bbox and trigger/touch tests use the wrong box while crouched.
 	if (movevars.physicsmode == PHYSMODE_SOURCE || movevars.physicsmode == PHYSMODE_AG)
@@ -10502,7 +10566,7 @@ if (sv_player->v->health > 0 && before && !after )
 			sv_player->xv->pmove_flags = (int)sv_player->xv->pmove_flags | PMF_DUCKED;
 
 		//...and the eye height, which unlike the hull moves SMOOTHLY through
-		//the crouch (Source's SetDuckedEyeOffset on a SimpleSpline).  It has
+		//the crouch (slow at both ends, as Source's does).  It has
 		//to come from here rather than from QC because the fraction lives in
 		//pmove's carried duck state and nothing else can reconstruct it.
 		//SV_UpdateClientStats copies view_ofs[2] into STAT_VIEWHEIGHT as a
@@ -10603,10 +10667,14 @@ if (sv_player->v->health > 0 && before && !after )
 			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_movecarry", ev_float, &evalc_mcarry);
 			if (ev)
 				ev->_float = pmove.msec_carry;
-			//Patch 1589: cs16's fuser2, which the phase stat hands the client's replay seed.
+			//Patch 1589: CS 1.6's tiredness, which the phase stat hands the client's replay seed.
 			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_movestamina", ev_float, &evalc_mstamina);
 			if (ev)
 				ev->_float = pmove.stamina;
+			//Patch 3045: and what a jump did to the keys and legs in the new ahop, which rides in the same stat.
+			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_movekeys", ev_float, &evalc_mkeys);
+			if (ev)
+				ev->_float = PMMover_KeysToWire(pmove.movekeys, pmove.movelegs);
 			if (tas_step)
 				SV_TASInputComplete(host_client, sv_player, &tas_input,
 					movevars.physicsmode == PHYSMODE_SOURCE && pmove.ticksrun == 1);

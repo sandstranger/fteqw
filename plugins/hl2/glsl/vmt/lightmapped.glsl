@@ -46,10 +46,7 @@
 #define ENVSAT 1.0,1.0,1.0
 #endif
 
-//FTESurf Patch 268 B: $envmapcontrast.  mat_vmt.c has always parsed this key and
-//then dropped it.  Source: specularLighting = lerp(s, s*s, g_EnvmapContrast)
-//(lightmappedgeneric_ps2_3_x.h:558-559), so 0.0 is "no contrast", which is today's
-//picture -- an absent #ENVCONTRAST must default to exactly that.
+//FTESurf Patch 268 B: $envmapcontrast; 0.0, no contrast, is what a material without the key gets.
 #ifndef ENVCONTRAST
 #define ENVCONTRAST 0.0
 #endif
@@ -80,43 +77,27 @@ varying vec3 rayOrigin;
 #endif
 
 
-//ftesurf (P251): $seamless_scale -- Source's triplanar projection.
+//ftesurf (P251): $seamless_scale -- a picture laid on from three sides.
 //
 //The material stops using its UVs at all and projects the base texture three
 //times, down each world axis, blending by the surface normal.  That is what lets
 //a mapper drape one cliff texture over a displacement without a seam anywhere.
 //
-//The math is Valve's, exactly, from the PC branch (the X360 branch additionally
-//does max(w-0.3,0) and renormalises; the PC one does not, and does not need to,
-//because the weights already sum to 1):
+//surf_three_sides (P3044, sys/surf_surfaces.h) reads and blends the three.  Which coordinate pair goes with which
+//axis is fixed by the existing maps: zy, xz, xy.  Getting that wrong is invisible on a wall facing an axis and only
+//shows up on a slope, which is the only place this material type is ever used.
 //
-//  lightmappedgeneric_vs20.fxc:117   o.SeamlessTexCoord = SEAMLESS_SCALE*worldPos;
-//  lightmappedgeneric_vs20.fxc:212   o.vertexColor.xyz  = vNormal * vNormal;
-//  common_lightmappedgeneric_fxc.h:103-130
-//        vResultBase  = w.x*tex2D(base, coords.zy)
-//                     + w.y*tex2D(base, coords.xz)
-//                     + w.z*tex2D(base, coords.xy);
+//WORLD space, via m_model, not model space: a brush entity's texture stays put when the brush moves rather than
+//travelling with it.  On the world model m_model is identity and the multiply folds away.
 //
-//Note which coordinate PAIR goes with which weight -- zy, xz, xy, in that order.
-//Getting that wrong is invisible on a wall facing an axis and only shows up on a
-//slope, which is the only place this material type is ever used.
-//
-//WORLD space, via m_model, not model space: Source projects from worldPos, so a
-//brush entity's texture must stay put when the brush moves rather than travelling
-//with it.  On the world model m_model is identity and the multiply folds away.
-//
-//One thing here is deliberately NOT Valve's.  lightmappedgeneric_ps2_3_x.h:426-428
-//skips `albedo *= i.vertexColor` when SEAMLESS, because it has spent the colour
-//register on the weights.  This shader carries the weights in their own varying,
-//so the material's real $vertexcolor is still its own and the VERTEXCOL multiply
-//below stays.
+//$vertexcolor still counts on these materials (the VERTEXCOL multiply below).
 //
 //Declared inside the guard: every lightmapped world surface in the game compiles
 //this file, and an unguarded pair of varyings would spend two interpolators and a
 //matrix multiply on all of them to carry something only four maps ask for.
 #ifdef SEAMLESS
 varying vec3 seam_c;	//world position * $seamless_scale
-varying vec3 seam_w;	//normal*normal -- the three projection weights, summing to 1
+varying vec3 seam_n;	//world normal: how much of each of the three
 #endif
 
 
@@ -210,10 +191,7 @@ varying vec2 lm1, lm2, lm3;
 
 	#ifdef SEAMLESS
 		seam_c = (m_model * vec4(v_position.xyz, 1.0)).xyz * float(SEAMLESS);
-		{
-			vec3 wn = (m_model * vec4(v_normal, 0.0)).xyz;
-			seam_w = wn * wn;	//already sums to 1 for a unit normal; Valve does not normalise on PC
-		}
+		seam_n = (m_model * vec4(v_normal, 0.0)).xyz;
 	#endif
 
 	/* CUBEMAPS ONLY */
@@ -363,48 +341,143 @@ uniform float cvar_r_renderscale;
 	}
 #endif
 
-	//$seamless_scale sampling, as one macro so the base map and the bump map
-	//cannot drift apart -- Source projects both through the same
-	//GetBaseTextureAndNormal call (common_lightmappedgeneric_fxc.h:89-145).
-	//The zy / xz / xy pairing is Valve's and is load-bearing: swap two of them and
-	//a wall facing an axis still looks right while every slope goes wrong.
+	//surf text begin: surf_cube_colour surf_three_sides surf_three_parts surf_three_normal surf_three_light
+#if __VERSION__ < 130
+#define texture texture2D
+#endif
+#ifndef GOT_SURF_LUMA
+#define GOT_SURF_LUMA
+// Luminance shares of red, green and blue (BT.709).
+const vec3 SURF_LUMA = vec3(0.2126, 0.7152, 0.0722);
+#endif
+#ifndef GOT_SURF_MOST
+#define GOT_SURF_MOST
+// Limits that keep odd input from overflowing.
+const float SURF_MOST = 65504.0; // brightest colour, largest half float
+#endif
+#ifndef GOT_SURF_TINY
+#define GOT_SURF_TINY
+const float SURF_TINY = 1.0e-6;  // smallest divisor
+#endif
+#ifndef GOT_surf_cube_colour
+#define GOT_surf_cube_colour
+vec3 surf_cube_colour(vec3 cube, vec3 tint, float contrast, float saturation)
+{
+    // The order matters: tint, contrast, saturation.
+    vec3 c = clamp(cube * tint, 0.0, SURF_MOST);
+    c = mix(c, c * c, clamp(contrast, 0.0, 1.0));
+
+    // Saturation may lie outside 0 to 1; the limit only stops overflow.
+    float s = clamp(saturation, -SURF_MOST, SURF_MOST);
+    return mix(vec3(dot(c, SURF_LUMA)), c, s);
+}
+#endif
+#ifndef GOT_surf_three_sides
+#define GOT_surf_three_sides
+vec4 surf_three_sides(sampler2D image, vec3 p, vec3 n)
+{
+    // Squares have no kink at 0, unlike abs, so no crease can be seen.
+    // The tiny extra keeps the sum above 0 even for an empty normal.
+    vec3 share = min(n * n, 1.0) + SURF_TINY;
+    share /= share.x + share.y + share.z;
+
+    return texture(image, p.zy) * share.x
+         + texture(image, p.xz) * share.y
+         + texture(image, p.xy) * share.z;
+}
+#endif
+#ifndef GOT_surfl_BIG
+#define GOT_surfl_BIG
+// Upper limit for inputs, so that products of them stay finite.
+const float surfl_BIG = 1e15;
+#endif
+#ifndef GOT_surfl_TINY
+#define GOT_surfl_TINY
+// Sums of squares or products below this count as zero.
+const float surfl_TINY = 1e-30;
+#endif
+#ifndef GOT_surfl_DIRS
+#define GOT_surfl_DIRS
+// The three light directions in wall space, one per column.
+// They are unit length and at right angles, each with z = 1/sqrt(3).
+const mat3 surfl_DIRS = mat3(
+    vec3( 0.81649658,  0.0,        0.57735027),
+    vec3(-0.40824829,  0.70710678, 0.57735027),
+    vec3(-0.40824829, -0.70710678, 0.57735027));
+#endif
+#ifndef GOT_surfl_sum
+#define GOT_surfl_sum
+float surfl_sum(vec3 v)
+{
+    return v.x + v.y + v.z;
+}
+#endif
+#ifndef GOT_surf_three_parts
+#define GOT_surf_three_parts
+// How much a point with normal n takes from each of the three lights.
+vec3 surf_three_parts(vec3 n)
+{
+    // Vector times matrix: one dot product per light direction.
+    vec3 c = clamp(n * surfl_DIRS, 0.0, 1.0);
+    return c * c;
+}
+#endif
+#ifndef GOT_surf_three_normal
+#define GOT_surf_three_normal
+// Direction in which a point with these parts looks.
+vec3 surf_three_normal(vec3 parts)
+{
+    vec3 p = clamp(parts, 0.0, surfl_BIG);
+    // The directions are at right angles, so the sum is as long as p.
+    float len2 = dot(p, p);
+    return len2 > surfl_TINY ? (surfl_DIRS * p) * inversesqrt(len2)
+                             : vec3(0.0, 0.0, 1.0);
+}
+#endif
+#ifndef GOT_surf_three_light
+#define GOT_surf_three_light
+// Factor from the average of the three stored lights to the light here.
+float surf_three_light(vec3 parts, vec3 stored, bool even)
+{
+    vec3 p = clamp(parts, 0.0, surfl_BIG);
+    vec3 s = clamp(stored, 0.0, surfl_BIG);
+    float psum = surfl_sum(p);
+
+    // Light here = dot(p, s), divided by the sum of the parts if even.
+    // Average    = sum(s) / 3.
+    float below = surfl_sum(s) * (even ? psum : 1.0);
+    if (below > surfl_TINY)
+        return 3.0 * dot(p, s) / below;
+
+    // Nothing to compare: act as if the three lights (or parts) were equal.
+    return even ? 1.0 : psum;
+}
+#endif
+	//surf text end
+	//$seamless_scale sampling, as one macro so the base map and the bump map cannot drift apart
 #ifdef SEAMLESS
-	#define SEAMSAMP(s) (seam_w.x*texture2D(s, seam_c.zy) + seam_w.y*texture2D(s, seam_c.xz) + seam_w.z*texture2D(s, seam_c.xy))
+	#define SEAMSAMP(s) surf_three_sides(s, seam_c, seam_n)
 #else
 	#define SEAMSAMP(s) texture2D(s, tex_c)
 #endif
 
-#ifdef BUMP
-	//FTESurf Patch 1264: Source's bump basis (common_fxc.h:36), the tangent space of its normal maps,
-	//ssbumps and the deluxemap mod_vbsp.c VBSP_BuildRNM writes.
-	const vec3 rnm_b0 = vec3(0.81649661, 0.0, 0.57735026);
-	const vec3 rnm_b1 = vec3(-0.40824833, 0.70710677, 0.57735026);
-	const vec3 rnm_b2 = vec3(-0.40824822, -0.70710683, 0.57735026);
-#endif
 #if defined(DELUXE) && defined(BUMP)
-	//FTESurf Patch 1264: radiosity normal mapping (lightmappedgeneric_ps2_3_x.h:433-466).  The
-	//deluxemap is the luxel's three basis-map luminances as one direction, so each map's share is
-	//dot(dir, basis); the lightmap is their mean (VBSP_BuildRNM), so Source's weighted sum is the mean
-	//times 3 * dot(weights, share) / sum(share).  A normal map weighs by its squared, clamped dots
-	//with the basis, normalized; an ssbump IS the three weights, unnormalized.  That ratio is linear
-	//light and the lightmap is sRGB-encoded (VBSP_ConvertLuxel), hence the 1/2.2.  A zero direction is
-	//a luxel with no basis data (or no static light): left alone.
+	//FTESurf Patch 1264, P3044: a bumped wall's light is stored three times, from three directions.  The lightmap is
+	//the mean of the three and the deluxemap their brightness as one direction (mod_vbsp.c VBSP_BuildRNM), so its
+	//part along each of the three gives the shares back.  surf_three_light turns the mean into the light at this
+	//pixel (sys/surf_layers.h).  The factor is linear light and the lightmap is sRGB-encoded (VBSP_ConvertLuxel),
+	//hence the 1/2.2.  A zero direction is a luxel without the three (or without static light): left alone.
 	float rnm_linear()
 	{
-		vec3 share = max(vec3(dot(texture2D(s_deluxemap, lm0).rgb * 2.0 - 1.0, rnm_b0),
-		                      dot(texture2D(s_deluxemap, lm0).rgb * 2.0 - 1.0, rnm_b1),
-		                      dot(texture2D(s_deluxemap, lm0).rgb * 2.0 - 1.0, rnm_b2)), 0.0);
-		vec3 w = SEAMSAMP(s_normalmap).rgb;
-	#ifndef SSBUMP
-		w = w * 2.0 - 1.0;	//Source's DX space, as the deluxemap: no green flip
-		w = clamp(vec3(dot(w, rnm_b0), dot(w, rnm_b1), dot(w, rnm_b2)), 0.0, 1.0);
-		w *= w;
-		w /= max(dot(w, vec3(1.0)), 0.0001);
-	#endif
-		float total = dot(share, vec3(1.0));
-		if (total < 0.01)
+		vec3 stored = max((texture2D(s_deluxemap, lm0).rgb * 2.0 - 1.0) * surfl_DIRS, vec3(0.0));
+		vec3 parts = SEAMSAMP(s_normalmap).rgb;
+		if (dot(stored, vec3(1.0)) < 0.01)
 			return 1.0;
-		return 3.0 * dot(w, share) / total;
+	#ifdef SSBUMP
+		return surf_three_light(parts, stored, false);	//an ssbump holds the parts themselves
+	#else
+		return surf_three_light(surf_three_parts(parts * 2.0 - 1.0), stored, true);	//DX space, as the deluxemap: no green flip
+	#endif
 	}
 	float rnm_fragment()
 	{
@@ -413,13 +486,12 @@ uniform float cvar_r_renderscale;
 #endif
 #ifdef FAKESHADOWS
 	//FTESurf Patch 1781: the pixel's normal in (s, t, n) for the live sun -- a DX normal map's green flipped as
-	//transition.glsl's cubemap path does; an ssbump's three weights put back on Source's basis
+	//transition.glsl's cubemap path does; an ssbump's three parts put back together
 	vec3 sun_normal()
 	{
 	#if defined(BUMP) && defined(SSBUMP)
-		vec3 w = SEAMSAMP(s_normalmap).rgb;
-		vec3 n = w.x*rnm_b0 + w.y*rnm_b1 + w.z*rnm_b2;
-		return normalize(vec3(n.x, -n.y, n.z));
+		vec3 n = surf_three_normal(SEAMSAMP(s_normalmap).rgb);
+		return vec3(n.x, -n.y, n.z);
 	#elif defined(BUMP)
 		vec3 n = SEAMSAMP(s_normalmap).rgb;
 		return normalize(vec3(n.r, 1.0 - n.g, n.b) - 0.5);
@@ -603,7 +675,7 @@ uniform float cvar_r_renderscale;
 		diffuse_f = SEAMSAMP(s_diffuse);
 #endif
 		//FTESurf Patch 1288: LightmappedGeneric multiplies by $color raw between an sRGB read and an sRGB write
-		//(lightmappedgeneric_dx9_helper.cpp: no GammaToLinear, unlike VertexLitGeneric), so in linear light; on
+		//(VertexLitGeneric does not), so in linear light; on
 		//the gamma values here that is ^(1/2.2). surf_eternity's $color .103 walls drew 3.5x too dark.
 		diffuse_f.rgb *= e_colourident.rgb * pow(vec3(COLOR), vec3(1.0/2.2));
 
@@ -753,8 +825,8 @@ uniform float cvar_r_renderscale;
 	#ifdef BUMP
 		vec4 normal_f = SEAMSAMP(s_normalmap);
 		#ifdef SSBUMP
-		{	//FTESurf Patch 1264: three basis weights, and Source reflects off their sum (ps2_3_x.h:447)
-			vec3 n = normalize(rnm_b0 * normal_f.r + rnm_b1 * normal_f.g + rnm_b2 * normal_f.b);
+		{	//FTESurf Patch 1264: the three parts of an ssbump, and it mirrors where they look together
+			vec3 n = surf_three_normal(normal_f.rgb);
 			normal_f.rgb = vec3(n.x, -n.y, n.z);	//into the green-flipped space below
 		}
 		#else
@@ -767,16 +839,10 @@ uniform float cvar_r_renderscale;
 	#endif
 
 
-	//FTESurf Patch 268 B: Source's own mask defaults, under #ENVSRCMASK.
-	//  no mask key at all      -> specularFactor stays 1.0.  vNormal's default is
-	//                             float4(0,0,1,1) (lightmappedgeneric_ps2_3_x.h:205),
-	//                             so even the bNormalMapAlphaEnvmapMask-without-a-
-	//                             bumpmap arm at :396-399 reads 1.0
-	//  $basealphaenvmapmask    -> 1.0 - blendedAlpha, i.e. 1.0 - diffuse_f.a here
-	//                             (:408-411, "Reversing alpha blows!").  Source
-	//                             inverts THIS one and only this one
-	//  $normalmapalphaenvmapmask -> the normalmap's alpha, uninverted (:391-394), and
-	//                             only when there is a normalmap to read it from
+	//FTESurf Patch 268 B: which picture masks the reflection, under #ENVSRCMASK.
+	//  no mask key at all        -> no mask, full strength
+	//  $basealphaenvmapmask      -> one minus the base alpha; this is the only inverted one
+	//  $normalmapalphaenvmapmask -> the normal map's alpha as it is, and only when there is a normal map
 	#ifdef ENVSRCMASK
 		#if defined(ENVFROMMASK)
 			//We have a dedicated reflectmask
@@ -836,24 +902,16 @@ uniform float cvar_r_renderscale;
 			envLight = materialEnvironment(rayOrigin, cube_c, envLight, probeScale);
 	#endif
 		vec3 cube_tint = vec3(ENVTINT) * probeScale;
-	//FTESurf Patch 268 B: Source's envmap term, under #ENVSRCSPEC --
-	//    spec  = cube * mask;
-	//    spec *= tint;
-	//    spec  = lerp(spec, spec*spec, contrast);
-	//    spec  = lerp(luma(0.299,0.587,0.114), spec, saturation);
-	//(lightmappedgeneric_ps2_3_x.h:553-561).  Today's order is the other way round --
-	//saturation first, with Rec.709 weights, then the tint, and no contrast at all.
-	//ENVSRCPOST is a no-op here: this shader already adds after the lightmap multiply
-	//(:244), which is where Source adds it too.
+	//FTESurf Patch 268 B, P3044: under #ENVSRCSPEC the reflection takes the material's settings in the order the
+	//materials were made for: mask and tint, contrast, saturation (surf_cube_colour, sys/surf_surfaces.h).
+	//Without it: saturation first, then the tint, and no contrast.
 	//`refl` is a macro that may expand to `1.0 - diffuse_f.a`, so it is always
 	//spelled vec3(refl,refl,refl) here and never used as a bare factor.
 	//FTESurf Patch 1811: in LINEAR light, as Source: cube * mask * tint, contrast, saturation, then the tonemap scale (the
 	//exposure, r_autoexposure_sky^2.2) and the add onto the linear diffuse, encoded after (this cube is sRGB-encoded).
 	#ifdef ENVSRCSPEC
 		vec3 spec = pow(envLight, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl);	//snow is matte
-		spec *= cube_tint;
-		spec = mix(spec, spec*spec, float(ENVCONTRAST));
-		spec = mix(vec3(dot(spec, vec3(0.299,0.587,0.114))), spec, cube_sat.r);
+		spec = surf_cube_colour(spec, cube_tint, float(ENVCONTRAST), cube_sat.r);
 		diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + spec * pow(cvar_r_autoexposure_sky, 2.2), vec3(1.0/2.2));
 	//FTESurf Patch 268 B: without #ENVSRCSPEC, today's term, verbatim.
 	#else
@@ -869,10 +927,9 @@ uniform float cvar_r_renderscale;
 		diffuse_f.rgb += texture2D(s_fullbright, tex_c).rgb * (1.0 - snowk) * texture2D(s_fullbright, tex_c).a;
 	#endif
 
-		//FTESurf Patch 844: and the entity's renderamt, as Source's g_flAlpha2
-		//(lightmappedgeneric_ps2_3_x.h:413-429).  1 on the world and an opaque entity.
+		//FTESurf Patch 844: and the entity's renderamt.  1 on the world and an opaque entity.
 		//Under $basealphaenvmapmask the base alpha is the mask, so a faded entity
-		//takes its renderamt alone, as Source does.
+		//takes its renderamt alone.
 	#ifdef ENVFROMBASE
 		if (e_colourident.a < 1.0)
 			diffuse_f.a = 1.0;

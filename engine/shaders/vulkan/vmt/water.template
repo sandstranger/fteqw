@@ -8,8 +8,6 @@
 !!cvarf hl2_waterrefractfalloff=512
 !!cvarf r_glsl_turbscale_reflect=1
 !!cvarf r_glsl_turbscale_refract=1
-!!cvarf r_cheapwaterstart=0
-!!cvarf r_cheapwaterend=0
 !!argb screen=false
 !!argb lqwater=false
 !!argb underwater=false
@@ -31,7 +29,7 @@
 !!argf txscale1=1.0
 !!argf animbump=20.0
 !!argf fogrange=1024.0
-// Declared like GL, which never reads it either: Source's water fog depth has no start term.
+// Declared like GL, which never reads it either: the water's own fog starts at the surface.
 !!argf fogstart=0.0
 // Negative = no #ALPHA: no base layer.
 !!argf alpha=-1
@@ -53,6 +51,8 @@
 #include "sys/defs.h"
 #undef epad7
 #include "sys/fog.h"
+#include "sys/surf_surfaces.h"
+#include "sys/surf_water.h"
 layout(location=0) varying vec2 tc;
 layout(location=1) varying vec3 eye;
 layout(location=2) varying vec4 clip;
@@ -233,22 +233,23 @@ void main()
 	vec4 sampleNormal;
 	if (arg_flow)
 	{
-		// Patch 990 flowmap: two normal layers half an interval apart, each scrolled along s_upper's flow.
+		// Patch 990 flowmap: two ripple layers that take turns, each carried along s_upper's flow (P3044, sys/surf_water.h).
 		vec2 flow = texture2D(s_upper, tc * flowp.x).rg * 2.0 - 1.0;
 		vec2 wuv = vec2(wxy.x, -wxy.y);
 		vec2 nuv = wuv / flowp.y;
 		float ti = (e_time * arg_flowtime.x + texture2D(s_lower, wuv * arg_flowtime.z).g) / (arg_flowtime.y * 2.0);
-		sampleNormal = mix(BUMP(nuv + floor(ti) * 0.311 + fract(ti) * flowp.z * flow),
-		                   BUMP(nuv + floor(ti + 0.5) * 0.311 + 0.5 + fract(ti + 0.5) * flowp.z * flow),
-		                   abs(2.0 * fract(ti) - 1.0));
+		vec2 streama, streamb;
+		float streamshare;
+		surf_stream_places(nuv, flowp.z * flow, ti, streama, streamb, streamshare);
+		sampleNormal = mix(BUMP(streama), BUMP(streamb), streamshare);
 	}
 	else
 		sampleNormal = BUMP(ntc);
 	if (arg_multitexture)
 	{
-		vec2 rotated = vec2(btc.x + btc.y, btc.y - btc.x) * 0.1;
-		sampleNormal = (sampleNormal + BUMP(rotated + e_time * arg_scroll1) +
-		                BUMP(btc.yx * 0.45 + e_time * arg_scroll2)) / 3.0;
+		vec2 broad, middle;	// the material's scroll moves the place that is read
+		surf_ripple_places(btc, -e_time * arg_scroll1, -e_time * arg_scroll2, broad, middle);
+		sampleNormal = (sampleNormal + BUMP(broad) + BUMP(middle)) / 3.0;
 	}
 	vec3 n = sampleNormal.rgb * 2.0 - 1.0;
 	if (arg_flow)
@@ -260,7 +261,7 @@ void main()
 	vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
 	float fres = pow(1.0 - clamp(dot(worldNormal, view), 0.0, 1.0), 5.0);
 	float distortion = sampleNormal.a;
-	float fogw = 1.0;
+	float way = 1e9;	// the view ray's length in the water; far where there is no depth or the eye is below
 	float sceneZ = 1.0, sceneDistance = 0.0;
 	float fogRange = max(arg_fogrange, 1.0);
 	float strengthRefr = arg_strength_refr > -1e8 ? arg_strength_refr : arg_strength;
@@ -295,23 +296,23 @@ void main()
 			distortion = 0.0;
 		}
 		if (topside && !arg_basetex && !arg_blurrefract)
-			distortion *= clamp((sceneDistance - clip.w) / fogRange, 0.0, 1.0);
+			distortion *= surf_water_bend(sceneDistance - clip.w, fogRange);
 	}
 
-	// Patch 1729 #CHEAPLOD: Source's cheap pass over the refraction from start to end distance, alone past
+	// Patch 1729 #CHEAPLOD: cheap water over the refraction from start to end distance, alone past
 	// the end. GL returns early there; this keeps derivatives defined and overrides the result below.
 	vec3 cheap = arg_fogtint;
 	float lodf = 0.0;
 	bool lodCut = false;
 	if (arg_cheaplod)
 	{
-		float lods = arg_cheaplodmap ? cvar_r_cheapwaterstart : arg_lodstart;
-		float lode = max(arg_cheaplodmap ? cvar_r_cheapwaterend : arg_lodend, lods);
+		float lods = arg_cheaplodmap ? w_mapsettings.x : arg_lodstart;
+		float lode = max(arg_cheaplodmap ? w_mapsettings.y : arg_lodend, lods);
 		float lodd = length(eye);
 		lodf = lode > 0.0 ? clamp((lodd - lods) / max(lode - lods, 0.001), 0.0, 1.0) : 0.0;
 		if (REFLECTCUBEMASK)
 		{
-			float cheapf = arg_nofresnel ? arg_reflectblend : pow(1.0 - clamp(dot(worldNormal, view), 0.0, 1.0), 5.0);
+			float cheapf = arg_nofresnel ? arg_reflectblend : surf_water_mirror(-view, worldNormal);
 			vec3 env = textureCube(s_reflectcube, reflect(-view, worldNormal)).rgb;
 #ifdef RAY_QUERY
 			if (lodf > 0.0) env = RayEnvironment(wpos, reflect(-view, worldNormal), env);
@@ -349,7 +350,7 @@ void main()
 			}
 		}
 		if (topside)
-			fogw = clamp((sceneDistance - 1.0 / max(invs, 1e-8)) / fogRange, 0.0, 1.0);
+			way = sceneDistance - 1.0 / max(invs, 1e-8);
 	}
 	vec3 rawRefr = texture2D(s_refr, rc).rgb;
 	if (!visible)
@@ -367,7 +368,7 @@ void main()
 		if (hit.a > 0.0)
 		{
 			rawRefr = hit.rgb;
-			if (topside) fogw = clamp(hit.a/fogRange,0.0,1.0);
+			if (topside) way = hit.a;
 			// Recover VMT shading, decals and local lighting only where
 			// the captured depth agrees with the traced world point.
 			vec4 point = m_modelviewproj * (m_modelinv * vec4(wpos+through*hit.a,1.0));
@@ -395,16 +396,15 @@ void main()
 #endif
 	vec3 fogged = rawRefr;
 	bool depthFog = useDepth && topside && !arg_no_waterfog;
-	if (depthFog)
-		fogged = mix(fogged, arg_fogtint, fogw);
+	float fogw = surf_water_murk(way, fogRange);	// P3044, sys/surf_surfaces.h
 	if (arg_blurrefract)
 		fogged *= tintRefr;
 	if (depthFog)
-		fogged = mix(fogged, arg_fogtint, clamp(fogw - 0.05, 0.0, 1.0));
+		fogged = mix(fogged, arg_fogtint, fogw);
 	if (arg_screen && !useDepth && !arg_no_waterfog)
 		fogged = mix(fogged, arg_fogtint, 0.18);
 	if (!arg_basetex)
-		fres *= clamp((fogw - 0.05) * 20.0, 0.0, 1.0);
+		fres *= surf_water_shore(way, fogRange);
 
 	vec3 refl;
 #ifdef RAY_QUERY

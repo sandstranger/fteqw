@@ -1007,46 +1007,10 @@ cvar_t r_source_rtlights = CVARFD("r_source_rtlights", "0", CVAR_NOTFROMSERVER, 
 static qboolean r_source_import_fillonly;	//FTESurf Patch 2171: R_ImportSourceFillLights
 static int r_source_import_filelights;	//its end of the lights the .rtlights file loaded
 
-/*FTESurf Patch 2189: a light with a 50% distance falls off as Source's 1/(c + l*d + q*d^2), the quadratic through 1, 2 and
-  256 at 0, d50 and d0, its middle point eased toward the straight line until the curve rises at d = 1 (mathlib's
-  SolveInverseQuadraticMonotonic, as VRAD and Strata's engine call it), then scaled so it is 2 at d50: half the light's
-  brightness there, and far more than its brightness close in.  This reproduces the c/l/q VRAD compiled into NaissanceE's
-  worldlights for all 12 of its 50%/0% pairs.  Strata's light_rt reaches d0 (its server's radius when d50 is set).*/
-static qboolean R_SourceSolveInverseQuadratic(float x2, float y2, float x3, float *a, float *b, float *c)
-{	//through (0, 1), (x2, y2), (x3, 256)
-	float det = -x2 * -x3 * (x2 - x3);
-	if (det == 0)
-		return false;
-	*a = (x3 * (-1 + y2) + x2 * (1 - 256)) / det;
-	*b = (x2 * x2 * (-1 + 256) + x3 * x3 * (1 - y2)) / det;
-	*c = (x2 * x2 * x3 + x2 * -(x3 * x3)) / det;
-	return true;
-}
-static void R_SourceFalloff(float d50, float d0, float radius, vec3_t attn)
-{
-	float a = 0, b = 1, c = 0, blend, v50;
-	if (d0 < d50)
-		d0 = 2 * d50;	//VRAD's fallback
-	for (blend = 0; blend <= 1; blend += 0.05f)
-	{
-		if (!R_SourceSolveInverseQuadratic(d50, (1 - blend) * 2 + blend * (1 + 255 * d50 / d0), d0, &a, &b, &c))
-		{
-			a = 0, b = 1, c = 0;
-			break;
-		}
-		if (2 * a + b >= 0)
-			break;
-	}
-	v50 = c + d50 * (b + d50 * a);
-	if (!(v50 > 0) || !isfinite(v50) || !(c > 0) ||	//no usable curve: 1-d^2/r^2
-		!(c + radius * (b + radius * a) > 0) ||	//it must stay positive out to the radius (a tiny light, or d0 past 255 d50,
-		(a > 0 && b < 0 && -b < 2 * a * radius && c - b * b / (4 * a) <= 0))	//bends it through 0 there)
-	{
-		VectorClear(attn);
-		return;
-	}
-	VectorSet(attn, c * 2 / v50, b * 2 / v50, a * 2 / v50);
-}
+//FTESurf Patch 2189: a light with a 50% distance is as bright at each distance as Source's lamps are, 1/(c + l*d + q*d^2).
+//Patch 3047: the three numbers come from a file of its own. 0 0 0 = no such curve for this light, it keeps 1-d^2/r^2.
+#include "gl_lampfade.h"
+
 static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
 {
 	char key[128], val[1024], target[256];
@@ -1136,7 +1100,7 @@ static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
 		radius = min(radius, 131072);
 		brightness = min(16, light[3] / 255);
 		if (halfdist > 0 && isfinite(halfdist) && isfinite(zerodist))
-			R_SourceFalloff(halfdist, zerodist, radius, attn);	//FTESurf Patch 2189
+			LampFade_Curve(halfdist, zerodist, radius, attn);	//FTESurf Patch 2189
 		else
 			VectorClear(attn);
 		if (r_source_import_fillonly)
