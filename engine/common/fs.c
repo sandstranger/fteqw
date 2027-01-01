@@ -285,7 +285,27 @@ static unsigned int fs_tas_inputcount;
 #endif
 static unsigned int fs_listgen = 1;	//FTESurf Patch 846: see FS_ListGeneration
 void *fs_thread_mutex;
-float fs_accessed_time;	//timestamp of read (does not include flocates, which should normally happen via a cache).
+qboolean fs_accessed;	//something was read, on any thread (does not include flocates, which should normally happen via a cache). SCR_DrawDisk takes it
+/*the table of names (filesystemhash): the main thread's, and the loaders look names up in it. They do that with this lock held
+  and only while com_fschanged is not set; the main thread takes it to set or clear that flag and to change a table in use.*/
+static void *fs_hash_mutex;
+static void FS_HashLock(void)
+{
+	if (fs_hash_mutex)
+		Sys_LockMutex(fs_hash_mutex);
+}
+static void FS_HashUnlock(void)
+{
+	if (fs_hash_mutex)
+		Sys_UnlockMutex(fs_hash_mutex);
+}
+//the table is out of date: once this returns no loader is in it, and none goes in before the next FS_RebuildFSHash
+static void FS_HashStale(void)
+{
+	FS_HashLock();
+	FTE_Show(com_fschanged, true);
+	FS_HashUnlock();
+}
 
 //nettest (P26 Part 2): when non-empty, FS_FLocateFile PREFERS a searchpath whose logicalpath contains this
 //string (the resolved absolute game dir).  Set briefly around the worldmodel BSP load (SV_SpawnServer) so a
@@ -471,7 +491,7 @@ int FS_RegisterFileSystemType(void *module, const char *extension, searchpathfun
 	searchpathformats[i].extension = extension;
 	searchpathformats[i].OpenNew = OpenNew;
 	searchpathformats[i].loadscan = loadscan;
-	com_fschanged = true;
+	FS_HashStale();
 	com_fsneedreload = true;
 
 	return i+1;
@@ -484,7 +504,7 @@ void FS_UnRegisterFileSystemType(int idx)
 
 	searchpathformats[idx-1].OpenNew = NULL;
 	searchpathformats[idx-1].module = NULL;
-	com_fschanged = true;
+	FS_HashStale();
 	com_fsneedreload = true;
 
 	//FS_Restart will be needed
@@ -3029,7 +3049,7 @@ static void FS_FlushFSHashReally(qboolean domutexes)
 	COM_AssertMainThread("FS_FlushFSHashReally");
 	if (!domutexes || Sys_LockMutex(fs_thread_mutex))
 	{
-		com_fschanged = true;
+		FS_HashStale();
 
 		if (filesystemhash.numbuckets)
 		{
@@ -3101,7 +3121,7 @@ static fsbucket_t *FS_HashFind(const char *name, unsigned int h)
 	}
 	return NULL;
 }
-//A loader thread may be walking the chain: a bucket is whole before it is linked, and one that is unlinked keeps its next.
+//(a loader's thread may want the chain: fs_hash_mutex is held, or the table is out of date)
 static void FS_HashLink(fsbucket_t *f, const char *name, void *data, unsigned int h)
 {
 	bucket_t **slot = &filesystemhash.bucket[FS_HASHSLOT(h)];
@@ -3109,11 +3129,7 @@ static void FS_HashLink(fsbucket_t *f, const char *name, void *data, unsigned in
 	f->buck.key.string = name;
 	f->buck.data = data;
 	f->buck.next = *slot;
-#ifdef __GNUC__
-	__atomic_store_n(slot, &f->buck, __ATOMIC_RELEASE);
-#else
 	*slot = &f->buck;
-#endif
 }
 static void FS_HashUnlink(fsbucket_t *f)
 {
@@ -3207,16 +3223,11 @@ static void FS_HashFromThread(void *ctx, void *data, size_t a, size_t b)
 	FS_RebuildFSHash_Update(data);
 	Z_Free(data);
 }
-static void QDECL FS_AddFileHash(int depth, const char *fname, fsbucket_t *filehandle, void *pathhandle)
+static void FS_LinkFileHash(int depth, const char *fname, fsbucket_t *filehandle, void *pathhandle)
 {
 	fsbucket_t *old;
 	unsigned int h;
 
-	if (!filehandle && !Sys_IsMainThread())
-	{	//Patch 2748: a loader thread made a file (a Vulkan screenshot): the main thread may be changing the table right now
-		COM_AddWork(WG_MAIN, FS_HashFromThread, NULL, Z_StrDup(fname), 0, 0);
-		return;
-	}
 	if (fs_hash_dirsof)
 		FS_NoteDirs(fs_hash_dirsof, fname);
 
@@ -3265,6 +3276,22 @@ static void QDECL FS_AddFileHash(int depth, const char *fname, fsbucket_t *fileh
 
 	FS_HashLink(filehandle, fname, pathhandle, h);
 	fs_hash_files++;
+}
+static void QDECL FS_AddFileHash(int depth, const char *fname, fsbucket_t *filehandle, void *pathhandle)
+{
+	if (!filehandle && !Sys_IsMainThread())
+	{	//Patch 2748: a loader thread made a file (a Vulkan screenshot): the main thread may be changing the table right now
+		COM_AddWork(WG_MAIN, FS_HashFromThread, NULL, Z_StrDup(fname), 0, 0);
+		return;
+	}
+	if (com_fschanged)	//(nobody but us is in it: 360,000 names, a lock for each, for nothing)
+		FS_LinkFileHash(depth, fname, filehandle, pathhandle);
+	else
+	{
+		FS_HashLock();
+		FS_LinkFileHash(depth, fname, filehandle, pathhandle);
+		FS_HashUnlock();
+	}
 }
 
 #ifndef FTE_TARGET_WEB
@@ -3316,7 +3343,9 @@ static void FS_RebuildFSHash(qboolean domutex)
 	}
 	fs_hash_rebuilding = false;
 
-	com_fschanged = false;
+	FS_HashLock();
+	FTE_Show(com_fschanged, false);	//the loaders may use it from here on
+	FS_HashUnlock();
 	com_fsneedreload = false;
 	fs_listgen++;	//also where an external change found by PollChanges lands
 	fs_hash_rebuilds++;
@@ -3342,7 +3371,7 @@ static qboolean FS_IsFolder(const void *handle)
   answers by comparing it with each of its own: a file removed or renamed away is in none of them, so a save's temporary name
   cost 4 ms, three times a save.  A package cannot have changed: only folders are asked, unless the table saw another copy of
   this name (FSHB_OTHER), which one of the packages may hold.  Depths count from 1, as in FS_RebuildFSHash.
-  The loader's threads are not stopped any more (COM_WorkerLock ended all four and started them again): see FS_HashLink.*/
+  The loader's threads are not stopped any more (COM_WorkerLock ended all four and started them again): see fs_hash_mutex.*/
 static void FS_RebuildFSHash_Update(const char *fname)
 {
 	flocation_t loc;
@@ -3398,7 +3427,11 @@ static void FS_RebuildFSHash_Update(const char *fname)
 	if (packed && !all && (!filehandle || old->depth <= depth))
 	{	//a package's copy, still the first
 		if (filehandle)
+		{
+			FS_HashLock();
 			old->hash |= FSHB_OTHER;
+			FS_HashUnlock();
+		}
 		return;
 	}
 	if (old && !packed && filehandle == old->buck.data && depth == old->depth && !strcmp(fname, old->buck.key.string))
@@ -3406,6 +3439,7 @@ static void FS_RebuildFSHash_Update(const char *fname)
 
 	if (!Sys_LockMutex(fs_thread_mutex))
 		return;	//amg!
+	FS_HashLock();
 
 	if (old)
 	{
@@ -3420,6 +3454,7 @@ static void FS_RebuildFSHash_Update(const char *fname)
 			old->hash |= FSHB_OTHER;
 	}
 
+	FS_HashUnlock();
 	Sys_UnlockMutex(fs_thread_mutex);
 }
 
@@ -3505,7 +3540,7 @@ void FS_FlushFSHashRemoved(const char *fname)
 void FS_FlushFSHashFull(void)
 {	//any calls to this are typically a bug...
 	//that said, figuring out if the file was actually within quake's filesystem isn't easy.
-	com_fschanged = true;
+	FS_HashStale();
 	fs_listgen++;
 
 	//for safety we would need to sync with all threads, so lets just not bother.
@@ -3545,6 +3580,15 @@ static qboolean FS_IsPortalCubeFile(const char *filename)
 	return false;
 }
 
+//(a loader's thread too)
+static void FS_Referenced(searchpath_t *search, const char *filename)
+{
+	int type = FTE_Seen(fs_referencetype);
+	if ((FTE_Seen(search->flags) & type) == type)
+		return;
+	Con_DPrintf("%s became referenced due to %s\n", search->purepath, filename);
+	FTE_Mark(search->flags, type);
+}
 static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, flocation_t *loc, qboolean readonly_asset)
 {
 	int depth=0;
@@ -3554,7 +3598,8 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 
 	void *pf = NULL;
 	unsigned int found = FF_NOTFOUND;
-	const char *preferhint = fs_preferhint;
+	char hint[MAX_OSPATH];
+	const char *preferhint = "";
 	qboolean knife_texture = false;
 	const char *requested = filename;
 #ifndef SERVERONLY
@@ -3563,6 +3608,13 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 
 	if (!loc)
 		loc = &allownoloc;
+	if (FTE_Seen(*fs_preferhint))
+	{
+		FS_HashLock();	//(FS_SetPreferHint: the main thread's)
+		Q_strncpyz(hint, fs_preferhint, sizeof(hint));
+		FS_HashUnlock();
+		preferhint = hint;
+	}
 
 	loc->fhandle = NULL;
 	loc->offset = 0;
@@ -3575,7 +3627,7 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 	{
 		if (fs_allowfileuri && Sys_ResolveFileURL(filename, strlen(filename), cleanpath, sizeof(cleanpath)))
 		{
-			fs_finds++;
+			FTE_Tally(fs_finds, 1);
 			found = fs_allowfileuri->handle->FindFile(fs_allowfileuri->handle, loc, cleanpath, NULL);
 			if (found)
 				loc->search = fs_allowfileuri;
@@ -3637,9 +3689,9 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 			Q_snprintfz(package, sizeof(package), "%s/%s", root, css ? "cstrike_pak_dir.vpk" : "pak01_dir.vpk");
 			for (search = com_searchpaths; search; search = search->next)
 			{
-				if ((search->flags & (SPF_TEMPORARY|SPF_UNTRUSTED)) || Q_strcasecmp(search->logicalpath, package))
+				if ((FTE_Seen(search->flags) & (SPF_TEMPORARY|SPF_UNTRUSTED)) || Q_strcasecmp(search->logicalpath, package))
 					continue;
-				fs_finds++;
+				FTE_Tally(fs_finds, 1);
 				found = search->handle->FindFile(search->handle, loc, legacyasset, NULL);
 				if (found == FF_FOUND)
 				{
@@ -3684,9 +3736,9 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 			if (*asset && *fs_portal_pack[game] && fs_puremode < 2)
 				for (search = com_searchpaths; search; search = search->next)
 				{
-					if ((search->flags & (SPF_TEMPORARY|SPF_UNTRUSTED)) || Q_strcasecmp(search->logicalpath, fs_portal_pack[game]))
+					if ((FTE_Seen(search->flags) & (SPF_TEMPORARY|SPF_UNTRUSTED)) || Q_strcasecmp(search->logicalpath, fs_portal_pack[game]))
 						continue;
-					fs_finds++;
+					FTE_Tally(fs_finds, 1);
 					if (search->handle->FindFile(search->handle, loc, asset, NULL) == FF_FOUND)
 					{
 						loc->search = search;
@@ -3709,17 +3761,31 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 	}
 #endif
 
-	if (com_fs_cache.ival && !com_fschanged && !(lflags & (FSLF_IGNOREPURE|FSLF_UNCACHED)) && !*preferhint)
+	if (com_fs_cache.ival && !FTE_Seen(com_fschanged) && !(lflags & (FSLF_IGNOREPURE|FSLF_UNCACHED)) && !*preferhint)
 	{	//nettest (P26 Part 2): a prefer-hint bypasses the cache fast-path -- the hash keeps only the highest-
 		//priority hit per filename, which is exactly the copy the hint wants to OVERRIDE, so fall through to
 		//the full search (pf = NULL) and let the preferred-searchpath pass below pick the hinted game's copy.
-		fsbucket_t *b = FS_HashFind(filename, FS_HashName(filename, strlen(filename)));	//FTESurf Patch 2748
-		if (b)
+		unsigned int h = FS_HashName(filename, strlen(filename));	//FTESurf Patch 2748
+		qboolean loader = !Sys_IsMainThread(), known = true;
+		fsbucket_t *b = NULL;
+		if (loader)
+		{	//the main thread may be changing the table, or freeing it with its names: see fs_hash_mutex
+			FS_HashLock();
+			known = !com_fschanged;
+		}
+		if (known && (b = FS_HashFind(filename, h)))
 		{
 			pf = b->buck.data;
 			filename = b->buck.key.string;	//update the filename to use the correct file case...
+			if (loader)
+			{	//(as long as the name asked for, which came out of cleanpath)
+				Q_strncpyz(cleanpath, filename, sizeof(cleanpath));
+				filename = cleanpath;
+			}
 		}
-		else
+		if (loader)
+			FS_HashUnlock();
+		if (known && !b)
 			goto fail;
 	}
 	else
@@ -3731,7 +3797,7 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 		//miss this leaves found==FF_NOTFOUND and the normal pure/main loops below run as the fallback.
 		for (search = com_searchpaths ; search ; search = search->next)
 		{
-			if ((lflags & FSLF_SECUREONLY) && (search->flags & SPF_UNTRUSTED))
+			if ((lflags & FSLF_SECUREONLY) && (FTE_Seen(search->flags) & SPF_UNTRUSTED))
 				continue;
 			{	//match the hint at a PATH BOUNDARY so a game dir can't match a longer one that starts with it
 				//(e.g. ".../Call of Duty" must NOT match ".../Call of Duty 2").  The hint is a full resolved
@@ -3753,15 +3819,13 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 				if (*m && *m != '/' && *m != '\\')
 					continue;
 			}
-			fs_finds++;
+			FTE_Tally(fs_finds, 1);
 			found = search->handle->FindFile(search->handle, loc, filename, NULL);
 			if (found)
 			{
 				if (!(lflags & FSLF_DONTREFERENCE))
 				{
-					if ((search->flags & fs_referencetype) != fs_referencetype)
-						Con_DPrintf("%s became referenced due to %s\n", search->purepath, filename);
-					search->flags |= fs_referencetype;
+					FS_Referenced(search, filename);
 				}
 				loc->search = search;
 				break;
@@ -3778,19 +3842,17 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 		//check if its in one of the 'pure' packages. these override the default ones.
 		for (search = com_purepaths ; search ; search = search->nextpure)
 		{
-			if ((lflags & FSLF_SECUREONLY) && !(search->flags & SPF_UNTRUSTED))
+			if ((lflags & FSLF_SECUREONLY) && !(FTE_Seen(search->flags) & SPF_UNTRUSTED))
 				continue;
-			if (!((lflags & FSLF_IGNOREBASEDEPTH) && (search->flags & SPF_BASEPATH)))
-				depth += ((search->flags & SPF_EXPLICIT) || (lflags & FSLF_DEPTH_INEXPLICIT));
-			fs_finds++;
+			if (!((lflags & FSLF_IGNOREBASEDEPTH) && (FTE_Seen(search->flags) & SPF_BASEPATH)))
+				depth += ((FTE_Seen(search->flags) & SPF_EXPLICIT) || (lflags & FSLF_DEPTH_INEXPLICIT));
+			FTE_Tally(fs_finds, 1);
 			found = search->handle->FindFile(search->handle, loc, filename, pf);
 			if (found)
 			{
 				if (!(lflags & FSLF_DONTREFERENCE))
 				{
-					if ((search->flags & fs_referencetype) != fs_referencetype)
-						Con_DPrintf("%s became referenced due to %s\n", search->purepath, filename);
-					search->flags |= fs_referencetype;
+					FS_Referenced(search, filename);
 				}
 				loc->search = search;
 				break;
@@ -3809,13 +3871,13 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 		int mdepth = depth;	//on from the pure walk, as the main loop counts
 		for (search = com_searchpaths ; search ; search = search->next)
 		{
-			if (search->flags & (SPF_ADDON|SPF_TEMPORARY))
+			if (FTE_Seen(search->flags) & (SPF_ADDON|SPF_TEMPORARY))
 				continue;
-			if ((lflags & FSLF_SECUREONLY) && (search->flags & SPF_UNTRUSTED))
+			if ((lflags & FSLF_SECUREONLY) && (FTE_Seen(search->flags) & SPF_UNTRUSTED))
 				continue;
-			if (!((lflags & FSLF_IGNOREBASEDEPTH) && (search->flags & SPF_BASEPATH)))
-				mdepth += ((search->flags & SPF_EXPLICIT) || (lflags & FSLF_DEPTH_INEXPLICIT));
-			fs_finds++;
+			if (!((lflags & FSLF_IGNOREBASEDEPTH) && (FTE_Seen(search->flags) & SPF_BASEPATH)))
+				mdepth += ((FTE_Seen(search->flags) & SPF_EXPLICIT) || (lflags & FSLF_DEPTH_INEXPLICIT));
+			FTE_Tally(fs_finds, 1);
 			found = search->handle->FindFile(search->handle, loc, filename, pf);
 			if (found)
 				break;
@@ -3825,9 +3887,9 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 			for (search = com_searchpaths ; search ; search = search->next)
 			{
 				// Map-scoped Steam materials are addons, not part of the embedded pak (P2341).
-				if ((search->flags & (SPF_TEMPORARY|SPF_ADDON)) != SPF_TEMPORARY || ((lflags & FSLF_SECUREONLY) && (search->flags & SPF_UNTRUSTED)))
+				if ((FTE_Seen(search->flags) & (SPF_TEMPORARY|SPF_ADDON)) != SPF_TEMPORARY || ((lflags & FSLF_SECUREONLY) && (FTE_Seen(search->flags) & SPF_UNTRUSTED)))
 					continue;
-				fs_finds++;
+				FTE_Tally(fs_finds, 1);
 				//the hash's entry first: an unshadowed packed file is that pak's own (no scan). Only
 				//when it names another mount's copy does the pak take a linear scan by name.
 				found = search->handle->FindFile(search->handle, loc, filename, pf);
@@ -3844,9 +3906,7 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 		{
 			if (!(lflags & FSLF_DONTREFERENCE))
 			{
-				if ((search->flags & fs_referencetype) != fs_referencetype)
-					Con_DPrintf("%s became referenced due to %s\n", search->purepath, filename);
-				search->flags |= fs_referencetype;
+				FS_Referenced(search, filename);
 			}
 			loc->search = search;
 			depth = mdepth;
@@ -3859,29 +3919,29 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 		int base = depth;
 		for (search = com_searchpaths ; search ; search = search->next)
 		{
-			if ((lflags & FSLF_SECUREONLY) && (search->flags & SPF_UNTRUSTED))
+			if ((lflags & FSLF_SECUREONLY) && (FTE_Seen(search->flags) & SPF_UNTRUSTED))
 				continue;
-			if (!((lflags & FSLF_IGNOREBASEDEPTH) && (search->flags & SPF_BASEPATH)))
-				depth += ((search->flags & SPF_EXPLICIT) || (lflags & FSLF_DEPTH_INEXPLICIT));
-			fs_finds++;
+			if (!((lflags & FSLF_IGNOREBASEDEPTH) && (FTE_Seen(search->flags) & SPF_BASEPATH)))
+				depth += ((FTE_Seen(search->flags) & SPF_EXPLICIT) || (lflags & FSLF_DEPTH_INEXPLICIT));
+			FTE_Tally(fs_finds, 1);
 			found = search->handle->FindFile(search->handle, loc, filename, pf);
-			if (found == FF_FOUND && *fs_boxsecond && !*preferhint && !com_purepaths && fs_puremode < 2 &&
+			if (found == FF_FOUND && FTE_Seen(*fs_boxsecond) && !*preferhint && !com_purepaths && fs_puremode < 2 &&
 				FS_IsPortalCubeFile(filename) &&
 				(FS_Addon_IsFamily(search, fs_boxsecond, strlen(fs_boxsecond)) ||
 				 // A previous map's copy may survive with fs_autounmount 0.
-				 ((search->flags & SPF_ADDON) && FS_Cache_IsOurDir(search->logicalpath))))
+				 ((FTE_Seen(search->flags) & SPF_ADDON) && FS_Cache_IsOurDir(search->logicalpath))))
 			{
 				searchpath_t *alt;
 				for (alt = com_searchpaths; alt; alt = alt->next)
 				{
 					flocation_t candidate = {0};
-					if ((lflags & FSLF_SECUREONLY) && (alt->flags & SPF_UNTRUSTED))
+					if ((lflags & FSLF_SECUREONLY) && (FTE_Seen(alt->flags) & SPF_UNTRUSTED))
 						continue;
-					if (!((lflags & FSLF_IGNOREBASEDEPTH) && (alt->flags & SPF_BASEPATH)))
-						base += ((alt->flags & SPF_EXPLICIT) || (lflags & FSLF_DEPTH_INEXPLICIT));
-					if ((alt->flags & (SPF_TEMPORARY|SPF_UNTRUSTED)) || !FS_Addon_IsFamily(alt, fs_boxfirst, strlen(fs_boxfirst)))
+					if (!((lflags & FSLF_IGNOREBASEDEPTH) && (FTE_Seen(alt->flags) & SPF_BASEPATH)))
+						base += ((FTE_Seen(alt->flags) & SPF_EXPLICIT) || (lflags & FSLF_DEPTH_INEXPLICIT));
+					if ((FTE_Seen(alt->flags) & (SPF_TEMPORARY|SPF_UNTRUSTED)) || !FS_Addon_IsFamily(alt, fs_boxfirst, strlen(fs_boxfirst)))
 						continue;
-					fs_finds++;
+					FTE_Tally(fs_finds, 1);
 					if (alt->handle->FindFile(alt->handle, &candidate, filename, NULL) == FF_FOUND)
 					{
 						*loc = candidate;
@@ -3895,9 +3955,7 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 			{
 				if (!(lflags & FSLF_DONTREFERENCE))
 				{
-					if ((search->flags & fs_referencetype) != fs_referencetype)
-						Con_DPrintf("%s became referenced due to %s\n", search->purepath, filename);
-					search->flags |= fs_referencetype;
+					FS_Referenced(search, filename);
 				}
 				loc->search = search;
 				break;
@@ -3905,8 +3963,8 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 		}
 	}
 fail:
-	if (found == FF_NOTFOUND && com_fs_cache.ival && com_fschanged && !knife_texture && !*preferhint &&
-		!(lflags & (FSLF_IGNOREPURE|FSLF_UNCACHED)) && !fs_hash_rebuilding && com_searchpaths && Sys_IsMainThread())
+	if (found == FF_NOTFOUND && com_fs_cache.ival && !knife_texture && !*preferhint && Sys_IsMainThread() && com_fschanged &&
+		!(lflags & (FSLF_IGNOREPURE|FSLF_UNCACHED)) && !fs_hash_rebuilding && com_searchpaths)
 	{	//missed by name as asked for while the hash was stale (anything written since it was built: a config, a
 		//savegame): on a case-sensitive file system a loose file in another case (Daikatana's data/aidata.vsc as
 		//AIData.vsc, music/E1A.mp3) is only found through the hash, so rebuild it and look again (the once)
@@ -4258,11 +4316,11 @@ void FS_ReferenceControl(unsigned int refflag, unsigned int resetflags)
 	{
 		for (s=com_searchpaths ; s ; s=s->next)
 		{
-			s->flags &= ~resetflags;
+			FTE_Unmark(s->flags, resetflags);
 		}
 	}
 
-	fs_referencetype = refflag;
+	FTE_Show(fs_referencetype, refflag);
 }
 
 //outbuf might not be written into
@@ -4781,7 +4839,7 @@ vfsfile_t *QDECL FS_OpenVFS(const char *filename, const char *mode, enum fs_rela
 
 	//eventually, this function will be the *ONLY* way to get at files
 
-	fs_accessed_time = realtime;
+	FTE_Show(fs_accessed, true);
 	if (relativeto != FS_SYSTEM && strncmp(filename,"file:",5))
 		if (!strchr(mode,'w') && !strchr(mode,'a') && !strchr(mode,'+'))
 			if (!FS_TASCheckName(filename)) return NULL;
@@ -5250,7 +5308,7 @@ qbyte *COM_LoadFile (const char *path, unsigned int locateflags, int usehunk, si
 	if (loc.len > 0x7fffffff)	//don't malloc 5000gb sparse files or anything crazy on a 32bit system...
 		return NULL;
 
-	fs_accessed_time = realtime;
+	FTE_Show(fs_accessed, true);
 
 	f = loc.search->handle->OpenVFS(loc.search->handle, &loc, "rb");
 	if (!f)
@@ -5751,7 +5809,7 @@ static void FS_AddSingleDataFile (const char *descriptor, wildpaks_t *param, sea
 		}
 		else
 		{
-			fs_finds++;
+			FTE_Tally(fs_finds, 1);
 			if (!funcs->FindFile(funcs, &loc, descriptor, NULL))
 				return;	//not found..
 			vfs = funcs->OpenVFS(funcs, &loc, "rb");
@@ -6108,7 +6166,7 @@ static void FS_AddDataFiles(searchpath_t **oldpaths, const char *purepath, const
 			for (i=0 ; okay ; i++)
 			{
 				snprintf (pakfile, sizeof(pakfile), "pak%i.%s", i, extension);
-				fs_finds++;
+				FTE_Tally(fs_finds, 1);
 				if (search->handle->FindFile(search->handle, &loc, pakfile, NULL))
 				{
 					snprintf (logicalfile, sizeof(logicalfile), "%spak%i.%s", logicalpaths, i, extension);
@@ -6311,16 +6369,20 @@ static searchpath_t *FS_AddPathHandleOrigin(searchpath_t **oldpaths, const char 
 		thrown away.  The else arm keeps the flag set for exactly the same reason the other
 		branch sets it. */
 		if (filesystemhash.numbuckets && !com_fschanged)
+		{
+			FS_HashLock();
 			FS_HashPath(search, depth);
+			FS_HashUnlock();
+		}
 		else
-			com_fschanged = true;
+			FS_HashStale();
 	}
 	else
 	{
 		search->next = com_searchpaths;
 		com_searchpaths = search;
 
-		com_fschanged = true;	//depth values are screwy
+		FS_HashStale();	//depth values are screwy
 	}
 	fs_listgen++;
 
@@ -6329,7 +6391,7 @@ static searchpath_t *FS_AddPathHandleOrigin(searchpath_t **oldpaths, const char 
 
 static void COM_RefreshFSCache_f(void)
 {
-	com_fschanged=true;
+	FS_HashStale();
 	fs_listgen++;
 }
 
@@ -6359,7 +6421,8 @@ void COM_FlushFSCache(qboolean purge, qboolean domutex)
 			if (search->handle->PollChanges)
 			{
 				polls++;
-				com_fschanged |= search->handle->PollChanges(search->handle);
+				if (search->handle->PollChanges(search->handle))
+					FS_HashStale();
 			}
 		}
 	}
@@ -6367,7 +6430,7 @@ void COM_FlushFSCache(qboolean purge, qboolean domutex)
 	polled = Sys_DoubleTime();
 #ifdef FTE_TARGET_WEB
 	//web target doesn't support filesystem enumeration, so make sure the cache is kept invalid and disabled.
-	com_fschanged = true;
+	FS_HashStale();
 #else
 	if (com_fs_cache.ival && com_fschanged)
 	{
@@ -6429,7 +6492,7 @@ void FS_RehashIfStale(void)
 
 void FS_LoadStats_Begin(void)
 {
-	fs_ls_finds = fs_finds;
+	fs_ls_finds = FTE_Seen(fs_finds);
 	fs_ls_start = fs_ls_phase = Sys_DoubleTime();
 	fs_ls_rebuilds = fs_hash_rebuilds;
 	fs_ls_rebuild_seconds = fs_hash_rebuild_seconds;
@@ -6468,7 +6531,7 @@ void FS_LoadStats_End(const char *what)
 	Con_Printf("fs: %s in %.0fms | %i lookups missed the hash | %i searchpaths, %i files indexed | hash %s\n",
 		what?what:"load",
 		(Sys_DoubleTime() - fs_ls_start) * 1000.0,
-		fs_finds - fs_ls_finds,
+		FTE_Seen(fs_finds) - fs_ls_finds,
 		paths, fs_hash_files,
 		com_fschanged?"STALE (every lookup is a linear scan)":"valid");
 }
@@ -7019,7 +7082,7 @@ qboolean FS_LoadPackageFromFile(vfsfile_t *vfs, char *pname, char *localname, in
 
 	searchpath_t *sp;
 
-	com_fschanged = true;
+	FS_HashStale();
 
 	for (i = 0; i < sizeof(searchpathformats)/sizeof(searchpathformats[0]); i++)
 	{
@@ -7047,7 +7110,7 @@ qboolean FS_LoadPackageFromFile(vfsfile_t *vfs, char *pname, char *localname, in
 
 			if (sp)
 			{
-				com_fschanged = true;
+				FS_HashStale();
 				return true;
 			}
 		}
@@ -9012,7 +9075,7 @@ static void FS_FreePaths(void)
 	//would write through freed searchpaths.
 	gameonly_homedir = gameonly_gamedir = NULL;
 
-	com_fschanged = true;
+	FS_HashStale();
 
 
 	if (filesystemhash.numbuckets)
@@ -9038,6 +9101,8 @@ void FS_Shutdown(void)
 	FS_FreePaths();
 	Sys_DestroyMutex(fs_thread_mutex);
 	fs_thread_mutex = NULL;
+	Sys_DestroyMutex(fs_hash_mutex);
+	fs_hash_mutex = NULL;
 
 	Cvar_SetEngineDefault(&fs_gamename, NULL);
 	Cvar_SetEngineDefault(&com_protocolname, NULL);
@@ -11311,17 +11376,25 @@ static qboolean FS_Addon_Resolve(const char *arg, char *syspath, size_t syssize)
 //that produced each addon searchpath's logicalpath, so the substring match in FS_FLocateFile is exact and
 //unambiguous (no "Call of Duty" vs "Call of Duty 2" prefix collision).  SV_SpawnServer sets it immediately
 //before loading the map BSP and clears it immediately after, so ONLY that .bsp locate is biased.
+static void FS_PreferHint(const char *dir)
+{	//the loaders look at its first letter, and take the rest with the lock held
+	FS_HashLock();
+	if (*dir)
+		Q_strncpyz(fs_preferhint+1, dir+1, sizeof(fs_preferhint)-1);
+	FTE_Show(fs_preferhint[0], *dir);
+	FS_HashUnlock();
+}
 void FS_SetPreferHint(const char *spec)
 {
 	char syspath[MAX_OSPATH];
 	if (spec && *spec && FS_Addon_Resolve(spec, syspath, sizeof(syspath)))
-		Q_strncpyz(fs_preferhint, syspath, sizeof(fs_preferhint));
+		FS_PreferHint(syspath);
 	else
-		fs_preferhint[0] = 0;
+		FS_PreferHint("");
 }
 void FS_ClearPreferHint(void)
 {
-	fs_preferhint[0] = 0;
+	FS_PreferHint("");
 }
 
 #define FS_MOMENTUM_BASE_SPEC "steam:Momentum Mod Playtest/mount"
@@ -12093,7 +12166,7 @@ static void FS_Addon_SinkSourceLoose(void)
 	if (!sunk)
 		return;
 	*link = sunk;
-	com_fschanged = true;	//depths moved; the next lookup rebuilds the hash
+	FS_HashStale();	//depths moved; the next lookup rebuilds the hash
 	fs_listgen++;
 }
 //FTESurf Patch 889: the stand-ins back to the very end, below the loose dirs P875 just sank.
@@ -12127,7 +12200,7 @@ static void FS_Addon_SinkStandIns(void)
 	if (!sunk)
 		return;
 	*link = sunk;
-	com_fschanged = true;
+	FS_HashStale();
 	fs_listgen++;
 }
 
@@ -12500,7 +12573,8 @@ static void FS_SessionMounts_Forget(void)
 static void FS_AutoMount_Forget(void)	//ftesurf (P184): forward-declared at the top of the file, called from FS_FreePaths
 {
 	FS_GoldSrc_Forget();	//P1656
-	*fs_boxfirst = *fs_boxsecond = 0;
+	*fs_boxfirst = 0;
+	FTE_Show(*fs_boxsecond, 0);
 	fs_numautomounted = 0;
 	fs_numautomountwant = 0;
 	FS_SessionMounts_Forget();
@@ -12852,6 +12926,8 @@ static void FS_Cache_PrevFree(void)
 static void FS_Cache_ResetSet(void)
 {
 	int i;
+	if (fs_hv_mutex)
+		Sys_LockMutex(fs_hv_mutex);	//(FS_Cache_Note may be on its way out)
 	fs_hv_num = fs_hv_done = 0;
 	fs_hv_used = 0;
 	fs_hv_overflow = false;
@@ -12860,6 +12936,8 @@ static void FS_Cache_ResetSet(void)
 			fs_hv_bucket[i] = -1;
 	if (fs_hv_state)
 		memset(fs_hv_state, FS_HV_UNKNOWN, FS_CACHE_MAXFILES);	//ftesurf (P235)
+	if (fs_hv_mutex)
+		Sys_UnlockMutex(fs_hv_mutex);
 }
 
 //Allocated once, on the main thread, and never grown -- FS_Cache_Note must not allocate.
@@ -12887,7 +12965,7 @@ static void FS_Cache_Note(const char *fname, searchpath_t *sp)
 	int i;
 	size_t l;
 
-	if (!fs_hv_armed || !(sp->flags & SPF_HARVEST))
+	if (!FTE_Seen(fs_hv_armed) || !(FTE_Seen(sp->flags) & SPF_HARVEST))
 		return;		//two loads and a mask for every lookup in the engine; everything else is behind them
 
 	l = strlen(fname);
@@ -13364,9 +13442,9 @@ static void FS_Cache_BeginMap(void)
 	int i;
 
 	for (sp = com_searchpaths; sp; sp = sp->next)
-		sp->flags &= ~SPF_HARVEST;
+		FTE_Unmark(sp->flags, SPF_HARVEST);
 
-	fs_hv_armed = false;
+	FTE_Show(fs_hv_armed, false);
 	Q_strncpyz(fs_hv_map, fs_hv_pending, sizeof(fs_hv_map));
 	fs_hv_files = 0;
 	fs_hv_bytes = 0;
@@ -13391,7 +13469,7 @@ static void FS_Cache_BeginMap(void)
 		len = strlen(fs_automounted[i]);
 		for (sp = com_searchpaths; sp; sp = sp->next)
 			if (FS_Addon_IsFamily(sp, fs_automounted[i], len))
-				sp->flags |= SPF_HARVEST;	//the gamedir, its sub-packages, its _downloads and _hd siblings
+				FTE_Mark(sp->flags, SPF_HARVEST);	//the gamedir, its sub-packages, its _downloads and _hd siblings
 		if (fs_hv_numpacks < FS_MAXAUTOMOUNT)
 			Q_strncpyz(fs_hv_packs[fs_hv_numpacks++], fs_automounted[i], sizeof(fs_hv_packs[0]));
 	}
@@ -13403,7 +13481,7 @@ static void FS_Cache_BeginMap(void)
 	FS_Cache_LoadPrev(fs_hv_map);
 
 	fs_hv_sig = FS_Cache_AddonSig();
-	fs_hv_armed = true;
+	FTE_Show(fs_hv_armed, true);
 }
 
 //Called at the top of FS_AutoMountForMap, i.e. at the START of the next load, while the pack
@@ -13432,7 +13510,7 @@ static void FS_Cache_EndMap(void)
 	}
 	else
 		Con_DPrintf("fs_cache: %s needed nothing from its pack; marked complete\n", fs_hv_map);
-	fs_hv_armed = false;
+	FTE_Show(fs_hv_armed, false);
 }
 
 //Drain a little at a time, from the client frame, once the set has stopped growing.  This is
@@ -13454,7 +13532,7 @@ void FS_Cache_Tick(void)
 //write a manifest claiming it.
 static void FS_Cache_Forget(void)
 {
-	fs_hv_armed = false;
+	FTE_Show(fs_hv_armed, false);
 	FS_Cache_ResetSet();
 	FS_Cache_PrevFree();
 	*fs_hv_map = 0;
@@ -14143,7 +14221,8 @@ void FS_AutoMountForMapEx(const char *mapname, qboolean localimports)
 	Before the fs_automount early-out, because the previous map's harvest has to be flushed
 	even if the cvar was turned off in between. */
 	FS_Cache_EndMap();
-	*fs_boxfirst = *fs_boxsecond = 0;
+	*fs_boxfirst = 0;
+	FTE_Show(*fs_boxsecond, 0);
 	fs_gswant = false;	//P1656
 
 	//ftesurf (P231): "I do not know" is the honest answer on every path that gives up below,
@@ -14685,7 +14764,7 @@ static void FS_Load_f(void)
 		return;
 	}
 	FS_Addon_SaveList(arg, NULL);
-	com_fschanged = true;
+	FS_HashStale();
 	Con_Printf("fs_load: \"%s\" mounted (low priority) and saved; auto-remounts next launch\n", arg);
 }
 
@@ -15327,6 +15406,7 @@ void COM_InitFilesystem (void)
 	}
 
 	fs_thread_mutex = Sys_CreateMutex();
+	fs_hash_mutex = Sys_CreateMutex();
 	fs_hv_mutex = Sys_CreateMutex();	//ftesurf (P186): its own, not fs_thread_mutex -- FS_Cache_Note runs inside FS_FLocateFile, which is called with fs_thread_mutex already held in places
 }
 

@@ -1086,6 +1086,8 @@ batch_t *GLBE_GetTempBatch(void);
 void GLBE_GenBrushModelVBO(model_t *mod);
 void GLBE_ClearVBO(vbo_t *vbo, qboolean dataonly);
 void GLBE_UpdateLightmaps(void);
+qboolean Surf_LockLightmaps(void);	//client/r_surf.c: around the pages while the scene cache's thread relights faces
+void Surf_UnlockLightmaps(qboolean locked);
 void GLBE_DrawWorld (batch_t **worldbatches);
 qboolean GLBE_LightCullModel(vec3_t org, model_t *model);
 #ifdef RTLIGHTS

@@ -4793,7 +4793,8 @@ void R_DB_Poly(batch_t *batch)	//nettest: non-static so gl_backend.c can tag CSQ
 	//nettest r_decal_lightmap: per-pixel lightmap st for decal batches whose shader has a
 	//$lightmap stage.  Set EVERY call (the mesh is static) so a prior decal's pointer never
 	//leaks into a later non-lightmap batch.
-	if ((cl_stris[i].lightmap >= 0) && cl_stris[i].lightmap < numlightmaps && cl_stris[i].shader && (cl_stris[i].shader->flags & SHADER_HASLIGHTMAP))
+	//(only those with such a shader have their lightmap set)
+	if (cl_stris[i].shader && (cl_stris[i].shader->flags & SHADER_HASLIGHTMAP) && cl_stris[i].lightmap >= 0 && cl_stris[i].lightmap < numlightmaps)
 		mesh.lmst_array[0] = cl_strisvertlm + cl_stris[i].firstvert;
 	else
 		mesh.lmst_array[0] = NULL;
@@ -5366,7 +5367,7 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 			continue;
 		if ((ent->flags & RF_SHADOWONLY) && bemode != BEM_DEPTHONLY && bemode != BEM_STENCIL)
 			continue;	//FTESurf Patch 1766: a shadow caster only, in no view, mirror or portal
-		if (brushonly && ent->rtype == RT_MODEL && ent->model && ent->model->type == mod_alias)
+		if (brushonly && ent->rtype == RT_MODEL && ent->model && ent->model->loadstate == MLS_LOADED && ent->model->type == mod_alias)
 			continue;
 
 #ifdef RTLIGHTS
@@ -5378,7 +5379,7 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 				continue;
 			if (ent->keynum == dl->key && ent->keynum)	//shadows are not cast from the entity that owns the light. it is expected to be inside.
 				continue;
-			if (ent->model && ent->model->engineflags & MDLF_FLAME)
+			if (ent->model && ent->model->loadstate == MLS_LOADED && (ent->model->engineflags & MDLF_FLAME))
 				continue;
 			//nettest P110: the multi-direction fake-shadow atlas renders one cell per cast direction,
 			//and each caster belongs to exactly ONE of them -- otherwise every prop would be drawn into

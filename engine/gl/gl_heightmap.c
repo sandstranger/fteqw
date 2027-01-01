@@ -2250,6 +2250,7 @@ void Terr_DrawTerrainWater(heightmap_t *hm, float *mins, float *maxs, struct hmw
 		}
 		t = &cl_stris[cl_numstris++];
 		t->shader = w->shader;
+		t->lightmap = -1;
 		t->flags = flags;
 		t->firstidx = cl_numstrisidx;
 		t->firstvert = cl_numstrisvert;

@@ -1871,6 +1871,7 @@ static void CSQC_PolyFlush(void)
 		t = &cl_stris[cl_numstris++];
 		t->shader = csqc_poly_shader;
 		t->flags = csqc_poly_flags;
+		t->lightmap = -1;
 		t->firstidx = csqc_poly_origidx;
 		t->firstvert = csqc_poly_origvert;
 

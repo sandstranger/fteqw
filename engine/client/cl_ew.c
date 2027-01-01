@@ -111,7 +111,7 @@ void CLEW_MapLoading(void)
 	int i;
 	fogstate_t *f = &cl.fog[FOGTYPE_AIR];
 
-	cl_eternalwar = cl.worldmodel && CLEW_IsEternalWar();
+	FTE_Show(cl_eternalwar, cl.worldmodel && CLEW_IsEternalWar());	//(the mixer's thread reads it)
 	if (cl_eternalwar != (pe == &pe_eternalwar) && pe != &pe_null)
 		Cvar_ForceCallback(&r_particlesystem);	//(it came or went without a video restart)
 	if (!cl_eternalwar)

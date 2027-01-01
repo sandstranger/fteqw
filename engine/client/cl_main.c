@@ -635,10 +635,10 @@ void CL_MakeActive(char *gamename)
 	extern int fs_finds;
 	extern qboolean SCR_GamecodeLoadingActive(void);
 	const char *maxvel;
-	if (fs_finds)
+	if (FTE_Seen(fs_finds))
 	{
-		Con_DPrintf("%i additional FS searches\n", fs_finds);
-		fs_finds = 0;
+		Con_DPrintf("%i additional FS searches\n", FTE_Seen(fs_finds));
+		FTE_Show(fs_finds, 0);
 	}
 	P_LoadedCensus("CL_MakeActive begin");	//FTESurf Patch 272: the effect-set census at each step of activation.
 

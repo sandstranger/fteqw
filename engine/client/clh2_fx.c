@@ -3096,7 +3096,7 @@ static void R_DrawAllGlows (void)
 	for (i = 0; i < num + cl.num_statics; i++)
 	{
 		e = (i < num) ? &cl_visedicts[i] : &cl_static_entities[i-num].ent;
-		if (e->rtype != RT_MODEL || !e->model || e->model->type != mod_alias || (e->flags & RF_WEAPONMODEL))
+		if (e->rtype != RT_MODEL || !e->model || e->model->loadstate != MLS_LOADED || e->model->type != mod_alias || (e->flags & RF_WEAPONMODEL))
 			continue;
 		glow = H2FX_ModelGlow(e->model);
 		if (glow < 0)

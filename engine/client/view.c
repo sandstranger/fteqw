@@ -1437,6 +1437,8 @@ static qboolean V_HasLegacyViewmodel(void)
 	{
 		if (!(cl_visedicts[i].flags & RF_WEAPONMODEL) || !cl_visedicts[i].model)
 			continue;
+		if (cl_visedicts[i].model->loadstate != MLS_LOADED)
+			continue;	//a loader may be writing its name
 		name = cl_visedicts[i].model->name;
 		if (!Q_strncasecmp(name, "models/ftesurf/legacy/", sizeof("models/ftesurf/legacy/")-1) ||
 			(!Q_strncasecmp(name, "models/weapons/v_knife_", 23) &&

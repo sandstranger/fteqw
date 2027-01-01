@@ -342,7 +342,7 @@ static void S_PaintChannel(soundcardinfo_t *sc, channel_t *ch, int end, unsigned
 	int rate;
 
 	s = ch->sfx;
-	if (!s || s->loadstate == SLS_LOADING)
+	if (!s || FTE_Take(s->loadstate) == SLS_LOADING)
 		return;
 	if (!ch->vol[0] && !ch->vol[1] && !ch->vol[2] && !ch->vol[3] && !ch->vol[4] && !ch->vol[5])
 	{
@@ -539,7 +539,7 @@ void S_PaintChannels(soundcardinfo_t *sc, int endtime)
 		for (i=MUSIC_FIRST; i<MUSIC_STOP && i<sc->total_chans ; i++)
 			S_PaintChannel(sc, &sc->channel[i], end, maxlen);
 #if defined(HAVE_LEGACY) && !defined(MIXER_PAINT_F32)
-		if (cl_eternalwar)
+		if (FTE_Seen(cl_eternalwar))
 			S_PaintLimiter(sc, end - sc->paintedtime);
 #endif
 

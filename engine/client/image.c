@@ -4797,7 +4797,7 @@ static void Image_LoadTexture_Failed(void *ctx, void *data, size_t a, size_t b)
 {
 	texid_t tex = ctx;
 	double ready_start = R_MapReadyImageStart();
-	tex->status = TEX_FAILED;
+	FTE_Show(tex->status, TEX_FAILED);	//(a loader may be asking)
 	R_MapReadyImageDone(tex->ident, ready_start, true);
 }
 static void Image_FixupImageSize(texid_t tex, unsigned int w, unsigned int h, unsigned int d)
@@ -4888,12 +4888,12 @@ static void Image_QueueBytes(size_t bytes, int sign)
 #endif
 	if (sign > 0)
 	{
-		image_queuedbytes += bytes;
+		FTE_Show(image_queuedbytes, image_queuedbytes + bytes);	//(looked at without the lock)
 		if (image_queuedbytes > image_queuedpeak)
-			image_queuedpeak = image_queuedbytes;
+			FTE_Show(image_queuedpeak, image_queuedbytes);
 	}
 	else
-		image_queuedbytes = (image_queuedbytes > bytes)?image_queuedbytes - bytes:0;
+		FTE_Show(image_queuedbytes, (image_queuedbytes > bytes)?image_queuedbytes - bytes:0);
 #ifdef LOADERTHREAD
 	if (com_resourcemutex)
 		Sys_UnlockMutex(com_resourcemutex);
@@ -4906,14 +4906,14 @@ static void Image_WaitForUploadQueue(void)
 	int waited = 0;
 	if (!budget || Sys_IsMainThread())
 		return;	//the main thread does the uploads: it must never wait for itself
-	if (image_queuedbytes <= budget)
+	if (FTE_Seen(image_queuedbytes) <= budget)
 		return;
-	image_queuewaits++;
-	while (image_queuedbytes > budget && !com_workererror)
+	FTE_Tally(image_queuewaits, 1);
+	while (FTE_Seen(image_queuedbytes) > budget && !FTE_Seen(com_workererror))
 	{
 		if (waited >= 2000)
 		{
-			image_queuetimeouts++;
+			FTE_Tally(image_queuetimeouts, 1);
 			break;
 		}
 		Sys_Sleep(0.002);
@@ -4929,10 +4929,10 @@ static void Image_QueueUpload(texid_t tex, struct pendingtextureinfo *mips)
 }
 void Image_QueueStats(size_t *queued, size_t *peak, unsigned int *waits, unsigned int *timeouts)
 {
-	*queued = image_queuedbytes;
-	*peak = image_queuedpeak;
-	*waits = image_queuewaits;
-	*timeouts = image_queuetimeouts;
+	*queued = FTE_Seen(image_queuedbytes);
+	*peak = FTE_Seen(image_queuedpeak);
+	*waits = FTE_Seen(image_queuewaits);
+	*timeouts = FTE_Seen(image_queuetimeouts);
 }
 
 //FTESurf Patch 2858: is there nothing in it, at any size? A fade texture (surf_666's fades/mipmap_black) is clear only up
@@ -13148,10 +13148,11 @@ static void Image_ChangeFormatFlags(struct pendingtextureinfo *mips, unsigned in
 	}
 	else
 	{	//don't allow r8-as-indexes if its fed as an input. it won't make sense unless its explicit.
-		qboolean p8 = sh_config.texfmt[PTI_P8];
-		sh_config.texfmt[PTI_P8] = false;
-		Image_ChangeFormat(mips, sh_config.texfmt, origfmt, imagename);
-		sh_config.texfmt[PTI_P8] = p8;
+		//a list of its own: the loaders' threads come here together, and one of them putting p8 back would undo another's
+		qboolean allowed[countof(sh_config.texfmt)];
+		memcpy(allowed, sh_config.texfmt, sizeof(allowed));
+		allowed[PTI_P8] = false;
+		Image_ChangeFormat(mips, allowed, origfmt, imagename);
 	}
 }
 
@@ -14821,7 +14822,7 @@ qboolean Image_LoadTextureFromMemory(texid_t tex, int flags, const char *iname, 
 #ifdef FTE_ASTC
 		Image_AstcMips(mips, flags | sampling, iname);	//(OpenGL ES 3.2)
 #endif
-		tex->flags |= sampling;
+		FTE_Mark(tex->flags, sampling);	//(Image_FindTexture may be looking)
 		BZ_Free(tex->fallbackdata);
 		tex->fallbackdata = NULL;
 
@@ -15468,9 +15469,9 @@ image_t *Image_FindTexture(const char *identifier, const char *subdir, unsigned 
 	while(tex)
 	{
 		// A frame array and a 2D view of the same asset need separate targets.
-		if (!((tex->flags ^ flags) & matchflags))
+		if (!((FTE_Seen(tex->flags) ^ flags) & matchflags))
 		{
-			if (r_ignoremapprefixes.ival || !Q_strcasecmp(subdir, tex->subpath?tex->subpath:"") || ((flags|tex->flags) & IF_INEXACT))
+			if (r_ignoremapprefixes.ival || !Q_strcasecmp(subdir, tex->subpath?tex->subpath:"") || ((flags|FTE_Seen(tex->flags)) & IF_INEXACT))
 			{
 				tex->regsequence = r_regsequence;
 				return tex;
@@ -15886,7 +15887,7 @@ void Image_Readiness(int *total, int *pending, int *failed, int *unrequested)
 #endif
 	for (tex = imagelist; tex; tex = tex->next)
 	{
-		if (tex->regsequence != r_regsequence || (tex->flags & IF_RENDERTARGET))
+		if (tex->regsequence != r_regsequence || (FTE_Seen(tex->flags) & IF_RENDERTARGET))
 			continue;
 		(*total)++;
 		if (tex->status == TEX_LOADING)

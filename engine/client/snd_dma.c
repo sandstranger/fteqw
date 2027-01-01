@@ -2576,7 +2576,7 @@ void S_Purge(qboolean retaintouched)
 	{
 		sfx = &known_sfx[i];
 		/*don't hurt sounds if they're being processed by a worker thread*/
-		if (sfx->loadstate == SLS_LOADING)
+		if (FTE_Take(sfx->loadstate) == SLS_LOADING)
 		{
 			if (retaintouched)
 				continue;	//don't bother waiting
@@ -2593,7 +2593,7 @@ void S_Purge(qboolean retaintouched)
 		if (S_IsPlayingSomewhere(sfx))
 			continue;	//eep?!?
 
-		sfx->loadstate = SLS_NOTLOADED;
+		FTE_Give(sfx->loadstate, SLS_NOTLOADED);
 		/*nothing to do if there's no data within*/
 		if (!sfx->decoder.buf)
 			continue;
@@ -2616,8 +2616,8 @@ void S_ResetFailedLoad(void)
 	int i;
 	for (i=0 ; i < num_sfx ; i++)
 	{
-		if (known_sfx[i].loadstate == SLS_FAILED)
-			known_sfx[i].loadstate = SLS_NOTLOADED;
+		if (FTE_Take(known_sfx[i].loadstate) == SLS_FAILED)
+			FTE_Give(known_sfx[i].loadstate, SLS_NOTLOADED);
 	}
 }
 
@@ -2997,7 +2997,7 @@ Unlike there one that can't be heard takes nobody's place.
 static float S_EW_TimeLeft(soundcardinfo_t *sc, channel_t *ch)
 {
 	sfxcache_t buf, *cache = NULL;
-	if (ch->sfx->loadstate != SLS_LOADED)
+	if (FTE_Take(ch->sfx->loadstate) != SLS_LOADED)
 		return 1000;
 	if (ch->sfx->decoder.querydata)
 	{
@@ -3310,7 +3310,7 @@ qboolean S_GetMusicInfo(int musicchannel, float *time, float *duration, char *ti
 		if (sfx)
 		{
 			Q_strncpyz(title, COM_SkipPath(sfx->name), titlesize);
-			if (sfx->loadstate == SLS_LOADED)
+			if (FTE_Take(sfx->loadstate) == SLS_LOADED)
 			{
 				if (sfx->decoder.querydata)
 					*duration = sfx->decoder.querydata(sfx, NULL, title, titlesize);
@@ -3509,7 +3509,7 @@ void S_StopAllSounds(qboolean clear)
 			if (s)
 			{
 				sc->channel[i].sfx = NULL;
-				if (s->loadstate == SLS_LOADED && s->decoder.ended)
+				if (FTE_Take(s->loadstate) == SLS_LOADED && s->decoder.ended)
 				if (!S_IsPlayingSomewhere(s))	//if we aint playing it elsewhere, free it compleatly.
 				{
 					if (s->decoder.ended)
@@ -3709,7 +3709,7 @@ void S_UpdateAmbientSounds (soundcardinfo_t *sc)
 			if (!S_Music_Playing(i-MUSIC_FIRST))
 			{
 				newmusic = Media_NextTrack(i-MUSIC_FIRST, &time);
-				if (newmusic && newmusic->loadstate != SLS_FAILED)
+				if (newmusic && FTE_Take(newmusic->loadstate) != SLS_FAILED)
 				{	//okay, now we know which track we're meant to be playing, all devices can play it at once.
 					soundcardinfo_t *sc2;
 					for (sc2 = sndcardinfo; sc2; sc2=sc2->next)
@@ -3740,7 +3740,7 @@ void S_UpdateAmbientSounds (soundcardinfo_t *sc)
 			{	//cross fading wants to KILL this track now, apparently.
 				sfx_t *s = chan->sfx;
 
-				if (s->loadstate != SLS_LOADING)
+				if (FTE_Take(s->loadstate) != SLS_LOADING)
 				{
 					chan->pos = 0;
 					chan->sfx = NULL;
@@ -3935,9 +3935,9 @@ static void S_Q2_AddEntitySounds(soundcardinfo_t *sc)
 		sfx_t *sfx = sounds[count];
 		if (!sfx)
 			continue;
-		if (sfx->loadstate == SLS_NOTLOADED)
+		if (FTE_Take(sfx->loadstate) == SLS_NOTLOADED)
 			S_LoadSound(sfx, true);
-		if (sfx->loadstate != SLS_LOADED)
+		if (FTE_Take(sfx->loadstate) != SLS_LOADED)
 			continue;	//not ready yet
 
 		if (sc->ChannelUpdate)
@@ -4459,7 +4459,7 @@ void S_SoundList_f(void)
 	total = 0;
 	for (sfx=known_sfx, i=0 ; i<num_sfx ; i++, sfx++)
 	{
-		if (sfx->loadstate != SLS_LOADED)
+		if (FTE_Take(sfx->loadstate) != SLS_LOADED)
 			sc = NULL;
 		else if (sfx->decoder.decodedata)
 		{
@@ -4544,7 +4544,9 @@ streaming_t s_streamers[MAX_RAW_SOURCES];
 
 void S_ClearRaw(void)
 {
+	S_LockMixer();	//(S_Raw_Locate and S_Raw_Ended are its thread's)
 	memset(s_streamers, 0, sizeof(s_streamers));
+	S_UnlockMixer();
 }
 
 //returns an sfxcache_t stating where the data is
@@ -4592,12 +4594,13 @@ float S_RawAudioQueued(int sourceid)	//returns in seconds. we don't know what th
 	int i;
 	float r;
 	ssamplepos_t highest, pos;
+	if (!sound_started)
+		return 0;
+	S_LockMixer();
 	for (s = s_streamers, i = 0; i < MAX_RAW_SOURCES; i++, s++)
 	{
 		if (s->inuse && s->id == sourceid)
 		{
-			S_LockMixer();
-
 			highest = ((~(usamplepos_t)0)>>1);
 			for (si = sndcardinfo; si; si=si->next)	//make sure all cards are playing, and that we still get a prepad if just one is.
 			{
@@ -4621,11 +4624,12 @@ float S_RawAudioQueued(int sourceid)	//returns in seconds. we don't know what th
 			return r;
 		}
 	}
+	S_UnlockMixer();
 	return 0;	//not found
 }
 
 //streaming audio.	//this is useful when there is one source, and the sound is to be played with no attenuation
-void S_RawAudio(int sourceid, const qbyte *data, int speed, int samples, int channels, qaudiofmt_t format, float volume)
+static void S_RawAudioLocked(int sourceid, const qbyte *data, int speed, int samples, int channels, qaudiofmt_t format, float volume)
 {
 	soundcardinfo_t *si;
 	int i;
@@ -4635,9 +4639,6 @@ void S_RawAudio(int sourceid, const qbyte *data, int speed, int samples, int cha
 	double speedfactor;
 	qbyte *newcache;
 	streaming_t *s, *free=NULL;
-
-	if (!sound_started)
-		return;
 
 	for (s = s_streamers, i = 0; i < MAX_RAW_SOURCES; i++, s++)
 	{
@@ -4656,7 +4657,6 @@ void S_RawAudio(int sourceid, const qbyte *data, int speed, int samples, int cha
 			return;	//wierd, it wasn't even playing.
 		s->inuse = false;
 
-		S_LockMixer();
 		for (si = sndcardinfo; si; si=si->next)
 		for (i = 0; i < si->total_chans; i++)
 			if (si->channel[i].sfx == s->sfx)
@@ -4666,7 +4666,6 @@ void S_RawAudio(int sourceid, const qbyte *data, int speed, int samples, int cha
 			}
 		BZ_Free(s->data);
 		s->data = NULL;
-		S_UnlockMixer();
 		return;
 	}
 	if (speed <= 0 || channels <= 0)
@@ -4692,7 +4691,7 @@ void S_RawAudio(int sourceid, const qbyte *data, int speed, int samples, int cha
 		s->sfx->decoder.ended = S_Raw_Ended;
 		s->sfx->decoder.purge = S_Raw_Purge;
 		s->sfx->loopstart = -1; //non-looping...
-		s->sfx->loadstate = SLS_LOADED;
+		FTE_Give(s->sfx->loadstate, SLS_LOADED);
 
 		s->numchannels = channels;
 		s->format = format;
@@ -4703,7 +4702,6 @@ void S_RawAudio(int sourceid, const qbyte *data, int speed, int samples, int cha
 		s->inuse = true;
 //		Con_Printf("Added new raw stream\n");
 	}
-	S_LockMixer();
 
 	if (s->format != format || s->numchannels != channels)
 	{
@@ -4814,5 +4812,12 @@ void S_RawAudio(int sourceid, const qbyte *data, int speed, int samples, int cha
 			}
 		}
 	}
+}
+void S_RawAudio(int sourceid, const qbyte *data, int speed, int samples, int channels, qaudiofmt_t format, float volume)
+{
+	if (!sound_started)
+		return;
+	S_LockMixer();	//from the first look: the mixer's thread ends streams, and another stream may take the place
+	S_RawAudioLocked(sourceid, data, speed, samples, channels, format, volume);
 	S_UnlockMixer();
 }

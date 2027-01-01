@@ -215,7 +215,7 @@ along (1.3); a sprite gets the textures' intensity (1.5)*/
 #define Q2_MODELALPHA	(0.666*Q2_OVERBRIGHT)
 void CLQ2_ModelLook(entity_t *ent)
 {
-	if (!ent->model)
+	if (!ent->model || ent->model->loadstate != MLS_LOADED)
 		return;
 	if (ent->model->type == mod_alias)
 	{

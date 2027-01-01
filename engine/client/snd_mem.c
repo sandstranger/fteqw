@@ -817,7 +817,7 @@ static qboolean QDECL S_LoadWavSound (sfx_t *s, qbyte *data, size_t datalen, int
 	info = GetWavinfo (s->name, data, datalen);
 	if (info.numchannels < 1 || info.numchannels > 2)
 	{
-		s->loadstate = SLS_FAILED;
+		FTE_Give(s->loadstate, SLS_FAILED);
 		Con_Printf ("%s has an unsupported quantity of channels.\n",s->name);
 		return false;
 	}
@@ -937,7 +937,7 @@ static qboolean QDECL S_LoadWavSound (sfx_t *s, qbyte *data, size_t datalen, int
 	}
 	else
 	{
-		s->loadstate = SLS_FAILED;
+		FTE_Give(s->loadstate, SLS_FAILED);
 		switch(info.format)
 		{
 		case 1/*WAVE_FORMAT_PCM*/:
@@ -977,7 +977,7 @@ void S_BrowserDecoded (void *ctx, void *dataptr, int frames, int channels, float
 	else
 	{
 		Con_Printf(CON_WARNING"Failed to decode %s\n", sfx->name);
-		sfx->loadstate = SLS_FAILED;
+		FTE_Give(sfx->loadstate, SLS_FAILED);
 	}
 }
 static qboolean QDECL S_LoadBrowserFile (sfx_t *s, qbyte *data, size_t datalen, int sndspeed, qboolean forcedecode)
@@ -1202,7 +1202,7 @@ static void QDECL PCMStream_Close(sfx_t *sfx)
 {
 	pcmstream_t *ps = sfx->decoder.buf;
 	memset(&sfx->decoder, 0, sizeof(sfx->decoder));
-	sfx->loadstate = SLS_NOTLOADED;
+	FTE_Give(sfx->loadstate, SLS_NOTLOADED);
 	if (ps)
 	{
 		if (ps->close)
@@ -1388,7 +1388,7 @@ static qboolean S_LoadWavStream(sfx_t *s, const char *filename)
 static void S_LoadedOrFailed (void *ctx, void *ctxdata, size_t a, size_t b)
 {
 	sfx_t *s = ctx;
-	s->loadstate = a;
+	FTE_Give(s->loadstate, a);
 }
 /*
 ==============
@@ -1527,7 +1527,7 @@ static void S_LoadSoundWorker (void *ctx, void *ctxdata, size_t forcedecode, siz
 		}
 	}
 
-	if (s->loadstate != SLS_FAILED)
+	if (FTE_Take(s->loadstate) != SLS_FAILED)
 		Con_Printf ("Format not recognised: %s\n", namebuffer);
 
 	COM_AddWork(WG_MAIN, S_LoadedOrFailed, s, NULL, SLS_FAILED, 0);
@@ -1537,12 +1537,14 @@ static void S_LoadSoundWorker (void *ctx, void *ctxdata, size_t forcedecode, siz
 
 qboolean S_LoadSound (sfx_t *s, qboolean force)
 {
-	if (s->loadstate == SLS_NOTLOADED && sndcardinfo)
+	if (FTE_Take(s->loadstate) == SLS_NOTLOADED && sndcardinfo)
 	{
-		s->loadstate = SLS_LOADING;
+		S_LockMixer();	//its thread is out of the sound before a loader fills it
+		FTE_Give(s->loadstate, SLS_LOADING);
+		S_UnlockMixer();
 		COM_AddWork(WG_LOADER, S_LoadSoundWorker, s, NULL, force, 0);
 	}
-	if (s->loadstate == SLS_FAILED)
+	if (FTE_Take(s->loadstate) == SLS_FAILED)
 		return false;	//it failed to load once before, don't bother trying again.
 
 	return true;	//loaded okay, or still loading

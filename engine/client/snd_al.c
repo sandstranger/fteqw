@@ -1120,9 +1120,9 @@ static void OpenAL_ChannelUpdate(soundcardinfo_t *sc, channel_t *chan, chanupdat
 		{
 			if (!S_LoadSound(sfx, false))
 				return;	//can't load it
-			if (sfx->loadstate != SLS_LOADED)
+			if (FTE_Take(sfx->loadstate) != SLS_LOADED)
 			{
-				if (sfx->loadstate == SLS_LOADING)
+				if (FTE_Take(sfx->loadstate) == SLS_LOADING)
 				{	//kill the source so that it gets regenerated again soonish
 					palDeleteSources(1, &src);
 					oali->source[chnum].handle = 0;

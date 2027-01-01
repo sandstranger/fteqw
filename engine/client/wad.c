@@ -794,7 +794,7 @@ qbyte *W_GetTexture(const char *name, int *width, int *height, uploadfmt_t *form
 		}
 	}	
 	W_UnlockWads();
-	if (wad_hlmap && !asdecal)
+	if (FTE_Seen(wad_hlmap) && !asdecal)
 		return W_ColourTexture(texname, width, height, format);	//P1660
 	return NULL;
 }
@@ -1159,7 +1159,7 @@ void Mod_ParseInfoFromEntityLump(model_t *wmodel)	//actually, this should be in 
 		strcpy(wads, "decals.wad");
 	else
 		wads[0] = '\0';
-	wad_hlmap = (wmodel && wmodel->fromgame == fg_halflife);	//P1660
+	FTE_Show(wad_hlmap, wmodel && wmodel->fromgame == fg_halflife);	//P1660
 #endif
 
 	cl.skyrotate = 0;

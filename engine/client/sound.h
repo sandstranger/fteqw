@@ -53,9 +53,9 @@ typedef struct sfx_s
 	char 	name[MAX_OSPATH];
 	sfxdecode_t		decoder;
 
-	int loadstate; //no more super-spammy
-	qboolean touched:1; //if the sound is still relevent
-	qboolean syspath:1; //if the sound is still relevent
+	int loadstate; //no more super-spammy. a sound that is LOADED is whole for the mixer's thread: FTE_Give, FTE_Take
+	qboolean touched; //if the sound is still relevent (the main thread's: not in one word with what a loader reads)
+	qboolean syspath; //name is a path of the system's
 
 	int loopstart;	//-1 or sample index to begin looping at once the sample ends
 } sfx_t;

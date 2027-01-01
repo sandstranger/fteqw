@@ -7519,6 +7519,15 @@ static void BE_SendPassBlendDepthMask(unsigned int sbits)
 #endif
 }
 
+//(OpenGL ES has glMultiDrawElements only with GL_EXT_multi_draw_arrays, and the scene cache's ranges must be drawn without it too)
+static void BE_DrawIndexRanges(int batchtype, const GLsizei *counts, const GLvoid *const *indicies, GLsizei drawcount)
+{
+	GLsizei i;
+	if (qglMultiDrawElements && r_multidraw.ival)
+		qglMultiDrawElements(batchtype, counts, GL_INDEX_TYPE, indicies, drawcount);
+	else for (i = 0; i < drawcount; i++)
+		qglDrawElements(batchtype, counts[i], GL_INDEX_TYPE, indicies[i]);
+}
 //if we're drawing via a VBO then we don't really need DrawRangeElements any more.
 //and avoiding so many calls into the driver also gives the driver a chance to optimise the draws instead of constantly checking if anything changed.
 static void BE_SubmitMeshChainMultiDraw(int batchtype)
@@ -7551,7 +7560,7 @@ static void BE_SubmitMeshChainMultiDraw(int batchtype)
 		}
 		if (drawcount == countof(counts))
 		{
-			qglMultiDrawElements(batchtype, counts, GL_INDEX_TYPE, indicies, drawcount);
+			BE_DrawIndexRanges(batchtype, counts, indicies, drawcount);
 			RQuantAdd(RQUANT_DRAWS, drawcount);
 			DRAWCALL("BE_SubmitMeshChain MultiDraw");
 			drawcount = 0;
@@ -7561,7 +7570,7 @@ static void BE_SubmitMeshChainMultiDraw(int batchtype)
 		drawcount++;
 		RQuantAdd(RQUANT_PRIMITIVEINDICIES, endi-starti);
 	}
-	qglMultiDrawElements(batchtype, counts, GL_INDEX_TYPE, indicies, drawcount);
+	BE_DrawIndexRanges(batchtype, counts, indicies, drawcount);
 	RQuantAdd(RQUANT_DRAWS, drawcount);
 	DRAWCALL("BE_SubmitMeshChain MultiDraw");
 }
@@ -7664,8 +7673,9 @@ static void BE_SubmitMeshChainDraw(qboolean usetesselation)
 			RQuantAdd(RQUANT_PRIMITIVEINDICIES, mesh->numindexes);
 			return;
 		}
-		else if (r_multidraw.ival && qglMultiDrawElements && shaderstate.sourcevbo->indicies.gl.vbo &&
-			!((shaderstate.flags & BEF_MERGEDRAW) && be_es32.vao && shaderstate.currentvao == (int)be_es32.vao && !be_es32.ibofailed))
+		else if (shaderstate.sourcevbo->indicies.gl.vbo && (!shaderstate.meshes[0]->indexes ||	//(Surf_CullWorldEBO's ranges: their indexes are in the buffer alone)
+			(r_multidraw.ival && qglMultiDrawElements &&
+			!((shaderstate.flags & BEF_MERGEDRAW) && be_es32.vao && shaderstate.currentvao == (int)be_es32.vao && !be_es32.ibofailed))))
 		{	//FTESurf Patch 831: straight from the index buffer. The list below copied every index on the CPU
 			//for every draw (5.4% of a surf_demise frame) and the driver copied it again.
 			//(FTESurf: not a light's few scattered faces, BEF_MERGEDRAW: merged into the streamed element buffer by
@@ -16376,12 +16386,16 @@ void GLBE_UpdateLightmaps(void)
 
 #ifdef THREADEDWORLD
 	extern int webo_blocklightmapupdates;
+	qboolean locked;
 	if (webo_blocklightmapupdates == 3)
 		return;	//we've not had a new scene to render yet. don't bother uploading while something's still painting, its going to be redundant.
 	webo_blocklightmapupdates |= 2;	//FIXME: round-robin it? one lightmap per frame?
 #endif
 
 	starttime = Sys_DoubleTime();
+#ifdef THREADEDWORLD
+	locked = Surf_LockLightmaps();
+#endif
 	for (lmidx = 0; lmidx < numlightmaps; lmidx++)
 	{
 		lm = lightmap[lmidx];
@@ -16493,6 +16507,9 @@ void GLBE_UpdateLightmaps(void)
 			lm->rectchange.b = 0;
 		}
 	}
+#ifdef THREADEDWORLD
+	Surf_UnlockLightmaps(locked);
+#endif
 	r_loaderstalltime += Sys_DoubleTime()-starttime;
 }
 

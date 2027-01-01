@@ -3957,8 +3957,13 @@ void SCR_DrawTurtle (void)
 
 void SCR_DrawDisk (void)
 {
-	extern float fs_accessed_time;
-	if ((float)realtime - fs_accessed_time > scr_diskicontimeout.value)
+	static float accessed;	//when something was last read
+	if (FTE_Seen(fs_accessed))
+	{
+		FTE_Show(fs_accessed, false);
+		accessed = realtime;
+	}
+	if ((float)realtime - accessed > scr_diskicontimeout.value)
 		return;
 	if (!draw_disc || !scr_showdisk.ival)
 		return;
@@ -4210,7 +4215,9 @@ static qbyte scr_texsent[10], scr_texorder[10], scr_texcount;
 static qboolean scr_texhold;
 static void SCR_TexSourcesReset(void)
 {
-	memset((void*)scr_texseen, 0, sizeof(scr_texseen));
+	int i;
+	for (i = 0; i < countof(scr_texseen); i++)
+		FTE_Show(scr_texseen[i], 0);
 	memset(scr_texsent, 0, sizeof(scr_texsent));
 	scr_texcount = 0;
 }
@@ -4340,11 +4347,11 @@ void SCR_NoteTextureSource(const char *pack)
 		id = 2;
 	else
 		id = 9;
-	if (!scr_texseen[id])
+	if (!FTE_Seen(scr_texseen[id]))
 	{
 		if (developer.ival)
 			Con_DPrintf("loadscreen: textures from %s (%s)\n", scr_texsrcname[id], pack);
-		scr_texseen[id] = 1;
+		FTE_Show(scr_texseen[id], 1);
 	}
 }
 
@@ -4357,7 +4364,7 @@ void SCR_LoadingPump(void)
 	{	//Patch 1453: before the early-outs, so a stage with no redraw still records it
 		int id, n = scr_texcount;
 		for (id = 1; id < countof(scr_texseen); id++)
-			if (scr_texseen[id] && !scr_texsent[id])
+			if (FTE_Seen(scr_texseen[id]) && !scr_texsent[id])
 			{
 				scr_texsent[id] = 1;
 				scr_texorder[scr_texcount++] = id;

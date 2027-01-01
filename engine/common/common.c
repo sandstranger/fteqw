@@ -6275,7 +6275,7 @@ static struct com_work_s
 } *com_work_head[WG_COUNT], *com_work_tail[WG_COUNT];
 unsigned int COM_HasWorkers(wgroup_t tg)
 {	//simply returns if adding work will block or not (and a hint for how many jobs should be queued at once).
-	return com_liveworkers[tg];
+	return FTE_Seen(com_liveworkers[tg]);
 }
 //return if there's *any* loading that needs to be done anywhere.
 qboolean COM_HasWork(void)
@@ -6283,7 +6283,7 @@ qboolean COM_HasWork(void)
 	unsigned int i;
 	for (i = 0; i < WG_COUNT; i++)
 	{
-		if (com_work_head[i])
+		if (FTE_Seen(com_work_head[i]))
 			return true;
 	}
 	return false;
@@ -6296,9 +6296,9 @@ void COM_InsertWork(wgroup_t tg, void(*func)(void *ctx, void *data, size_t a, si
 		return;
 
 	//no worker there, just do it immediately on this thread instead of pushing it to the worker.
-	if (!com_liveworkers[tg] || (tg!=WG_MAIN && com_workererror))
+	if (!FTE_Seen(com_liveworkers[tg]) || (tg!=WG_MAIN && FTE_Seen(com_workererror)))
 	{
-		if (!(tg == WG_MAIN && com_workerstopping && !Sys_IsMainThread()))
+		if (!(tg == WG_MAIN && FTE_Seen(com_workerstopping) && !Sys_IsMainThread()))
 		{
 			func(ctx, data, a, b);
 			return;
@@ -6320,7 +6320,7 @@ void COM_InsertWork(wgroup_t tg, void(*func)(void *ctx, void *data, size_t a, si
 	work->next = com_work_head[tg];
 	if (!com_work_tail[tg])
 		com_work_tail[tg] = work;
-	com_work_head[tg] = work;
+	FTE_Show(com_work_head[tg], work);
 
 //	Sys_Printf("%x: Queued work %p (%s)\n", thread, work->ctx, work->ctx?(char*)work->ctx:"?");
 
@@ -6335,9 +6335,9 @@ void COM_AddWork(wgroup_t tg, void(*func)(void *ctx, void *data, size_t a, size_
 		return;
 
 	//no worker there, just do it immediately on this thread instead of pushing it to the worker.
-	if (!com_liveworkers[tg] || (tg!=WG_MAIN && com_workererror))
+	if (!FTE_Seen(com_liveworkers[tg]) || (tg!=WG_MAIN && FTE_Seen(com_workererror)))
 	{
-		if (!(tg == WG_MAIN && com_workerstopping && !Sys_IsMainThread()))
+		if (!(tg == WG_MAIN && FTE_Seen(com_workerstopping) && !Sys_IsMainThread()))
 		{
 			func(ctx, data, a, b);
 			return;
@@ -6361,7 +6361,10 @@ void COM_AddWork(wgroup_t tg, void(*func)(void *ctx, void *data, size_t a, size_
 		com_work_tail[tg] = work;
 	}
 	else
-		com_work_head[tg] = com_work_tail[tg] = work;
+	{
+		com_work_tail[tg] = work;
+		FTE_Show(com_work_head[tg], work);	//(COM_DoWork looks before it locks)
+	}
 
 //	Sys_Printf("%x: Queued work %p (%s)\n", thread, work->ctx, work->ctx?(char*)work->ctx:"?");
 
@@ -6397,15 +6400,17 @@ qboolean COM_DoWork(int tg, qboolean leavelocked)
 	if (!leavelocked)
 	{
 		//skip the locks if it looks like we can be lazy.
-		if (!com_work_head[tg])
+		if (!FTE_Seen(com_work_head[tg]))
 			return false;
 		Sys_LockConditional(com_workercondition[tg]);
 	}
 	work = com_work_head[tg];
 	if (work)
-		com_work_head[tg] = work->next;
-	if (!com_work_head[tg])
-		com_work_head[tg] = com_work_tail[tg] = NULL;
+	{
+		FTE_Show(com_work_head[tg], work->next);
+		if (!work->next)
+			com_work_tail[tg] = NULL;
+	}
 
 	if (work)
 	{
@@ -6466,14 +6471,14 @@ static void COM_WorkerSync_WorkerStopped(void *ctx, void *data, size_t a, size_t
 		thread->thread = NULL;
 
 		Sys_LockConditional(com_workercondition[b]);
-		com_liveworkers[b] -= 1;
+		FTE_Show(com_liveworkers[b], com_liveworkers[b] - 1);
 		Sys_UnlockConditional(com_workercondition[b]);
 	}
 	else
 		Con_Printf("worker thread died twice?\n");
 
 	//if that was the last thread, make sure any work pending for that group is completed.
-	if (!com_liveworkers[b])
+	if (!FTE_Seen(com_liveworkers[b]))
 	{
 		while(COM_DoWork(b, false))
 			;
@@ -6484,12 +6489,12 @@ static int COM_WorkerThread(void *arg)
 	struct com_worker_s *thread = arg;
 	int group = WG_LOADER;
 	Sys_LockConditional(com_workercondition[group]);
-	com_liveworkers[group]++;
+	FTE_Show(com_liveworkers[group], com_liveworkers[group] + 1);
 	for(;;)
 	{
 		while(COM_DoWork(group, true))
 		{
-			if (thread->request == WR_DIE)
+			if (FTE_Take(thread->request) == WR_DIE)
 				break;
 			if (worker_sleeptime.value)
 			{
@@ -6498,14 +6503,14 @@ static int COM_WorkerThread(void *arg)
 				Sys_LockConditional(com_workercondition[group]);
 			}
 		}
-		if (thread->request)	//flagged from some work
+		if (FTE_Take(thread->request))	//flagged from some work
 		{
-			if (thread->request == WR_DIE)
+			if (FTE_Take(thread->request) == WR_DIE)
 				break;
-			if (thread->request == WR_ACK)
+			if (FTE_Take(thread->request) == WR_ACK)
 			{
-				thread->request = WR_NONE;
-				thread->ackseq = com_workeracksequence;
+				FTE_Give(thread->request, WR_NONE);
+				FTE_Give(thread->ackseq, FTE_Take(com_workeracksequence));
 				Sys_UnlockConditional(com_workercondition[group]);
 				Sys_LockConditional(com_workercondition[WG_MAIN]);
 				Sys_ConditionBroadcast(com_workercondition[WG_MAIN]); //try to wake up whoever wanted us to ack them
@@ -6537,7 +6542,7 @@ void COM_WorkerAbort(char *message)
 	int us;
 	if (Sys_IsMainThread())
 		return;
-	com_workererror = true;
+	FTE_Show(com_workererror, true);
 
 	if (!com_workercondition[WG_MAIN])
 		return;	//Sys_IsMainThread was probably called too early...
@@ -6571,11 +6576,11 @@ void COM_DestroyWorkerThread(void)
 	int i, idle = 0;
 	if (!com_resourcemutex)
 		return;
-	com_workerstopping = true;	//P2398: a main-thread job run below that locks and unlocks the workers must not restart them
+	FTE_Show(com_workerstopping, true);	//P2398: a main-thread job run below that locks and unlocks the workers must not restart them
 //	com_workererror = false;
 	Sys_LockConditional(com_workercondition[WG_LOADER]);
 	for (i = 0; i < WORKERTHREADS; i++)
-		com_worker[i].request = WR_DIE;	//flag them all to die
+		FTE_Give(com_worker[i].request, WR_DIE);	//flag them all to die
 	Sys_ConditionBroadcast(com_workercondition[WG_LOADER]);	//and make sure they ALL wake up
 	Sys_UnlockConditional(com_workercondition[WG_LOADER]);
 
@@ -6595,7 +6600,7 @@ void COM_DestroyWorkerThread(void)
 			break;
 		if (!COM_DoWork(WG_MAIN, false))
 		{
-			if (com_workererror && ++idle > 2000)
+			if (FTE_Seen(com_workererror) && ++idle > 2000)
 				break;	//a loader died on an error, maybe with a lock another one waits for: don't hold quit
 			Sys_Sleep(0.001);
 		}
@@ -6607,7 +6612,7 @@ void COM_DestroyWorkerThread(void)
 	  for it), switched under the lock so a racing post either queues before or sees the switch. The conditions are
 	  not freed: a thread already past its liveworkers check still locks a live one (5/300 crashed when they were).*/
 	Sys_LockConditional(com_workercondition[WG_MAIN]);
-	com_liveworkers[WG_MAIN] = 0;
+	FTE_Show(com_liveworkers[WG_MAIN], 0);
 	Sys_UnlockConditional(com_workercondition[WG_MAIN]);
 	//no drain after the switch: a thread that keeps posting would hold quit here (the review's racepost arm)
 
@@ -6620,19 +6625,19 @@ void COM_WorkerLock(void)
 {
 #define NOFLUSH 0x40000000
 	int i;
-	if (!com_liveworkers[WG_LOADER])
+	if (!FTE_Seen(com_liveworkers[WG_LOADER]))
 		return;	//nothing to do.
 
 	//don't let liveworkers become 0 (so the main thread doesn't flush any pending work) and ask workers to die
 	Sys_LockConditional(com_workercondition[WG_LOADER]);
-	com_liveworkers[WG_LOADER] |= NOFLUSH;
+	FTE_Show(com_liveworkers[WG_LOADER], com_liveworkers[WG_LOADER] | NOFLUSH);
 	for (i = 0; i < WORKERTHREADS; i++)
-		com_worker[i].request = WR_DIE;	//flag them all to die
+		FTE_Give(com_worker[i].request, WR_DIE);	//flag them all to die
 	Sys_ConditionBroadcast(com_workercondition[WG_LOADER]);	//and make sure they ALL wake up to check their new death values.
 	Sys_UnlockConditional(com_workercondition[WG_LOADER]);
 
 	//wait for the workers to stop (leaving their work, because of our fake worker)
-	while((com_liveworkers[WG_LOADER]&~NOFLUSH)>0)
+	while((FTE_Seen(com_liveworkers[WG_LOADER])&~NOFLUSH)>0)
 	{
 		if (!COM_DoWork(WG_MAIN, false))	//need to check this to know they're done.
 			COM_DoWork(WG_LOADER, false);	//might as well, while we're waiting.
@@ -6640,7 +6645,7 @@ void COM_WorkerLock(void)
 
 	//remove our flush-blocker now...
 	Sys_LockConditional(com_workercondition[WG_LOADER]);
-	com_liveworkers[WG_LOADER] &= ~NOFLUSH;
+	FTE_Show(com_liveworkers[WG_LOADER], com_liveworkers[WG_LOADER] & ~NOFLUSH);
 	Sys_UnlockConditional(com_workercondition[WG_LOADER]);
 }
 //called after COM_WorkerLock
@@ -6662,7 +6667,7 @@ void COM_WorkerUnlock(void)
 		//lower thread indexes need to be (re)created
 		if (!com_worker[i].thread)
 		{
-			com_worker[i].request = WR_NONE;
+			FTE_Give(com_worker[i].request, WR_NONE);
 			com_worker[i].thread = Sys_CreateThread(va("loadworker_%i", i), COM_WorkerThread, &com_worker[i], 0, 256*1024);
 			if (com_worker[i].thread)
 				restarted = true;
@@ -6683,10 +6688,10 @@ void COM_WorkerFullSync(void)
 	while(COM_DoWork(WG_MAIN, false))
 		;
 
-	if (!com_liveworkers[WG_LOADER])
+	if (!FTE_Seen(com_liveworkers[WG_LOADER]))
 		return;
 
-	com_workeracksequence++;
+	FTE_Give(com_workeracksequence, com_workeracksequence + 1);
 
 	Sys_LockConditional(com_workercondition[WG_MAIN]);
 	do
@@ -6698,9 +6703,9 @@ void COM_WorkerFullSync(void)
 			repeat = false;
 			for (i = 0; i < WORKERTHREADS; i++)
 			{
-				if (com_worker[i].ackseq != com_workeracksequence && com_worker[i].request == WR_NONE)
+				if (FTE_Take(com_worker[i].ackseq) != com_workeracksequence && FTE_Take(com_worker[i].request) == WR_NONE)
 				{
-					com_worker[i].request = WR_ACK;
+					FTE_Give(com_worker[i].request, WR_ACK);
 					repeat = true;
 				}
 			}
@@ -6714,19 +6719,19 @@ void COM_WorkerFullSync(void)
 
 		if (repeat)
 		{	//if we just did something, we may have posted something new to a worker... bum.
-			com_workeracksequence++;
+			FTE_Give(com_workeracksequence, com_workeracksequence + 1);
 		}
 		else
 		{
 			for (i = 0; i < WORKERTHREADS; i++)
 			{
-				if (com_worker[i].thread && com_worker[i].ackseq != com_workeracksequence)
+				if (com_worker[i].thread && FTE_Take(com_worker[i].ackseq) != com_workeracksequence)
 					repeat = true;
 			}
 			if (repeat)
 				Sys_ConditionWait(com_workercondition[WG_MAIN]);
 		}
-		if (com_workererror)
+		if (FTE_Seen(com_workererror))
 			break;
 	} while(repeat);
 	Sys_UnlockConditional(com_workercondition[WG_MAIN]);
@@ -6764,12 +6769,12 @@ void COM_WorkerPartialSync(void *priorityctx, int *address, int value)
 				if (work->ctx == priorityctx)
 				{	//unlink it
 
-					*link = work->next;
+					FTE_Show(*link, work->next);
 					if (!work->next)
 						com_work_tail[grp] = prev;
 					//link it in at the head, so its the next thing seen.
 					work->next = com_work_head[grp];
-					com_work_head[grp] = work;
+					FTE_Show(com_work_head[grp], work);
 					if (!work->next)
 						com_work_tail[grp] = work;
 					found = true;
@@ -6799,7 +6804,7 @@ void COM_WorkerPartialSync(void *priorityctx, int *address, int value)
 		extern void SCR_LoadingPump(void);
 		if (SCR_LoadingPumpWanted())
 		{
-			while (*address == value && !com_workererror)
+			while (*address == value && !FTE_Seen(com_workererror))
 			{
 				qboolean did = COM_DoWork(WG_MAIN, false);
 				SCR_LoadingPump();	//throttled: after a run of uploads as well as while idle
@@ -6807,7 +6812,7 @@ void COM_WorkerPartialSync(void *priorityctx, int *address, int value)
 				{	//FTESurf Patch 2741: until a worker posts something, or it is time to look at the screen again. It slept
 					//4 ms whatever happened, once for nearly every model and texture of a map, one after another
 					Sys_LockConditional(com_workercondition[WG_MAIN]);
-					if (!com_work_head[WG_MAIN] && *address == value && !com_workererror)
+					if (!com_work_head[WG_MAIN] && *address == value && !FTE_Seen(com_workererror))
 						Sys_ConditionWaitMs(com_workercondition[WG_MAIN], 4);
 					Sys_UnlockConditional(com_workercondition[WG_MAIN]);
 				}
@@ -6820,7 +6825,7 @@ void COM_WorkerPartialSync(void *priorityctx, int *address, int value)
 	Sys_LockConditional(com_workercondition[WG_MAIN]);
 	do
 	{
-		if (com_workererror)
+		if (FTE_Seen(com_workererror))
 			break;
 		while(COM_DoWork(WG_MAIN, true))
 		{
@@ -6896,7 +6901,7 @@ static void QDECL COM_WorkerCount_Change(cvar_t *var, char *oldvalue)
 		{
 			//higher thread indexes need to die.
 			Sys_LockConditional(com_workercondition[WG_LOADER]);	//a worker reads this under the lock before it sleeps
-			com_worker[i].request = WR_DIE;	//flag them all to die
+			FTE_Give(com_worker[i].request, WR_DIE);	//flag them all to die
 			Sys_UnlockConditional(com_workercondition[WG_LOADER]);
 		}
 		else
@@ -6904,7 +6909,7 @@ static void QDECL COM_WorkerCount_Change(cvar_t *var, char *oldvalue)
 			//lower thread indexes need to be created
 			if (!com_worker[i].thread)
 			{
-				com_worker[i].request = WR_NONE;
+				FTE_Give(com_worker[i].request, WR_NONE);
 				com_worker[i].thread = Sys_CreateThread(va("loadworker_%i", i), COM_WorkerThread, &com_worker[i], 0, 256*1024);
 			}
 		}

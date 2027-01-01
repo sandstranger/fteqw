@@ -7712,6 +7712,7 @@ static void PScript_DrawParticleTypes (void)
 					cl_stris = BZ_Realloc(cl_stris, sizeof(*cl_stris)*cl_maxstris);
 				}
 				scenetri = &cl_stris[cl_numstris++];
+				scenetri->lightmap = -1;
 				scenetri->shader = type->looks.shader;
 				scenetri->flags = BEF_PARTICLE;	//FTESurf Patch 2325: a tag for r_wireframe_particles
 				scenetri->firstidx = cl_numstrisidx;
@@ -7796,6 +7797,7 @@ static void PScript_DrawParticleTypes (void)
 						cl_stris = BZ_Realloc(cl_stris, sizeof(*cl_stris)*cl_maxstris);
 					}
 					scenetri = &cl_stris[cl_numstris++];
+					scenetri->lightmap = -1;
 					scenetri->shader = scenetri[-1].shader;
 					scenetri->firstidx = cl_numstrisidx;
 					scenetri->firstvert = cl_numstrisvert;
@@ -7858,6 +7860,7 @@ static void PScript_DrawParticleTypes (void)
 				cl_stris = BZ_Realloc(cl_stris, sizeof(*cl_stris)*cl_maxstris);
 			}
 			scenetri = &cl_stris[cl_numstris++];
+			scenetri->lightmap = -1;
 			scenetri->shader = type->looks.shader;
 			scenetri->firstidx = cl_numstrisidx;
 			scenetri->firstvert = cl_numstrisvert;
@@ -7881,6 +7884,7 @@ static void PScript_DrawParticleTypes (void)
 							cl_stris = BZ_Realloc(cl_stris, sizeof(*cl_stris)*cl_maxstris);
 						}
 						scenetri = &cl_stris[cl_numstris++];
+						scenetri->lightmap = -1;
 						scenetri->shader = scenetri[-1].shader;
 						scenetri->firstidx = cl_numstrisidx;
 						scenetri->firstvert = cl_numstrisvert;
@@ -8347,6 +8351,7 @@ static void PScript_DrawParticleTypes (void)
 						cl_stris = BZ_Realloc(cl_stris, sizeof(*cl_stris)*cl_maxstris);
 					}
 					scenetri = &cl_stris[cl_numstris++];
+					scenetri->lightmap = -1;
 					scenetri->shader = scenetri[-1].shader;
 					scenetri->firstidx = cl_numstrisidx;
 					scenetri->firstvert = cl_numstrisvert;

@@ -105,6 +105,26 @@ struct searchpathfuncs_s *Sys_OpenTitleStore(void); //sdl3
 
 qboolean Sys_GetDesktopParameters(int *width, int *height, int *bpp, int *refreshrate);
 
+//a variable that one thread changes while others look at it (integers and pointers).
+//FTE_Seen, FTE_Show: its value alone. FTE_Give, FTE_Take: whoever takes the value sees everything written before it was given.
+//FTE_Tally adds, FTE_Mark and FTE_Unmark set and clear bits: nothing another thread does to it meanwhile is lost.
+#if defined(__GNUC__)
+	#define FTE_Seen(v) __atomic_load_n(&(v), __ATOMIC_RELAXED)
+	#define FTE_Show(v,n) __atomic_store_n(&(v), (n), __ATOMIC_RELAXED)
+	#define FTE_Take(v) __atomic_load_n(&(v), __ATOMIC_ACQUIRE)
+	#define FTE_Give(v,n) __atomic_store_n(&(v), (n), __ATOMIC_RELEASE)
+	#define FTE_Tally(v,n) ((void)__atomic_fetch_add(&(v), (n), __ATOMIC_RELAXED))
+	#define FTE_Mark(v,bits) ((void)__atomic_fetch_or(&(v), (bits), __ATOMIC_RELAXED))
+	#define FTE_Unmark(v,bits) ((void)__atomic_fetch_and(&(v), ~(bits), __ATOMIC_RELAXED))
+#else
+	#define FTE_Seen(v) (v)
+	#define FTE_Show(v,n) ((void)((v) = (n)))
+	#define FTE_Take(v) (v)
+	#define FTE_Give(v,n) ((void)((v) = (n)))
+	#define FTE_Tally(v,n) ((void)((v) += (n)))
+	#define FTE_Mark(v,bits) ((void)((v) |= (bits)))
+	#define FTE_Unmark(v,bits) ((void)((v) &= ~(bits)))
+#endif
 #if defined(__GNUC__)
 	#define qatomic32_t qint32_t
 	#define FTE_Atomic32_Inc(ptr) __sync_add_and_fetch(ptr, 1)	//returns the AFTER the operation.

@@ -1594,7 +1594,8 @@ static texture_t *Mod_LoadWall(model_t *loadmodel, char *mapname, char *texname,
 	{
 		if (base)
 		{
-			if (base->status == TEX_LOADED||base->status==TEX_LOADING)
+			int status = FTE_Seen(base->status);	//(the main thread's)
+			if (status == TEX_LOADED||status==TEX_LOADING)
 			{
 				tex->vwidth = base->width;
 				tex->vheight = base->height;
@@ -5471,17 +5472,6 @@ static cmodel_t *CM_LoadMap (model_t *mod, qbyte *filein, size_t filelen, qboole
 	prv->oldclusters[0] = -1;
 	prv->oldclusters[1] = -2;
 	prv->oldvis = NULL;
-	if (qrenderer != QR_NONE)
-	{
-		builddata_t *bd = NULL;
-		if (buildmeshes)
-		{
-			bd = Z_Malloc(sizeof(*bd) + facesize*mod->nummodelsurfaces);
-			bd->buildfunc = buildmeshes;
-			memcpy(bd+1, facedata + mod->firstmodelsurface*facesize, facesize*mod->nummodelsurfaces);
-		}
-		COM_AddWork(WG_MAIN, ModBrush_LoadGLStuff, mod, bd, 0, 0);
-	}
 #endif
 
 	//FIXME: q2bsp apparently doesn't report which brushes are part of which submodels.
@@ -5533,7 +5523,24 @@ static cmodel_t *CM_LoadMap (model_t *mod, qbyte *filein, size_t filelen, qboole
 		VectorCopy (bm->mins, mod->mins);
 #ifndef SERVERONLY
 		mod->radius = RadiusFromBounds (mod->mins, mod->maxs);
+#endif
+	}
 
+#ifdef TERRAIN
+	wmod->terrain = Mod_LoadTerrainInfo(wmod, loadname, false);
+#endif
+
+	//the main thread's share, once nothing here reads or writes the models any more: it fills them in, and allocates from
+	//their memory groups too
+	for (i = 0, mod = wmod; i < wmod->numsubmodels; i++)
+	{
+		char name[MAX_QPATH];	//(va's buffers are every thread's)
+		if (i)
+		{
+			Q_snprintfz (name, sizeof(name), "*%i:%s", i, wmod->publicname);
+			mod = Mod_FindName (name);
+		}
+#ifdef HAVE_CLIENT
 		if (qrenderer != QR_NONE)
 		{
 			builddata_t *bd = NULL;
@@ -5546,12 +5553,9 @@ static cmodel_t *CM_LoadMap (model_t *mod, qbyte *filein, size_t filelen, qboole
 			COM_AddWork(WG_MAIN, ModBrush_LoadGLStuff, mod, bd, i, 0);
 		}
 #endif
-		COM_AddWork(WG_MAIN, Mod_ModelLoaded, mod, NULL, MLS_LOADED, 0);
+		if (i)
+			COM_AddWork(WG_MAIN, Mod_ModelLoaded, mod, NULL, MLS_LOADED, 0);
 	}
-
-#ifdef TERRAIN
-	wmod->terrain = Mod_LoadTerrainInfo(wmod, loadname, false);
-#endif
 
 	return &prv->cmodels[0];
 }

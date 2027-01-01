@@ -72,6 +72,25 @@ extern int r_dlightframecount;
 static void Surf_FreeLightmap(lightmapinfo_t *lm);
 
 static int lightmap_shift;
+#if (defined(GLQUAKE) || defined(VKQUAKE)) && defined(MULTITHREAD)
+/*FTESurf: while the scene cache is being made its thread relights the faces whose light styles changed, in the pages that the
+  main thread uploads, and relights faces in, meanwhile (Surf_RenderDynamicLightmaps_Worker). One of them at a time: a page's
+  changed part, lost between the two, left a strip of the old light on the walls.*/
+static void *lightmap_mutex;	//made before the thread's first work
+static int webogeneratingstate;	//1 if generating, 0 if not, for waiting for sync. the main thread's
+qboolean Surf_LockLightmaps(void)
+{	//the main thread's side: no lock while nobody else is in there
+	return webogeneratingstate && lightmap_mutex && Sys_LockMutex(lightmap_mutex);
+}
+void Surf_UnlockLightmaps(qboolean locked)
+{
+	if (locked)
+		Sys_UnlockMutex(lightmap_mutex);
+}
+#else
+#define Surf_LockLightmaps() false
+#define Surf_UnlockLightmaps(locked) ((void)(locked))
+#endif
 int Surf_LightmapShift (model_t *model)
 {
 	extern cvar_t gl_overbright_all, gl_overbright;
@@ -2198,14 +2217,18 @@ dynamic:
 			Sys_Error("Invalid lightmap index\n");
 #endif
 
-		Surf_BuildLightMap (currentmodel, fa, 0, lightmap_shift, r_ambient.value*255, d_lightstylevalue);
+		{
+			qboolean locked = Surf_LockLightmaps();
+			Surf_BuildLightMap (currentmodel, fa, 0, lightmap_shift, r_ambient.value*255, d_lightstylevalue);
+			Surf_UnlockLightmaps(locked);
+		}
 
 		RSpeedEnd(RSPEED_DYNAMIC);
 	}
 }
 
 #if defined(THREADEDWORLD) && (defined(Q1BSPS)||defined(Q2BSPS))
-static void Surf_RenderDynamicLightmaps_Worker (model_t *wmodel, msurface_t *fa, int *d_lightstylevalue)
+static void Surf_RenderDynamicLightmaps_Worker (model_t *wmodel, msurface_t *fa, int shift, int ambient, int *d_lightstylevalue)
 {
 	int			maps;
 
@@ -2243,7 +2266,9 @@ dynamic:
 #endif
 
 
-	Surf_BuildLightMap_Worker (wmodel, fa, lightmap_shift, r_ambient.value*255, d_lightstylevalue);
+	Sys_LockMutex(lightmap_mutex);
+	Surf_BuildLightMap_Worker (wmodel, fa, shift, ambient, d_lightstylevalue);
+	Sys_UnlockMutex(lightmap_mutex);
 }
 #endif //THREADEDWORLD
 
@@ -2266,7 +2291,11 @@ void Surf_RenderAmbientLightmaps (msurface_t *fa, int ambient)
 dynamic:
 		RSpeedRemark();
 
-		Surf_BuildLightMap (currentmodel, fa, 0, lightmap_shift, -1-ambient, d_lightstylevalue);
+		{
+			qboolean locked = Surf_LockLightmaps();
+			Surf_BuildLightMap (currentmodel, fa, 0, lightmap_shift, -1-ambient, d_lightstylevalue);
+			Surf_UnlockLightmaps(locked);
+		}
 
 		RSpeedEnd(RSPEED_DYNAMIC);
 	}
@@ -3622,6 +3651,7 @@ struct webostate_s
 	size_t idxcount;
 	int numbatches;
 	qbyte areamask[MAX_Q2MAP_AREAS/8];
+	int lightmapshift, ambient;	//the main thread's, as it asked
 	int lightstylevalues[MAX_NET_LIGHTSTYLES];	//when using workers that only reprocessing lighting at 10fps, things get too ugly when things go out of sync
 
 //TODO	qbyte *bakedsubmodels;	//flags saying whether each submodel was baked or not. baked submodels need to be untinted uncaled unrotated at origin etc
@@ -3667,7 +3697,6 @@ struct webostate_s
 };
 static struct webostate_s *webostates;
 static struct webostate_s *webogenerating;
-static int webogeneratingstate;	//1 if generating, 0 if not, for waiting for sync.
 static void R_DestroyWorldEBO(struct webostate_s *es)
 {
 	int i;
@@ -3990,7 +4019,7 @@ static void Surf_SimpleWorld_Q1BSP(struct webostate_s *es, qbyte *pvs)
 				if (!(done[f>>3] & (1u<<(f&7))))
 				{
 					done[f>>3] |= 1u<<(f&7);
-					Surf_RenderDynamicLightmaps_Worker (wmodel, surf, es->lightstylevalues);
+					Surf_RenderDynamicLightmaps_Worker (wmodel, surf, es->lightmapshift, es->ambient, es->lightstylevalues);
 
 					mesh = surf->mesh;
 					eb = &es->batches[surf->sbatch->user.bmodel.ebobatch];
@@ -4052,7 +4081,7 @@ static void Surf_SimpleWorld_Q1BSP(struct webostate_s *es, qbyte *pvs)
 		{
 			surf = wmodel->surfaces+f;
 
-			Surf_RenderDynamicLightmaps_Worker (wmodel, surf, es->lightstylevalues);
+			Surf_RenderDynamicLightmaps_Worker (wmodel, surf, es->lightmapshift, es->ambient, es->lightstylevalues);
 /*
 			mesh = surf->mesh;
 			eb = &es->batches[surf->sbatch->webobatch];
@@ -4892,6 +4921,10 @@ void Surf_DrawWorld (void)
 						for (i = 0; i < cl_max_lightstyles; i++)
 							webogenerating->lightstylevalues[i] = d_lightstylevalue[i];
 						Q_strncpyz(webogenerating->dbgid, "webostate", sizeof(webogenerating->dbgid));
+						webogenerating->lightmapshift = lightmap_shift;
+						webogenerating->ambient = r_ambient.value*255;
+						if (!lightmap_mutex)
+							lightmap_mutex = Sys_CreateMutex();
 						COM_AddWork(WG_LOADER, R_GenWorldEBO, webogenerating, NULL, 0, 0);
 					}
 				}

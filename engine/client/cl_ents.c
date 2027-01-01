@@ -7405,19 +7405,11 @@ void CL_LinkPacketEntities (void)
 
 		ent = &cl_visedicts[cl_numvisedicts];
 
+		memset(ent, 0, sizeof(*ent));	//(whoever had this place last frame left all of theirs)
 		ent->rtype = RT_MODEL;
 		ent->playerindex = -1;
-		ent->customskin = 0;
 		ent->topcolour = TOP_DEFAULT;
 		ent->bottomcolour = BOTTOM_DEFAULT;
-#ifdef HEXEN2
-		ent->h2playerclass = 0;
-#endif
-		ent->light_known = 0;
-		ent->forcedshader = NULL;
-		ent->shaderTime = 0;
-
-		memset(&ent->framestate, 0, sizeof(ent->framestate));
 
 		VectorCopy(le->origin, ent->origin);
 

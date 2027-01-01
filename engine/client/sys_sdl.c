@@ -324,7 +324,7 @@ static enum
 } timer_clocktype=CLOCKID_INVALID;
 static quint64_t Sys_GetClock(quint64_t *freq)
 {
-	quint64_t t;
+	quint64_t t, last;
 	switch(timer_clocktype)
 	{
 	default:
@@ -333,10 +333,11 @@ static quint64_t Sys_GetClock(quint64_t *freq)
 #undef QCLOCK
 	}
 	t -= timer_basetime;
-	if (t < timer_nobacksies && t-*freq>timer_nobacksies)
+	last = FTE_Seen(timer_nobacksies);	//(any thread may ask)
+	if (t < last && t-*freq>last)
 	{
-		quint64_t back = timer_nobacksies-t;
-		t = timer_nobacksies;
+		quint64_t back = last-t;
+		t = last;
 		if (back > 0)//*freq/1000)	//warn if the clock went backwards by more than 1ms.
 			Con_Printf("Warning: clock went backwards by %g secs.\n", back/(double)*freq);
 		if (back > 0x8000000 && *freq==1000)
@@ -346,7 +347,7 @@ static quint64_t Sys_GetClock(quint64_t *freq)
 		}
 	}
 	else
-		timer_nobacksies = t;
+		FTE_Show(timer_nobacksies, t);
 	return t;
 }
 static void Sys_ClockType_Changed(cvar_t *var, char *oldval)

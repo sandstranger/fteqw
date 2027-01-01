@@ -471,8 +471,8 @@ void *BZF_MallocNamed(int size, const char *file, int line)	//BZ_MallocNamed but
 	mem = _malloc_dbg(size, _NORMAL_BLOCK, file, line);
 	if (mem)
 	{
-		zmemdelta += size;
-		zmemtotal += size;
+		FTE_Tally(zmemdelta, size);	//(the loaders' threads too)
+		FTE_Tally(zmemtotal, size);
 	}
 	return mem;
 }
@@ -483,8 +483,8 @@ void *BZF_Malloc(size_t size)	//BZ_Malloc but allowed to fail - like straight ma
 	mem = malloc(size);
 	if (mem)
 	{
-		zmemdelta += size;
-		zmemtotal += size;
+		FTE_Tally(zmemdelta, size);	//(the loaders' threads too)
+		FTE_Tally(zmemtotal, size);
 	}
 	return mem;
 }

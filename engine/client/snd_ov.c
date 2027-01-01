@@ -322,7 +322,7 @@ qboolean QDECL S_LoadOVSound (sfx_t *s, qbyte *data, size_t datalen, int sndspee
 	if (!OV_StartDecode(data, datalen, buffer))
 	{
 		BZ_Free(buffer);
-		s->loadstate = SLS_FAILED;	//failed!
+		FTE_Give(s->loadstate, SLS_FAILED);	//failed!
 		return false;
 	}
 	s->loopstart = -1;
@@ -374,7 +374,7 @@ qboolean QDECL S_LoadOVSound (sfx_t *s, qbyte *data, size_t datalen, int sndspee
 	ok = frames && ResampleSfx(s, speed, channels, QAF_S16, (int)frames, -1, (qbyte *)pcm);
 	BZ_Free(pcm);
 	if (!ok)
-		s->loadstate = SLS_FAILED;
+		FTE_Give(s->loadstate, SLS_FAILED);
 	return ok;
 }
 

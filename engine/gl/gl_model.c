@@ -908,7 +908,7 @@ void Mod_Purge(enum mod_purge_e ptype)
 			Mod_PurgeModel(mod, (ptype==MP_FLUSH && unused)?MP_RESET:ptype);
 		}
 #if defined(HALFLIFEMODELS) && defined(HAVE_CLIENT)
-		else if (mod->type == mod_halflife)
+		else if (mod->loadstate == MLS_LOADED && mod->type == mod_halflife)
 			R_HalfLife_TouchTextures(mod);
 #endif
 	}
@@ -8062,11 +8062,6 @@ TRACE(("LoadBrushModel %i\n", __LINE__));
 		memset(&submod->batches, 0, sizeof(submod->batches));
 		submod->vbos = NULL;
 		TRACE(("LoadBrushModel %i\n", __LINE__));
-		if (!isDedicated || using_rbe)
-		{
-			COM_AddWork(WG_MAIN, ModBrush_LoadGLStuff, submod, NULL, i, 0);
-		}
-		TRACE(("LoadBrushModel %i\n", __LINE__));
 
 		submod->cnodes = NULL;
 		Q1BSP_SetModelFuncs(submod);
@@ -8091,8 +8086,6 @@ TRACE(("LoadBrushModel %i\n", __LINE__));
 		}
 #endif
 
-		if (i)
-			COM_AddWork(WG_MAIN, Mod_ModelLoaded, submod, NULL, MLS_LOADED, 0);
 		if (i < submod->numsubmodels-1)
 		{	// duplicate the basic information
 			char	name[MAX_QPATH];
@@ -8117,6 +8110,21 @@ TRACE(("LoadBrushModel %i\n", __LINE__));
 #ifdef TERRAIN
 	mod->terrain = Mod_LoadTerrainInfo(mod, loadname, false);
 #endif
+
+	//the main thread's share, once nothing here writes the models any more: it allocates from their memory groups too
+	for (i = 0, submod = mod; i < mod->numsubmodels; i++)
+	{
+		char name[MAX_QPATH];	//(va's buffers are every thread's)
+		if (i)
+		{
+			Q_snprintfz (name, sizeof(name), "*%i:%s", i, mod->publicname);
+			submod = Mod_FindName (name);
+		}
+		if (!isDedicated || using_rbe)
+			COM_AddWork(WG_MAIN, ModBrush_LoadGLStuff, submod, NULL, i, 0);
+		if (i)
+			COM_AddWork(WG_MAIN, Mod_ModelLoaded, submod, NULL, MLS_LOADED, 0);
+	}
 	return true;
 }
 #endif

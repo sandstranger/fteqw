@@ -2426,7 +2426,7 @@ qboolean CLQ2_BSPSoundOrigin(int entnum, vec3_t org)
 	ent = &cl_entities[entnum];
 	mi = ent->current.modelindex;
 	mod = (mi > 0 && mi < MAX_PRECACHE_MODELS) ? cl.model_precache[mi] : NULL;
-	if (!mod || *mod->name != '*' || mod->loadstate != MLS_LOADED)
+	if (!mod || mod->loadstate != MLS_LOADED || *mod->name != '*')
 		return false;	//only the map's own brush models, as yquake2's cl.model_clip
 
 	VectorAdd(mod->mins, ent->lerp_origin, mins);
@@ -3318,7 +3318,7 @@ static void CLQ2_AddPacketEntities (q2frame_t *frame)
 
 			// PMM - check for the defender sphere shell .. make it translucent
 			// replaces the previous version which used the high bit on modelindex2 to determine transparency
-			if (s1->modelindex2 != 255 && ent.model && !Q_strcasecmp(ent.model->name, "models/items/shell/tris.md2"))
+			if (s1->modelindex2 != 255 && ent.model && !Q_strcasecmp(ent.model->publicname, "models/items/shell/tris.md2"))
 			{
 				ent.shaderRGBAf[3] = 0.32;
 				ent.flags |= RF_TRANSLUCENT;
