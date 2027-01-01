@@ -756,7 +756,7 @@ void SV_UnspawnServer (void)	//terminate the running server.
 #ifdef VM_Q1
 		Q1QVM_Shutdown(true);
 #endif
-		sv.world.worldmodel = NULL;
+		FTE_Show(sv.world.worldmodel, NULL);
 		sv.state = ss_dead;
 		if (sv.csqcentversion)
 		{
@@ -1047,7 +1047,7 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 
 	VoteFlushAll();
 #ifndef SERVERONLY
-	cl.worldmodel = NULL;
+	FTE_Show(cl.worldmodel, NULL);
 	r_worldentity.model = NULL;
 //	if (0)
 //	cls.state = ca_connected;
@@ -1207,7 +1207,7 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 		Q_strncpyz (svs.name, server, sizeof(svs.name));
 		Q_strncpyz (sv.modelname, "", sizeof(sv.modelname));
 
-		sv.world.worldmodel = Mod_FindName (sv.modelname);
+		FTE_Show(sv.world.worldmodel, Mod_FindName (sv.modelname));
 		if (Mod_LoadQ2BrushModel (sv.world.worldmodel, NULL, 0))
 			sv.world.worldmodel->loadstate = MLS_LOADED;
 		else
@@ -1296,7 +1296,7 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 			Q_strncpyz(mappref_spec, sv_mappreferhint, sizeof(mappref_spec));	//nettest: capture the spec BEFORE the one-shot global is cleared, to advertise to connecting clients so they prefer the SAME game's copy of a same-named map
 			sv_mappreferhint[0] = 0;			//consume the one-shot global NOW so it can never leak to a later spawn (savegame/changelevel cache hit etc.)
 
-			sv.world.worldmodel = Mod_ForName (sv.modelname, MLV_ERROR);
+			FTE_Show(sv.world.worldmodel, Mod_ForName (sv.modelname, MLV_ERROR));
 
 			if (FS_FLocateFile(sv.modelname,FSLF_IFFOUND, &loc) && FS_GetLocMTime(&loc, &filetime))
 			{
@@ -1304,7 +1304,7 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 				{
 					COM_WorkerFullSync();	//sync all the workers, just in case.
 					Mod_PurgeModel(sv.world.worldmodel, MP_RESET);	//nuke it now
-					sv.world.worldmodel = Mod_ForName (sv.modelname, MLV_ERROR);	//and we can reload it now
+					FTE_Show(sv.world.worldmodel, Mod_ForName (sv.modelname, MLV_ERROR));	//and we can reload it now
 				}
 				sv.world.worldmodel->mtime = filetime;
 			}

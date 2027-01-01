@@ -3056,7 +3056,7 @@ void CL_Disconnect (const char *reason)
 	if (cl.worldmodel)
 	{
 		Mod_ClearAll();
-		cl.worldmodel = NULL;
+		FTE_Show(cl.worldmodel, NULL);	//(Mod_LoadBrushModel, on a loader's thread, looks)
 	}
 
 	CL_Parse_Disconnected();
@@ -8371,7 +8371,7 @@ double Host_Frame (double time)
 		|| (cls.state < ca_active && worker_flush.ival && COM_HasWork())
 #endif
 		;
-	if (cls.state == ca_active && cl.worldmodel && cl.worldmodel->archive && cl.worldmodel->loadstate == MLS_LOADED && !COM_HasWork())
+	if (cls.state == ca_active && cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADED && cl.worldmodel->archive && !COM_HasWork())
 		FSZIP_AheadEnd(cl.worldmodel->archive);	//FTESurf Patch 2739: what nothing read by now
 	RSpeedRemark();
 #ifdef LOADERTHREAD

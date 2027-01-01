@@ -895,13 +895,18 @@ void VARGS WorldQ2_LinkEdict(world_t *w, q2edict_t *ent)
 // link to PVS leafs
 	{
 		pvscache_t cache;
+		int i, n;
 		w->worldmodel->funcs.FindTouchedLeafs(w->worldmodel, &cache, ent->absmin, ent->absmax);
 
 		//evilness: copy into the q2 state (we don't have anywhere else to store it, and there's a chance that the gamecode will care).
 		ent->num_clusters = cache.num_leafs;
 		if (ent->num_clusters > (int)countof(ent->clusternums))
 			ent->num_clusters = -1;	//by its node, as the original: with the first 16 only, big doors and trains vanished when seen from the rest
-		memcpy(ent->clusternums, cache.leafnums, min(sizeof(ent->clusternums), sizeof(cache.leafnums)));
+		n = bound(0, cache.num_leafs, (int)min(countof(ent->clusternums), countof(cache.leafnums)));
+		for (i = 0; i < n; i++)
+			ent->clusternums[i] = cache.leafnums[i];
+		for (; i < (int)countof(ent->clusternums); i++)
+			ent->clusternums[i] = 0;	//(nobody filled these in, and the game saves the whole entity)
 		ent->headnode = cache.headnode;
 		ent->areanum = cache.areanum;
 		ent->areanum2 = cache.areanum2;

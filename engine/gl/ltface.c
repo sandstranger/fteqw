@@ -1032,13 +1032,17 @@ static void *relightthread[8];
 static unsigned int relightthreads;
 static volatile qboolean wantrelight;
 
+#include "com_bih_ts.h"
+static bih_tstate_t relightstate[countof(relightthread)];	//each thread's traces' own records
+static qatomic32_t relightstates;
 static int RelightThread(void *ctx)
 {
 	int surf;
 	struct relight_ctx_s *lightcontext = ctx;
 	model_t *lightmodel = lightcontext->models[0];
 	void *threadctx = malloc(lightthreadctxsize);
-	while (wantrelight)
+	BIH_ThreadState(&relightstate[FTE_Atomic32_Inc(&relightstates)-1]);
+	while (FTE_Seen(wantrelight))
 	{
 #ifdef _WIN32
 		surf = InterlockedIncrement(&lightcontext->nextface);
@@ -1050,8 +1054,9 @@ static int RelightThread(void *ctx)
 		if (surf >= lightmodel->numsurfaces)
 			break;
 		LightFace(lightcontext, threadctx, surf);
-		lightmodel->surfaces[surf].cached_dlight = -1;	//invalidate it (slightly racey buy w/e
+		FTE_Show(lightmodel->surfaces[surf].cached_dlight, -1);	//invalidate it (slightly racey buy w/e
 	}
+	BIH_ThreadState(NULL);
 	free(threadctx);
 	return 0;
 }
@@ -1081,11 +1086,10 @@ void RelightTerminate(model_t *mod)
 		lightmodel = lightcontext->models[0];
 
 #ifdef MULTITHREAD
-		wantrelight = false;
+		FTE_Show(wantrelight, false);
 		if (relightthreads)
 		{
 			int i;
-			wantrelight = false;
 			for (i = 0; i < relightthreads; i++)
 			{
 				Sys_WaitOnThread(relightthread[i]);
@@ -1098,7 +1102,7 @@ void RelightTerminate(model_t *mod)
 		lightmainthreadctx = NULL;
 #endif
 
-		if (lightcontext->nextface >= lightmodel->numsurfaces)
+		if (FTE_Seen(lightcontext->nextface) >= lightmodel->numsurfaces)
 		{
 			vfsfile_t *f;
 			char filename[MAX_QPATH];
@@ -1169,7 +1173,7 @@ const char *RelightGetProgress(float *progress)
 	char filename[MAX_QPATH];
 	if (!lightcontext)
 		return NULL;
-	*progress = (lightcontext->nextface*100.0f) / lightcontext->models[0]->numsurfaces;
+	*progress = (FTE_Seen(lightcontext->nextface)*100.0f) / lightcontext->models[0]->numsurfaces;
 
 	COM_StripExtension(lightcontext->models[0]->name, filename, sizeof(filename));
 	COM_DefaultExtension(filename, lightcontext->skiplit?".lux":".lit", sizeof(filename));
@@ -1233,10 +1237,13 @@ void RelightThink (void)
 			if (relightthreads > sizeof(relightthread)/sizeof(relightthread[0]))
 				relightthreads = sizeof(relightthread)/sizeof(relightthread[0]);
 			wantrelight = true;
+			relightstates = 0;
+			for (i = 0; i < relightthreads; i++)
+				relightstate[i] = *bih_ts;
 			for (i = 0; i < relightthreads; i++)
 				relightthread[i] = Sys_CreateThread("relight", RelightThread, lightcontext, THREADP_NORMAL, 0);
 		}
-		if (lightcontext->nextface < lightmodel->numsurfaces)
+		if (FTE_Seen(lightcontext->nextface) < lightmodel->numsurfaces)
 		{
 			return;
 		}
@@ -1248,7 +1255,7 @@ void RelightThink (void)
 
 		lightcontext->nextface++;
 #endif
-		if (lightcontext->nextface >= lightmodel->numsurfaces)
+		if (FTE_Seen(lightcontext->nextface) >= lightmodel->numsurfaces)
 		{
 			double starttime = lightcontext->starttime;
 			RelightTerminate(lightmodel);

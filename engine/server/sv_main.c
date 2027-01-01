@@ -2203,6 +2203,7 @@ void SV_AcceptMessage(client_t *newcl)
 				;	//skip any port info (as well as any proquake ident stuff).
 			else
 			{
+				memset(&localaddr, 0, sizeof(localaddr));	//(a loopback client has none)
 				NET_LocalAddressForRemote(svs.sockets, &net_from, &localaddr, 0);
 				if (net_from.prot == NP_DTLS
 				#ifdef SUPPORT_ICE

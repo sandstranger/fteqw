@@ -1843,7 +1843,12 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 }
 
 #if defined(THREADEDWORLD) && (defined(Q1BSPS)||defined(Q2BSPS))
-static void Surf_BuildLightMap_Worker (model_t *wmodel, msurface_t *surf, int shift, int ambient, int *d_lightstylevalue)
+struct wesstyle_s
+{	//a light style's colour as the main thread had it: the server changes them, and may move the whole table
+	vec3_t colours;
+	int colourkey;
+};
+static void Surf_BuildLightMap_Worker (model_t *wmodel, msurface_t *surf, int shift, int ambient, int *d_lightstylevalue, const struct wesstyle_s *styles)
 {
 	int			smax, tmax;
 	int			t;
@@ -1921,14 +1926,14 @@ static void Surf_BuildLightMap_Worker (model_t *wmodel, msurface_t *surf, int sh
 			if (!surf->samples)
 			{
 				surf->cached_light[0] = d_lightstylevalue[0];
-				surf->cached_colour[0] = cl_lightstyle[0].colourkey;
+				surf->cached_colour[0] = styles[0].colourkey;
 			}
 			else
 			{
 				for (maps = 0 ; maps < MAXCPULIGHTMAPS && surf->styles[maps] != INVALID_LIGHTSTYLE ; maps++)
 				{
 					surf->cached_light[maps] = d_lightstylevalue[surf->styles[maps]];
-					surf->cached_colour[maps] = cl_lightstyle[surf->styles[maps]].colourkey;
+					surf->cached_colour[maps] = styles[surf->styles[maps]].colourkey;
 				}
 			}
 		}
@@ -1939,7 +1944,7 @@ static void Surf_BuildLightMap_Worker (model_t *wmodel, msurface_t *surf, int sh
 				blocklights[i] = 128*256;
 			}
 			surf->cached_light[0] = d_lightstylevalue[0];	//FTESurf Patch 1222, as Surf_BuildLightMap
-			surf->cached_colour[0] = cl_lightstyle[0].colourkey;
+			surf->cached_colour[0] = styles[0].colourkey;
 		}
 		else
 		{
@@ -1983,10 +1988,10 @@ static void Surf_BuildLightMap_Worker (model_t *wmodel, msurface_t *surf, int sh
 					for (maps = 0 ; maps < MAXCPULIGHTMAPS && surf->styles[maps] != INVALID_LIGHTSTYLE ; maps++)
 					{
 						surf->cached_light[maps] = scale = d_lightstylevalue[surf->styles[maps]];	// 8.8 fraction
-						surf->cached_colour[maps] = cl_lightstyle[surf->styles[maps]].colourkey;
+						surf->cached_colour[maps] = styles[surf->styles[maps]].colourkey;
 						if (scale)
 						{
-							VectorScale(cl_lightstyle[surf->styles[maps]].colours, scale, scalergb);
+							VectorScale(styles[surf->styles[maps]].colours, scale, scalergb);
 							for (i=0 ; i<size ; i++)
 							{
 								unsigned int l = ((unsigned int*)src)[i];
@@ -2003,10 +2008,10 @@ static void Surf_BuildLightMap_Worker (model_t *wmodel, msurface_t *surf, int sh
 					for (maps = 0 ; maps < MAXCPULIGHTMAPS && surf->styles[maps] != INVALID_LIGHTSTYLE ; maps++)
 					{
 						surf->cached_light[maps] = scale = d_lightstylevalue[surf->styles[maps]];
-						surf->cached_colour[maps] = cl_lightstyle[surf->styles[maps]].colourkey;
+						surf->cached_colour[maps] = styles[surf->styles[maps]].colourkey;
 						if (scale)
 						{
-							VectorScale(cl_lightstyle[surf->styles[maps]].colours, scale, scalergb);
+							VectorScale(styles[surf->styles[maps]].colours, scale, scalergb);
 							bl = blocklights;
 							for (i=0 ; i<size ; i++)
 							{
@@ -2025,10 +2030,10 @@ static void Surf_BuildLightMap_Worker (model_t *wmodel, msurface_t *surf, int sh
 						 maps++)
 					{
 						surf->cached_light[maps] = scale = d_lightstylevalue[surf->styles[maps]];	// 8.8 fraction
-						surf->cached_colour[maps] = cl_lightstyle[surf->styles[maps]].colourkey;
+						surf->cached_colour[maps] = styles[surf->styles[maps]].colourkey;
 						if (scale)
 						{
-							VectorScale(cl_lightstyle[surf->styles[maps]].colours, scale, scalergb);
+							VectorScale(styles[surf->styles[maps]].colours, scale, scalergb);
 							bl = blocklights;
 							for (i=0 ; i<size ; i++)
 							{
@@ -2061,14 +2066,14 @@ static void Surf_BuildLightMap_Worker (model_t *wmodel, msurface_t *surf, int sh
 			if (!surf->samples)	//FTESurf Patch 1222, as the RGB branch above
 			{
 				surf->cached_light[0] = d_lightstylevalue[0];
-				surf->cached_colour[0] = cl_lightstyle[0].colourkey;
+				surf->cached_colour[0] = styles[0].colourkey;
 			}
 			else
 			{
 				for (maps = 0 ; maps < MAXCPULIGHTMAPS && surf->styles[maps] != INVALID_LIGHTSTYLE ; maps++)
 				{
 					surf->cached_light[maps] = d_lightstylevalue[surf->styles[maps]];
-					surf->cached_colour[maps] = cl_lightstyle[surf->styles[maps]].colourkey;
+					surf->cached_colour[maps] = styles[surf->styles[maps]].colourkey;
 				}
 			}
 		}
@@ -2079,7 +2084,7 @@ static void Surf_BuildLightMap_Worker (model_t *wmodel, msurface_t *surf, int sh
 				blocklights[i] = 255*256;
 			}
 			surf->cached_light[0] = d_lightstylevalue[0];
-			surf->cached_colour[0] = cl_lightstyle[0].colourkey;
+			surf->cached_colour[0] = styles[0].colourkey;
 		}
 		else
 		{
@@ -2097,7 +2102,7 @@ static void Surf_BuildLightMap_Worker (model_t *wmodel, msurface_t *surf, int sh
 					{
 						scale = d_lightstylevalue[surf->styles[maps]];
 						surf->cached_light[maps] = scale;	// 8.8 fraction
-						surf->cached_colour[maps] = cl_lightstyle[surf->styles[maps]].colourkey;
+						surf->cached_colour[maps] = styles[surf->styles[maps]].colourkey;
 						if (scale)
 							for (i=0 ; i<size ; i++)
 							{
@@ -2112,7 +2117,7 @@ static void Surf_BuildLightMap_Worker (model_t *wmodel, msurface_t *surf, int sh
 					{
 						scale = d_lightstylevalue[surf->styles[maps]];
 						surf->cached_light[maps] = scale;	// 8.8 fraction
-						surf->cached_colour[maps] = cl_lightstyle[surf->styles[maps]].colourkey;
+						surf->cached_colour[maps] = styles[surf->styles[maps]].colourkey;
 						if (scale)
 							for (i=0 ; i<size ; i++)
 								blocklights[i] += max3(src[i*3],src[i*3+1],src[i*3+2]) * scale;
@@ -2124,7 +2129,7 @@ static void Surf_BuildLightMap_Worker (model_t *wmodel, msurface_t *surf, int sh
 					{
 						scale = d_lightstylevalue[surf->styles[maps]];
 						surf->cached_light[maps] = scale;	// 8.8 fraction
-						surf->cached_colour[maps] = cl_lightstyle[surf->styles[maps]].colourkey;
+						surf->cached_colour[maps] = styles[surf->styles[maps]].colourkey;
 						if (scale)
 							for (i=0 ; i<size ; i++)
 								blocklights[i] += src[i] * scale;
@@ -2206,7 +2211,7 @@ void Surf_RenderDynamicLightmaps (msurface_t *fa)
 	}
 
 	if (fa->dlightframe == r_dlightframecount	// dynamic this frame
-		|| fa->cached_dlight)			// dynamic previously
+		|| FTE_Seen(fa->cached_dlight))			// dynamic previously
 	{
 		RSpeedLocals();
 dynamic:
@@ -2228,7 +2233,7 @@ dynamic:
 }
 
 #if defined(THREADEDWORLD) && (defined(Q1BSPS)||defined(Q2BSPS))
-static void Surf_RenderDynamicLightmaps_Worker (model_t *wmodel, msurface_t *fa, int shift, int ambient, int *d_lightstylevalue)
+static void Surf_RenderDynamicLightmaps_Worker (model_t *wmodel, msurface_t *fa, int shift, int ambient, int *d_lightstylevalue, const struct wesstyle_s *styles)
 {
 	int			maps;
 
@@ -2240,7 +2245,7 @@ static void Surf_RenderDynamicLightmaps_Worker (model_t *wmodel, msurface_t *fa,
 	if (!fa->samples)
 	{
 		if (fa->cached_light[0] != d_lightstylevalue[0]
-			|| fa->cached_colour[0] != cl_lightstyle[0].colourkey)
+			|| fa->cached_colour[0] != styles[0].colourkey)
 			goto dynamic;
 	}
 	else
@@ -2248,7 +2253,7 @@ static void Surf_RenderDynamicLightmaps_Worker (model_t *wmodel, msurface_t *fa,
 		for (maps = 0 ; maps < MAXCPULIGHTMAPS && fa->styles[maps] != INVALID_LIGHTSTYLE ;
 			 maps++)
 			if (d_lightstylevalue[fa->styles[maps]] != fa->cached_light[maps]
-				|| cl_lightstyle[fa->styles[maps]].colourkey != fa->cached_colour[maps])
+				|| styles[fa->styles[maps]].colourkey != fa->cached_colour[maps])
 				goto dynamic;
 	}
 
@@ -2267,7 +2272,7 @@ dynamic:
 
 
 	Sys_LockMutex(lightmap_mutex);
-	Surf_BuildLightMap_Worker (wmodel, fa, shift, ambient, d_lightstylevalue);
+	Surf_BuildLightMap_Worker (wmodel, fa, shift, ambient, d_lightstylevalue, styles);
 	Sys_UnlockMutex(lightmap_mutex);
 }
 #endif //THREADEDWORLD
@@ -2285,7 +2290,7 @@ void Surf_RenderAmbientLightmaps (msurface_t *fa, int ambient)
 		goto dynamic;
 
 	if (fa->dlightframe == r_dlightframecount	// dynamic this frame
-		|| fa->cached_dlight)			// dynamic previously
+		|| FTE_Seen(fa->cached_dlight))			// dynamic previously
 	{
 		RSpeedLocals();
 dynamic:
@@ -3652,6 +3657,7 @@ struct webostate_s
 	int numbatches;
 	qbyte areamask[MAX_Q2MAP_AREAS/8];
 	int lightmapshift, ambient;	//the main thread's, as it asked
+	struct wesstyle_s styles[MAX_NET_LIGHTSTYLES];
 	int lightstylevalues[MAX_NET_LIGHTSTYLES];	//when using workers that only reprocessing lighting at 10fps, things get too ugly when things go out of sync
 
 //TODO	qbyte *bakedsubmodels;	//flags saying whether each submodel was baked or not. baked submodels need to be untinted uncaled unrotated at origin etc
@@ -4019,7 +4025,7 @@ static void Surf_SimpleWorld_Q1BSP(struct webostate_s *es, qbyte *pvs)
 				if (!(done[f>>3] & (1u<<(f&7))))
 				{
 					done[f>>3] |= 1u<<(f&7);
-					Surf_RenderDynamicLightmaps_Worker (wmodel, surf, es->lightmapshift, es->ambient, es->lightstylevalues);
+					Surf_RenderDynamicLightmaps_Worker (wmodel, surf, es->lightmapshift, es->ambient, es->lightstylevalues, es->styles);
 
 					mesh = surf->mesh;
 					eb = &es->batches[surf->sbatch->user.bmodel.ebobatch];
@@ -4081,7 +4087,7 @@ static void Surf_SimpleWorld_Q1BSP(struct webostate_s *es, qbyte *pvs)
 		{
 			surf = wmodel->surfaces+f;
 
-			Surf_RenderDynamicLightmaps_Worker (wmodel, surf, es->lightmapshift, es->ambient, es->lightstylevalues);
+			Surf_RenderDynamicLightmaps_Worker (wmodel, surf, es->lightmapshift, es->ambient, es->lightstylevalues, es->styles);
 /*
 			mesh = surf->mesh;
 			eb = &es->batches[surf->sbatch->webobatch];
@@ -4919,7 +4925,11 @@ void Surf_DrawWorld (void)
 						webogenerating->pvs.buffersize = currentmodel->pvsbytes;
 						memcpy(webogenerating->areamask, r_refdef.areabits, MAX_MAP_AREA_BYTES);
 						for (i = 0; i < cl_max_lightstyles; i++)
+						{
 							webogenerating->lightstylevalues[i] = d_lightstylevalue[i];
+							VectorCopy(cl_lightstyle[i].colours, webogenerating->styles[i].colours);
+							webogenerating->styles[i].colourkey = cl_lightstyle[i].colourkey;
+						}
 						Q_strncpyz(webogenerating->dbgid, "webostate", sizeof(webogenerating->dbgid));
 						webogenerating->lightmapshift = lightmap_shift;
 						webogenerating->ambient = r_ambient.value*255;

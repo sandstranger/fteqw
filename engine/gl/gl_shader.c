@@ -6232,14 +6232,16 @@ static void Shader_Regenerate(parsestate_t *ps, const char *shortname)
 
 static void MapReady_Model(model_t *mod, const char *name)
 {
+	int state;
 	if (!name || !*name)
 		return;
 	mapready.models++;
-	if (!mod || mod->loadstate == MLS_NOTLOADED)
+	state = mod ? FTE_Seen(mod->loadstate) : MLS_NOTLOADED;	//(a loader sets a map's parts going)
+	if (state == MLS_NOTLOADED)
 		mapready.modelunrequested++;
-	else if (mod->loadstate == MLS_FAILED)
+	else if (state == MLS_FAILED)
 		mapready.modelfailed++;
-	else if (mod->loadstate != MLS_LOADED)
+	else if (state != MLS_LOADED)
 		mapready.modelpending++;
 }
 
@@ -6257,9 +6259,15 @@ static void MapReady_Resources(void)
 	//FTESurf Patch 1501: and any other model already asked for -- the hl2 plugin's static props, which register
 	//their materials when they finish; first drawn after activation, their programs were never warmed
 	mapready.otherpending = 0;
+#ifdef LOADERTHREAD
+	Sys_LockMutex(com_resourcemutex);	//(a loader adds a map's parts)
+#endif
 	for (i = 0; mod_known && i < mod_numknown; i++)
-		if (mod_known[i].loadstate == MLS_LOADING)
+		if (FTE_Seen(mod_known[i].loadstate) == MLS_LOADING)
 			mapready.otherpending++;
+#ifdef LOADERTHREAD
+	Sys_UnlockMutex(com_resourcemutex);
+#endif
 	Image_Readiness(&mapready.images, &mapready.imagepending, &mapready.imagefailed, &mapready.imageunrequested);
 }
 

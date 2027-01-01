@@ -37,13 +37,13 @@ static void DL_OnLoad(void *c, int buf)
 
 	if (dl->file)
 	{
-		dl->status = DL_FINISHED;
+		FTE_Show(dl->status, DL_FINISHED);
 		if (tempfile)
 		{
 			qofs_t datasize = VFS_GETLEN(tempfile);
 			char *data = malloc(datasize);	//grab a temp buffer so we can do the entire file at once...
 			if (!data)
-				dl->status = DL_FAILED;
+				FTE_Show(dl->status, DL_FAILED);
 			else
 			{
 				VFS_READ(tempfile, data, datasize);
@@ -57,7 +57,7 @@ static void DL_OnLoad(void *c, int buf)
 		}
 	}
 	else
-		dl->status = DL_FAILED;
+		FTE_Show(dl->status, DL_FAILED);
 
 	if (tempfile)
 		VFS_CLOSE(tempfile);
@@ -72,14 +72,14 @@ static void DL_OnError(void *c, int ecode)
 
 	dl->replycode = ecode;
 	Con_Printf(CON_WARNING"dl error(%i): %s\n", ecode, dl->url);
-	dl->status = DL_FAILED;
+	FTE_Show(dl->status, DL_FAILED);
 }
 static void DL_OnProgress(void *c, int position, int totalsize)
 {
 	struct dl_download *dl = c;
 
-	dl->completed = position;
-	dl->totalsize = totalsize;
+	FTE_Show(dl->completed, position);
+	FTE_Show(dl->totalsize, totalsize);
 }
 
 //this becomes a poll function. the main thread will call this once a frame or so.
@@ -91,25 +91,25 @@ qboolean DL_Decide(struct dl_download *dl)
 
 	if (dl->ctx)
 	{
-		if (dl->status == DL_FINISHED)
+		if (FTE_Seen(dl->status) == DL_FINISHED)
 			return false;
-		if (dl->status == DL_FAILED)
+		if (FTE_Seen(dl->status) == DL_FAILED)
 		{
 			DL_Cancel(dl);
 			return false;
 		}
 	}
-	else if (dl->status == DL_PENDING)
+	else if (FTE_Seen(dl->status) == DL_PENDING)
 	{
-		dl->status = DL_ACTIVE;
+		FTE_Show(dl->status, DL_ACTIVE);
 		dl->abort = DL_Cancel;
 		dl->ctx = dl;
 
 		emscriptenfte_async_wget_data2(url, dl->postdata, dl->postlen, dl->postmimetype, dl, DL_OnLoad, DL_OnError, DL_OnProgress);
 	}
-	else if (dl->status == DL_ACTIVE)
+	else if (FTE_Seen(dl->status) == DL_ACTIVE)
 	{	//canceled?
-		dl->status = DL_FAILED;
+		FTE_Show(dl->status, DL_FAILED);
 		return false;
 	}
 
@@ -355,9 +355,9 @@ void HTTP_Cleanup(struct dl_download *dl)
 	}
 
 	dl->abort = NULL;
-	dl->status = DL_PENDING;
-	dl->completed = 0;
-	dl->totalsize = 0;
+	FTE_Show(dl->status, DL_PENDING);
+	FTE_Show(dl->completed, 0);
+	FTE_Show(dl->totalsize, 0);
 }
 
 //FTESurf Patch 1965: size_t (was int, so a large request body wrapped to a small buffer). False if the buffer can't
@@ -518,7 +518,7 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 			return true;
 		if (ammount < 0)
 		{
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			dl->replycode = VFSError_To_HTTP(ammount);
 			return false;
 		}
@@ -532,7 +532,7 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 			int got = VFS_READ(dl->postfile, con->buffer, (int)min((qofs_t)min(con->bufferlen, 256*1024), dl->posttotal - dl->postsent));
 			if (got <= 0)
 			{
-				dl->status = DL_FAILED;
+				FTE_Show(dl->status, DL_FAILED);
 				dl->replycode = 0;
 				return false;
 			}
@@ -548,12 +548,12 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 	case HC_GETTINGHEADER:
 		if (con->bufferused >= headerlimit)
 		{
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			return false;
 		}
 		if (con->bufferlen - con->bufferused < 1530 && !ExpandBuffer(con, 1530))
 		{
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			return false;
 		}
 
@@ -565,7 +565,7 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 			return true;
 		if (ammount < 0)
 		{
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			dl->replycode = VFSError_To_HTTP(ammount);
 			return false;
 		}
@@ -586,7 +586,7 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 			if (con->bufferused < 5 && !strnicmp(msg, "HTTP/", con->bufferused))
 				break;	//only its first bytes so far
 			Con_Printf("HTTP: %s: no status line in the reply\n", dl->url);
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			return false;
 		}
 		else
@@ -654,7 +654,7 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 					if (!HTTP_ParseLength(msg+15, nl, &length) || (con->contentlength != (size_t)-1 && con->contentlength != length))
 					{
 						Con_Printf("HTTP: bad Content-Length from %s\n", con->server);
-						dl->status = DL_FAILED;
+						FTE_Show(dl->status, DL_FAILED);
 						return false;
 					}
 					con->contentlength = length;
@@ -672,7 +672,7 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 					if (!COM_TrimString(msg+10, Location, sizeof(Location)))
 					{
 						Con_Printf("HTTP Redirect: location too long\n");
-						dl->status = DL_FAILED;
+						FTE_Show(dl->status, DL_FAILED);
 						return false;
 					}
 					*nl = '\n';
@@ -686,7 +686,7 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 						if (!COM_TrimString(msg+17, encoding, sizeof(encoding)) ||
 							stricmp(encoding, "identity"))
 						{
-							dl->status = DL_FAILED;
+							FTE_Show(dl->status, DL_FAILED);
 							return false;
 						}
 						*nl = '\n';
@@ -705,7 +705,7 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 					  incomplete chunk framing must not evade their bounds.*/
 					if (dl->identityonly)
 					{
-						dl->status = DL_FAILED;
+						FTE_Show(dl->status, DL_FAILED);
 						return false;
 					}
 					if (chunk && chunk < nl)
@@ -728,7 +728,7 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 			msg = COM_ParseOut(msg, buffer, sizeof(buffer));
 			if (!msg)
 			{	//FTESurf Patch 1965: no status code (msg was used as text below)
-				dl->status = DL_FAILED;
+				FTE_Show(dl->status, DL_FAILED);
 				return false;
 			}
 
@@ -738,7 +738,7 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 			{	//http/1.1 servers can give this. We ignore it.
 				if (++con->continues > 4)
 				{	//FTESurf: one is normal; each was another header block (and its cookies) without end
-					dl->status = DL_FAILED;
+					FTE_Show(dl->status, DL_FAILED);
 					return false;
 				}
 				con->bufferused -= ammount;
@@ -785,7 +785,7 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 						return false;
 					}
 					dl->poll = DL_Decide;
-					dl->status = DL_PENDING;
+					FTE_Show(dl->status, DL_PENDING);
 				}
 				return true;
 			}
@@ -818,7 +818,7 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 
 			con->bufferused -= ammount;
 
-			dl->totalsize = con->contentlength;
+			FTE_Show(dl->totalsize, con->contentlength);
 
 			memmove(con->buffer, con->buffer+ammount, con->bufferused);
 		}
@@ -828,7 +828,7 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 			if (!dl->notifystarted(dl, *mimetype?mimetype:NULL))
 			{
 				dl->notifycomplete = NULL;
-				dl->status = DL_FAILED;
+				FTE_Show(dl->status, DL_FAILED);
 				return false;
 			}
 		}
@@ -850,7 +850,7 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 					Con_Printf("HTTP: Couldn't open file \"%s\"\n", dl->localname);
 				else
 					Con_Printf("HTTP: Couldn't open temporary file\n");
-				dl->status = DL_FAILED;
+				FTE_Show(dl->status, DL_FAILED);
 				return false;
 			}
 		}
@@ -861,7 +861,7 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 			con->decodelimit = calloc(1, sizeof(*con->decodelimit));
 			if (!con->decodelimit)
 			{
-				dl->status = DL_FAILED;
+				FTE_Show(dl->status, DL_FAILED);
 				return false;
 			}
 			con->decodelimit->pub.WriteBytes = HTTP_DecodeLimit_Write;
@@ -872,19 +872,19 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 			con->file = FS_GZ_WriteFilter(&con->decodelimit->pub, false, false);
 #else
 			Con_Printf("HTTP: no support for gzipped files \"%s\"\n", dl->localname);
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			return false;
 #endif
 		}
 		else
 			con->file = dl->file;
 		con->state = HC_GETTING;
-		dl->status = DL_ACTIVE;
+		FTE_Show(dl->status, DL_ACTIVE);
 		goto firstread;	//oh noes! an evil goto! this is the easiest way to avoid the 'return' here when no data follows a 0-byte download
 	case HC_GETTING:
 		if (con->bufferlen - con->bufferused < 1530 && !ExpandBuffer(con, 1530))
 		{
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			return false;
 		}
 
@@ -971,7 +971,7 @@ firstread:
 			if (badchunk)
 			{
 				Con_Printf("HTTP: bad chunked reply from %s\n", con->server);
-				dl->status = DL_FAILED;
+				FTE_Show(dl->status, DL_FAILED);
 				return false;
 			}
 
@@ -1043,7 +1043,7 @@ firstread:
 		{	//server closed off the connection (or signalled eof/sent enough data).
 			//if (ammount) then we can save off the connection for reuse.
 			if (con->chunksize || (con->chunking && !con->lastchunk))
-				dl->status = DL_FAILED;	//FTESurf Patch 1965: also a chunked reply that ended before its last chunk
+				FTE_Show(dl->status, DL_FAILED);	//FTESurf Patch 1965: also a chunked reply that ended before its last chunk
 			else
 			{
 #ifdef AVAIL_GZDEC
@@ -1056,16 +1056,16 @@ firstread:
 				if (con->decodelimit && con->decodelimit->over)
 				{	//FTESurf: its last output went past the limit as the decoder closed
 					dl->replycode = 413;
-					dl->status = DL_FAILED;
+					FTE_Show(dl->status, DL_FAILED);
 				}
 				else if (con->contentlength != -1 && con->totalreceived != con->contentlength)
-					dl->status = DL_FAILED;	//file was truncated
+					FTE_Show(dl->status, DL_FAILED);	//file was truncated
 				else
-					dl->status = (dl->replycode == 200)?DL_FINISHED:DL_FAILED; 
+					FTE_Show(dl->status, (dl->replycode == 200)?DL_FINISHED:DL_FAILED); 
 			}
 			return false;
 		}
-		dl->completed = con->totalreceived;
+		FTE_Show(dl->completed, con->totalreceived);
 
 		break;
 	}
@@ -1112,7 +1112,7 @@ void HTTPDL_Establish(struct dl_download *dl)
 #endif
 		if (!zok)
 		{
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			return;
 		}
 		dl->postfilelen = zlen;
@@ -1140,7 +1140,7 @@ void HTTPDL_Establish(struct dl_download *dl)
 	con = malloc(sizeof(*con));
 	if (!con)
 	{
-		dl->status = DL_FAILED;
+		FTE_Show(dl->status, DL_FAILED);
 		return;
 	}
 	memset(con, 0, sizeof(*con));
@@ -1150,14 +1150,14 @@ void HTTPDL_Establish(struct dl_download *dl)
 	{
 		Con_Printf("HTTP: refused address (empty, too long, or control characters)\n");
 		free(con);
-		dl->status = DL_FAILED;
+		FTE_Show(dl->status, DL_FAILED);
 		return;
 	}
 
 	dl->ctx = con;
 	dl->abort = HTTP_Cleanup;
 
-	dl->status = DL_RESOLVING;
+	FTE_Show(dl->status, DL_RESOLVING);
 
 	con->sock = INVALID_SOCKET;
 	con->stream = NULL;
@@ -1174,7 +1174,7 @@ void HTTPDL_Establish(struct dl_download *dl)
 		con->stream = FS_WrapTCPSocket(con->sock, true, con->server);
 		if (!con->stream)
 		{
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			return;
 		}
 	}
@@ -1188,7 +1188,7 @@ void HTTPDL_Establish(struct dl_download *dl)
 #endif
 	if (!con->stream)
 	{
-		dl->status = DL_FAILED;
+		FTE_Show(dl->status, DL_FAILED);
 		return;
 	}
 #ifdef COOKIECOOKIECOOKIE
@@ -1205,12 +1205,12 @@ void HTTPDL_Establish(struct dl_download *dl)
 			if ((unsigned char)*m < ' ' || *m == 0x7f)
 			{	//FTESurf: it goes into the request as a header value (uri_post's mimetype is csprogs text)
 				Con_Printf("HTTP: refused content type (control characters)\n");
-				dl->status = DL_FAILED;
+				FTE_Show(dl->status, DL_FAILED);
 				return;
 			}
 		if (dl->postlen > (size_t)-1 - head || !ExpandBuffer(con, head + dl->postlen))
 		{
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			return;
 		}
 		Q_snprintfz(con->buffer, con->bufferlen,
@@ -1233,7 +1233,7 @@ void HTTPDL_Establish(struct dl_download *dl)
 		con->bufferused = strlen(con->buffer);
 		if (dl->postlen > con->bufferlen - con->bufferused)
 		{
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			return;
 		}
 		if (dl->postlen)
@@ -1244,7 +1244,7 @@ void HTTPDL_Establish(struct dl_download *dl)
 		dl->postphase = 2;
 		if (dl->postfile && con->bufferlen < 256*1024 && !ExpandBuffer(con, 256*1024))
 		{
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			return;
 		}
 	}
@@ -1252,7 +1252,7 @@ void HTTPDL_Establish(struct dl_download *dl)
 	{
 		if (!ExpandBuffer(con, 512*1024))
 		{
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			return;
 		}
 		Q_snprintfz(con->buffer, con->bufferlen,
@@ -1274,19 +1274,19 @@ void HTTPDL_Establish(struct dl_download *dl)
 qboolean HTTPDL_Poll(struct dl_download *dl)
 {
 	/*failed previously*/
-	if (dl->status == DL_FAILED)
+	if (FTE_Seen(dl->status) == DL_FAILED)
 		return false;
 	/*done already: HTTP_CL_Think polls once more after a download thread ended*/
-	if (dl->status == DL_FINISHED)
+	if (FTE_Seen(dl->status) == DL_FINISHED)
 		return false;
 
 	if (!dl->ctx)
 	{
 		HTTPDL_Establish(dl);
-		if (dl->status == DL_FAILED)
+		if (FTE_Seen(dl->status) == DL_FAILED)
 		{
 			HTTP_Cleanup(dl);
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			return false;
 		}
 	}
@@ -1294,15 +1294,15 @@ qboolean HTTPDL_Poll(struct dl_download *dl)
 	if (dl->ctx)
 	{
 		if (!HTTP_DL_Work(dl))
-			if (dl->status != DL_FINISHED)
-				dl->status = DL_FAILED;
-		if (dl->status == DL_FAILED)
+			if (FTE_Seen(dl->status) != DL_FINISHED)
+				FTE_Show(dl->status, DL_FAILED);
+		if (FTE_Seen(dl->status) == DL_FAILED)
 		{
 			HTTP_Cleanup(dl);
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			return false;
 		}
-		if (dl->status == DL_FINISHED)
+		if (FTE_Seen(dl->status) == DL_FINISHED)
 			return false;
 	}
 
@@ -1390,7 +1390,7 @@ qboolean DataScheme_Decode(struct dl_download *dl)
 	char *charset;
 	char *base;
 	//failed previously
-	if (dl->status == DL_FAILED)
+	if (FTE_Seen(dl->status) == DL_FAILED)
 		return false;
 
 	//data:[<MIME-type>][;charset=<encoding>][;base64],<data>
@@ -1459,7 +1459,7 @@ qboolean DataScheme_Decode(struct dl_download *dl)
 				Con_Printf("HTTP: Couldn't open file \"%s\"\n", dl->localname);
 			else
 				Con_Printf("HTTP: Couldn't open temporary file\n");
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			return false;
 		}
 	}
@@ -1471,13 +1471,13 @@ qboolean DataScheme_Decode(struct dl_download *dl)
 		blocksize = Base64_Decode(block, sizeof(block), &data, &remaining);
 		if (!blocksize)
 		{
-			dl->status = DL_FAILED;
+			FTE_Show(dl->status, DL_FAILED);
 			return false;
 		}
 		VFS_WRITE(dl->file, block, blocksize);
 	}
 
-	dl->status = DL_FINISHED;
+	FTE_Show(dl->status, DL_FINISHED);
 	return false;
 }
 */
@@ -1497,7 +1497,7 @@ qboolean DL_Decide(struct dl_download *dl)
 		dl->poll = HTTPDL_Poll;
 	else
 	{
-		dl->status = DL_FAILED;
+		FTE_Show(dl->status, DL_FAILED);
 		return false;
 	}
 	return true;
@@ -1533,8 +1533,8 @@ static int DL_Thread_Work(void *arg)
 	{
 		if (!dl->poll(dl))
 		{
-			if (dl->status != DL_FAILED && dl->status != DL_FINISHED)
-				dl->status = DL_FAILED;
+			if (FTE_Seen(dl->status) != DL_FAILED && FTE_Seen(dl->status) != DL_FINISHED)
+				FTE_Show(dl->status, DL_FAILED);
 			break;
 		}
 	}
@@ -1800,7 +1800,8 @@ void HTTP_CL_Think(const char **curname, float *curpercent)
 #ifdef MULTITHREAD
 		if (dl->threadctx)
 		{
-			if ((dl->status == DL_FINISHED || dl->status == DL_FAILED) && !(http_fromwake && dl->reaponframe))
+			int status = FTE_Seen(dl->status);	//(its thread's)
+			if ((status == DL_FINISHED || status == DL_FAILED) && !(http_fromwake && dl->reaponframe))
 			{
 				Sys_WaitOnThread(dl->threadctx);
 				dl->threadctx = NULL;
@@ -1830,9 +1831,9 @@ void HTTP_CL_Think(const char **curname, float *curpercent)
 			qboolean alive;
 			do
 			{
-				before = dl->completed;
+				before = FTE_Seen(dl->completed);
 				alive = dl->poll(dl);
-			} while (alive && dl->status == DL_ACTIVE && dl->completed != before && Sys_DoubleTime() < until);
+			} while (alive && FTE_Seen(dl->status) == DL_ACTIVE && FTE_Seen(dl->completed) != before && Sys_DoubleTime() < until);
 			started = Sys_DoubleTime() - started;	//FTESurf Patch 1114
 			dl->mainpolltime += started;
 			if (started > dl->mainpollmax)
@@ -1854,14 +1855,14 @@ void HTTP_CL_Think(const char **curname, float *curpercent)
 			else
 				*curname = (const char*)dl->url;
 
-			if (dl->status == DL_FINISHED)
+			if (FTE_Seen(dl->status) == DL_FINISHED)
 				*curpercent = 100;
-			else if (dl->status != DL_ACTIVE)
+			else if (FTE_Seen(dl->status) != DL_ACTIVE)
 				*curpercent = 0;
-			else if (dl->totalsize <= 0)
+			else if (FTE_Seen(dl->totalsize) <= 0)
 				*curpercent = -1;
 			else
-				*curpercent = dl->completed*100.0f/dl->totalsize;
+				*curpercent = FTE_Seen(dl->completed)*100.0f/FTE_Seen(dl->totalsize);
 		}
 
 #ifndef SERVERONLY
@@ -1880,20 +1881,20 @@ void HTTP_CL_Think(const char **curname, float *curpercent)
 			dl->qdownload.starttime = Sys_DoubleTime();
 		}
 
-		if (dl->status == DL_FINISHED)
+		if (FTE_Seen(dl->status) == DL_FINISHED)
 			dl->qdownload.percent = 100;
-		else if (dl->status != DL_ACTIVE)
+		else if (FTE_Seen(dl->status) != DL_ACTIVE)
 			dl->qdownload.percent = 0;
-		else if ((total = dl->totalsize) <= 0)	//FTESurf Patch 1114: read once, a worker may reset it
+		else if ((total = FTE_Seen(dl->totalsize)) <= 0)	//FTESurf Patch 1114: read once, a worker may reset it
 		{
 			dl->qdownload.sizeunknown = true;
 			dl->qdownload.percent = 50;
 		}
 		else
-			dl->qdownload.percent = dl->completed*100.0f/total;
-		if (dl->completed != dl->qdownload.completedbytes || !dl->qdownload.progresstime)
+			dl->qdownload.percent = FTE_Seen(dl->completed)*100.0f/total;
+		if (FTE_Seen(dl->completed) != dl->qdownload.completedbytes || !dl->qdownload.progresstime)
 			dl->qdownload.progresstime = Sys_DoubleTime();	//FTESurf Patch 1670: CL_MapDownloadHolds' stall test
-		dl->qdownload.completedbytes = dl->completed;
+		dl->qdownload.completedbytes = FTE_Seen(dl->completed);
 
 		if (dl->qdownload.ratetime < currenttime)
 		{

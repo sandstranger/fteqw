@@ -187,7 +187,7 @@ static void VARGS SSDL_Paint(void *userdata, qbyte *stream, int len)
 
 #ifdef SELFPAINT
     sc->sn.buffer = stream;
-    sc->sn.samples = len / sc->sn.samplebytes;
+    FTE_Show(sc->sn.samples, len / sc->sn.samplebytes);
     sc->samplequeue = sc->sn.samples;
     S_MixerThread(sc);
     sc->snd_sent += len;

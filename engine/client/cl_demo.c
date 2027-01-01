@@ -131,6 +131,7 @@ void CL_WriteDemoCmd (usercmd_t *pcmd)
 
 	// correct for byte order, bytes don't matter
 
+	memset(&cmd, 0, sizeof(cmd));	//(the holes between the fields go into the file too)
 	cmd.buttons = pcmd->buttons;
 	cmd.impulse = pcmd->impulse;
 	cmd.msec = pcmd->msec;

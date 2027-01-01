@@ -1262,6 +1262,7 @@ typedef struct model_s
 	unsigned int	blendmarks, numblendlog, maxblendlog;
 	qboolean		blendlogoverflow;
 } model_t;
+void Mod_CopyForSubmodel(model_t *sub, const model_t *from);	//for the map loaders
 
 #ifndef SERVERONLY
 typedef struct { vec3_t mins, maxs; } contactbounds_t;

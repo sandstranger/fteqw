@@ -1375,7 +1375,7 @@ void CL_DownloadFinished(qdownload_t *dl)
 					cl.model_precache[i] = Mod_ForName(cl.model_name[i], ((i==1)?MLV_WARNSYNC:MLV_WARN));
 					if (i == 1)
 					{
-						cl.worldmodel = cl.model_precache[i];
+						FTE_Show(cl.worldmodel, cl.model_precache[i]);
 						//just in case.
 						if (cl.model_precache[1] && cl.model_precache[1]->loadstate == MLS_LOADED)
 							FS_LoadMapPackFile(cl.model_precache[1]->name, cl.model_precache[1]->archive);
@@ -2371,7 +2371,8 @@ static int CL_LoadModels(int stage, qboolean dontactuallyload)
 
 	if (cl.playerview[0].playernum == -1)
 	{	//q2 cinematic - don't load the models.
-		cl.worldmodel = cl.model_precache[1] = Mod_ForName ("", MLV_WARN);
+		cl.model_precache[1] = Mod_ForName ("", MLV_WARN);
+		FTE_Show(cl.worldmodel, cl.model_precache[1]);
 	}
 	else
 	{
@@ -2431,7 +2432,10 @@ static int CL_LoadModels(int stage, qboolean dontactuallyload)
 
 	if (atstage())
 	{
-		cl.worldmodel = cl.model_precache[1];
+		FTE_Show(cl.worldmodel, cl.model_precache[1]);
+		//the worldmodel can take a while to load, so be sure to wait. Nothing else of it is to be looked at before.
+		if (cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADING)
+			return -1;
 		if (!cl.worldmodel || cl.worldmodel->type == mod_dummy)
 		{
 			if (!cl.model_name[1])
@@ -2440,9 +2444,6 @@ static int CL_LoadModels(int stage, qboolean dontactuallyload)
 //				return stage;
 //				Host_EndGame("Worldmodel wasn't loaded\n");
 		}
-		//the worldmodel can take a while to load, so be sure to wait.
-		if (cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADING)
-			return -1;
 		if (cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADED && (cl.worldmodel->type == mod_alias || cl.worldmodel->type == mod_sprite || cl.worldmodel->type == mod_halflife))
 			Host_EndGame("%s is not a map\n", cl.worldmodel->name);	//(a demo from before its strings were numbered right: it crashed)
 
@@ -6439,6 +6440,8 @@ static void CL_ParseStaticProt (int baselinetype)
 
 	VectorCopy (es.origin, ent->origin);
 	VectorCopy (es.angles, ent->angles);
+	if (ent->model && ent->model->loadstate == MLS_LOADING)
+		COM_WorkerPartialSync(ent->model, &ent->model->loadstate, MLS_LOADING);	//(which way its pitch goes depends on what it is)
 	if (ent->model && ent->model->type == mod_alias && !(ent->model->engineflags & MDLF_SOURCEPITCH))	//FTESurf Patch 1027
 		AngleVectorsMesh(es.angles, ent->axis[0], ent->axis[1], ent->axis[2]);
 	else

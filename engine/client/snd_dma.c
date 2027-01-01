@@ -248,7 +248,7 @@ void S_SoundInfo_f(void)
 	{
 		Con_Printf("Audio Device: %s\n", sc->name);
 		Con_Printf(" %d channels, %gkhz, %d bit audio%s\n", sc->sn.numchannels, sc->sn.speed/1000.0, sc->sn.samplebytes*8, sc->selfpainting?", threaded":"");
-		Con_Printf(" %d samples in buffer\n", sc->sn.samples);
+		Con_Printf(" %d samples in buffer\n", FTE_Seen(sc->sn.samples));	//(SSDL_Paint's, on the device's thread)
 		for (i = 0, active = 0, known = 0; i < sc->total_chans; i++)
 		{
 			if (sc->channel[i].sfx)
@@ -3368,7 +3368,7 @@ float S_GetChannelLevel(int entnum, int entchannel)
 	{
 		for (i = 0; i < sc->total_chans; i++)
 		{
-			if (sc->channel[i].entnum == entnum && sc->channel[i].entchannel == entchannel && sc->channel[i].sfx)
+			if (sc->channel[i].entnum == entnum && sc->channel[i].entchannel == entchannel && sc->channel[i].sfx && FTE_Take(sc->channel[i].sfx->loadstate) == SLS_LOADED)
 			{
 				ssamplepos_t spos = sc->GetChannelPos?sc->GetChannelPos(sc, &sc->channel[i]):(sc->channel[i].pos>>PITCHSHIFT);
 				if (sc->channel[i].sfx->decoder.decodedata)
@@ -3766,7 +3766,7 @@ void S_UpdateAmbientSounds (soundcardinfo_t *sc)
 // calc ambient sound levels
 	for (i = 0; i < NUM_AMBIENTS; i++)
 		ambientlevel[i] = 0;
-	if (cl.worldmodel && cl.worldmodel->type == mod_brush && cl.worldmodel->fromgame == fg_quake && cl.worldmodel->loadstate == MLS_LOADED)
+	if (cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADED && cl.worldmodel->type == mod_brush && cl.worldmodel->fromgame == fg_quake)
 	{
 		if (ambient_level.value)
 		{

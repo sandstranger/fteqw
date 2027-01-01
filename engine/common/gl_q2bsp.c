@@ -2782,7 +2782,7 @@ static qboolean CModQ3_LoadVertexes (model_t *mod, qbyte *mod_base, lump_t *l)
 	vec2_t		*lmout, *stout;
 	vec4_t *cout;
 	extern cvar_t gl_overbright;
-	extern qbyte lmgamma[256];
+	extern FTE_TLS qbyte lmgamma[256];
 
 	in = (void *)(mod_base + l->fileofs);
 	if (l->filelen % sizeof(*in))
@@ -2855,7 +2855,7 @@ static qboolean CModRBSP_LoadVertexes (model_t *mod, qbyte *mod_base, lump_t *l)
 	vec2_t		*lmout, *stout;
 	vec4_t *cout;
 	int sty;
-	extern qbyte lmgamma[256];
+	extern FTE_TLS qbyte lmgamma[256];
 
 	in = (void *)(mod_base + l->fileofs);
 	if (l->filelen % sizeof(*in))
@@ -5486,12 +5486,12 @@ static cmodel_t *CM_LoadMap (model_t *mod, qbyte *filein, size_t filelen, qboole
 
 		Q_snprintfz (name, sizeof(name), "*%i:%s", i, wmod->publicname);
 		mod = Mod_FindName (name);
-		*mod = *wmod;
+		Mod_CopyForSubmodel(mod, wmod);
 		mod->archive = NULL;
 		mod->entities_raw = NULL;
 		mod->submodelof = wmod;
-		Q_strncpyz(mod->publicname, name, sizeof(mod->publicname));
-		Q_snprintfz (mod->name, sizeof(mod->name), "*%i:%s", i, wmod->name);
+		if (strcmp(wmod->name, wmod->publicname))
+			Q_snprintfz (mod->name, sizeof(mod->name), "*%i:%s", i, wmod->name);
 		memset(&mod->memgroup, 0, sizeof(mod->memgroup));
 
 		bm = CM_InlineModel (wmod, name);

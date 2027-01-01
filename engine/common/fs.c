@@ -7213,7 +7213,6 @@ struct CL_ListFilesInPackageCB_s
 
 	int (QDECL *func)(const char *fname, qofs_t fsize, time_t mtime, void *parm, searchpathfuncs_t *spath);
 	void *parm;
-	searchpathfuncs_t *spath;
 };
 static int QDECL CL_ListFilesInPackageCB(const char *fname, qofs_t fsize, time_t mtime, void *parm, searchpathfuncs_t *spath)
 {
@@ -7224,10 +7223,10 @@ static int QDECL CL_ListFilesInPackageCB(const char *fname, qofs_t fsize, time_t
 		memcpy(name, cb->nameprefix, cb->nameprefixlen-1);
 		name[cb->nameprefixlen-1] = '/';
 		Q_strncpyz(name+cb->nameprefixlen, fname, sizeof(name)-(cb->nameprefixlen));
-		return cb->func(name, fsize, mtime, cb->parm, cb->spath);
+		return cb->func(name, fsize, mtime, cb->parm, spath);
 	}
 	else
-		return cb->func(fname, fsize, mtime, cb->parm, cb->spath);
+		return cb->func(fname, fsize, mtime, cb->parm, spath);
 }
 
 //'small' wrapper to list foo.zip/* to list files within zips that are not part of the gamedir.

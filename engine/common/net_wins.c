@@ -2842,6 +2842,7 @@ static int FTENET_Loop_GetLocalAddresses(struct ftenet_generic_connection_s *con
 {
 	if (maxaddresses)
 	{
+		memset(addresses, 0, sizeof(*addresses));
 		addresses->type = NA_LOOPBACK;
 		addresses->port = con->thesocket+1;
 		*adrflags = 0;

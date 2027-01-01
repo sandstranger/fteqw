@@ -1691,6 +1691,29 @@ static qboolean BE_StreamSegmentFree(void)
 	}
 	return !be_streambusy;
 }
+static struct
+{	//stores that their streams outgrew, and when
+	GLuint buf;
+	unsigned int frame;
+} be_streamold[32];
+static int be_streamoldcount;
+//deletes (and so unmaps) those nothing can be drawn from any more; at least one, or all of them when told so
+static void BE_StreamsDeleteOld(qboolean all)
+{
+	int i, kept = 0;
+	qboolean room = be_streamoldcount < countof(be_streamold);
+	for (i = 0; i < be_streamoldcount; i++)
+	{
+		if (!all && (room || i) && be_streamframe - be_streamold[i].frame < BE_STREAM_FRAMES)
+			be_streamold[kept++] = be_streamold[i];
+		else
+		{
+			GL_ForgetBufferBinding(be_streamold[i].buf);
+			qglDeleteBuffersARB(1, &be_streamold[i].buf);
+		}
+	}
+	be_streamoldcount = kept;
+}
 static qboolean BE_StreamCreate(bestream_t *s, size_t segsize)
 {
 	GLuint old = s->buf, b = 0;
@@ -1717,9 +1740,12 @@ static qboolean BE_StreamCreate(bestream_t *s, size_t segsize)
 		return false;
 	}
 	if (old)
-	{	//(deleting it unmaps it; the draws queued from it keep it alive)
-		GL_ForgetBufferBinding(old);
-		qglDeleteBuffersARB(1, &old);
+	{	/*not deleted yet. The draws queued from it would keep it alive, but a light's shadow mesh written into it is only
+		  drawn later in the frame, and as long as GLBE_StreamCurrent says it is there*/
+		if (be_streamoldcount == countof(be_streamold))
+			BE_StreamsDeleteOld(false);
+		be_streamold[be_streamoldcount].buf = old;
+		be_streamold[be_streamoldcount++].frame = be_streamframe;
 	}
 	s->buf = b;
 	s->map = map;
@@ -1837,6 +1863,8 @@ void GLBE_StreamsPresented(void)
 {
 	int done = 0, i;
 	be_streamticking = true;
+	if (be_streamoldcount)
+		BE_StreamsDeleteOld(false);
 	if (!qglStreamFenceSync || !qglStreamClientWaitSync || !qglStreamDeleteSync)
 		return;
 	//(anything but "not yet" ends the fence: an error must not leave the streams without segments forever)
@@ -1872,6 +1900,9 @@ void GLBE_StreamsPresented(void)
 static void GLBE_StreamsShutdown(void)
 {
 	size_t i;
+	if (qglDeleteBuffersARB)
+		BE_StreamsDeleteOld(true);
+	be_streamoldcount = 0;
 	for (i = 0; i < countof(be_streams); i++)
 	{
 		bestream_t *s = be_streams[i];

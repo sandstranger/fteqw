@@ -448,11 +448,11 @@ void V_WorldFreed(qboolean freed)
 }
 qboolean V_WorldIsSource(void)
 {
-	return v_worldfreed ? v_world_source : (cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP));
+	return v_worldfreed ? v_world_source : (cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADED && (cl.worldmodel->engineflags & MDLF_SOURCEBSP));
 }
 qboolean V_WorldHasDeluxe(void)
 {
-	return v_worldfreed ? v_world_deluxe : (cl.worldmodel && cl.worldmodel->lightmaps.deluxemapping);
+	return v_worldfreed ? v_world_deluxe : (cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADED && cl.worldmodel->lightmaps.deluxemapping);
 }
 
 qboolean V_UseSceneGamma(void)

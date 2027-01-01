@@ -8538,11 +8538,11 @@ void Sh_CheckSettings(void)
 	extern cvar_t r_shadows;
 	qboolean canstencil = false, cansmap = false, canshadowless = false, canraytrace = false;
 	r_shadow_raytrace.ival = r_shadow_raytrace.value;
-	r_shadow_shadowmapping.ival = r_shadow_shadowmapping.value;
-	r_shadow_realtime_world.ival = r_shadow_realtime_world.value;
-	r_shadow_realtime_dlight.ival = r_shadow_realtime_dlight.value;
-	r_shadow_realtime_world_shadows.ival = r_shadow_realtime_world_shadows.value;
-	r_shadow_realtime_dlight_shadows.ival = r_shadow_realtime_dlight_shadows.value;
+	FTE_Show(r_shadow_shadowmapping.ival, r_shadow_shadowmapping.value);	//(Sh_StencilShadowsActive)
+	FTE_Show(r_shadow_realtime_world.ival, r_shadow_realtime_world.value);
+	FTE_Show(r_shadow_realtime_dlight.ival, r_shadow_realtime_dlight.value);
+	FTE_Show(r_shadow_realtime_world_shadows.ival, r_shadow_realtime_world_shadows.value);
+	FTE_Show(r_shadow_realtime_dlight_shadows.ival, r_shadow_realtime_dlight_shadows.value);
 
 	switch(qrenderer)
 	{
@@ -9302,12 +9302,12 @@ qboolean Sh_StencilShadowsActive(void)
 {
 #if defined(RTLIGHTS) && !defined(SERVERONLY)
 	//if shadowmapping is forced on all lights then we don't need special depth stuff
-	if (r_shadow_shadowmapping.ival)
+	if (FTE_Seen(r_shadow_shadowmapping.ival))	//(a loader asks too)
 		return false;
 	if (isDedicated)
 		return false;
-	return	(r_shadow_realtime_dlight.ival && r_shadow_realtime_dlight_shadows.ival) ||
-			(r_shadow_realtime_world.ival && r_shadow_realtime_world_shadows.ival);
+	return	(FTE_Seen(r_shadow_realtime_dlight.ival) && FTE_Seen(r_shadow_realtime_dlight_shadows.ival)) ||
+			(FTE_Seen(r_shadow_realtime_world.ival) && FTE_Seen(r_shadow_realtime_world_shadows.ival));
 #else
 	return false;
 #endif

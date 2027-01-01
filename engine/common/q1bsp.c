@@ -3112,6 +3112,11 @@ static qbyte *Q1BSP_DecompressVis(qbyte *in, model_t *model,
     if (buffersize < row)
         row = buffersize;
 
+    // pvsbytes is a whole number of words: the bytes past the last cluster are compared too (the scene cache asks whether the
+    // PVS changed, and was made anew for what had been in the memory before)
+    if (!merge && min(buffersize, model->pvsbytes) > row)
+        memset(decompressed + row, 0, min(buffersize, model->pvsbytes) - row);
+
     out = decompressed;
 
     if (!in)

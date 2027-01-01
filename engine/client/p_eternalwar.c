@@ -858,7 +858,7 @@ static void EWPart_DrawHalos(void)
 	for (i = 0; i < cl_numvisedicts; i++)
 	{
 		e = &cl_visedicts[i];
-		if (!e->model || e->model->type != mod_alias || (e->flags & RF_WEAPONMODEL))
+		if (!e->model || e->model->loadstate != MLS_LOADED || e->model->type != mod_alias || (e->flags & RF_WEAPONMODEL))
 			continue;
 		radius = EWPart_Halo(e->model, rgb);
 		if (!radius)

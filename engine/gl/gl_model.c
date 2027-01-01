@@ -577,7 +577,7 @@ const char *Mod_GetEntitiesString(model_t *mod)
 	{
 		if (mod->loadstate != MLS_LOADED)
 			return NULL;
-		mod_entitiesgen++;
+		FTE_Tally(mod_entitiesgen, 1);	//(the loaders' threads too)
 		mod->entities_raw = FS_LoadMallocFile(va("%s.ent", mod->name), NULL);
 		if (!mod->entities_raw)
 			mod->entities_raw = FS_LoadMallocFile(va("%s.ent", mod->name), NULL);
@@ -614,9 +614,18 @@ const char *Mod_GetEntitiesString(model_t *mod)
 	}
 	o[sz+0] = 0;
 
-	mod_entitiesgen++;
+	FTE_Tally(mod_entitiesgen, 1);	//(the loaders' threads too)
 	mod->entities_raw = o;
 	return mod->entities_raw;
+}
+/*a part of a map (a door, a lift) begins with all that the map has. But not with its names, nor with a state for a moment
+another: the other threads find models by their names and ask for their states meanwhile*/
+void Mod_CopyForSubmodel(model_t *sub, const model_t *from)
+{
+	FTE_Show(sub->datasequence, from->datasequence);
+	FTE_Show(sub->engineflags, from->engineflags);
+	memcpy(&sub->loadstate+1, &from->loadstate+1, sizeof(*sub) - (qintptr_t)(&((model_t*)NULL)->loadstate+1));
+	FTE_Show(sub->loadstate, from->loadstate);
 }
 void Mod_SetEntitiesString(model_t *mod, const char *str, qboolean docopy)
 {
@@ -628,7 +637,7 @@ void Mod_SetEntitiesString(model_t *mod, const char *str, qboolean docopy)
 	mod->entityinfo = NULL;
 	Z_Free((char*)mod->entities_raw);
 	mod->entities_raw = NULL;
-	mod_entitiesgen++;
+	FTE_Tally(mod_entitiesgen, 1);	//(the loaders' threads too)
 
 	if (str)
 	{
@@ -893,11 +902,11 @@ void Mod_Purge(enum mod_purge_e ptype)
 #ifdef STATIC_BOX3D
 	Box3D_MapBakeStop();
 #endif
-	for (i=0 , mod=mod_known ; i<mod_numknown ; i++, mod++)
-	{
-		unused = mod->datasequence != mod_datasequence;
+	for (i=0 , mod=mod_known ; i<FTE_Take(mod_numknown) ; i++, mod++)
+	{	//(a loader may be adding a map's parts)
+		unused = FTE_Seen(mod->datasequence) != mod_datasequence;
 
-		if (mod->loadstate == MLS_NOTLOADED)
+		if (FTE_Seen(mod->loadstate) == MLS_NOTLOADED)
 			continue;
 
 		//this model isn't active any more.
@@ -1227,7 +1236,7 @@ model_t *Mod_FindName (const char *name)
 			mod->particletrail = -1;
 			mod_hashnext[slot] = mod_hash[hash];
 			if (slot == mod_numknown)
-				mod_numknown++;
+				FTE_Give(mod_numknown, mod_numknown+1);	//(Mod_Purge goes over them without the lock)
 #ifdef __GNUC__
 			__atomic_store_n(&mod_hash[hash], (unsigned short)(slot+1), __ATOMIC_RELEASE);
 #else
@@ -1243,7 +1252,7 @@ model_t *Mod_FindName (const char *name)
 //		mod->loadstate = MLS_NOTLOADED;
 
 	//mark it as active, so it doesn't get flushed prematurely
-	mod->datasequence = mod_datasequence;
+	FTE_Show(mod->datasequence, mod_datasequence);
 	return mod;
 }
 
@@ -2459,7 +2468,7 @@ void Mod_NowLoadExternal(model_t *loadmodel)
 #endif
 }
 
-qbyte lmgamma[256];
+FTE_TLS qbyte lmgamma[256];	//(two maps may be loading at once: an item's b_*.bsp next to the level)
 void BuildLightMapGammaTable (float g, float c)
 {
 	int i, inf;
@@ -7666,9 +7675,9 @@ static qboolean QDECL Mod_LoadBrushModel (model_t *mod, void *buffer, size_t fsi
 #ifdef SERVERONLY
 	isnotmap = !!sv.world.worldmodel;
 #else
-	if ((!cl.worldmodel && cls.state>=ca_connected)
+	if ((!FTE_Seen(cl.worldmodel) && cls.state>=ca_connected)
 #ifndef CLIENTONLY
-		|| (!sv.world.worldmodel && sv.state)
+		|| (!FTE_Seen(sv.world.worldmodel) && sv.state)
 #endif
 		)
 		isnotmap = false;
@@ -8093,10 +8102,8 @@ TRACE(("LoadBrushModel %i\n", __LINE__));
 
 			Q_snprintfz (name, sizeof(name), "*%i:%s", i+1, mod->publicname);
 			nextmod = Mod_FindName (name);
-			*nextmod = *submod;
+			Mod_CopyForSubmodel(nextmod, submod);	//(both its names are name)
 			nextmod->submodelof = mod;
-			Q_strncpyz(nextmod->publicname, name, sizeof(nextmod->publicname));
-			Q_snprintfz (nextmod->name, sizeof(nextmod->publicname), "*%i:%s", i+1, mod->publicname);
 			submod = nextmod;
 			memset(&submod->memgroup, 0, sizeof(submod->memgroup));
 		}

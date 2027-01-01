@@ -15325,13 +15325,15 @@ static void Image_LoadHiResTextureWorker(void *ctx, void *data, size_t a, size_t
 					uploadfmt_t fmt;
 					if ((d = ReadTargaFile(buf, fsize, &w, &h, &fmt, true, PTI_L8)))	//Only load a greyscale image.
 					{
+						void *spare = tex->fallbackdata;
 						BZ_Free(buf);
+						tex->fallbackdata = NULL;	//(once it is handed over the main thread may give it another)
 						if (Image_LoadRawTexture(tex, tex->flags, d, NULL, w, h, TF_HEIGHT8))
 						{
-							BZ_Free(tex->fallbackdata);
-							tex->fallbackdata = NULL;	
+							BZ_Free(spare);
 							return;
 						}
+						tex->fallbackdata = spare;
 					}
 					else
 						Con_Printf(CON_WARNING "%s: bumpmaps must be greyscale tga.\n", fname);
@@ -15340,11 +15342,7 @@ static void Image_LoadHiResTextureWorker(void *ctx, void *data, size_t a, size_t
 #endif
 
 				if (Image_LoadTextureFromMemory(tex, tex->flags, tex->ident, fname, buf, fsize))
-				{
-					BZ_Free(tex->fallbackdata);
-					tex->fallbackdata = NULL;
-					return;
-				}
+					return;	//(it freed the fallback before it handed the texture over)
 			}
 			else
 				VFS_CLOSE(f);
@@ -15375,12 +15373,13 @@ static void Image_LoadHiResTextureWorker(void *ctx, void *data, size_t a, size_t
 			if (Image_LoadTextureFromMemory(tex, tex->flags, tex->ident, fname, data, tex->fallbackwidth))
 				return;
 		}
-		else if (Image_LoadRawTexture(tex, tex->flags, tex->fallbackdata, (char*)tex->fallbackdata+(tex->fallbackwidth*tex->fallbackheight), tex->fallbackwidth, tex->fallbackheight, tex->fallbackfmt))
+		else
 		{
+			void *data = tex->fallbackdata;
 			tex->fallbackdata = NULL;
-			return;
+			if (Image_LoadRawTexture(tex, tex->flags, data, (char*)data+(tex->fallbackwidth*tex->fallbackheight), tex->fallbackwidth, tex->fallbackheight, tex->fallbackfmt))
+				return;
 		}
-		tex->fallbackdata = NULL;	
 	}
 
 	//nettest: A '{'-PREFIXED IMAGE IS A GOLDSRC MASK, AND FAILING IT INTO
@@ -15455,7 +15454,7 @@ image_t *Image_TextureIsValid(qintptr_t address)
 }
 
 //find an existing texture
-image_t *Image_FindTexture(const char *identifier, const char *subdir, unsigned int flags)
+static image_t *Image_FindTexture_Internal(const char *identifier, const char *subdir, unsigned int flags)
 {
 	image_t *tex;
 	unsigned int matchflags = IF_CLAMP|IF_PALETTIZE|IF_PREMULTIPLYALPHA|IF_LDRCUBEFALLBACK;
@@ -15480,6 +15479,18 @@ image_t *Image_FindTexture(const char *identifier, const char *subdir, unsigned 
 		tex = Hash_GetNextInsensitive(&imagetable, identifier, tex);
 	}
 	return NULL;
+}
+image_t *Image_FindTexture(const char *identifier, const char *subdir, unsigned int flags)
+{
+	image_t *tex;
+#ifdef LOADERTHREAD
+	Sys_LockMutex(com_resourcemutex);	//(the loaders add theirs to the table)
+#endif
+	tex = Image_FindTexture_Internal(identifier, subdir, flags);
+#ifdef LOADERTHREAD
+	Sys_UnlockMutex(com_resourcemutex);
+#endif
+	return tex;
 }
 //create a texture, with dupes. you'll need to load something into it too.
 static image_t *Image_CreateTexture_Internal (const char *identifier, const char *subdir, unsigned int flags)
@@ -15574,7 +15585,7 @@ image_t *QDECL Image_GetTexture(const char *identifier, const char *subpath, uns
 #ifdef LOADERTHREAD
 	Sys_LockMutex(com_resourcemutex);
 #endif
-	tex = Image_FindTexture(identifier, subpath, flags);
+	tex = Image_FindTexture_Internal(identifier, subpath, flags);
 	if (tex)
 	{
 		//FIXME: race condition is possible here
@@ -15818,7 +15829,15 @@ void QDECL Image_TextureMode_Callback (struct cvar_s *var, char *oldvalue)
 	lodbias = gl_texture_lodbias.value;
 
 	if (rf && rf->IMG_UpdateFiltering)
+	{
+#ifdef LOADERTHREAD
+		Sys_LockMutex(com_resourcemutex);	//(the loaders add theirs to the list)
+#endif
 		rf->IMG_UpdateFiltering(imagelist, mip, pic, mipcap, lodbias, anis);
+#ifdef LOADERTHREAD
+		Sys_UnlockMutex(com_resourcemutex);
+#endif
+	}
 }
 qboolean Image_UnloadTexture(image_t *tex)
 {
@@ -15852,11 +15871,11 @@ void Image_DestroyTexture(image_t *tex)
 			break;
 		}
 	}
+	if (*tex->ident)
+		Hash_RemoveDataInsensitive(&imagetable, tex->ident, tex);	//(the table is the loaders' too: still with the lock)
 #ifdef LOADERTHREAD
 	Sys_UnlockMutex(com_resourcemutex);
 #endif
-	if (*tex->ident)
-		Hash_RemoveDataInsensitive(&imagetable, tex->ident, tex);
 	Z_Free(tex);
 }
 

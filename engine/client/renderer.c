@@ -3022,7 +3022,7 @@ TRACE(("dbg: R_ApplyRenderer: initing mods\n"));
 	if (sv.world.worldmodel)
 	{
 TRACE(("dbg: R_ApplyRenderer: reloading server map\n"));
-		sv.world.worldmodel = Mod_ForName (sv.modelname, MLV_WARNSYNC);
+		FTE_Show(sv.world.worldmodel, Mod_ForName (sv.modelname, MLV_WARNSYNC));
 TRACE(("dbg: R_ApplyRenderer: loaded\n"));
 		if (sv.world.worldmodel->loadstate == MLS_LOADING)
 			COM_WorkerPartialSync(sv.world.worldmodel, &sv.world.worldmodel->loadstate, MLS_LOADING);
@@ -3125,7 +3125,7 @@ TRACE(("dbg: R_ApplyRenderer: starting on client state\n"));
 #ifdef Q3SERVER
 	if (svs.gametype == GT_QUAKE3)
 	{
-		cl.worldmodel = NULL;
+		FTE_Show(cl.worldmodel, NULL);
 		if (q3)
 			q3->cg.VideoRestarted();
 	}
@@ -3135,7 +3135,7 @@ TRACE(("dbg: R_ApplyRenderer: starting on client state\n"));
 	{
 		int wmidx = 0;
 		model_t *oldwm = cl.worldmodel;
-		cl.worldmodel = NULL;
+		FTE_Show(cl.worldmodel, NULL);
 		CL_ClearEntityLists();	//shouldn't really be needed, but we're paranoid
 
 		//FIXME: this code should not be here. call CL_LoadModels instead? that does csqc loading etc though. :s
@@ -3192,10 +3192,10 @@ TRACE(("dbg: R_ApplyRenderer: reloading ALL models\n"));
 		}
 
 		if (wmidx < 0)
-			cl.worldmodel = cl.model_csqcprecache[-wmidx];
+			FTE_Show(cl.worldmodel, cl.model_csqcprecache[-wmidx]);
 		else
 #endif
-			cl.worldmodel = cl.model_precache[wmidx];
+			FTE_Show(cl.worldmodel, cl.model_precache[wmidx]);
 		V_WorldFreed(false);
 
 		if (cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADING)
