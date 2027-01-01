@@ -480,14 +480,10 @@ static qboolean SDLVID_Init (rendererstate_t *info, unsigned char *palette, r_qr
 			SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, minor);
 		}
 #else
-            extern bool useGLes2_0Version();
-            const bool useLegacyOpenGLES2_0 = useGLes2_0Version();
-            //the targets are OpenGL ES 3.2 (GLSL ES 3.20, gl_vidcommon.c GLES_GLSL_BASELINE; GL_Init refuses less)
-            //and OpenGL ES 2.0 (GLSL ES 1.00), the legacy mode
-            SDL_Log(useLegacyOpenGLES2_0 ? "Legacy OpenGL ES 2.0 is using for rendering" :
-                    "OpenGL ES 3.2 context, OpenGL ES 3.2 / GLSL ES 3.20 renderer");
-            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, useLegacyOpenGLES2_0 ? 2 : 3);
-            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, useLegacyOpenGLES2_0 ? 0 : 2);
+            //always OpenGL ES 3.2 (GLSL ES 3.20, gl_vidcommon.c GLES_GLSL_BASELINE; GL_Init refuses less): no choice of it
+            SDL_Log("OpenGL ES 3.2 context, OpenGL ES 3.2 / GLSL ES 3.20 renderer");
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
             vid_isfullscreen = true;
             info->fullscreen = true;
 #endif
@@ -514,14 +510,9 @@ static qboolean SDLVID_Init (rendererstate_t *info, unsigned char *palette, r_qr
 		//anyway (post-processing, TAA, its depth read afterwards) keeps its own msaa there (gl_backend.c MSAA_*).
 		//Under ANGLE too: the frame's pass resolves the window while it is still open at the swap, and Swappy's fence,
 		//which ended it before, is made after the swap for such a window (the app's SwappyController.cpp).
-		//A gles2 driver without render-to-texture msaa has no msaa but a multisampled EGL surface. Which one this
-		//device is only shows once a context exists: GL_Init stores the sample count to ask the window for in
-		//gl_gles2_eglmsaa (0 where render-to-texture msaa exists), used from the next start.
 		{
 			int eglsamples = 0;
-			if (info->multisample > 1 && useLegacyOpenGLES2_0)
-				eglsamples = min(info->multisample, Cvar_Get("gl_gles2_eglmsaa", "0", CVAR_ARCHIVE, "GL")->ival);
-			else if (info->multisample > 1)
+			if (info->multisample > 1)
 				eglsamples = min(info->multisample, 4);	//4 at most, as the scene's own msaa (tile memory)
 			SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, (eglsamples > 1) ? eglsamples : 0);
 			SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, (eglsamples > 1) ? 1 : 0);
@@ -727,11 +718,8 @@ static qboolean SDLVID_Init (rendererstate_t *info, unsigned char *palette, r_qr
 
 		sdlcontext = SDL_GL_CreateContext(sdlwindow);
 #if ANDROID
-		{
-			extern bool useGLes2_0Version();
-			if (!sdlcontext && !useGLes2_0Version())
-				Sys_Error("Couldn't create an OpenGL ES 3.2 context (%s).\nChoose OpenGL ES 2.0 in the launcher's settings for this device.", SDL_GetError());
-		}
+		if (!sdlcontext)
+			Sys_Error("Couldn't create an OpenGL ES 3.2 context (%s).", SDL_GetError());
 #endif
 		if (!sdlcontext)
 		{

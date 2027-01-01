@@ -32,10 +32,6 @@
 extern cvar_t	gl_immutable_textures;
 extern cvar_t	gl_immutable_buffers;
 
-#if ANDROID
-static bool g_useGLES2_0 = false;
-#endif
-
 #ifndef GL_STATIC
 //standard gles2 opengl calls.
 void (APIENTRY *qglBlendFunc) (GLenum sfactor, GLenum dfactor);
@@ -3679,11 +3675,7 @@ union programhandle_u GLSlang_CreateProgram(program_t *prog, const char *name, i
 #if ANDROID
 __attribute__((used)) __attribute__((visibility("default")))
 void setUseGLES2_0State (const int useGLES2_0){	//(an int: JNA passes a java 'boolean' as a 32 bit int)
-    __atomic_store_n(&g_useGLES2_0, useGLES2_0 != 0, __ATOMIC_RELAXED);	//(set on the java side's thread)
-}
-
-bool useGLes2_0Version(){
-    return __atomic_load_n(&g_useGLES2_0, __ATOMIC_RELAXED);
+    (void)useGLES2_0;	//the launcher sets it for every engine; this one always makes an OpenGL ES 3.2 context (gl_vidsdl.c)
 }
 #endif
 
@@ -3723,8 +3715,8 @@ qboolean GLSlang_CreateProgramPermu(program_t *prog, struct programpermu_s *perm
 		else
 			ver = 110;
 #else
-		//gles3 mode: the context's GLSL ES (3.20 on the gles3.2 context it requires)
-		ver = useGLes2_0Version() ? 100 : min(gl_config.maxglslversion, GLES_GLSL_BASELINE);
+		//the context's GLSL ES (3.20 on the gles3.2 context it requires)
+		ver = min(gl_config.maxglslversion, GLES_GLSL_BASELINE);
 #endif
 	}
 	if ((permu->permutation & PERMUTATION_SKELETAL) && gl_config.maxattribs < 10)
@@ -4533,17 +4525,15 @@ qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name))
 #ifndef ANDROID
     gl_version =  qglGetString (GL_VERSION);
 #else
-    //legacy mode pins gles2 whatever the driver hands out. gles3 mode must report the real context version:
-    //glsl is picked from it, and asking for more than the context has silently drops every shader (black screen).
-    gl_version = useGLes2_0Version() ? "OpenGL ES 2.0" : (const char *)qglGetString (GL_VERSION);
+    //the real context version: glsl is picked from it, and asking for more than the context has silently drops every shader (black screen).
+    gl_version = (const char *)qglGetString (GL_VERSION);
 #endif
 	Con_SafePrintf ("GL_VERSION: %s\n", gl_version);
 #ifdef ANDROID
-	if (!useGLes2_0Version())
-	{	//the GLES3 mode is an OpenGL ES 3.2 renderer (GLSL ES 3.20, vertex attrib binding, texture copies, astc)
+	{	//an OpenGL ES 3.2 renderer (GLSL ES 3.20, vertex attrib binding, texture copies, astc)
 		int major = 0, minor = 0;
 		if (!gl_version || sscanf(gl_version, "OpenGL ES %d.%d", &major, &minor) != 2 || major*10+minor < 32)
-			Sys_Error("The OpenGL ES 3 renderer needs an OpenGL ES 3.2 context (got %s).\nChoose OpenGL ES 2.0 in the launcher's settings for this device.", gl_version?(const char*)gl_version:"none");
+			Sys_Error("The renderer needs an OpenGL ES 3.2 context (got %s).", gl_version?(const char*)gl_version:"none");
 	}
 #endif
 

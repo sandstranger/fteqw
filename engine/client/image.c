@@ -14632,12 +14632,10 @@ nextface:;
 }
 
 #ifdef FTE_ASTC
-//ASTC textures on the OpenGL ES 3.2 renderer only (image_astcenc.h): the OpenGL ES 2.0 one (the launcher's legacy mode)
-//and the others upload as before
+//ASTC textures on the OpenGL ES 3.2 renderer only (image_astcenc.h): the others upload as before
 qboolean Image_AstcEnabled(void)
 {
-	extern bool useGLes2_0Version();
-	return qrenderer == QR_OPENGL && !useGLes2_0Version();
+	return qrenderer == QR_OPENGL;
 }
 
 static uploadfmt_t Image_AstcFormat(int blockwidth, int blockheight, qboolean srgb)
