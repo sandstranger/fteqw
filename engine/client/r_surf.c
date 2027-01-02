@@ -3416,6 +3416,9 @@ void Surf_GenBrushBatches(batch_t **batches, entity_t *ent)
 
 	model = ent->model;
 
+	if ((model->submodelof?model->submodelof:model)->lightmaps.unpainted)
+		return;	//its surfaces' page numbers mean nothing yet: another map's pages, or none at all, would be read and written
+
 	if (R_CullEntityBox (ent, model->mins, model->maxs))
 		return;
 
@@ -4693,7 +4696,7 @@ void Surf_DrawWorld (void)
 		BE_DrawWorld(NULL);
 		return;
 	}
-	if (!cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED)
+	if (!cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED || cl.worldmodel->lightmaps.unpainted)
 	{
 		/*Don't act as a wallhack*/
 		return;
@@ -5685,6 +5688,7 @@ void Surf_BuildModelLightmaps (model_t *m)
 
 	if (m->loadstate != MLS_LOADED)
 		return;
+	m->lightmaps.unpainted = false;
 
 #ifdef TERRAIN
 	//easiest way to deal with heightmap lightmaps is to just purge the entire thing.

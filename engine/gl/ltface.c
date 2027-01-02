@@ -1009,7 +1009,7 @@ static void LightFace (struct relight_ctx_s *ctx, struct llightinfo_s *threadctx
 	}
 
 	//no lighting on these.
-	if (f->texinfo->flags & TEX_SPECIAL)
+	if ((f->texinfo->flags & TEX_SPECIAL) || !f->samples)
 		return;
 
 	LightCalcFaceExtents(ctx->models[0], f, exactmins, exactmaxs, texmins, texsize);

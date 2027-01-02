@@ -2196,16 +2196,9 @@ void S_DoRestart (qboolean onlyifneeded)
 
 	S_StopAllSounds (true);
 	S_Shutdown(false);
-	for (i = 0; i < MAX_PRECACHE_SOUNDS; i++)
-		cl.sound_precache[i] = NULL;	//(all freed. There can be gaps between the names, and nosound: the rest were left, and played)
 
 	if (nosound.ival)
-	{
-#ifdef Q2CLIENT
-		CLQ2FX_SoundRestarted();	//(they are NULL then)
-#endif
 		return;
-	}
 
 	S_Startup();
 
@@ -2484,6 +2477,15 @@ void S_Shutdown(qboolean final)
 	known_sfx = NULL;
 	snd_sfxgeneration++;
 	num_sfx = 0;
+
+	//nobody may keep the address of one: with nosound, or after 'sound off', nothing fetches them anew, and the next shot's ricochet read freed memory
+	CL_ForgetTEntSounds();
+	memset(ambient_sfx, 0, sizeof(ambient_sfx));
+	memset(cl.sound_precache, 0, sizeof(cl.sound_precache));
+#ifdef Q2CLIENT
+	if (!final)
+		CLQ2FX_SoundRestarted();	//(they are NULL now)
+#endif
 
 	if (final)
 	{
@@ -3650,6 +3652,7 @@ void S_Music_Seek(float time)
 {
 	soundcardinfo_t *sc;
 	int i;
+	S_LockMixer();	//(the mixer moves the same positions on)
 	for (i = MUSIC_FIRST; i < MUSIC_STOP; i++)
 	{
 		for (sc = sndcardinfo; sc; sc=sc->next)
@@ -3663,6 +3666,7 @@ void S_Music_Seek(float time)
 			//if we seek over the end, ignore it. The sound playing code will spot that.
 		}
 	}
+	S_UnlockMixer();
 }
 
 //mixer must be locked

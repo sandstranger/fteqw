@@ -1573,6 +1573,7 @@ void SV_DespawnClient(client_t *cl);	//shuts down the gamecode state.
 
 void VoteFlushAll(void);
 void SV_SetUpClientEdict (client_t *cl, edict_t *ent);
+void SV_FindPingFields (client_t *cl);
 void SV_UpdateToReliableMessages (void);
 void SV_FlushBroadcasts (void);
 qboolean SV_TourneyTrackOnly(client_t *client);

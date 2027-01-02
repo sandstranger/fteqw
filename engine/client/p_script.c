@@ -519,6 +519,7 @@ static part_type_t *P_GetParticleType(const char *config, const char *name)
 	part_type_t *ptype;
 	part_type_t *oldlist = part_type;
 	char cfgbuf[MAX_QPATH];
+	char newname[sizeof(ptype->name)], newconfig[sizeof(ptype->config)];
 	char *dot = (char*)strchr(name, '.');
 	if (dot && (dot - name) < MAX_QPATH-1)
 	{
@@ -543,11 +544,13 @@ static part_type_t *P_GetParticleType(const char *config, const char *name)
 			if (!stricmp(ptype->config, config))	//must be an exact match.
 				return ptype;
 	}
+	Q_strncpyz(newname, name, sizeof(newname));	//(they can be another type's, which moves: te_explosion2_*)
+	Q_strncpyz(newconfig, config, sizeof(newconfig));
 	part_type = BZ_Realloc(part_type, sizeof(part_type_t)*(numparticletypes+1));
 	ptype = &part_type[numparticletypes++];
 	memset(ptype, 0, sizeof(*ptype));
-	Q_strncpyz(ptype->name, name, sizeof(ptype->name));
-	Q_strncpyz(ptype->config, config, sizeof(ptype->config));
+	Q_strncpyz(ptype->name, newname, sizeof(ptype->name));
+	Q_strncpyz(ptype->config, newconfig, sizeof(ptype->config));
 	ptype->assoc = P_INVALID;
 	ptype->inwater = P_INVALID;
 	ptype->cliptype = P_INVALID;
@@ -5274,6 +5277,7 @@ static int PScript_RunParticleEffectState (vec3_t org, vec3_t dir, float count, 
 
 	float orgadd, veladd;
 	trailstate_t *ts;
+	vec3_t bestdir;	//a decal's direction: dir points to it for the effects chained to this one, too (it used to be gone by then)
 
 	if (typenum >= FALLBACKBIAS && fallback)
 		return fallback->RunParticleEffectState(org, dir, count, typenum-FALLBACKBIAS, NULL);
@@ -5335,7 +5339,6 @@ static int PScript_RunParticleEffectState (vec3_t org, vec3_t dir, float count, 
 			vec3_t vec={0.5, 0.5, 0.5};
 			int i;
 			decalctx_t ctx;
-			vec3_t bestdir;
 
 			if (!free_decals)
 				return 0;

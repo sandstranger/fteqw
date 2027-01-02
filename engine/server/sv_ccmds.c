@@ -1587,10 +1587,7 @@ void SV_Map_f (void)
 	{	//this expanded code cuts out a packet when changing maps...
 		//but more usefully, it stops dp(and probably nq too) from timing out.
 		//make sure its all reset.
-		host_client->sentents.num_entities = 0;
 		host_client->ratetime = 0;
-		if (host_client->pendingdeltabits)
-			host_client->pendingdeltabits[0] = UF_SV_REMOVE;
 
 		if (flushparms)
 		{

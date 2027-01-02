@@ -1467,6 +1467,7 @@ void Mod_ModelLoaded(void *ctx, void *data, size_t a, size_t b)
 		//into the image/lightmap code with a zeroed sh_config and died.  A headless client has no use
 		//for them either -- Mod_LightmapAllocSurf already bails on isDedicated and stamps
 		//lightmaptexturenums = -1, so the rest of the engine is already expecting none.
+		mod->lightmaps.unpainted = mod->lightmaps.count && Surf_NewMapPaints();
 		if (qrenderer != QR_NONE && !Surf_NewMapPaints())	//FTESurf Patch 2721
 			Surf_BuildModelLightmaps(mod);
 	}
@@ -8349,7 +8350,7 @@ Mod_LoadSpriteFrame
 */
 static void * Mod_LoadSpriteFrame (model_t *mod, void *pin, void *pend, mspriteframe_t **ppframe, int framenum, int subframe, int version, unsigned char *palette)
 {
-	dspriteframe_t		*pinframe;
+	dspriteframe_t		*pinframe, inframe;
 	mspriteframe_t		*pspriteframe;
 	int					width, height, size, origin[2];
 	char				name[64];
@@ -8357,9 +8358,10 @@ static void * Mod_LoadSpriteFrame (model_t *mod, void *pin, void *pend, mspritef
 	void				*dataptr;
 
 	pinframe = (dspriteframe_t *)pin;
+	memcpy(&inframe, pin, sizeof(inframe));	//(after a frame of odd size the next one is at any address)
 
-	width = LittleLong (pinframe->width);
-	height = LittleLong (pinframe->height);
+	width = LittleLong (inframe.width);
+	height = LittleLong (inframe.height);
 	size = width * height;
 
 	pspriteframe = ZG_Malloc(&mod->memgroup, sizeof (mspriteframe_t));
@@ -8368,8 +8370,8 @@ static void * Mod_LoadSpriteFrame (model_t *mod, void *pin, void *pend, mspritef
 
 	*ppframe = pspriteframe;
 
-	origin[0] = LittleLong (pinframe->origin[0]);
-	origin[1] = LittleLong (pinframe->origin[1]);
+	origin[0] = LittleLong (inframe.origin[0]);
+	origin[1] = LittleLong (inframe.origin[1]);
 
 	pspriteframe->up = origin[1];
 	pspriteframe->down = origin[1] - height;
@@ -8480,7 +8482,7 @@ qboolean QDECL Mod_LoadSpriteModel (model_t *mod, void *buffer, size_t fsize)
 	msprite_t			*psprite;
 	int					numframes;
 	int					size;
-	dspriteframetype_t	*pframetype;
+	qbyte				*pframetype;	//(a dspriteframetype_t at any address)
 	int rendertype=SPRHL_ALPHATEST;
 	unsigned char pal[256*4];
 	int sptype;
@@ -8589,10 +8591,10 @@ qboolean QDECL Mod_LoadSpriteModel (model_t *mod, void *buffer, size_t fsize)
 			}
 		}
 
-		pframetype = (dspriteframetype_t *)(src);
+		pframetype = (qbyte *)(src);
 	}
 	else
-		pframetype = (dspriteframetype_t *)(pin + 1);
+		pframetype = (qbyte *)(pin + 1);
 
 //
 // load the frames
@@ -8609,19 +8611,20 @@ qboolean QDECL Mod_LoadSpriteModel (model_t *mod, void *buffer, size_t fsize)
 	{
 		spriteframetype_t	frametype;
 
-		frametype = LittleLong (pframetype->type);
+		memcpy(&frametype, pframetype, sizeof(frametype));
+		frametype = LittleLong (frametype);
 		psprite->frames[i].type = frametype;
 
 		if (frametype == SPR_SINGLE)
 		{
-			pframetype = (dspriteframetype_t *)
-					Mod_LoadSpriteFrame (mod, pframetype + 1, (qbyte*)buffer + fsize,
+			pframetype = (qbyte *)
+					Mod_LoadSpriteFrame (mod, pframetype + sizeof(dspriteframetype_t), (qbyte*)buffer + fsize,
 										 &psprite->frames[i].frameptr, i, -1, version, pal);
 		}
 		else
 		{
-			pframetype = (dspriteframetype_t *)
-					Mod_LoadSpriteGroup (mod, pframetype + 1, (qbyte*)buffer + fsize,
+			pframetype = (qbyte *)
+					Mod_LoadSpriteGroup (mod, pframetype + sizeof(dspriteframetype_t), (qbyte*)buffer + fsize,
 										 &psprite->frames[i].frameptr, i, version, pal);
 		}
 		if (pframetype == NULL)

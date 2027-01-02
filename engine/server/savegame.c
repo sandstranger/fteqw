@@ -935,6 +935,7 @@ qboolean SV_LoadLevelCache(const char *savename, const char *level, const char *
 		else
 			ent = NULL;
 		svs.clients[i].edict = ent;
+		SV_FindPingFields(&svs.clients[i]);
 		if (ent)	//(NULL: more client slots than the save has)
 			ent->ereftype = ER_ENTITY;	//should have already been allocated.
 
@@ -1869,6 +1870,7 @@ static void SV_GameLoaded(loadplayer_t *lp, size_t slots, const char *savename)
 			cl->name = PR_AddString(svprogfuncs, cl->namebuf, sizeof(cl->namebuf), false);
 			cl->team = PR_AddString(svprogfuncs, cl->teambuf, sizeof(cl->teambuf), false);
 			cl->edict = EDICT_NUM_PB(svprogfuncs, clnum+1);
+			SV_FindPingFields(cl);
 
 #ifdef HEXEN2
 			if (cl->edict)

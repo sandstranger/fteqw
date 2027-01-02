@@ -10774,7 +10774,7 @@ void SV_SetSSQCInputs(usercmd_t *ucmd)
 	if (pr_global_ptrs->input_impulse)
 		pr_global_struct->input_impulse = ucmd->impulse;
 //precision inaccuracies. :(
-#define ANGLE2SHORT(x) (x) * (65536/360.0)
+#define ANGLE2SHORT(x) ((short)(long long)((x) * (65536/360.0)))
 	if (pr_global_ptrs->input_angles)
 	{
 		(pr_global_struct->input_angles)[0] = SHORT2ANGLE(ucmd->angles[0]);

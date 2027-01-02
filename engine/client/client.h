@@ -1653,6 +1653,7 @@ void V_DepthSortEntities(float *vieworg);
 void CL_RegisterParticles(void);
 void CL_InitTEnts (void);
 void CL_InitTEntSounds (void);
+void CL_ForgetTEntSounds (void);
 void CL_ClearTEnts (void);
 void CL_ClearTEntParticleState (void);
 void CL_ClearCustomTEnts(void);
@@ -1682,6 +1683,7 @@ void CL_ClearProjectiles (void);
 void CL_ParseProjectiles (int modelindex, qboolean nails2);
 void CLQW_ParsePacketEntities (qboolean delta);
 void CLFTE_ParseEntities (void);
+void CL_GrowPacketEntities (packet_entities_t *pack, int count);
 void CLFTE_ParseBaseline(entity_state_t *es, qboolean numberisimportant);
 void CL_SetSolidEntities (void);
 void CL_PortalFieldsReset (void);	//FTESurf Patch 1905: cl_ents.c, from CSQC_Shutdown

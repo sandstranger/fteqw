@@ -15885,7 +15885,14 @@ void Image_Purge(void)
 	if (r_keepimages.ival)
 		return;
 	Shader_TouchTextures();
-	for (tex = imagelist; tex; tex = tex->next)
+#ifdef LOADERTHREAD
+	Sys_LockMutex(com_resourcemutex);	//the loaders put theirs in front of the list: what is behind this one is complete
+#endif
+	tex = imagelist;
+#ifdef LOADERTHREAD
+	Sys_UnlockMutex(com_resourcemutex);
+#endif
+	for (; tex; tex = tex->next)
 	{
 		if (tex->flags & IF_NOPURGE)
 			continue;

@@ -1572,7 +1572,7 @@ typedef struct q1usercmd_s
 	qbyte	impulse;
 } q1usercmd_t;
 #define SHORT2ANGLE(x) (x) * (360.0/65536)
-#define ANGLE2SHORT(x) (x) * (65536/360.0)
+#define ANGLE2SHORT(x) ((short)(long long)((x) * (65536/360.0)))	//(by an integer: 180 to 360 degrees don't fit a short)
 
 
 

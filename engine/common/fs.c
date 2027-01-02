@@ -4374,6 +4374,7 @@ static const char *FS_GetCleanPath(const char *pattern, qboolean silent, char *o
 			}
 			//ignore any leading spaces in the name segment
 			//it should just make more stuff invalid
+			*o = '\0';	//(nothing but spaces: this is where they end)
 			while (*seg == ' ')
 				seg++;
 			if (!seg[0])

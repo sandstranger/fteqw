@@ -1529,7 +1529,7 @@ static int DL_Thread_Work(void *arg)
 {
 	struct dl_download *dl = arg;
 
-	while (dl->threadenable)
+	while (FTE_Seen(dl->threadenable))
 	{
 		if (!dl->poll(dl))
 		{
@@ -1538,7 +1538,7 @@ static int DL_Thread_Work(void *arg)
 			break;
 		}
 	}
-	dl->threadenable = false;
+	FTE_Show(dl->threadenable, false);
 
 #if defined(LOADERTHREAD) 
 	COM_AddWork(WG_MAIN, HTTP_Wake_Think, NULL, NULL, 0, 0);
@@ -1616,7 +1616,7 @@ qboolean HTTP_CL_Thread(struct dl_download *dl)
 		return true;
 	}
 	dl->reaponframe = false;
-	dl->threadenable = false;
+	FTE_Show(dl->threadenable, false);
 #endif
 	Con_DPrintf("http: %s on the main thread\n", dl->url);
 	return false;
@@ -1673,7 +1673,7 @@ void DL_Close(struct dl_download *dl)
 		            dl->url, dl->mainpolltime * 1000, dl->mainpolls, dl->mainpollmax * 1000);
 
 #ifdef MULTITHREAD
-	dl->threadenable = false;
+	FTE_Show(dl->threadenable, false);
 	if (dl->threadctx)
 	{
 		Sys_WaitOnThread(dl->threadctx);
@@ -1711,7 +1711,7 @@ void DL_DeThread(void)
 	struct dl_download *dl;
 	for (dl = activedownloads; dl; dl = dl->next)
 	{
-		dl->threadenable = false;
+		FTE_Show(dl->threadenable, false);
 		if (dl->threadctx)
 		{
 			Sys_WaitOnThread(dl->threadctx);
@@ -1816,7 +1816,7 @@ void HTTP_CL_Think(const char **curname, float *curpercent)
 				if (dl->threadctx)
 					dlthreads++;
 				else
-					dl->threadenable = false;
+					FTE_Show(dl->threadenable, false);
 			}
 		}
 		else

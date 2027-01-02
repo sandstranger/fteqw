@@ -1628,6 +1628,12 @@ MSV_OpenUserDatabase();
 	{
 		svs.clients[i].spawned = false;
 		svs.clients[i].edict = NULL;
+		SV_FindPingFields(&svs.clients[i]);	//(none without an edict: the old map's memory is gone)
+
+		//what they were sent was the old map's (a loaded game's, too): by number those are other things now, or none at all
+		svs.clients[i].sentents.num_entities = 0;
+		if (svs.clients[i].pendingdeltabits)
+			svs.clients[i].pendingdeltabits[0] = UF_SV_REMOVE;
 		svs.clients[i].name = svs.clients[i].namebuf;
 		svs.clients[i].team = svs.clients[i].teambuf;
 		/*FTESurf Patch 325: the mover-tick counter is PER MAP, not per connection.

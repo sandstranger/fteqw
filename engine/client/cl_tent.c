@@ -428,6 +428,14 @@ void CL_AssociateEffect_f(void)
 		CL_RegisterParticles();
 }
 
+//their memory is going (or was never there)
+void CL_ForgetTEntSounds (void)
+{
+	int i;
+	for (i = 0; i < sizeof(tentsfx)/sizeof(tentsfx[0]); i++)
+		*tentsfx[i].sfx = NULL;
+}
+
 void CL_InitTEntSounds (void)
 {
 	int i;
@@ -447,9 +455,7 @@ CL_ParseTEnts
 */
 void CL_InitTEnts (void)
 {
-	int i;
-	for (i = 0; i < sizeof(tentsfx)/sizeof(tentsfx[0]); i++)
-		*tentsfx[i].sfx = NULL;
+	CL_ForgetTEntSounds();
 
 	Cmd_AddCommand("r_effect", CL_AssociateEffect_f);
 	Cmd_AddCommand("r_trail", CL_AssociateEffect_f);

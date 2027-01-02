@@ -1333,7 +1333,7 @@ int CLHL_BuildUserInput(int msecs, usercmd_t *cmd)
 
 	CLHL_cgamefuncs.CL_CreateMove(msecs/255.0f, &hlcmd, cls.state>=ca_active && !cls.demoplayback);
 
-#define ANGLE2SHORT(x) (x) * (65536/360.0)
+#define ANGLE2SHORT(x) ((short)(long long)((x) * (65536/360.0)))
 	cmd->msec = msecs;
 	cmd->angles[0] = ANGLE2SHORT(hlcmd.viewangles[0]);
 	cmd->angles[1] = ANGLE2SHORT(hlcmd.viewangles[1]);

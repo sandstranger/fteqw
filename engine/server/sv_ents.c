@@ -3891,8 +3891,8 @@ void SV_Snapshot_BuildStateQ1(entity_state_t *state, edict_t *ent, client_t *cli
 	state->light[0] = bound(0, ent->xv->color[0]*1024, 65535);	//(a colour of 0..255 instead of 0..1 has no place in 16 bits)
 	state->light[1] = bound(0, ent->xv->color[1]*1024, 65535);
 	state->light[2] = bound(0, ent->xv->color[2]*1024, 65535);
-	state->light[3] = ent->xv->light_lev;
-	state->lightstyle = ent->xv->style;
+	state->light[3] = bound(0, ent->xv->light_lev, 65535);	//(Arcane Dimensions has -1 in it)
+	state->lightstyle = (int)ent->xv->style;	//(and styles past 255, mods use the field for anything)
 	state->lightpflags = ent->xv->pflags;
 	if (sv.world.eternalwar)
 	{	//TomazQuake's glows: a light of this size and colour around the entity

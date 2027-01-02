@@ -3348,7 +3348,7 @@ void SV_Begin_Core(client_t *split)
 						usercmd_t cmd;
 						memset(&cmd, 0, sizeof(cmd));
 						cmd.msec = 0;
-#define ANGLE2SHORT(x) (x) * (65536/360.0)
+#define ANGLE2SHORT(x) ((short)(long long)((x) * (65536/360.0)))
 						cmd.angles[0] = ANGLE2SHORT(split->edict->v->v_angle[0]);
 						cmd.angles[1] = ANGLE2SHORT(split->edict->v->v_angle[1]);
 						cmd.angles[2] = ANGLE2SHORT(split->edict->v->v_angle[2]);
@@ -3364,15 +3364,6 @@ void SV_Begin_Core(client_t *split)
 		SV_SendFixAngle(split, NULL, FIXANGLE_FIXED, false);
 		split->edict->v->fixangle = FIXANGLE_NO;	//no point doing it again
 
-#ifdef HAVE_LEGACY
-		split->dp_ping = NULL;
-		split->dp_pl = NULL;
-		if (progstype == PROG_NQ)
-		{
-			split->dp_ping = (float*)sv.world.progs->GetEdictFieldValue(sv.world.progs, split->edict, "ping", ev_float, NULL);
-			split->dp_pl = (float*)sv.world.progs->GetEdictFieldValue(sv.world.progs, split->edict, "ping_packetloss", ev_float, NULL);
-		}
-#endif
 	}
 }
 
@@ -3427,6 +3418,7 @@ void SV_Begin_f (void)
 	for (split = host_client; split; split = split->controlled)
 	{	//tell the gamecode they're ready
 		SV_Begin_Core(split);
+		SV_FindPingFields(split);	//(a loaded game's player, too)
 	}
 #ifdef HEXEN2
 	if (progstype == PROG_H2)
@@ -6886,6 +6878,22 @@ void Cmd_SetPos_f(void)
 	}
 }
 
+//DP's .ping and .ping_packetloss, written every server frame: the addresses are in the mod's memory, which every map
+//and every loaded game makes anew. Without the fields (most mods) they're NULL.
+void SV_FindPingFields (client_t *cl)
+{
+#ifdef HAVE_LEGACY
+	eval_t *ping = NULL, *pl = NULL;
+	if (progstype == PROG_NQ && svprogfuncs && cl->edict && (svs.gametype == GT_PROGS || svs.gametype == GT_Q1QVM))
+	{
+		ping = svprogfuncs->GetEdictFieldValue(svprogfuncs, cl->edict, "ping", ev_float, NULL);
+		pl = svprogfuncs->GetEdictFieldValue(svprogfuncs, cl->edict, "ping_packetloss", ev_float, NULL);
+	}
+	cl->dp_ping = (float*)ping;
+	cl->dp_pl = (float*)pl;
+#endif
+}
+
 void SV_SetUpClientEdict (client_t *cl, edict_t *ent)
 {
 #ifdef VM_Q1
@@ -6924,15 +6932,8 @@ void SV_SetUpClientEdict (client_t *cl, edict_t *ent)
 			bc = 0;
 		ent->xv->clientcolors = 16*tc + bc;
 	}
-
-	cl->dp_ping = NULL;
-	cl->dp_pl = NULL;
-	if (progstype == PROG_NQ)
-	{
-		cl->dp_ping = (float*)sv.world.progs->GetEdictFieldValue(sv.world.progs, ent, "ping", ev_float, NULL);
-		cl->dp_pl = (float*)sv.world.progs->GetEdictFieldValue(sv.world.progs, ent, "ping_packetloss", ev_float, NULL);
-	}
 #endif
+	SV_FindPingFields(cl);
 
 
 	ent->xv->gravity = cl->entgravity = 1.0;

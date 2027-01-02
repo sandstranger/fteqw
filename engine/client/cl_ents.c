@@ -1183,6 +1183,30 @@ void CL_PredictEntityMovement(entity_state_t *estate, float age);
 Note: strictly speaking, you don't need multiple frames, just two and flip between them.
 FTE retains the full 64 frames because its interpolation will go multiple packets back in time to cover packet loss.
 */
+
+//room for 'count' entities in a packet. Who was linked to one of them before (lerpents_t::entstate, which things like the
+//loading screen's view still look at while packets are read) follows it: the old array is freed.
+void CL_GrowPacketEntities (packet_entities_t *pack, int count)
+{
+	entity_state_t *old = pack->entities, *moved;
+	int i, oldmax = pack->max_entities;
+	if (count <= oldmax)
+		return;
+	count += 16 + count/4;	//(it used to be one more each time)
+	moved = BZ_Malloc(sizeof(*moved)*count);
+	if (old)
+	{
+		memcpy(moved, old, sizeof(*moved)*oldmax);
+		for (i = 0; i < cl.maxlerpents; i++)
+			if (cl.lerpents[i].entstate >= old && cl.lerpents[i].entstate < old+oldmax)
+				cl.lerpents[i].entstate = moved + (cl.lerpents[i].entstate-old);
+		BZ_Free(old);
+	}
+	memset(moved+oldmax, 0, sizeof(*moved)*(count-oldmax));
+	pack->entities = moved;
+	pack->max_entities = count;
+}
+
 void CLFTE_ParseEntities(void)
 {
 	int			oldpacket, newpacket;
@@ -1317,8 +1341,7 @@ void CLFTE_ParseEntities(void)
 			{
 				if (newp->num_entities >= newp->max_entities)
 				{
-					newp->max_entities = newp->num_entities+1;
-					newp->entities = BZ_Realloc(newp->entities, sizeof(entity_state_t)*newp->max_entities);
+					CL_GrowPacketEntities(newp, newp->num_entities+1);
 				}
 
 				//copy it over
@@ -1341,8 +1364,7 @@ void CLFTE_ParseEntities(void)
 		{
 			if (newp->num_entities >= newp->max_entities)
 			{
-				newp->max_entities = newp->num_entities+1;
-				newp->entities = BZ_Realloc(newp->entities, sizeof(entity_state_t)*newp->max_entities);
+				CL_GrowPacketEntities(newp, newp->num_entities+1);
 			}
 
 			//copy it over
@@ -1389,8 +1411,7 @@ void CLFTE_ParseEntities(void)
 
 			if (newp->num_entities >= newp->max_entities)
 			{
-				newp->max_entities = newp->num_entities+1;
-				newp->entities = BZ_Realloc(newp->entities, sizeof(entity_state_t)*newp->max_entities);
+				CL_GrowPacketEntities(newp, newp->num_entities+1);
 			}
 
 			if (oldnum == newnum)
@@ -1521,8 +1542,7 @@ void CLQW_ParsePacketEntities (qboolean delta)
 //Con_Printf ("copy %i\n", oldp->entities[oldindex].number);
 				if (newindex >= newp->max_entities)
 				{
-					newp->max_entities = newindex+1;
-					newp->entities = BZ_Realloc(newp->entities, sizeof(entity_state_t)*newp->max_entities);
+					CL_GrowPacketEntities(newp, newindex+1);
 				}
 				if (oldindex >= oldp->max_entities)
 					Host_EndGame("Old packet entity too big\n");
@@ -1565,8 +1585,7 @@ void CLQW_ParsePacketEntities (qboolean delta)
 			// copy one of the old entities over to the new packet unchanged
 			if (newindex >= newp->max_entities)
 			{
-				newp->max_entities = newindex+1;
-				newp->entities = BZ_Realloc(newp->entities, sizeof(entity_state_t)*newp->max_entities);
+				CL_GrowPacketEntities(newp, newindex+1);
 			}
 			if (oldindex >= oldp->max_entities)
 				Host_EndGame("Old packet entity too big\n");
@@ -1596,8 +1615,7 @@ void CLQW_ParsePacketEntities (qboolean delta)
 			}
 			if (newindex >= newp->max_entities)
 			{
-				newp->max_entities = newindex+1;
-				newp->entities = BZ_Realloc(newp->entities, sizeof(entity_state_t)*newp->max_entities);
+				CL_GrowPacketEntities(newp, newindex+1);
 			}
 
 			if (!CL_CheckBaselines(newnum))
@@ -1625,8 +1643,7 @@ void CLQW_ParsePacketEntities (qboolean delta)
 
 			if (newindex >= newp->max_entities)
 			{
-				newp->max_entities = newindex+1;
-				newp->entities = BZ_Realloc(newp->entities, sizeof(entity_state_t)*newp->max_entities);
+				CL_GrowPacketEntities(newp, newindex+1);
 			}
 
 //Con_Printf ("delta %i\n",newnum);
@@ -1913,8 +1930,7 @@ void CLDP_ParseDarkPlaces5Entities(void)	//the things I do.. :o(
 		if (oldpack)
 		{
 			newpack->num_entities = oldpack->num_entities;
-			newpack->max_entities = newpack->num_entities+16;	//for slop for new ents, to reduce reallocs
-			newpack->entities = BZ_Realloc(newpack->entities, sizeof(entity_state_t)*newpack->max_entities);
+			CL_GrowPacketEntities(newpack, newpack->num_entities+16);	//for slop for new ents, to reduce reallocs
 			memcpy(newpack->entities, oldpack->entities, sizeof(entity_state_t)*newpack->num_entities);
 		}
 		else
@@ -1957,8 +1973,7 @@ void CLDP_ParseDarkPlaces5Entities(void)	//the things I do.. :o(
 		{	//okay, so this is new
 			if (newpack->num_entities==newpack->max_entities)
 			{
-				newpack->max_entities = newpack->num_entities+16;
-				newpack->entities = BZ_Realloc(newpack->entities, sizeof(entity_state_t)*newpack->max_entities);
+				CL_GrowPacketEntities(newpack, newpack->num_entities+16);
 			}
 
 			to = &newpack->entities[newpack->num_entities];
@@ -2070,8 +2085,7 @@ void CLH2_ParseEntities(void)
 		if (oldpack)
 		{
 			newpack->num_entities = oldpack->num_entities;
-			newpack->max_entities = newpack->num_entities+16;	//for slop for new ents, to reduce reallocs
-			newpack->entities = BZ_Realloc(newpack->entities, sizeof(entity_state_t)*newpack->max_entities);
+			CL_GrowPacketEntities(newpack, newpack->num_entities+16);	//for slop for new ents, to reduce reallocs
 			memcpy(newpack->entities, oldpack->entities, sizeof(entity_state_t)*newpack->num_entities);
 		}
 		else
@@ -2126,8 +2140,7 @@ void CLH2_ParseEntities(void)
 		{	//okay, so this is new
 			if (newpack->num_entities==newpack->max_entities)
 			{
-				newpack->max_entities = newpack->num_entities+16;
-				newpack->entities = BZ_Realloc(newpack->entities, sizeof(entity_state_t)*newpack->max_entities);
+				CL_GrowPacketEntities(newpack, newpack->num_entities+16);
 			}
 
 			to = &newpack->entities[newpack->num_entities];
@@ -2256,8 +2269,7 @@ void CLNQ_ParseEntity(unsigned int bits)
 //		else
 			if (pack->num_entities==pack->max_entities)
 		{
-			pack->max_entities = pack->num_entities+1;
-			pack->entities = BZ_Realloc(pack->entities, sizeof(entity_state_t)*pack->max_entities);
+			CL_GrowPacketEntities(pack, pack->num_entities+1);
 			memset(pack->entities + pack->num_entities, 0, sizeof(entity_state_t));
 		}
 		state = &pack->entities[pack->num_entities++];
@@ -9315,7 +9327,7 @@ void CL_LinkViewModel(void)
 		if (plnum+1 < cl.maxlerpents)
 		{
 			lerpents_t *le = &cl.lerpents[plnum+1];
-			if (le->entstate)
+			if (le->entstate && le->sequence == cl.lerpentssequence)	//(only of the newest packet: the older ones are written over)
 			{
 				playereffects = le->entstate->effects;
 #ifdef HEXEN2

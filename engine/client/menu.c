@@ -659,7 +659,11 @@ void Menu_Prompt (void (*callback)(void *, promptbutton_t), void *ctx, const cha
 	m->callback = callback;
 	m->ctx = ctx;
 
-	t = (char*)(m+1);
+	//the message first: its characters are ints, behind the buttons' texts they were at any address
+	m->msglen = e-message;
+	m->msg = memcpy(m+1, message, (m->msglen)*sizeof(conchar_t));
+
+	t = (char*)((conchar_t*)(m+1) + m->msglen);
 	if (optionyes)
 	{
 		m->buttons[0] = t;
@@ -678,9 +682,6 @@ void Menu_Prompt (void (*callback)(void *, promptbutton_t), void *ctx, const cha
 		strcpy(t, optioncancel);
 		t += strlen(t)+1;
 	}
-
-	m->msglen = e-message;
-	m->msg = memcpy(t, message, (m->msglen)*sizeof(conchar_t));
 }
 
 #ifndef NOBUILTINMENUS

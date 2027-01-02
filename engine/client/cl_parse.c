@@ -3060,6 +3060,7 @@ downloadlist_t *CL_DownloadFailed(const char *name, qdownload_t *qdl, enum dlfai
 	if (qdl && (!stricmp(qdl->remotename, name) || !*name))
 	{
 		failed->flags |= qdl->flags & (DLLF_REQUIRED|DLLF_VERBOSE);	//FTESurf Patch 1026
+		name = failed->rname;	//(it can be the download's own, freed here)
 		DL_Abort(qdl, QDL_FAILED);
 	}
 
@@ -5703,7 +5704,7 @@ static void CL_ParseSoundlist (qboolean lots)
 //	memset (cl.sound_precache, 0, sizeof(cl.sound_precache));
 
 	if (lots)
-		numsounds = MSG_ReadShort();
+		numsounds = (unsigned short)MSG_ReadShort();	//(a negative one wrote in front of the names)
 	else
 		numsounds = (cl.protocol_qw>=26)?MSG_ReadByte():0;
 
@@ -5779,7 +5780,7 @@ static void CL_ParseModellist (qboolean lots)
 
 // precache models and note certain default indexes
 	if (lots)
-		nummodels = MSG_ReadShort();
+		nummodels = (unsigned short)MSG_ReadShort();	//(a negative one wrote in front of the names)
 	else
 		nummodels = (cl.protocol_qw>=26)?MSG_ReadByte():0;
 
@@ -11011,11 +11012,7 @@ void CLNQ_ParseServerMessage (void)
 			{
 				int n = cls.netchan.incoming_sequence&UPDATE_MASK, o = (cls.netchan.incoming_sequence-1)&UPDATE_MASK;
 				cl.inframes[n].packet_entities.num_entities = cl.inframes[o].packet_entities.num_entities;
-				if (cl.inframes[n].packet_entities.max_entities < cl.inframes[o].packet_entities.num_entities)
-				{
-					cl.inframes[n].packet_entities.max_entities = cl.inframes[o].packet_entities.max_entities;
-					cl.inframes[n].packet_entities.entities = BZ_Realloc(cl.inframes[n].packet_entities.entities, sizeof(entity_state_t) *  cl.inframes[n].packet_entities.max_entities);
-				}
+				CL_GrowPacketEntities(&cl.inframes[n].packet_entities, cl.inframes[o].packet_entities.num_entities);
 				if (cl.inframes[o].packet_entities.num_entities)
 					memcpy(cl.inframes[n].packet_entities.entities, cl.inframes[o].packet_entities.entities, sizeof(entity_state_t) * cl.inframes[o].packet_entities.num_entities);
 				cl.inframes[n].packet_entities.servertime = cl.inframes[o].packet_entities.servertime;

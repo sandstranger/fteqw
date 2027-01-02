@@ -1145,6 +1145,7 @@ typedef struct model_s
 		int height;				//y size of lightmaps
 		int surfstyles;			//numbers of style per surface.
 		int maxstyle;			//highest (valid) style used (cl_max_lightstyles must be 1+ higher).
+		qboolean unpainted;		//loaded while a map loads: Surf_NewMap gives it its pages. not to be drawn before that.
 		enum {
 			//vanilla used byte values, with 255 being a value of about 2.
 			//float/hdr formats use 1 to mean 1, however.
