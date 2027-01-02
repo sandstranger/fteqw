@@ -990,6 +990,9 @@ static float Classic_ParticleTrail (vec3_t start, vec3_t end, float leftover, ef
 		return 0;
 	}
 
+	if (r_part_density.value <= 0)
+		return 0;	//no particles at all: the steps below would be endless, and what is left over not a number
+
 	VectorCopy (start, point);
 	VectorSubtract (end, start, delta);
 	if (!(len = VectorLength (delta)))

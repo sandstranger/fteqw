@@ -4151,7 +4151,7 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 		framemsecs = msecstouse;
 
 		if (cls.protocol == CP_NETQUAKE)
-			framemsecs = 1000*(cl.time - cl.movesequence_time);
+			framemsecs = max(0, 1000*(cl.time - cl.movesequence_time));	//(the time goes back when an earlier saved game is loaded)
 	}
 
 nextslot:	//FTESurf Patch 2275: back here for each later slot of a frame that covers several

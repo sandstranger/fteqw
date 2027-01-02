@@ -3763,7 +3763,7 @@ trace_t World_Move (world_t *w, vec3_t start, vec3_t mins, vec3_t maxs, vec3_t e
 				VectorSubtract(w->lagents[i].angles, touch->v->angles, la);
 				for (j = 0; j < 3; j++)
 				{
-					la[j] = (360.0/65536) * ((int)(la[j]*(65536/360.0)) & 65535);
+					la[j] = (360.0/65536) * ((int)(long long)(la[j]*(65536/360.0)) & 65535);
 					if (la[j]<-180)
 						la[j] += 360;
 					if (la[j]>180)

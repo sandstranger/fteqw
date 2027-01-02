@@ -881,6 +881,7 @@ qboolean Mod_PurgeModel(model_t	*mod, enum mod_purge_e ptype)
 	mod->submodelof = NULL;
 	mod->pvs = NULL;
 	mod->phs = NULL;
+	mod->cnodes = NULL;	//(whoever kept the model, as the wireframe of the triggers does, finds no tree rather than a freed one)
 
 #ifndef CLIENTONLY
 	sv.world.lastcheckpvs = NULL;	//if the server has that cached, flush it just in case.

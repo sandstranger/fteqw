@@ -5546,7 +5546,7 @@ void Con_ExpandConsoleSelection(console_t *con)
 				if (*cur == CON_LINKSTART)
 					break;
 			}
-			for (n = lstart+con->selendoffset; con->selendoffset < l->length; )
+			for (n = lstart+con->selendoffset; n < lstart+l->length; )	//(a '.' or ':' at the line's end takes n there, not selendoffset)
 			{
 				n = Font_Decode(n, &cf, &uc);
 				if (Con_IsTokenChar(uc)==3)

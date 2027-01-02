@@ -157,7 +157,7 @@ float	anglemod(float a)
 	else
 		a += 360*( 1 + (int)(-a/360) );
 #endif
-	a = (360.0/65536) * ((int)(a*(65536/360.0)) & 65535);
+	a = (360.0/65536) * ((int)(long long)(a*(65536/360.0)) & 65535);	//(a mod's angle can be of millions of degrees)
 	return a;
 }
 

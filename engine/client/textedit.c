@@ -594,7 +594,7 @@ qboolean Con_Editor_Key(console_t *con, unsigned int unicode, int key)
 		else
 		{
 			con->useroffset--;
-			memmove((conchar_t*)(con->userline+1)+con->useroffset, (conchar_t*)(con->userline+1)+con->useroffset+1, (con->userline->length - con->useroffset)*sizeof(conchar_t));
+			memmove((conchar_t*)(con->userline+1)+con->useroffset, (conchar_t*)(con->userline+1)+con->useroffset+1, (con->userline->length - con->useroffset - 1)*sizeof(conchar_t));
 			con->userline->length -= 1;
 			Con_Editor_LineChanged(con, con->userline);
 		}
@@ -609,7 +609,7 @@ qboolean Con_Editor_Key(console_t *con, unsigned int unicode, int key)
 		}
 		else
 		{
-			memmove((conchar_t*)(con->userline+1)+con->useroffset, (conchar_t*)(con->userline+1)+con->useroffset+1, (con->userline->length - con->useroffset)*sizeof(conchar_t));
+			memmove((conchar_t*)(con->userline+1)+con->useroffset, (conchar_t*)(con->userline+1)+con->useroffset+1, (con->userline->length - con->useroffset - 1)*sizeof(conchar_t));
 			con->userline->length -= 1;
 			Con_Editor_LineChanged(con, con->userline);
 		}

@@ -3606,7 +3606,7 @@ qbool TP_CheckSoundTrigger (char *str)
 					break;	// no thank you
 
 				// clean up the message
-				strcpy (str + j, str + i);
+				memmove (str + j, str + i, strlen(str + i) + 1);
 
 				if (!S_HaveOutput())
 					return false;
@@ -3789,7 +3789,7 @@ void CL_PrintChat(player_info_t *plr, char *msg, int plrflags);
 void CL_Say (qboolean team, char *extra)
 {
 	extern cvar_t cl_fakename;
-	char	text[2048], sendtext[2048], *s;
+	char	sendtext[2048], text[sizeof(sendtext)*4], *s;	//(text: hidden parts get longer when they are printed here)
 	playerview_t *pv = &cl.playerview[CL_TargettedSplit(false)];
 
 	/*
@@ -3835,18 +3835,18 @@ void CL_Say (qboolean team, char *extra)
 		s = Cmd_Args();
 	else
 		s = TP_ParseMacroString (Cmd_Args());
-	Q_strncpyz (text, TP_ParseFunChars (s), sizeof(text));
+	Q_strncpyz (text, TP_ParseFunChars (s), sizeof(sendtext));
 
 	sendtext[0] = 0;
 	if (team && !pv->spectator && cl_fakename.string[0] &&
 		!strchr(s, '\x0d') /* explicit $\ in message overrides cl_fakename */)
 	{
-		char buf[1024];
+		char buf[1024], *fake = buf;
 		int level = Cmd_ExecLevel;
 		Cmd_ExpandString (cl_fakename.string, buf, sizeof(buf), &level, false, true, true);
 		if (!Cmd_IsInsecure())	//FTESurf: as the message above
-			strcpy (buf, TP_ParseMacroString (buf));
-		Q_snprintfz (sendtext, sizeof(sendtext), "\x0d%s: ", TP_ParseFunChars(buf));
+			fake = TP_ParseMacroString (buf);	//(buf itself, or longer than it)
+		Q_snprintfz (sendtext, sizeof(sendtext), "\x0d%s: ", TP_ParseFunChars(fake));
 	}
 
 	strlcat (sendtext, text, sizeof(sendtext));
